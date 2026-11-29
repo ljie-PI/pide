@@ -6,8 +6,27 @@
 - **主要 Agent**：Pi coding agent
 - **扩展方向**：通过统一能力模型兼容支持 ACP 的其他 Agent
 - **需求基线**：覆盖项目管理、隔离工作区、Agent 会话、规划、审查与交付的完整开发闭环，并提供代码评论、Thread 分叉与合并等 Neovim 原生工作流
+- **交付策略**：分三个阶段实现；下文描述最终产品行为，阶段表界定各期交付范围
 
 ---
+
+## 0. Overview：最终产品形态与交付阶段
+
+### 0.1 多阶段实现后的最终效果
+
+pide 最终成为一个以 Neovim 为中心的 Agentic IDE：用户从需求、Spec 或 issue 出发，在隔离 Workspace 中组织多个 Agent Threads，通过代码与 Diff 评论驱动修改，利用 Fork、子代理和 Merge 并行探索方案，再以真实验证证据完成 Review、项目知识更新和 PR 交付。
+
+代码始终是工作中心。右侧评论 Dock 提供轻量摘要，主区域承载原文、完整评论、Thread、Diff 与计划；Workspace 隔离代码修改，Thread Merge 只整理上下文和结论，不隐式合并代码。Pi 提供完整 Agent 能力，其他后端在后续阶段按能力接入并明确降级。
+
+### 0.2 交付阶段
+
+| 阶段 | 目标 | 主要范围 | 明确暂缓 |
+| --- | --- | --- | --- |
+| **阶段一：核心协同闭环** | 验证 Thread、Comments 与隔离工作区能否形成顺畅开发闭环 | Pi；Default 与 Managed Workspace；双 Buffer Thread、流式响应、Stop、Follow-up 与恢复；普通文件及 uncommitted Diff Comments；右侧评论 Dock；基础 Diff 与验证证据；当前节点 Fork；同一 Project 内的 Handoff Merge | ACP、Spec Graph、完整 Skills 体系、Settled、完整 PR 生命周期、通用 Extension UI |
+| **阶段二：并行执行与审查交付** | 支持可追踪的并行工作、计划、独立审查和基础交付 | Common-prefix 与混合来源 Merge；子代理与系统结果回传；完整 Workspace 生命周期；Shared Plans；独立 reviewer 与修复循环；基础 PR 创建 | 跨 Project Merge、完整 PR 生命周期、ACP 与 Spec Graph |
+| **阶段三：长期知识与多后端生态** | 形成完整 Agentic IDE 与可持续项目知识体系 | ACP 能力接入；Spec Graph；Settled；完整 PR 生命周期；通用 Extension UI；完整 Skills 体系 | 不在最终形态中预设跨 Project Merge；它需要未来单独定义 |
+
+各阶段都必须保证已有能力可恢复、可审查且不丢失用户工作。后续章节描述最终产品能力，不代表所有能力都在阶段一同时交付。
 
 ## 1. 产品愿景
 
@@ -76,8 +95,8 @@ pide 让用户不离开 Neovim，就能完成从理解项目、讨论方案、�
 
 | 概念 | 定义 |
 | --- | --- |
-| Project | 一个 Git 仓库，或一个无仓库的临时工作容器。 |
-| Workspace | 一个独立工作目录。可以是原项目、独立 git worktree、已有外部 worktree 或临时聊天目录。 |
+| Project | 一个 Git 仓库，或一个无仓库的临时工作容器。不同仓库属于不同 Project。 |
+| Workspace | Project 下一个实际工作目录。可以是原项目、独立 git worktree、已有外部 worktree 或临时聊天目录；Workspace 不是 Project 或 Git worktree 的同义词。 |
 | Thread | 一个独立的 Agent 会话及其持久化历史，对应 Pi 的 session。产品文档与 UI 统一使用 Thread。 |
 | Thread Branch | 同一个 Thread 内部的一条历史路径，不是独立 Thread，也不同于 Git branch。 |
 | Turn | 一次模型响应及其产生的工具调用和结果。 |
@@ -87,7 +106,7 @@ pide 让用户不离开 Neovim，就能完成从理解项目、讨论方案、�
 | Artifact | Agent 产生的 spec、设计、报告、验证证据、PR body 等持久文件。 |
 | Spec | 描述产品目标、架构、模块边界、合同和长期决策的项目文档。 |
 | Fork | 从已有 Thread 的某个历史节点创建关联的新 Thread，记录父子关系且源历史不变。 |
-| Merge | pide 将多个 Thread 的有效上下文通过公共前缀继承或 handoff 整理成一个新 Thread 的操作，不改写原始历史。 |
+| Merge | 将同一 Project 内至少两个 Threads 的有效上下文通过公共前缀继承或 handoff 整理成一个新 Thread 的操作；不改写原始历史，也不合并或移动来源代码。 |
 
 ## 5. 功能范围总览
 
@@ -95,7 +114,7 @@ pide 让用户不离开 Neovim，就能完成从理解项目、讨论方案、�
 | --- | --- |
 | Projects & Workspaces | Git worktree 隔离、外部工作区、临时聊天、并行任务、Settled 生命周期 |
 | Agent Threads | 主区域双 Buffer 会话、多模型、流式消息、steer/follow-up/interrupt、队列撤回、恢复、compact |
-| Code Comments | 文件/diff 行级评论、勾选子集分批投递、重定位、常驻回复展示、一键跳转所属 Thread |
+| Code Comments | 文件/diff 行级评论、勾选子集分批投递、重定位、右侧 Dock 摘要、按需展开全文、Resolved/Reopen |
 | Thread Fork & Merge | 显式 Fork、拆分 skill 派生子 Thread、公共前缀与 handoff 合并 |
 | Spec Graph | 创建、搜索、导航、验证和持续维护项目长期知识 |
 | Shared Plans | Thread 内嵌共享计划、步骤状态、验证摘要、分步提交 |
@@ -198,7 +217,9 @@ pide 让用户不离开 Neovim，就能完成从理解项目、讨论方案、�
 - diff side（`base` / `modified`）与固定 `base_ref`；
 - 创建时的行范围、代码片段及必要上下文；
 - 内容 hash 和可重新定位的 text quote；
-- 当前状态：`draft`、`sent`、`dismissed`（不再设置独立的 `resolved` / `reopen` 状态机，避免与 Thread 会话形成双轨维护）；
+- 当前状态：`draft`、`sent`、`dismissed`；发送后另向用户展示排队、处理中、待确认和 Resolved 等处理进度；
+- `待确认` 表示 Agent 已关联回复、等待用户核对，不等于问题已解决；用户确认后标记 `Resolved`，折叠但保留评论与锚点，可再次展开；
+- Resolved 评论支持 `Reopen`，恢复为待确认并保留原始 Thread 历史；`dismissed` 仅表示用户主动清理评论与锚点，不代替 Resolved；
 - 锚点状态：`anchored`、`moved`、`outdated`；
 - 发送目标 thread、发送时间与最新回复摘要；
 - 关联的 Thread 消息引用（Thread 为评论回复与后续讨论的唯一事实来源）。
@@ -206,8 +227,10 @@ pide 让用户不离开 Neovim，就能完成从理解项目、讨论方案、�
 ### 8.3 草稿与分批投递管理
 
 - 在普通文件或 Diff 中按 `<Space>ac` 直接打开轻量浮窗：当前行无草稿时新建，已有草稿时直接载入编辑；不提供单条评论的“发给当前 Thread”或常驻“编辑”按钮。
-- 默认创建为 `draft`，不立即打断 Agent；代码行保留下划线与行号标记，并在代码行下方通过只读 `virt_lines` 常驻直接展示评论正文与回复。
-- 右侧评论列表（宽屏）与底部评论架（窄屏或用户显式打开）集中、完整展示当前 workspace 的评论原文与回复，不截断省略。
+- 默认创建为 `draft`，不立即打断 Agent；代码行保留下划线与行号标记。代码区默认只显示评论锚点，从右侧 Dock 确认跳转后，在原文下方展开当前评论全文与回复；Resolved 评论折叠保留。
+- 右侧评论 Dock 在所有屏幕尺寸下都是唯一评论列表，不设置底部 Comments Shelf。每条列表项显示行号、截断的原文引用和截断的评论摘要，不展示 Comment ID；截断仅用于列表展示，完整正文、原文快照和发送上下文必须保留。
+- 在 Dock 中移动选择只移动列表高亮，不自动切换代码。按 `Enter` 确认后才跳转：原文已打开时复用对应窗口，未打开时在主工作区打开原文并跳转；Diff 评论同时定位到正确的新旧侧。跳转不得覆盖用户未保存的修改。
+- 评论全文在原文下方以可明确区分的内容块或浮窗展示，并可进入编辑。草稿直接编辑；已发送评论再次编辑时必须保留原始记录，以修订或所属 Thread 的后续讨论继续，不静默改写已发送历史。
 - 支持跨文件、跨 diff 暂存草稿，并支持**勾选任意子集分批投递**：例如先勾选一批草稿发往已有 Thread A，再勾选另一批发往已有 Thread B，剩余草稿发往新建独立 Thread。
 - 默认发送目标是当前活跃 Thread，可显式切换为其他已有 Thread 或新建独立 Thread；向非活跃 Thread 投递评论不会自动切换当前活跃 Thread，也不会抢走代码区焦点。
 - 评论列表头部清晰展示当前发送目标与已勾选条数，未勾选草稿（`N = 0`）时禁止发送。
@@ -240,9 +263,9 @@ pide 让用户不离开 Neovim，就能完成从理解项目、讨论方案、�
 
 ### 8.6 处理与后续沟通闭环
 
-- Agent 的回复摘要会直接回写并在代码行下方的只读 `virt_lines` 以及右侧评论列表中常驻完整显示，无需移动光标才展开。
-- 已发送评论不设单独的“继续修改（followup）”输入框或“解决（resolve）”按钮：**所有后续追问与讨论统一回到所属 Thread 主视图进行**（在评论列表按 `v`、点击“查看 Thread”，或在代码行按 `<Space>av` 直接打开目标 Thread）。
-- 阅读完毕或不再需要保留锚点提示的评论（无论草稿还是已发送），均可在评论列表按 `d` 清理（`dismissed`），从代码下划线和列表中移除，不影响目标 Thread 的持久聊天记录。
+- Agent 的关联回复到达后，评论进入 `待确认`，回复摘要回写到右侧 Dock 与原文下方的展开内容中。批次回复不能自动把其中每条评论都视为已解决。
+- 用户核对后可在 Dock 中将评论标记为 `Resolved`；Resolved 评论折叠保留，可展开查看，也可 `Reopen` 回到待确认。后续追问仍统一回到所属 Thread 主视图，Reopen 不改写原始 Thread 历史。
+- 在评论列表按 `v`、点击“查看 Thread”，或在代码行按 `<Space>av` 可打开目标 Thread；按 `d` 执行 `dismissed`，主动清理评论与锚点，不影响目标 Thread 的持久聊天记录。
 
 ## 9. Thread 分叉、子代理与合并
 
@@ -294,7 +317,16 @@ Pi 没有一个通用的、直接把多个独立 session 原生合并为一个 s
 
 ### 9.4 跨 Thread Merge
 
-Merge 的语义是：**创建一个新的工作 thread，并将多个来源的有效上下文组织进去。源 thread 永远不变。**
+Merge 的语义是：**在同一 Project 内创建一个新的工作 Thread，并将至少两个来源 Threads 的有效上下文组织进去。源 Thread 历史不变，来源代码不被合并或移动。**
+
+基本边界：
+
+- Merge 至少需要两个来源 Threads；单个 Thread 的延续使用 Fork 或 Clone，不称为 Merge。
+- 第一阶段及当前最终范围均不支持跨 Project Merge；所有来源和 target Workspace 必须属于同一 Project。跨 Project 的信息传递需要未来作为独立能力定义。
+- 所有来源位于同一个 Workspace 时，跳过 Workspace 选择，直接在该 Workspace 创建合并 Thread。
+- 来源来自同一 Project 的多个 Workspaces 时，必须选择现有 target Workspace，或当场新建 Managed Workspace。
+- 执行 Merge 时可选择新 Thread 的 backend、模型和 thinking level；同一 Workspace 时只跳过 Workspace 选择，不跳过这些配置。
+- 选择 target Workspace 只决定新 Thread 的工作目录和代码上下文。代码同步、cherry-pick、patch 或重新实施是后续独立操作，不属于 Merge 本身。
 
 支持选择：
 
@@ -305,9 +337,10 @@ Merge 的语义是：**创建一个新的工作 thread，并将多个来源的�
 
 Merge 方式：
 
-1. **Common-prefix Merge（有真实公共祖先时优先）**：对于通过显式 Fork 或拆分 skill 派生、共享真实 `parent_id` / `fork_entry_id` 谱系的 Threads，先定位最深公共祖先，**公共前缀只继承或引用一次**，仅比较和合并分叉点之后的后缀结论、证据与冲突。
-2. **Handoff Merge（无公共祖先时默认）**：对于完全独立的 Threads（或跨后端无谱系会话），生成结构化合并摘要，包括共同目标、各来源结论、决策、证据、未解决项、冲突和 artifacts 链接，**绝不伪造共享历史前缀**。
-3. **Selected Context / Comparison First**：支持先对比各来源差异与冲突，或按需挑选关键条目组织进新 Thread。
+1. **Common-prefix Merge（有真实公共祖先时优先）**：对于通过显式 Fork 或拆分 skill 派生、共享真实谱系的 Threads，公共前缀只继承或引用一次，仅比较和合并分叉点之后的后缀结论、证据与冲突。
+2. **Handoff Merge（无公共祖先时默认）**：对于完全独立的 Threads 或跨后端无谱系会话，生成结构化合并摘要，包括共同目标、各来源结论、决策、证据、未解决项、冲突和 artifacts 链接，绝不伪造共享历史前缀。阶段一先以 Handoff Merge 建立核心闭环，阶段二再加入公共前缀复用。
+3. **混合来源**：允许同时选择有共同祖先的 Threads 和完全独立的 Threads。相关来源保留公共前缀关系，独立来源通过 Handoff 加入；不能因混入独立来源而丢弃已有的公共前缀关系。
+4. **Selected Context / Comparison First**：支持先对比各来源差异与冲突，或按需挑选关键条目组织进新 Thread。
 
 Merge 不采用简单时间顺序拼接全部消息，因为这样会重复上下文、混淆角色并丢失真正的决策关系。
 
@@ -317,7 +350,8 @@ Merge 不采用简单时间顺序拼接全部消息，因为这样会重复上�
 - 使用的合并策略；
 - 纳入与排除的内容；
 - 未解决冲突和假设；
-- 可回到原始证据的路径。
+- 可回到原始证据的路径；
+- target Workspace 及新 Thread 的 backend、模型和 thinking level。
 
 Merge 后仍可对任意来源再次 fork，形成可追踪的工作图。
 
@@ -398,7 +432,7 @@ Merge 后仍可对任意来源再次 fork，形成可追踪的工作图。
 ### 12.2 Review 方式
 
 - 用户在代码或双侧 Diff 上逐行留草稿评论，按第 8 节统一流程勾选不同子集分批投递给目标 Thread 或新建 Thread；也可通过 Fork / 拆分 skill 派生子 Thread 并行排查，完成后汇总结论。
-- Review 直接复用代码行下方的常驻 `virt_lines` 与右侧评论列表展示原文和 Agent 回复，所有追问与讨论统一跳转到所属 Thread 进行，不单独拆出与 Thread 脱节的审查页。
+- Review 复用右侧评论 Dock、原文下方的按需展开评论块和所属 Thread：Dock 展示摘要，确认跳转后展示完整评论与回复；Agent 回复后进入待确认，用户可 Resolved 或 Reopen。所有追问统一跳转到所属 Thread，不单独拆出与 Thread 脱节的审查页。
 - 支持独立 reviewer 子代理从两条轴进行冷审查：
   - **Standards**：仓库规范、架构和代码质量；
   - **Spec**：是否满足原始要求、是否遗漏或扩大范围。
@@ -577,7 +611,7 @@ pide 为 Pi 扩展提供 Neovim 原生通用交互映射：
 │ Artifacts     │     ↳ [已回复] ...            │ 已回复 Mod:L12    │
 │               │     ↳ 回复: 已加入校验...     │   ↳ 回复: ...     │
 ├───────────────┴──────────────────────────────┴───────────────────┤
-│ 可选底部 Shelf：评论架（窄屏自动接管） / 排队消息 / 诊断          │
+│ 可选底部 Shelf：排队消息 / 诊断（不承载评论列表）                  │
 └──────────────────────────────────────────────────────────────────┘
 ```
 
@@ -592,7 +626,7 @@ pide 为 Pi 扩展提供 Neovim 原生通用交互映射：
 │ ### 你 / ### Agent（只读 Markdown transcript，支持搜索与折叠）     │
 ├──────────────────────────────────────────────────────────────────┤
 │ pide://composer/t1 · claude-sonnet-4      r 撤回 · Stop · Send   │
-│ 多行可编辑输入 buffer（Enter 发送，Shift+Enter 换行，Esc 回会话）  │
+│ 多行可编辑输入 buffer（Enter 换行，可配置发送键，Esc 回会话）   │
 └──────────────────────────────────────────────────────────────────┘
 ```
 
@@ -608,20 +642,23 @@ pide 为 Pi 扩展提供 Neovim 原生通用交互映射：
 
 #### 右侧评论列表（Comments Sidebar）
 
-- 右侧栏**仅承载评论列表**（不再包含 Thread 页和任务页），为纯文本只读 buffer，开启软换行完整展示每条评论正文与 `↳ 回复：...`，不作单行截断。
-- 顶部清晰展示 `发送到：<目标 Thread 名称> ▾ (按 t 切换)` 与 `已勾选 N 条草稿 / 发送勾选草稿 (s)`（不使用晦涩缩写）。
-- 键盘闭环：`j/k` 移动并联动预览代码位置、`Space` 勾选草稿、`e` 打开小窗编辑草稿、`t` 选择发送目标（当前 Thread / 其他已有 Thread / 新建独立 Thread）、`s/S` 批量发送（Follow-up / Steer）、`Enter` 跳回对应代码侧与行号、`v` 跳转到关联 Thread、`d` 清理草稿或已读评论。
+- 右侧栏**仅承载评论列表**（不再包含 Thread 页和任务页），在宽屏和窄屏下都通过可切换的右侧 Dock 使用，不迁移到底部 Shelf。
+- 列表项显示行号、截断的原文引用、截断的评论摘要和必要状态，不展示 Comment ID；完整内容在确认跳转后查看。
+- 顶部清晰展示发送目标与 `已勾选 N 条草稿 / 发送勾选草稿 (s)`，未勾选时禁止发送。
+- 键盘闭环：`j/k` 只移动列表高亮，`Space` 勾选草稿，`e` 编辑，`t` 选择发送目标，`s/S` 批量发送（Follow-up / Steer），`Enter` 确认并跳转到原文，`r/R` Resolved / Reopen，`v` 跳转所属 Thread，`d` 清理，`q` 收起 Dock 并归还焦点。
+- 按 `Enter` 后，已打开的原文复用对应窗口，未打开的原文在主工作区打开；随后定位到对应行或选区，并在原文下方展开完整评论。移动 Dock 选择不自动切换代码。
 
-#### 代码行内常驻虚拟行（`virt_lines`）
+#### 代码行内评论锚点与按需展开
 
-- 有未清理评论的代码行保留行号旁标记与代码下划线，并在该行下方通过只读 `virt_lines` **常驻直接展示评论内容、`outdated` 原文快照及 `↳ 回复：...`**，无需把光标移到该行才展开；`virt_lines` 内不包含任何按钮，编辑按 `<Space>ac`，打开关联会话按 `<Space>av`。
+- 有未清理评论的代码行保留行号旁标记与代码下划线。默认不展开所有评论全文；从 Dock 按 `Enter` 确认后，仅在对应原文下方展开当前评论的完整正文、原文快照和回复。
+- 展开内容采用带清晰上下边界的只读块或浮窗，与代码内容明确区分；Resolved 评论折叠保留，可再次展开。编辑按 `<Space>ac`，打开关联会话按 `<Space>av`。
 - `moved` 行号偏移静默更新；仅 `outdated` 高亮提示需核对快照。
 - 真实验证信息留在 Plan 步骤或 Thread 记录中，不在状态栏放置无数据支撑的“已验证”徽章；Thread 运行态直接联动 Neovim 0.12 原生 `'busy'` 状态与进度提示。
 
 #### 左侧导航栏与底部 Shelf
 
 - **左导航（`<Space>an`）**：按需切换浏览 Workspaces、Threads、Specs、Artifacts。
-- **底部 Shelf（`<Space>al` / `<Space>aq`）**：窄屏 Diff 下自动接管评论列表（与右侧评论列表共享同一份评论状态，绝不同时双开）；Queue 页展示当前 Thread 的 Steer / Follow-up 待消费项并支持 `r` 撤回回填草稿。
+- **底部 Shelf（`<Space>aq`）**：只承载 Queue、终端或诊断，不承载 Comments。Queue 页展示当前 Thread 的 Steer / Follow-up 待消费项并支持 `r` 撤回回填草稿；评论始终通过右侧 Dock 查看。
 
 ### 19.4 Review 布局
 
@@ -633,16 +670,17 @@ pide 为 Pi 扩展提供 Neovim 原生通用交互映射：
 ```
 
 - 宽屏左中两栏使用 Neovim 0.12 原生 diff（默认含 `indent-heuristic` 与 `inline:char` 字符级高亮），右侧复用评论列表（严格最多三栏）。
-- 窄屏跨过断点时自动收起右侧栏，改为“单栏 Diff（顶栏及 `<Space>ab` 切换 Base ⇄ Modified）+ 底部评论架”；跨回宽屏时仅收起由窄屏自动展开的 Shelf，尊重用户手动开关状态。
-- 选中或定位 Base 评论时自动切到 Base 侧对应行，选回 Modified 评论自动切回 Modified 侧。
+- 窄屏仍使用可切换的右侧评论 Dock，不设置底部 Comments Shelf。单栏 Diff 通过顶栏及 `<Space>ab` 切换 Base ⇄ Modified；从 Dock 确认评论后自动定位到正确一侧，Dock 的开闭不影响评论数据与后台工作。
+- 从 Dock 确认定位 Base 评论时自动切到 Base 侧对应行，确认 Modified 评论时切到 Modified 侧；仅移动列表选择不触发切换。
 
 ### 19.5 Thread Tree 与 Merge 视图
 
 - Thread Tree（`<Space>at`）使用主区域只读 buffer，展示 Pi 会话历史分支、节点摘要与当前节点，支持 `f` Fork、`s` 干净上下文派发子代理、`m` 进入合并、`q` 栈式返回。
-- Merge（`<Space>am`）使用主区域三步只读视图：
-  1. 勾选来源 Threads；
-  2. 自动检测谱系：有公共祖先时明确提示“公共前缀只继承一次，仅合并分叉后缀”，无公共祖先时走 Handoff Merge；
-  3. 预览/在 scratch buffer（`e`）中修订合并摘要后回车创建新 Thread 并切入主视图。
+- Merge（`<Space>am`）使用主区域三步视图：
+  1. 勾选同一 Project 内至少两个来源 Threads；支持来自不同 Workspaces 的来源。
+  2. 核对合并策略并配置新 Thread：同一 Workspace 来源自动沿用原 Workspace；跨 Workspace 来源选择现有 target Workspace 或新建 Managed Workspace；同时可选择 backend、模型和 thinking level。混合来源分别保留公共前缀与 Handoff 关系。
+  3. 预览或修订合并摘要后创建新 Thread。界面明确提示“只合并 Thread 上下文，不合并或移动来源代码”。
+- Merge 全程可通过键盘完成；摘要修订与返回路径保持清晰，源 Thread 历史不变。
 
 ### 19.6 临时交互与窗口保护
 
@@ -665,10 +703,11 @@ pide 为 Pi 扩展提供 Neovim 原生通用交互映射：
 
 ```text
 阅读代码或双侧 Diff
-  → 按 Space ac 在小窗新建/编辑行级评论草稿（代码行下方常驻展示 virt_lines）
-  → 在右侧评论列表勾选一批草稿发往 Thread A，另一批草稿发往 Thread B 或新建 Thread
-  → 各目标 Thread 独立执行或入队，回复直接回写显示在代码行下方与评论列表中
-  → 需要深入沟通时按 v（或 Space av）直接进入目标 Thread 主视图继续对话；看完可按 d 清理评论锚点
+  → 按 Space ac 新建/编辑评论草稿
+  → 在右侧 Dock 查看截断的原文引用与评论摘要，勾选不同草稿批次发往目标 Thread
+  → 各目标 Thread 独立执行或入队，Agent 回复后评论进入待确认
+  → 在 Dock 按 Enter 打开原文并展开评论全文，核对后 Resolved；仍需处理时 Reopen 或进入所属 Thread 继续讨论
+  → Resolved 评论折叠保留；按 d 才主动清理评论与锚点
 ```
 
 ### 20.3 分叉探索与多 Thread 合并
@@ -676,8 +715,9 @@ pide 为 Pi 扩展提供 Neovim 原生通用交互映射：
 ```text
 当前 Thread 遇到复杂子任务或多方案取舍
   → 按 f 显式 Fork 或按 s 调用拆分 skill 创建关联子 Threads 并行推进
-  → 按 m 选择多个来源 Threads：有公共祖先时公共前缀只继承一次并合并分叉后缀，无公共祖先时走 handoff merge
-  → 在合并产生的新 Thread 中继续实施，源 Threads 历史保持只读可追溯
+  → 按 m 选择同一 Project 内至少两个来源 Threads，支持混合谱系来源
+  → 同一 Workspace 直接合并；跨 Workspace 选择现有 target 或新建 Managed Workspace，并配置新 Thread
+  → 在合并产生的新 Thread 中继续实施；源历史不变，来源代码不由 Merge 移动或合并
 ```
 
 ## 21. Pi 与 ACP 能力模型
@@ -746,13 +786,17 @@ pide 自身提供的通用能力（代码评论、Workspace、Diff、Review、�
 - 跨文件、跨 diff 暂存草稿后，可勾选不同子集分别批量投递给当前活跃 Thread、指定已有 Thread 或新建独立 Thread，且不改变当前活跃 Thread、不抢走代码焦点。
 - Agent 收到的文件、行号、diff side、base_ref、代码片段和 comment 内容准确。
 - 文件变化后 comment 能通过 `vim.text.diff` 与 quote/hash 重新定位，或明确标记 `outdated`。
-- 评论正文与 Agent 回复在代码行下方 `virt_lines` 和右侧评论列表中均常驻完整可见；可通过 `Enter` 跳回代码侧与行号、`v` 跳转所属 Thread 继续对话、`d` 清理评论。
+- 右侧 Dock 在宽屏和窄屏下都是唯一评论列表，列表仅显示行号、截断原文引用和截断评论摘要，不显示 Comment ID；后台完整信息不因此被截断。
+- 在 Dock 中移动选择不自动跳转；按 `Enter` 后复用已打开的原文窗口，或在主工作区打开原文，再定位并展开完整评论与回复。Resolved 后折叠保留，可 Reopen；按 `d` 才主动清理。
+- 草稿可直接编辑；已发送评论再次编辑时保留原始记录，不静默改写已发送历史。
 
 ### 23.3 Fork 与 Merge
 
 - 能通过显式 Fork 或拆分 skill 从当前或指定历史节点创建关联子 Thread（记录 `parent_id` 与 `fork_entry_id`）。
 - Fork / 拆分后原 Thread 不变，子 Thread 拥有独立 transcript 与队列。
-- 能选择多个 Threads 创建合并 Thread：有真实公共祖先时公共前缀只继承一次并合并分叉后缀；无公共祖先时执行 Handoff Merge，不简单拼接全部消息，也不伪造共享历史或改写源历史。
+- Merge 至少选择同一 Project 内两个来源 Threads，不支持跨 Project Merge；单个 Thread 只提供 Fork 或 Clone。
+- 同一 Workspace 来源直接在该 Workspace 创建合并 Thread；跨 Workspace 来源可选择现有 target Workspace 或新建 Managed Workspace，并配置 backend、模型和 thinking level。
+- Merge 只组织 Thread 上下文，不合并或移动来源代码。混合来源中，相关 Threads 的公共前缀只继承一次，独立 Threads 通过 Handoff 加入，不伪造共享历史或改写源历史。
 
 ### 23.4 Workspaces 与 Plans
 
@@ -772,8 +816,8 @@ pide 自身提供的通用能力（代码评论、Workspace、Diff、Review、�
 - 界面全部使用 Neovim 0.12+ 原生 buffer、window、`winbar`、extmark `virt_lines` 与 `minimal` 浮窗实现，不依赖任何 HTML 按钮假设；专用窗口启用 `winfixbuf` 保护。
 - 可编辑代码/Diff buffer 仅使用 `<leader>a…` 前缀键，不覆盖任何原生 Vim 操作符或窗口跳转键。
 - `<Space>ai` 在主区域打开「上只读 Markdown transcript + 下可编辑 composer」双 Buffer Thread 视图，`q` 栈式精确恢复原代码布局；右侧栏仅承载“评论列表”，不设独立“任务”tab。
-- 宽屏右侧评论列表与窄屏底部评论架共享同一评论数据与状态，同一时刻只展示一份；评论与回复均完整展示不截断，且不设 `resolved` / 行内撤回按钮。
-- Review、评论架、Thread、Thread Tree 和 Merge 均有明确键盘进入与栈式返回路径，窄屏下仍能完整完成双侧切换、评论与会话操作。
+- 宽屏和窄屏都通过可切换的右侧 Dock 使用评论列表，不设置底部 Comments Shelf；底部 Shelf 只用于 Queue、终端或诊断。
+- Dock 使用截断摘要，确认跳转后展开完整评论；Resolved 折叠保留且可 Reopen，Dismissed 才清理锚点。Review、Thread、Thread Tree 和 Merge 均有明确键盘进入与返回路径。
 
 ## 24. 最终产品边界
 
