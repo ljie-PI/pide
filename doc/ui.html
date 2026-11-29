@@ -181,6 +181,7 @@
     --iris: #c4a7e7;
     --diff-add: rgba(156, 207, 216, 0.13);
     --diff-del: rgba(235, 111, 146, 0.14);
+    --tui-lh: 20px;
     width: 100%;
     aspect-ratio: 4 / 3;
     display: flex;
@@ -188,15 +189,14 @@
     background: var(--base);
     color: var(--text);
     border: 1px solid var(--hl-med);
-    border-radius: 8px;
     overflow: hidden;
     font-family: var(--mono);
     font-size: 12.5px;
+    line-height: var(--tui-lh);
     position: relative;
-    box-shadow: 0 14px 34px rgba(25, 23, 38, 0.18);
-    transition: max-width 0.18s ease;
   }
-  .nvim-tui * { font-family: var(--mono) !important; }
+  .nvim-tui * { font-family: var(--mono) !important; scrollbar-width: none; }
+  .nvim-tui *::-webkit-scrollbar { display: none; }
 
   .tui-tabline {
     display: flex;
@@ -205,12 +205,11 @@
     justify-content: space-between;
     background: #1d1b2d;
     border-bottom: 1px solid var(--hl-med);
-    font-size: 12px;
     user-select: none;
   }
   .tui-tabs { display: flex; overflow-x: auto; }
   .tui-tab {
-    padding: 5px 13px;
+    padding: 0 10px;
     color: var(--muted);
     border-right: 1px solid var(--hl-med);
     cursor: pointer;
@@ -220,9 +219,8 @@
     white-space: nowrap;
   }
   .tui-tab.active {
-    background: var(--base);
+    background: var(--overlay);
     color: var(--text);
-    border-top: 2px solid var(--rose);
   }
   .tui-tabline-right {
     padding: 0 10px;
@@ -230,7 +228,6 @@
     align-items: center;
     gap: 10px;
     color: var(--subtle);
-    font-size: 11px;
     white-space: nowrap;
   }
 
@@ -252,7 +249,6 @@
   .tui-win.focused > .tui-winbar {
     background: var(--overlay);
     color: var(--text);
-    border-bottom-color: var(--iris);
   }
 
   .tui-winbar {
@@ -260,24 +256,22 @@
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    height: 24px;
+    height: var(--tui-lh);
     padding: 0 10px;
     background: var(--surface);
     border-bottom: 1px solid var(--hl-med);
     color: var(--subtle);
-    font-size: inherit;
     white-space: nowrap;
     overflow: hidden;
     user-select: none;
     flex-shrink: 0;
   }
-  .tui-winbar > span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .tui-winbar > span:first-child { overflow: hidden; text-overflow: clip; white-space: nowrap; }
   .tui-winbar > span:last-child { flex-shrink: 0; white-space: nowrap; }
   .tui-win-body {
     flex: 1;
     min-height: 0;
     overflow-y: auto;
-    padding: 6px 0;
   }
 
   .win-nav {
@@ -291,8 +285,8 @@
     display: grid;
     grid-template-columns: 20px 32px minmax(0, 1fr);
     align-items: baseline;
-    padding: 1px 10px 1px 4px;
-    line-height: 1.62;
+    padding: 0 10px 0 4px;
+    line-height: var(--tui-lh);
     cursor: text;
   }
   .cline.cursor { background: var(--hl-low); }
@@ -301,19 +295,16 @@
   .cline.has-comment .code-text {
     text-decoration: underline;
     text-decoration-color: var(--iris);
-    text-decoration-thickness: 1px;
-    text-underline-offset: 3px;
   }
   .cline.has-comment.outdated-anchor .code-text { text-decoration-color: var(--gold); }
   .cline.diff-add { background: var(--diff-add); }
   .cline.diff-del { background: var(--diff-del); }
-  .csign { text-align: center; font-size: 11px; user-select: none; }
-  .clnum { text-align: right; padding-right: 10px; color: var(--muted); user-select: none; font-size: 11.5px; }
+  .csign { text-align: center; user-select: none; }
+  .clnum { text-align: right; padding-right: 10px; color: var(--muted); user-select: none; }
   .ctext { white-space: pre; overflow-x: auto; }
+  .block-cursor { background: var(--text); color: var(--base); }
   .virt-eol {
     margin-left: 14px;
-    font-family: var(--sans);
-    font-size: 11px;
     color: var(--muted);
   }
   .virt-eol.warn { color: var(--gold); }
@@ -322,27 +313,13 @@
   .wb-seg {
     cursor: pointer;
     color: var(--subtle);
-    padding: 1px 5px;
-    border-radius: 2px;
+    padding: 0 4px;
   }
-  .wb-seg:hover { color: var(--text); background: var(--hl-low); }
   .wb-seg.active { color: var(--base); background: var(--rose); font-weight: 700; }
   .wb-seg.accent { color: var(--foam); }
   .wb-seg.warn { color: var(--gold); }
   .wb-seg.danger { color: var(--love); }
   .wb-sep { color: var(--hl-high); margin: 0 2px; }
-
-  .virt-lines {
-    margin: 2px 14px 4px 52px;
-    padding: 3px 9px;
-    border: 1px solid var(--iris);
-  border-left-width: 2px;
-    color: var(--subtle);
-    font-size: 11.5px;
-    line-height: 1.5;
-    user-select: none;
-  }
-  .virt-lines.outdated { border-left-color: var(--gold); color: var(--gold); }
 
   .thread-stack {
     flex: 1;
@@ -357,7 +334,7 @@
   .win-composer {
     flex: 0 0 112px;
     border-top: 1px solid var(--hl-med);
-    background: #1d1b2d;
+    background: var(--base);
   }
   .composer-buf {
     flex: 1;
@@ -367,13 +344,22 @@
     outline: none;
     background: transparent;
     color: var(--text);
-    padding: 6px 10px;
-    font-size: 12.5px;
-    line-height: 1.55;
+    caret-color: var(--rose);
+    padding: 0 10px;
+    line-height: var(--tui-lh);
   }
-  .md-h2 { color: var(--iris); font-weight: 700; margin: 4px 0 3px; }
+  .composer-grid {
+    flex: 1;
+    min-height: 0;
+    display: grid;
+    grid-template-columns: 20px 32px minmax(0, 1fr);
+    padding: 0 10px 0 4px;
+  }
+  .composer-grid .clnum { display: flex; flex-direction: column; }
+  .composer-grid .composer-buf { padding: 0; }
+  .md-h2 { color: var(--iris); font-weight: 700; }
   .md-dim { color: var(--muted); }
-  .md-line { padding: 2px 12px; line-height: 1.58; }
+  .md-line { padding: 0 12px; line-height: var(--tui-lh); }
 
   /* Right Comments Dock */
   .win-dock {
@@ -386,71 +372,57 @@
     flex-shrink: 0;
     border-bottom: 1px solid var(--hl-med);
     background: #1d1b2d;
-    font-size: 12px;
     user-select: none;
   }
   .dock-tab {
     flex: 0 0 auto;
     text-align: center;
-    padding: 4px 12px;
+    padding: 0 12px;
     color: var(--muted);
     cursor: pointer;
     border-right: 1px solid var(--hl-med);
-    border-top: 2px solid transparent;
   }
-  .dock-tab:hover { color: var(--text); background: var(--hl-low); }
   .dock-tab.active {
     color: var(--text);
     background: var(--overlay);
-    border-top-color: var(--rose);
     font-weight: 600;
   }
 
   /* Plugin Buffer Read-Only List Rows */
   .vlist-row {
-    padding: 5px 10px;
-    font-family: var(--sans);
-    font-size: 12px;
+    padding: 0 10px;
+    line-height: var(--tui-lh);
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 8px;
     cursor: pointer;
-    border-left: 2px solid transparent;
   }
-  .vlist-row:hover { background: var(--hl-low); }
   .vlist-row.selected {
-    background: rgba(196, 167, 231, 0.15);
-    border-left-color: var(--iris);
+    background: var(--overlay);
+    color: var(--text);
   }
 
   .chat-item {
-    padding: 7px 11px;
-    border-bottom: 1px solid rgba(68, 65, 90, 0.55);
-    font-family: var(--sans);
-    font-size: 12px;
+    padding: 0 12px;
+    line-height: var(--tui-lh);
   }
   .chat-role {
-    font-size: 10.5px;
     color: var(--muted);
-    margin-bottom: 2px;
     display: flex;
     justify-content: space-between;
   }
   .file-ref {
-    font-family: var(--mono);
-    font-size: 11px;
     color: var(--foam);
     cursor: pointer;
     text-decoration: underline;
   }
 
   .dock-queue-strip {
-    padding: 4px 9px;
+    padding: 0 9px;
+    line-height: var(--tui-lh);
     background: rgba(156, 207, 216, 0.09);
     border-top: 1px solid var(--hl-med);
-    font-family: var(--sans);
-    font-size: 11.5px;
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -459,7 +431,7 @@
   .dock-queue-text {
     min-width: 0;
     overflow: hidden;
-    text-overflow: ellipsis;
+    text-overflow: clip;
     white-space: nowrap;
     color: var(--subtle);
   }
@@ -470,21 +442,17 @@
     bottom: 98px;
     background: var(--surface);
     border: 1px solid var(--iris);
-    border-radius: 4px;
-    padding: 4px 0;
-    box-shadow: 0 12px 28px rgba(10, 9, 18, 0.68);
     display: flex;
     flex-direction: column;
     z-index: 22;
     min-width: 220px;
   }
   .menu-row {
-    padding: 4px 10px;
+    padding: 0 10px;
+    line-height: var(--tui-lh);
     cursor: pointer;
-    font-size: 12px;
     color: var(--text);
   }
-  .menu-row:hover { background: var(--hl-med); }
 
   /* Optional Bottom Shelf */
   .tui-shelf {
@@ -499,11 +467,10 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 4px 10px;
+    padding: 0 10px;
+    line-height: var(--tui-lh);
     background: #1b192a;
     border-bottom: 1px solid var(--hl-med);
-    font-family: var(--sans);
-    font-size: 11.5px;
     flex-wrap: wrap;
     gap: 8px;
   }
@@ -515,48 +482,44 @@
     align-items: center;
     justify-content: space-between;
     padding: 0;
+    line-height: var(--tui-lh);
     background: var(--surface);
     border-top: 1px solid var(--hl-med);
-    font-size: 11.5px;
     user-select: none;
     gap: 10px;
   }
   .status-left { display: flex; align-items: stretch; align-self: stretch; min-width: 0; }
   .status-mode { display: flex; align-items: center; padding: 0 10px; background: var(--iris); color: var(--base); }
-  .status-file { display: flex; align-items: center; padding: 0 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .status-file { display: flex; align-items: center; padding: 0 10px; overflow: hidden; text-overflow: clip; white-space: nowrap; }
   .status-thread { display: flex; align-items: center; align-self: stretch; padding: 0 10px; background: var(--overlay); color: var(--subtle); }
   .tui-cmdline {
     display: flex;
     flex-shrink: 0;
     align-items: center;
     justify-content: space-between;
-    height: 24px;
-    min-height: 24px;
-    padding: 3px 10px;
+    height: var(--tui-lh);
+    min-height: var(--tui-lh);
+    padding: 0 10px;
     background: #191726;
     border-top: 1px solid #232036;
-    font-size: 12px;
     color: var(--subtle);
     gap: 10px;
   }
-  .tui-cmdline > span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .tui-cmdline > span:first-child { overflow: hidden; text-overflow: clip; white-space: nowrap; }
   .tui-leader-guide {
     position: absolute;
     right: 12px;
     bottom: 52px;
     z-index: 20;
     min-width: 280px;
-    padding: 9px 11px;
+    padding: 4px 10px;
     background: var(--overlay);
     border: 1px solid var(--iris);
-    border-radius: 6px;
-    box-shadow: 0 12px 30px rgba(10, 9, 18, 0.55);
     color: var(--text);
-    font-size: 12px;
     pointer-events: none;
   }
-  .leader-guide-title { color: var(--iris); margin-bottom: 6px; font-weight: 700; }
-  .leader-guide-grid { display: grid; grid-template-columns: repeat(3, auto); gap: 4px 18px; }
+  .leader-guide-title { color: var(--iris); font-weight: 700; }
+  .leader-guide-grid { display: grid; grid-template-columns: repeat(3, auto); gap: 0 18px; }
   .leader-guide-grid span { white-space: nowrap; }
   .leader-guide-grid b { color: var(--foam); font-weight: 600; }
 
@@ -564,10 +527,7 @@
   .tag {
     display: inline-flex;
     align-items: center;
-    padding: 0 6px;
-    border-radius: 4px;
-    font-size: 10.5px;
-    font-family: var(--sans);
+    padding: 0 4px;
     font-weight: 600;
   }
   .tag-foam { background: rgba(156, 207, 216, 0.16); color: var(--foam); }
@@ -593,20 +553,14 @@
     width: min(530px, 94%);
     background: var(--surface);
     border: 1px solid var(--iris);
-    border-radius: 7px;
-    box-shadow: 0 18px 46px rgba(10, 9, 18, 0.76);
-    padding: 11px 13px;
-    font-family: var(--sans);
+    padding: 4px 10px;
   }
   .nvim-scratch {
     pointer-events: auto;
     width: min(640px, 96%);
     background: var(--base);
     border: 1px solid var(--rose);
-    border-radius: 7px;
-    box-shadow: 0 18px 46px rgba(10, 9, 18, 0.8);
-    padding: 11px 13px;
-    font-family: var(--sans);
+    padding: 4px 10px;
   }
 
   /* Specification Matrix View */
@@ -681,7 +635,7 @@
         <span class="tag tag-foam">主区域宽版</span>
       </div>
       <div class="loop-steps">
-        正常打开文件 → <kbd>Space</kbd><kbd>ai</kbd> 打开当前 Thread buffer（没有则新建）→ 在主区域阅读与输入 → <kbd>Tab</kbd> 切换 Thread，<kbd>q</kbd> 返回代码
+        正常打开文件 → <kbd>Space</kbd><kbd>aa</kbd> 打开当前 Thread buffer（没有则新建）→ 在主区域阅读与输入 → <kbd>Tab</kbd> 切换 Thread
       </div>
     </div>
     <div id="loopCard2" class="loop-card" onclick="startLoop(2)">
@@ -733,8 +687,8 @@
       <h3>1. 键位作用域边界（绝不污染原生 Vim 操作符） <span>规格 §18.3, §19.1–19.6</span></h3>
       <table class="tbl">
         <tr><th>Buffer 类型</th><th>允许的键位形式</th><th>禁止事项与原因</th></tr>
-        <tr><td><strong>可编辑代码 / Diff Buffer</strong></td><td>仅注册 <code>&lt;leader&gt;a…</code> 前缀命令（如 <code>ac</code> 评论小窗新建/编辑、<code>av</code> 打开当前行关联 Thread、<code>ai</code> 打开 Thread、<code>as</code> 发送、<code>ad</code> Diff、<code>ab</code> 切新旧侧）；窗口跳转沿用原生 <code>&lt;C-w&gt;h/j/k/l</code>，pide 不新增、不改写任何窗口键</td><td>严禁占用 <code>c/C</code>（修改）、<code>r</code>（替换）、<code>gd</code>（跳定义）、<code>gt</code>（切 Tab）、<code>gq/gw</code>（排版）</td></tr>
-        <tr><td><strong>pide 只读插件 Buffer / 浮窗</strong></td><td>Buffer-local 短键：<code>j/k</code> 移动、<code>Enter</code> 执行/定位、<code>Space</code> 勾选、<code>p</code> 预览、Thread 内 <code>Tab</code> 切换会话、<code>n</code> 新建、<code>f</code> Fork、<code>s</code> 拆分 skill、<code>m</code> Merge、<code>1/2</code> 主会话/相关评论、<code>t</code> 发送目标/新 Tab、<code>S</code> 紧急插话发送、<code>v</code> 查看评论关联 Thread、<code>r/R</code> Resolved/Reopen（评论 Dock）或撤回（Queue）、<code>d</code> 清理/忽略评论、<code>q/Esc</code> 栈式返回</td><td>所有浮窗（模型、发送目标、工作区、提问）均完整支持纯键盘闭环</td></tr>
+        <tr><td><strong>可编辑代码 / Diff Buffer</strong></td><td>仅注册 <code>&lt;leader&gt;a…</code> 前缀命令（如 <code>ac</code> 新建/编辑评论、<code>aa</code> 打开 Thread、<code>as</code> 发送）；窗口跳转沿用原生 <code>&lt;C-w&gt;h/j/k/l</code>，pide 不新增、不改写任何窗口键</td><td>严禁占用 <code>c/C</code>（修改）、<code>r</code>（替换）、<code>gd</code>（跳定义）、<code>gt</code>（切 Tab）、<code>gq/gw</code>（排版）</td></tr>
+        <tr><td><strong>pide 只读插件 Buffer / 浮窗</strong></td><td>Buffer-local 短键：<code>j/k</code> 移动、<code>Enter</code> 执行/定位、<code>Space</code> 勾选、<code>p</code> 预览、Thread 内 <code>Tab</code> 切换会话、<code>n</code> 新建、<code>f</code> Fork、<code>s</code> 拆分 skill、<code>m</code> Merge、<code>1/2</code> 主会话/相关评论、<code>T</code> 发送目标、<code>S</code> 紧急插话发送、<code>t</code> 查看评论关联 Thread、<code>r/R</code> Resolved/Reopen（评论 Dock）或撤回（Queue）、<code>d</code> 清理/忽略评论、<code>q/Esc</code> 栈式返回</td><td>所有浮窗（模型、发送目标、工作区、提问）均完整支持纯键盘闭环</td></tr>
       </table>
     </div>
 
@@ -746,8 +700,9 @@
       <table class="tbl">
         <tr><th>展示状态</th><th>用户可见行为与按键</th></tr>
         <tr><td><strong>草稿</strong> / <strong>已清理</strong></td><td>代码行保留下划线与锚点；右侧 Dock 显示截断的原文引用与评论摘要。草稿可直接编辑、勾选并批量投递；<code>d</code> 主动清理。</td></tr>
-        <tr><td><strong>待确认</strong> / <strong>Resolved</strong></td><td>Agent 关联回复后进入待确认。<code>Enter</code> 打开原文并展开评论全文，<code>r</code> 标记 Resolved 并折叠保留，<code>R</code> Reopen，<code>v</code> 查看 Thread。</td></tr>
-        <tr><td><strong>双 Buffer Thread 主视图</strong></td><td>上方只读 transcript + 下方多行输入；Enter 换行，Ctrl/Cmd+Enter 发送，并提供可配置发送方式。</td></tr>
+        <tr><td><strong>待确认</strong> / <strong>Resolved</strong></td><td>Agent 关联回复后进入待确认。<code>Enter</code> 打开原文并展开评论全文，<code>r</code> 标记 Resolved 并折叠保留，<code>R</code> Reopen，<code>t</code> 查看 Thread。</td></tr>
+        <tr><td><strong>双 Buffer Thread 主视图</strong></td><td>上方只读 transcript + 下方多行输入；Enter 换行，发送键可配置（默认 Ctrl+Enter），并提供 Ex 命令兜底。</td></tr>
+        <tr><td><strong>发送键终端约束</strong></td><td>Ctrl+Enter 依赖 kitty keyboard protocol / modifyOtherKeys，不支持的终端改用可配置键位或 Ex 命令；Cmd(⌘) 不属于 TUI 能力，不作为发送键。</td></tr>
       </table>
     </div>
 
@@ -770,6 +725,7 @@
         <tr><td><strong>确认后展开全文</strong></td><td>按 <code>Enter</code> 后复用已打开的原文窗口，或在主工作区打开原文并跳转；在内容下方以浮窗或带边界的块展示完整评论，可进入编辑。</td></tr>
         <tr><td><strong>保留与清理</strong></td><td>Resolved 折叠保留且可 Reopen；Dismissed 才清理锚点。Dock 中 <code>q</code> 真正收起面板并归还焦点。</td></tr>
         <tr><td><strong>底部 Shelf</strong></td><td>仅用于 Queue、终端或诊断，不承载 Comments。</td></tr>
+        <tr><td><strong>winbar 与虚拟行约束</strong></td><td>winbar 为单行文本（<code>%@</code> 可点击段），操作段控制数量，窄窗口按优先级裁剪，低频操作收入 ⋯ 菜单或 leader 键；展开评论为只读 <code>virt_lines</code>，编辑统一走 <code>&lt;leader&gt;ac</code> 浮窗，长评论展开行数有渲染预算。</td></tr>
       </table>
     </div>
 
@@ -1013,7 +969,7 @@ function initState() {
     ],
 
     leftNavOpen: false,
-    leftNavKind: "workspaces",
+    leftNavKind: "threads",
     leftNavIdx: 0,
 
     dockOpen: true,
@@ -1053,22 +1009,32 @@ function initState() {
     overlay: null,
     statusNotice: "",
     logs: [
-      { kind: "info", text: "初始化完成：各工作区代码、评论与多 Thread 状态独立隔离。" }
+      { kind: "info", text: "初始化完成：代码与评论按工作区隔离；Thread 为全局命名 buffer，可在任意文件 Tab 打开同一 Thread。" }
     ]
   };
+
+  core.threadRegistry = {};
+  Object.entries(core.wsStore).forEach(([wsId, wsObj]) => {
+    wsObj.threads.forEach(th => {
+      th.wsId = wsId;
+      core.threadRegistry[th.id] = th;
+    });
+    delete wsObj.threads;
+    delete wsObj.activeThreadId;
+  });
+  core.activeThreadId = "t1";
 
   const wsProps = ["baseLines", "codeLines", "lineOffset", "bufferModified", "cursorLine", "baseCursorLine", "comments", "expandedCommentId", "mergeSources", "mergeSummary"];
   wsProps.forEach(prop => {
     Object.defineProperty(core, prop, {
       enumerable: true,
-      get() { return core.wsStore[core.tabs[core.activeTabIdx]?.wsId || "auth"][prop]; },
-      set(v) { core.wsStore[core.tabs[core.activeTabIdx]?.wsId || "auth"][prop] = v; }
+      get() { return core.wsStore[activeWsId()][prop]; },
+      set(v) { core.wsStore[activeWsId()][prop] = v; }
     });
   });
 
   const getActiveThread = () => {
-    const wsObj = core.wsStore[core.tabs[core.activeTabIdx]?.wsId || "auth"];
-    return wsObj.threads.find(t => t.id === wsObj.activeThreadId) || wsObj.threads[0];
+    return core.threadRegistry[core.activeThreadId] || Object.values(core.threadRegistry)[0] || {};
   };
 
   const threadProps = [
@@ -1090,13 +1056,40 @@ function initState() {
   return core;
 }
 
+function activeWsId() {
+  const t = state.tabs[state.activeTabIdx];
+  if (t?.wsId) return t.wsId;
+  if (t?.kind === "thread") return state.tabs[state.lastFileTabIdx ?? 0]?.wsId || "auth";
+  return "auth";
+}
+
+function activateTab(idx) {
+  state.overlay = null;
+  const old = state.tabs[state.activeTabIdx];
+  if (old && old.kind !== "thread") old.centerMode = state.centerMode;
+  const t = state.tabs[idx];
+  if (!t) return;
+  if (t.kind === "thread") {
+    state.activeThreadId = t.threadId;
+    state.centerMode = "thread";
+  } else {
+    state.lastFileTabIdx = idx;
+    state.centerMode = t.centerMode || "code";
+  }
+  state.activeTabIdx = idx;
+  render();
+}
+
 function currentWsData() {
-  return state.wsStore[state.tabs[state.activeTabIdx]?.wsId || "auth"];
+  return state.wsStore[activeWsId()];
+}
+
+function allThreads() {
+  return Object.values(state.threadRegistry);
 }
 
 function currentThread() {
-  const wsData = currentWsData();
-  return wsData.threads.find(t => t.id === wsData.activeThreadId) || wsData.threads[0];
+  return state.threadRegistry[state.activeThreadId] || allThreads()[0];
 }
 
 function threadModelIndex(thread = currentThread()) {
@@ -1113,10 +1106,9 @@ function shortText(value, max = 72) {
 }
 
 function switchActiveThread(threadId) {
-  const wsData = currentWsData();
-  const target = wsData.threads.find(t => t.id === threadId);
+  const target = state.threadRegistry[threadId];
   if (!target) return;
-  wsData.activeThreadId = target.id;
+  state.activeThreadId = target.id;
   state.backend = target.backend || state.backend;
   state.statusNotice = `当前发送目标 Thread 已切换为「${target.title}」（各自队列独立）`;
   render();
@@ -1134,7 +1126,7 @@ function currentWs() {
 
 /* Derived Comment UI Status & Allowed Actions (Review Fix #2) */
 function isCommentQueued(id) {
-  return currentWsData().threads.some(th =>
+  return allThreads().some(th =>
     [...th.queue.steering, ...th.queue.followUp].some(q => (q.commentIds || []).includes(id))
   );
 }
@@ -1327,15 +1319,16 @@ function openMergeView() {
 }
 
 function openActiveThread() {
-  if (currentWsData().threads.length === 0) createThread({ activate: true });
-  if (state.centerMode !== "thread") {
-    pushCenterView("thread");
-    state.dockOpen = false;
-    state.shelfOpen = false;
+  if (allThreads().length === 0) createThread({ activate: true });
+  const th = currentThread();
+  let idx = state.tabs.findIndex(t => t.kind === "thread" && t.threadId === th.id);
+  if (idx < 0) {
+    state.tabs.push({ id: state.tabs.length + 1, kind: "thread", threadId: th.id });
+    idx = state.tabs.length - 1;
   }
   state.dockTab = "review";
   state.focusedPane = "thread";
-  render();
+  activateTab(idx);
 }
 
 function focusChatInput() {
@@ -1470,30 +1463,17 @@ function openCommentCreator(multiline, editCommentId) {
   const baseRef = existing ? existing.base_ref : (state.centerMode === "diff" ? "HEAD~1" : null);
   const [s, e] = existing ? [existing.line, existing.endLine || existing.line] : [selS, selE];
 
-  if (multiline) {
-    state.overlay = {
-      type: "scratch",
-      purpose: "comment",
-      editId: existing?.id || null,
-      side,
-      baseRef,
-      returnPane: prev,
-      line: s,
-      endLine: e,
-      text: existing ? existing.text : "建议这里补充两项检查：\n1. 兼容大小写 Bearer 前缀\n2. 允许 30 秒时钟偏移容差"
-    };
-  } else {
-    state.overlay = {
-      type: "comment_quick",
-      editId: existing?.id || null,
-      side,
-      baseRef,
-      returnPane: prev,
-      line: s,
-      endLine: e,
-      text: existing ? existing.text : ""
-    };
-  }
+  state.overlay = {
+    type: "scratch",
+    purpose: "comment",
+    editId: existing?.id || null,
+    side,
+    baseRef,
+    returnPane: prev,
+    line: s,
+    endLine: e,
+    text: existing ? existing.text : "建议这里补充两项检查：\n1. 兼容大小写 Bearer 前缀\n2. 允许 30 秒时钟偏移容差"
+  };
   render();
   setTimeout(() => {
     const inp = document.getElementById("overlayInput");
@@ -1518,7 +1498,7 @@ function saveCommentFromOverlay(rawText) {
       c.text = clean;
       c.reply = null;
       c.confirmation = null;
-      const targetThread = currentWsData().threads.find(t => t.id === c.targetThreadId);
+      const targetThread = allThreads().find(t => t.id === c.targetThreadId);
       if (targetThread) {
         const text = `评论修订 ${c.id}：${clean}\n原评论与历史记录保持不变。`;
         if (targetThread.status === "idle" || targetThread.status === "unread") {
@@ -1556,10 +1536,9 @@ function saveCommentFromOverlay(rawText) {
     state.statusNotice = `已添加草稿评论 ${id}`;
     logEvent("info", `显式创建评论 ${id} [side=${ov.side}, L${ov.line}-${endLine}]。`);
   }
-  state.expandedCommentId = savedId;
   state.visualAnchor = null;
   const ret = ov.returnPane || "code";
-  state.overlay = null;
+  state.overlay = savedId ? { type: "comment_view", commentId: savedId, line: ov.line, side: ov.side } : null;
   state.dockOpen = true;
   state.dockTab = "review";
   state.focusedPane = ret;
@@ -1568,13 +1547,14 @@ function saveCommentFromOverlay(rawText) {
 
 function createThread(options = {}) {
   const wsData = currentWsData();
-  const id = "t" + (wsData.threads.length + 1);
+  const id = "t" + (allThreads().length + 1);
   const thread = {
     id,
+    wsId: activeWsId(),
     modelIdx: options.modelIdx ?? threadModelIndex(),
     thinking: options.thinking || currentThread()?.thinking || "high",
     backend: options.backend || state.backend,
-    title: options.title || `新 Thread #${wsData.threads.length + 1}`,
+    title: options.title || `新 Thread #${allThreads().length + 1}`,
     parentId: options.parentId ?? null,
     parentIds: options.parentIds || [],
     forkEntryId: options.forkEntryId || null,
@@ -1587,7 +1567,7 @@ function createThread(options = {}) {
     queue: { steering: [], followUp: [], system: [] },
     chat: options.chat || []
   };
-  wsData.threads.push(thread);
+  state.threadRegistry[id] = thread;
   wsData.mergeSources.push({
     id: `src_${id}`,
     threadId: id,
@@ -1595,7 +1575,7 @@ function createThread(options = {}) {
     name: thread.title,
     note: `${thread.origin} 创建的 Thread`
   });
-  if (options.activate !== false) wsData.activeThreadId = id;
+  if (options.activate !== false) state.activeThreadId = id;
   return thread;
 }
 
@@ -1638,8 +1618,8 @@ function splitActiveThreadWithSkill() {
 
 function availableSendTargets() {
   const base = state.backend === "pi" ? SEND_TARGETS : SEND_TARGETS.filter(t => !t.piOnly);
-  const others = currentWsData().threads
-    .filter(t => t.id !== currentWsData().activeThreadId)
+  const others = allThreads()
+    .filter(t => t.id !== state.activeThreadId)
     .map(t => ({ id: `thread:${t.id}`, threadId: t.id, label: `Thread：${t.title}` }));
   return [...base, ...others];
 }
@@ -1717,8 +1697,8 @@ function dispatchComments(ids, explicitSteer, overrideTargetId) {
 
   if (dest.id === "new_thread" || dest.threadId) {
     const targetThread = dest.id === "new_thread"
-      ? createThread({ title: `评论 Thread #${currentWsData().threads.length + 1}`, activate: false })
-      : currentWsData().threads.find(t => t.id === dest.threadId);
+      ? createThread({ title: `评论 Thread #${allThreads().length + 1}`, activate: false })
+      : allThreads().find(t => t.id === dest.threadId);
     deliverCommentsToThread(targetThread, targets, wantSteer);
     state.statusNotice = `已发送 (${tIds.join(", ")}) →「${targetThread.title}」；当前 Thread 不变`;
     render();
@@ -1755,7 +1735,7 @@ function handleCommentAction(id, action) {
     c.confirmation = "pending";
     state.statusNotice = `评论 ${c.id} 已 Reopen，恢复为待确认`;
   } else if (action === "view_thread") {
-    if (c.targetThreadId) currentWsData().activeThreadId = c.targetThreadId;
+    if (c.targetThreadId) state.activeThreadId = c.targetThreadId;
     openActiveThread();
     state.statusNotice = `正在查看处理 ${c.id} 的 Thread 进度`;
   }
@@ -1774,7 +1754,7 @@ function simulateAgentReplyComments() {
   if (count === 0) {
     state.statusNotice = "当前没有处于「处理中」的评论（请先发送一条草稿评论）";
   } else {
-    state.statusNotice = `Agent 已回复 ${count} 条评论 → 可点击「查看 Thread」或「定位」核对代码`;
+    state.statusNotice = `Agent 已回复 ${count} 条评论 → Enter 定位原文，t 查看所属 Thread`;
     logEvent("info", `${count} 条处理中评论收到关联回复 → 转为「待确认」。`);
   }
   render();
@@ -1904,38 +1884,6 @@ function toggleShelf(tab) {
   render();
 }
 
-function openWorkspacePicker() {
-  state.overlay = {
-    type: "ws_picker",
-    returnPane: state.focusedPane,
-    idx: state.tabs[state.activeTabIdx]?.wsId === "retry" ? 1 : 0
-  };
-  render();
-}
-
-function applyWorkspaceChoice(wsId, inNewTab) {
-  const ret = state.overlay?.returnPane || "code";
-  state.overlay = null;
-  if (inNewTab) {
-    state.tabs.push({ id: state.tabs.length + 1, wsId, isUserNative: false });
-    state.activeTabIdx = state.tabs.length - 1;
-    state.statusNotice = `已在新 Tabpage 打开工作区 ${WORKSPACES[wsId].name}（展示其独立评论与 Thread）`;
-  } else {
-    if (state.tabs[state.activeTabIdx].isUserNative) state.activeTabIdx = 0;
-    state.tabs[state.activeTabIdx].wsId = wsId;
-    state.statusNotice = `已切换至工作区 ${WORKSPACES[wsId].name} · 当前 Thread：${currentThread().title}（原工作区后台继续运行）`;
-  }
-  state.shelfIdx = 0;
-  state.dockIdx = 0;
-  state.mergeIdx = 0;
-  state.mergeStep = 1;
-  state.mergeTargetId = null;
-  state.backend = currentThread().backend || state.backend;
-  state.visualAnchor = null;
-  state.focusedPane = ret;
-  render();
-}
-
 function openModelFloat() {
   state.overlay = {
     type: "model",
@@ -1951,34 +1899,6 @@ function confirmModelChoice(idx) {
   state.overlay = null;
   state.focusedPane = ret;
   state.statusNotice = `已切换模型为 ${MODELS[idx].label}`;
-  render();
-}
-
-/* Non-intrusive AI question notification first; user opens float when ready! */
-function notifyPendingQuestion() {
-  state.pendingQuestion = true;
-  state.threadStatus = "needs_input";
-  state.statusNotice = "AI 等你回答 · 未弹窗打断编辑器，准备好时按 Space a r 或点「等待回答」打开";
-  logEvent("info", "Agent 发起提问：仅更新状态提示，不强弹窗抢占编辑器键盘。");
-  render();
-}
-
-function openQuestionFloat() {
-  state.pendingQuestion = true;
-  state.threadStatus = "needs_input";
-  state.overlay = { type: "question", returnPane: state.focusedPane, idx: 0 };
-  render();
-}
-
-function confirmQuestion() {
-  const idx = state.overlay?.idx || 0;
-  const ret = state.overlay?.returnPane || "code";
-  state.overlay = null;
-  state.pendingQuestion = false;
-  state.threadStatus = "running";
-  state.focusedPane = ret;
-  state.chat.push({ role: "你", text: `采用方案 ${idx === 0 ? "A（RFC + 30s 容差）" : "B（双 Header 过渡）"}` });
-  state.statusNotice = "已确认方案并恢复原窗口焦点";
   render();
 }
 
@@ -1998,7 +1918,7 @@ function toggleDirty() {
 
 function simulateAgentWrite(mode) {
   if (state.bufferModified) {
-    state.statusNotice = "⚠ 已拦截外部覆盖：当前文件有未保存修改 [+]";
+    state.statusNotice = "[!] 已拦截外部覆盖：当前文件有未保存修改 [+]";
     logEvent("guard", "脏 Buffer 保护拦截外部静默覆盖。");
     render();
     return;
@@ -2019,7 +1939,7 @@ function simulateAgentWrite(mode) {
     if (idx >= 0) {
       state.codeLines[idx] = "  local token = M.parse_scheme_case_insensitive(header)";
       state.comments.forEach(c => { if (c.id === "C-1") c.anchor = "outdated"; });
-      state.statusNotice = "⚠ 评论 C-1 原文已变，标记为需核对快照";
+      state.statusNotice = "[!] 评论 C-1 原文已变，标记为需核对快照";
     }
   }
   render();
@@ -2056,9 +1976,9 @@ function jumpToCommentLocation(c) {
   state.diffSide = c.side;
   if (c.side === "base") state.baseCursorLine = c.line;
   else state.cursorLine = c.line;
-  state.expandedCommentId = c.id;
+  state.overlay = { type: "comment_view", commentId: c.id, line: c.line, side: c.side };
   state.focusedPane = "code";
-  state.statusNotice = `${sourceWasVisible ? "已复用原文窗口" : "已在主工作区打开原文"}并展开完整评论；e 编辑，r Resolved`;
+  state.statusNotice = `已定位 ${c.side === "base" ? "Base" : "Modified"} L${c.line}`;
   render();
 }
 
@@ -2081,18 +2001,6 @@ function jumpToCode(file, line) {
 }
 
 /* ==================== RENDERING ==================== */
-function openCurrentLineCommentThread() {
-  const currentSide = state.centerMode === "diff" ? state.diffSide : "modified";
-  const lnum = activeCursorLine();
-  const c = filteredComments().find(x => x.side === currentSide && x.line === lnum && x.targetThreadId);
-  if (!c) {
-    state.statusNotice = "当前行没有已关联 Thread 的评论";
-    renderStatusAndCmd();
-    return;
-  }
-  handleCommentAction(c.id, "view_thread");
-}
-
 function esc(s) {
   return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 }
@@ -2111,24 +2019,20 @@ function render() {
 function renderTabline() {
   const ws = currentWs();
   document.getElementById("tuiTabs").innerHTML = state.tabs.map((t, idx) => {
-    const label = t.isUserNative ? t.label : `${idx + 1}: ${WORKSPACES[t.wsId].name} · ${WORKSPACES[t.wsId].file.split("/").pop()}`;
-    return `<div class="tui-tab ${state.activeTabIdx === idx ? "active" : ""}" onclick="state.activeTabIdx=${idx}; render();">${esc(label)}</div>`;
+    const label = t.kind === "thread" ? `pide://thread/${t.threadId}` : t.isUserNative ? t.label : `${idx + 1}: ${WORKSPACES[t.wsId].name} · ${WORKSPACES[t.wsId].file.split("/").pop()}`;
+    return `<div class="tui-tab ${state.activeTabIdx === idx ? "active" : ""}" onclick="activateTab(${idx})">${esc(label)}</div>`;
   }).join("");
-
-  const statusTag = (state.threadStatus === "needs_input" || state.pendingQuestion)
-    ? `<span class="tag tag-gold" style="cursor:pointer;" onclick="openQuestionFloat()" title="按 Space a r 或点击打开回答">● 等待回答</span>`
-    : "";
 
   document.getElementById("tuiTabRight").innerHTML = state.tabs[state.activeTabIdx].isUserNative
     ? ""
-    : `<span><b style="color:var(--text); cursor:pointer;" onclick="openWorkspacePicker()">${esc(ws.name)} ▾</b></span>${statusTag}`;
+    : `<span><b>${esc(ws.name)}</b></span>`;
 }
 
 function renderMiddle() {
   const mid = document.getElementById("tuiMiddle");
   const curTab = state.tabs[state.activeTabIdx];
 
-  if (curTab.isUserNative) {
+  if (curTab.isUserNative && (state.centerMode === "code" || state.centerMode === "diff")) {
     mid.innerHTML = `
       <div class="tui-win focused" style="flex:1;">
         <div class="tui-winbar"><span>~/notes/architecture-notes.md</span><span>用户独立 Tabpage</span></div>
@@ -2155,46 +2059,28 @@ function renderMiddle() {
   mid.innerHTML = html;
 }
 
+function threadStatusText(status) {
+  return { running: "Running", idle: "Idle", unread: "Unread", needs_input: "Needs input", interrupted: "Interrupted", failed: "Failed" }[status] || status || "Idle";
+}
+
 function renderLeftNav() {
-  const wsData = currentWsData();
-  const navItems = {
-    workspaces: [
-      { title: "feat/auth", sub: (state.tabs[state.activeTabIdx]?.wsId || "auth") === "auth" ? "当前" : "后台存活", wsId: "auth" },
-      { title: "fix/retry-backoff", sub: (state.tabs[state.activeTabIdx]?.wsId || "auth") === "retry" ? "当前" : "后台存活", wsId: "retry" }
-    ],
-    threads: wsData.threads.map(th => ({
-      title: th.title,
-      sub: th.id === wsData.activeThreadId ? "当前目标" : (th.status === "running" ? "运行中" : "空闲"),
-      threadId: th.id
-    })),
-    specs: [
-      { title: "goal-and-requirements", sub: "目标" },
-      { title: "module-auth", sub: "模块边界" }
-    ],
-    artifacts: [
-      { title: "★ jwt-edge-cases.spec.md", sub: "交付物" },
-      { title: "★ auth-flow.mmd", sub: "流程图" },
-      { title: "└─ .test-run.log", sub: "已折叠" }
-    ]
-  }[state.leftNavKind] || [];
+  const navItems = allThreads().map(th => ({
+    title: th.title,
+    sub: `${WORKSPACES[th.wsId]?.name || th.wsId || "auth"} · ${threadStatusText(th.status)}`,
+    threadId: th.id
+  }));
 
   return `
     <div class="tui-win win-nav ${state.focusedPane === "nav" ? "focused" : ""}" onclick="state.focusedPane='nav'; render();">
       <div class="tui-winbar">
-        <span>导航 · ${esc(state.leftNavKind)}</span>
-      </div>
-      <div style="display:flex; border-bottom:1px solid var(--hl-med); font-family:var(--sans); font-size:11px;">
-        ${[["workspaces","工作区"],["threads","Thread"],["specs","Spec"],["artifacts","产物"]].map(([k, lbl]) => `
-          <div style="flex:1; text-align:center; padding:4px 2px; cursor:pointer; color:${state.leftNavKind===k?"var(--rose)":"var(--muted)"};"
-               onclick="event.stopPropagation(); state.leftNavKind='${k}'; state.leftNavIdx=0; render();">${lbl}</div>
-        `).join("")}
+        <span>Threads (${navItems.length})</span>
       </div>
       <div class="tui-win-body">
         ${navItems.map((it, i) => `
           <div class="vlist-row ${state.leftNavIdx === i ? "selected" : ""}"
-               onclick="event.stopPropagation(); state.leftNavIdx=${i}; if('${state.leftNavKind}'==='workspaces' && '${it.wsId||""}') applyWorkspaceChoice('${it.wsId}', false); else if('${state.leftNavKind}'==='threads' && '${it.threadId||""}') switchActiveThread('${it.threadId}'); else render();">
+               onclick="event.stopPropagation(); state.leftNavIdx=${i}; switchActiveThread('${it.threadId}'); openActiveThread();">
             <span>${esc(it.title)}</span>
-            <span style="color:var(--muted); font-size:11px;">${esc(it.sub)}</span>
+            <span style="color:var(--muted);">${esc(it.sub)}</span>
           </div>
         `).join("")}
       </div>
@@ -2230,33 +2116,19 @@ function renderBufferLines(linesArr, side, activeLine, isPaneFocused) {
     }
 
     let eolSummary = "";
-    let expandedCard = "";
-    if (lineComments.length > 0) {
-      expandedCard = lineComments.filter(c => state.expandedCommentId === c.id).map(c => {
-        const v = deriveCommentView(c);
-        const replyNote = c.reply
-          ? `<div style="color:var(--foam); margin-top:4px;">↳ 回复：${esc(c.reply)}</div>`
-          : "";
-        return `
-          <div class="virt-lines ${c.anchor === "outdated" ? "outdated" : ""}" style="white-space:pre-wrap;">
-            <div style="color:var(--muted);">原文引用：</div>
-            <div>${esc(c.quote)}</div>
-            <div style="margin-top:5px;">[${esc(v.label)}] ${esc(c.text)}</div>
-            ${replyNote}
-            <div style="color:var(--muted); margin-top:5px;">Space ac 编辑 · Space av 查看 Thread · Esc 折叠</div>
-          </div>
-        `;
-      }).join("");
-    }
+
+    const rawText = line || " ";
+    const codeText = isCur && isPaneFocused
+      ? `<span class="block-cursor">${esc(rawText.slice(0, 1))}</span>${esc(rawText.slice(1))}`
+      : esc(rawText);
 
     return `
       <div class="cline ${lineComments.length > 0 ? "has-comment" : ""} ${hasOutdated ? "outdated-anchor" : ""} ${diffCls} ${isCur ? (isPaneFocused ? "focused-cursor" : "cursor") : ""} ${isVis ? "visual" : ""}"
            onclick="event.stopPropagation(); state.focusedPane='code'; state.diffSide='${side}'; setActiveCursorLine(${lnum}); render();">
         <span class="csign">${signHtml}</span>
         <span class="clnum">${lnum}</span>
-        <span class="ctext"><span class="code-text">${esc(line) || " "}</span>${eolSummary}</span>
+        <span class="ctext"><span class="code-text">${codeText}</span>${eolSummary}</span>
       </div>
-      ${expandedCard}
     `;
   }).join("");
 }
@@ -2379,7 +2251,7 @@ function checkedMergeSources() {
 }
 
 function mergeThread(src) {
-  return state.wsStore[src.workspaceId]?.threads.find(t => t.id === src.threadId);
+  return state.threadRegistry[src.threadId];
 }
 
 function mergeSourceLineage(src) {
@@ -2567,7 +2439,6 @@ function createManagedMergeWorkspace() {
     bufferModified: false,
     cursorLine: 1,
     baseCursorLine: 1,
-    activeThreadId: null,
     threads: [],
     expandedCommentId: null,
     comments: [],
@@ -2580,12 +2451,16 @@ function createManagedMergeWorkspace() {
 function activateMergedWorkspace(wsId) {
   const existing = state.tabs.findIndex(t => t.wsId === wsId);
   if (existing >= 0) {
-    state.activeTabIdx = existing;
-  } else if (state.tabs[state.activeTabIdx].isUserNative) {
+    activateTab(existing);
+    return;
+  }
+  const cur = state.tabs[state.activeTabIdx];
+  if (cur.isUserNative || cur.kind === "thread") {
     state.tabs.push({ id: state.tabs.length + 1, wsId, isUserNative: false });
-    state.activeTabIdx = state.tabs.length - 1;
+    activateTab(state.tabs.length - 1);
   } else {
-    state.tabs[state.activeTabIdx].wsId = wsId;
+    cur.wsId = wsId;
+    activateTab(state.activeTabIdx);
   }
 }
 
@@ -2609,10 +2484,11 @@ function finishMerge() {
   const wsData = state.wsStore[targetWsId];
   const commonPrefix = commonMergePrefix(checked);
   const strategy = mergeStrategyText(checked);
-  const newId = "tm" + (wsData.threads.length + 1);
-  const newTitle = `合并 Thread #${wsData.threads.length + 1} · 汇总实施`;
-  wsData.threads.push({
+  const newId = "tm" + (allThreads().length + 1);
+  const newTitle = `合并 Thread #${allThreads().length + 1} · 汇总实施`;
+  state.threadRegistry[newId] = {
     id: newId,
+    wsId: targetWsId,
     backend: state.mergeBackend,
     modelIdx: state.mergeModelIdx,
     thinking: state.mergeThinking,
@@ -2629,16 +2505,15 @@ function finishMerge() {
     composerRefs: [],
     queue: { steering: [], followUp: [], system: [] },
     chat: [{ role: "系统", text: `${strategy}。只合并 Thread 上下文，不合并或移动来源代码。target Workspace：${WORKSPACES[targetWsId].name}。` }]
-  });
+  };
   wsData.mergeSources.push({ id: `src_${newId}`, threadId: newId, checked: false, name: newTitle, note: "合并产生的 Thread" });
-  wsData.activeThreadId = newId;
+  state.activeThreadId = newId;
   activateMergedWorkspace(targetWsId);
   state.backend = state.mergeBackend;
   state.viewStack = [];
-  state.centerMode = "thread";
   state.dockOpen = false;
   state.dockTab = "review";
-  state.focusedPane = "thread";
+  openActiveThread();
   state.statusNotice = `已创建「${newTitle}」· ${WORKSPACES[targetWsId].name} · 未合并代码`;
   render();
 }
@@ -2665,11 +2540,11 @@ function renderDockPane() {
               <span style="color:var(--subtle); margin-left:4px;">${sideTag}:L${c.line}</span>
               ${c.anchor === "outdated" ? `<span style="color:var(--gold); margin-left:4px;">!原文已变</span>` : ""}
             </span>
-            ${c.targetLabel ? `<span style="color:var(--foam); font-size:11px; cursor:pointer;" onclick="event.stopPropagation(); handleCommentAction('${c.id}','view_thread')" title="按 v 打开该评论所在的 Thread">查看 Thread →</span>` : ""}
+            <span></span>
           </div>
-          <div style="color:var(--muted); margin-top:3px; padding-left:28px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">原文：${esc(shortText(c.quote, 64))}</div>
-          <div style="color:var(--text); margin-top:3px; padding-left:28px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${esc(shortText(c.text, 72))}</div>
-          ${c.reply ? `<div style="color:var(--foam); margin-top:3px; padding-left:28px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">↳ 回复：${esc(shortText(c.reply, 64))}</div>` : ""}
+          <div style="color:var(--muted); padding-left:28px; white-space:nowrap; overflow:hidden; text-overflow:clip;">原文：${esc(shortText(c.quote, 64))}</div>
+          <div style="color:var(--text); padding-left:28px; white-space:nowrap; overflow:hidden; text-overflow:clip;">${esc(shortText(c.text, 72))}</div>
+          ${c.reply ? `<div style="color:var(--foam); padding-left:28px; white-space:nowrap; overflow:hidden; text-overflow:clip;">↳ 回复：${esc(shortText(c.reply, 64))}</div>` : ""}
         </div>
       </div>
     `;
@@ -2681,22 +2556,41 @@ function renderDockPane() {
         <span>评论列表 (${visibleComments.length})</span>
         <span class="wb-seg" onclick="event.stopPropagation(); toggleDock()" title="按 q 收起侧栏（Space a a 重新打开）">q 收起</span>
       </div>
-      <div style="padding:6px 10px; border-bottom:1px solid var(--hl-med); background:#1d1b2d; font-size:11.5px; line-height:1.6;">
+      <div style="padding:0 10px; border-bottom:1px solid var(--hl-med); background:#1d1b2d;">
         <div style="display:flex; justify-content:space-between; gap:6px;">
           <span style="color:var(--muted);">发送到：</span>
-          <span class="wb-seg accent" onclick="event.stopPropagation(); openTargetPicker()">${esc(destName)} ▾ (按 t 切换)</span>
+          <span class="wb-seg accent" onclick="event.stopPropagation(); openTargetPicker()">${esc(destName)} ▾ (按 T 切换)</span>
         </div>
-        <div style="display:flex; justify-content:space-between; align-items:center; margin-top:2px;">
+        <div style="display:flex; justify-content:space-between; align-items:center;">
           <span style="color:var(--muted);">已勾选 ${selectedDraftIds.length} 条草稿</span>
           <span class="wb-seg ${selectedDraftIds.length ? "active" : ""}" style="${selectedDraftIds.length ? "" : "opacity:0.45;"}" onclick="event.stopPropagation(); dispatchComments(${JSON.stringify(selectedDraftIds).replace(/"/g, "'")}, false)">发送勾选草稿 (s)</span>
         </div>
       </div>
       <div class="tui-win-body">${rowsHtml}</div>
-      <div style="padding:4px 10px; border-top:1px solid var(--hl-med); color:var(--muted); font-size:11px;">
-        Space 勾选 · Enter 打开全文 · e 编辑 · r/R Resolved/Reopen · v Thread · d 清理
-      </div>
     </div>
   `;
+}
+
+function threadBufferLines(activeTh) {
+  const bufLines = [];
+  if (activeTh.plan?.length) {
+    bufLines.push({ raw: "## Plan", style: "color:var(--iris); font-weight:700;" });
+    activeTh.plan.forEach((item, i) => {
+      bufLines.push({
+        raw: `- [${item.state === "done" ? "x" : item.state === "active" ? ">" : " "}] ${i + 1}. ${item.text}`,
+        style: `color:${item.state === "active" ? "var(--text)" : "var(--subtle)"};`
+      });
+    });
+    bufLines.push({ raw: "" });
+  }
+  (activeTh.chat || []).forEach(m => {
+    bufLines.push({ raw: `### ${m.role}`, style: "color:var(--iris); font-weight:700;" });
+    bufLines.push({
+      raw: m.text,
+      suffix: m.ref ? ` <span class="file-ref" onclick="event.stopPropagation(); jumpToCode('${m.ref.file}', ${m.ref.line})">${esc(m.ref.file)}:${m.ref.line}</span>` : ""
+    });
+  });
+  return bufLines;
 }
 
 function renderThreadPane() {
@@ -2712,7 +2606,14 @@ function renderThreadPane() {
   const primaryLabel = !isRunning ? "Send" : (effMode === "steer" ? "Steer" : "Follow-up");
   const isComposerFocused = document.activeElement?.id === "chatTextarea";
 
-  const menuHtml = state.composerMenuOpen ? `
+  const menuHtml = state.threadMenuOpen ? `
+    <div class="menu-pop" style="top:24px; bottom:auto;" onclick="event.stopPropagation()">
+      <div class="menu-row" onclick="state.threadMenuOpen=false; newIndependentThread();">n 新建独立 Thread</div>
+      <div class="menu-row" onclick="state.threadMenuOpen=false; forkActiveThread();">f Fork 当前 Thread</div>
+      <div class="menu-row" onclick="state.threadMenuOpen=false; splitActiveThreadWithSkill();">s 拆分 skill 派生子 Thread</div>
+      <div class="menu-row" onclick="state.threadMenuOpen=false; openMergeView();">m 合并 Threads (Merge)</div>
+    </div>
+  ` : state.composerMenuOpen ? `
     <div class="menu-pop" onclick="event.stopPropagation()">
       ${isRunning && state.backend === "pi" ? `<div class="menu-row" onclick="submitComposer('steer')">↳ 下一步插话发送 (Steer)</div>` : ""}
       ${isRunning && state.backend === "pi" ? `<div class="menu-row" onclick="submitComposer('interrupt')">⚡ 立即打断并改做 (Interrupt)</div>` : ""}
@@ -2722,26 +2623,32 @@ function renderThreadPane() {
     </div>
   ` : "";
 
-  const threadTabsHtml = wsData.threads.map((th, ti) => `
+  const threadTabsHtml = allThreads().map((th, ti) => `
     <span class="wb-seg ${th.id === activeTh.id ? "active" : ""}" onclick="event.stopPropagation(); switchActiveThread('${th.id}')">#${ti + 1} ${esc(th.title)}</span>
   `).join(" ");
 
-  const pendingAskHtml = state.pendingQuestion ? `
-    <div class="md-line" style="color:var(--gold); background:rgba(246,193,119,0.1); border-bottom:1px solid rgba(246,193,119,0.35);">
-      ⚠ AI 等你确认兼容策略 · <span class="wb-seg warn" onclick="event.stopPropagation(); openQuestionFloat()">Space ar 打开回答浮窗</span>
-    </div>
-  ` : "";
+  const bufLines = threadBufferLines(activeTh);
 
-  const planMdHtml = activeTh.plan?.length ? `
-    <div class="md-line" style="border-bottom:1px solid var(--hl-med); padding-bottom:6px;">
-      <div class="md-h2">## Plan</div>
-      ${activeTh.plan.map((item, i) => `
-        <div style="color:${item.state === "active" ? "var(--text)" : "var(--subtle)"};">
-          - [${item.state === "done" ? "x" : item.state === "active" ? ">" : " "}] ${i + 1}. ${esc(item.text)}
-        </div>
-      `).join("")}
-    </div>
-  ` : "";
+  const threadFocused = state.focusedPane === "thread" && !isComposerFocused;
+  const cursorLnum = Math.min(state.threadCursorLine || bufLines.length, bufLines.length) || 1;
+  const transcriptHtml = bufLines.map((l, i) => {
+    const lnum = i + 1;
+    const isCur = lnum === cursorLnum;
+    const isVis = state.threadVisualAnchor != null
+      && lnum >= Math.min(state.threadVisualAnchor, cursorLnum)
+      && lnum <= Math.max(state.threadVisualAnchor, cursorLnum);
+    const raw = l.raw || " ";
+    const inner = isCur && threadFocused
+      ? `<span class="block-cursor">${esc(raw.slice(0, 1))}</span>${esc(raw.slice(1))}`
+      : esc(raw);
+    return `
+      <div class="cline ${isCur ? (threadFocused ? "focused-cursor" : "cursor") : ""} ${isVis ? "visual" : ""}"
+           onclick="event.stopPropagation(); state.focusedPane='thread'; state.threadCursorLine=${lnum}; render();">
+        <span class="csign"></span>
+        <span class="clnum">${lnum}</span>
+        <span class="ctext"><span style="${l.style || ""}">${inner}</span>${l.suffix || ""}</span>
+      </div>`;
+  }).join("");
 
   return `
     <div class="thread-stack" style="position:relative;">
@@ -2749,40 +2656,23 @@ function renderThreadPane() {
       <div class="tui-win thread-main ${state.focusedPane === "thread" && !isComposerFocused ? "focused" : ""}" style="flex:1;"
            onclick="state.focusedPane='thread'; render();">
         <div class="tui-winbar">
-          <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">
+          <span style="overflow:hidden; text-overflow:clip; white-space:nowrap;">
             <span>pide://thread/${esc(activeTh.id)}</span>
             <span class="wb-sep">│</span>
             ${threadTabsHtml}
           </span>
           <span style="flex-shrink:0;">
-            <span class="wb-seg" onclick="event.stopPropagation(); newIndependentThread()">n +Thread</span>
-            <span class="wb-sep">·</span>
-            <span class="wb-seg" onclick="event.stopPropagation(); forkActiveThread()">f Fork</span>
-            <span class="wb-sep">·</span>
-            <span class="wb-seg" onclick="event.stopPropagation(); splitActiveThreadWithSkill()">s 拆分</span>
-            <span class="wb-sep">·</span>
-            <span class="wb-seg" onclick="event.stopPropagation(); openMergeView()">m Merge</span>
-            <span class="wb-sep">·</span>
             <span class="wb-seg ${state.dockOpen ? "active" : "accent"}" onclick="event.stopPropagation(); toggleDock()" title="展开/收起右侧评论栏">评论(${filteredComments().length})</span>
             <span class="wb-sep">·</span>
-            <span class="wb-seg" onclick="event.stopPropagation(); popCenterView()">q 返回代码</span>
+            <span class="wb-seg" onclick="event.stopPropagation(); state.threadMenuOpen=!state.threadMenuOpen; render();">⋯</span>
           </span>
         </div>
-        <div class="tui-win-body">
-          ${pendingAskHtml}
-          ${planMdHtml}
-          ${state.chat.map(m => `
-            <div class="chat-item">
-              <div class="md-h2">### ${esc(m.role)}</div>
-              <div>${esc(m.text)} ${m.ref ? `<span class="file-ref" onclick="event.stopPropagation(); jumpToCode('${m.ref.file}', ${m.ref.line})">${esc(m.ref.file)}:${m.ref.line}</span>` : ""}</div>
-            </div>
-          `).join("")}
-        </div>
+        <div class="tui-win-body">${transcriptHtml}</div>
       </div>
 
       <div class="tui-win win-composer ${isComposerFocused ? "focused" : ""}" onclick="event.stopPropagation(); focusChatInput();">
         <div class="tui-winbar">
-          <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">
+          <span style="overflow:hidden; text-overflow:clip; white-space:nowrap;">
             <span>pide://composer/${esc(activeTh.id)} · ${esc(MODELS[threadModelIndex(activeTh)].id)} · thinking: ${esc(activeTh.thinking || "high")}</span>
             ${state.composerRefs.length ? `<span style="color:var(--foam); margin-left:8px;">refs: ${esc(state.composerRefs.join(", "))}</span>` : ""}
             ${firstQ ? `<span style="color:var(--foam); margin-left:8px;">[${firstQ.tag}${allQueued.length > 1 ? `+${allQueued.length - 1}` : ""}: ${esc(firstQ.text)}]</span>` : ""}
@@ -2790,15 +2680,19 @@ function renderThreadPane() {
           <span style="flex-shrink:0;">
             ${firstQ ? `<span class="wb-seg accent" onclick="event.stopPropagation(); withdrawQueueItem('${firstQ.lane}', ${firstQ.idx})">r 撤回</span><span class="wb-sep">·</span><span class="wb-seg" onclick="event.stopPropagation(); toggleShelf('queue')">队列(${allQueued.length})</span><span class="wb-sep">·</span>` : ""}
             ${isRunning ? `<span class="wb-seg danger" onclick="event.stopPropagation(); stopRunningThread()">Stop</span><span class="wb-sep">·</span>` : ""}
-            <span class="wb-seg accent" onclick="event.stopPropagation(); submitComposer('${!isRunning ? "send" : effMode}')">⌃/⌘↵ ${primaryLabel}</span>
+            <span class="wb-seg accent" onclick="event.stopPropagation(); submitComposer('${!isRunning ? "send" : effMode}')">^↵ ${primaryLabel}</span>
             <span class="wb-sep">·</span>
             <span class="wb-seg" onclick="event.stopPropagation(); state.composerMenuOpen=!state.composerMenuOpen; render();">⋯</span>
           </span>
         </div>
-        <textarea id="chatTextarea" class="composer-buf" placeholder="i 进入插入模式输入多行指令（Enter 换行，Ctrl/Cmd+Enter 发送，Esc 回只读会话窗）…"
-          onfocus="state.focusedPane='thread';"
-          oninput="state.composerDraft=this.value"
-          onkeydown="onComposerKey(event)">${esc(state.composerDraft)}</textarea>
+        <div class="composer-grid">
+          <span class="csign"></span>
+          <span class="clnum">${Array.from({ length: Math.max(1, (state.composerDraft || "").split("\n").length) }, (_, i) => `<div>${i + 1}</div>`).join("")}</span>
+          <textarea id="chatTextarea" class="composer-buf" placeholder="输入指令…"
+            onfocus="state.focusedPane='thread';"
+            oninput="state.composerDraft=this.value"
+            onkeydown="onComposerKey(event)">${esc(state.composerDraft)}</textarea>
+        </div>
       </div>
     </div>
   `;
@@ -2877,11 +2771,9 @@ function renderLeaderGuide() {
     ? `<div class="leader-guide-title">Space</div><div class="leader-guide-grid"><span><b>a</b> pide</span></div>`
     : `<div class="leader-guide-title">Space a</div>
        <div class="leader-guide-grid">
-         <span><b>c</b> 评论</span><span><b>v</b> 看Thread</span><span><b>i</b> Thread</span><span><b>s/S</b> 发送/Steer</span><span><b>d</b> Diff</span>
-         <span><b>b</b> 新旧侧</span><span><b>q</b> Queue</span>
-         <span><b>a</b> 评论栏</span><span><b>n</b> 导航</span><span><b>w</b> Workspace</span>
-         <span><b>t</b> Thread Tree</span><span><b>m</b> Merge</span><span><b>r</b> 回答</span>
-         <span><b>M</b> 模型</span>
+         <span><b>c</b> 评论</span><span><b>a</b> 打开Thread</span><span><b>s/S</b> 发送/Steer</span>
+         <span><b>r</b> 评论栏</span><span><b>l</b> 左导航</span><span><b>q</b> Queue</span>
+         <span><b>t</b> Thread Tree</span><span><b>m</b> Merge</span><span><b>M</b> 模型</span>
        </div>`;
 }
 
@@ -2894,49 +2786,56 @@ function renderOverlay() {
   }
   ovWrap.classList.remove("hidden");
   const ov = state.overlay;
+  const anchorLine = ov.line || activeCursorLine();
+  const anchorTop = Math.min(20 + anchorLine * 20, 420);
 
   if (ov.type === "selection_ask") {
     ovWrap.innerHTML = `
-      <div class="nvim-float">
-        <div style="display:flex; justify-content:space-between; margin-bottom:6px;">
+      <div class="nvim-float" style="position:absolute; left:60px; top:${anchorTop}px; width:min(530px, 80%);">
+        <div style="display:flex; justify-content:space-between;">
           <b>向「${esc(currentThread().title)}」提问 · <code class="mono">${esc(ov.ref)}</code></b>
-          <span style="color:var(--muted); font-size:11px;"><kbd>Enter</kbd> 发送并留代码区 · <kbd>Esc</kbd> 取消</span>
         </div>
-        <input id="overlayInput" type="text" value="${esc(ov.text)}" placeholder="输入你的真实问题（如：为什么这里要兼容旧写法？）…"
-               style="width:100%; padding:6px 8px; background:var(--base); border:1px solid var(--hl-high); border-radius:5px;"
+        <input id="overlayInput" type="text" value="${esc(ov.text)}" placeholder="输入问题…"
+               style="width:100%; background:var(--base); border:1px solid var(--hl-high); caret-color:var(--rose);"
                onkeydown="if(event.key==='Enter'){event.preventDefault(); submitSelectionAsk(this.value);} if(event.key==='Escape'){event.preventDefault(); closeOverlay();}" />
+        <div style="color:var(--muted);">Enter 发送 · Esc 取消</div>
       </div>
     `;
-  } else if (ov.type === "comment_quick") {
+  } else if (ov.type === "comment_view") {
+    const c = state.comments.find(x => x.id === ov.commentId);
+    if (!c) {
+      ovWrap.innerHTML = "";
+      return;
+    }
+    const v = deriveCommentView(c);
     ovWrap.innerHTML = `
-      <div class="nvim-float">
-        <div style="display:flex; justify-content:space-between; margin-bottom:6px;">
-          <b>${ov.editId ? `编辑评论 ${ov.editId}` : `添加行级评论 (${ov.side === "base" ? "Base" : "Modified"} L${ov.line})`}</b>
-          <span style="color:var(--muted); font-size:11px;"><kbd>Enter</kbd> 保存 · <kbd>Esc</kbd> 取消</span>
+      <div class="nvim-float" style="position:absolute; left:60px; top:${anchorTop}px; width:min(560px, 72%); max-height:45%; overflow-y:auto;">
+        <div style="display:flex; justify-content:space-between;">
+          <b>评论 ${c.id} · ${ov.side === "base" ? "Base" : "Modified"} L${c.line} · ${v.label}</b>
         </div>
-        <input id="overlayInput" type="text" value="${esc(ov.text)}" placeholder="输入评论内容…"
-               style="width:100%; padding:6px 8px; background:var(--base); border:1px solid var(--hl-high); border-radius:5px;"
-               onkeydown="if(event.key==='Enter'){event.preventDefault(); saveCommentFromOverlay(this.value);} if(event.key==='Escape'){event.preventDefault(); closeOverlay();}" />
+        <div style="color:var(--muted); white-space:pre-wrap;">原文引用：${esc(c.quote)}</div>
+        <div style="color:var(--text); white-space:pre-wrap;">${esc(c.text)}</div>
+        ${c.reply ? `<div style="color:var(--foam); white-space:pre-wrap;">↳ 回复：${esc(c.reply)}</div>` : ""}
+        <div style="color:var(--muted);">e 编辑 · Esc 关闭</div>
       </div>
     `;
   } else if (ov.type === "scratch") {
     ovWrap.innerHTML = `
-      <div class="nvim-scratch">
-        <div style="display:flex; justify-content:space-between; margin-bottom:6px;">
+      <div class="nvim-scratch" style="position:absolute; left:60px; top:${anchorTop}px; width:min(640px, 85%);">
+        <div style="display:flex; justify-content:space-between;">
           <b>${ov.purpose === "merge" ? "pide://scratch/merge-summary.md" : `pide://scratch/comment (${ov.side === "base" ? "Base" : "Modified"} L${ov.line})`}</b>
-          <span style="color:var(--muted); font-size:11px;">Ctrl+S / :wq 保存 · Esc 放弃</span>
         </div>
-        <textarea id="overlayInput" style="width:100%; min-height:110px; background:var(--canvas); border:1px solid var(--hl-high); border-radius:4px; padding:8px;"
-                  onkeydown="if((event.ctrlKey||event.metaKey)&&event.key.toLowerCase()==='s'){event.preventDefault(); commitScratch();} if(event.key==='Escape'){event.preventDefault(); closeOverlay();}">${esc(ov.text)}</textarea>
+        <textarea id="overlayInput" style="width:100%; min-height:110px; background:var(--canvas); border:1px solid var(--hl-high); caret-color:var(--rose);"
+                  onkeydown="if((event.ctrlKey||event.metaKey)&&(event.key.toLowerCase()==='s'||event.key==='Enter')){event.preventDefault(); commitScratch();} if(event.key==='Escape'){event.preventDefault(); closeOverlay();}">${esc(ov.text)}</textarea>
+        <div style="color:var(--muted);">^Enter 保存 · Esc 放弃</div>
       </div>
     `;
   } else if (ov.type === "target_picker") {
     const targets = availableSendTargets();
     ovWrap.innerHTML = `
       <div class="nvim-float">
-        <div style="display:flex; justify-content:space-between; margin-bottom:6px;">
+        <div style="display:flex; justify-content:space-between;">
           <b>选择评论发送目标与方式</b>
-          <span style="color:var(--muted); font-size:11px;"><kbd>j</kbd><kbd>k</kbd> 移动 · <kbd>Enter</kbd> 确认 · <kbd>Esc</kbd> 关闭</span>
         </div>
         ${targets.map((t, i) => `
           <div class="vlist-row ${ov.idx === i ? "selected" : ""}" onclick="selectSendTarget('${t.id}')">
@@ -2944,30 +2843,14 @@ function renderOverlay() {
             ${state.commentTargetId === t.id ? `<span class="tag tag-foam">当前选择</span>` : ""}
           </div>
         `).join("")}
-      </div>
-    `;
-  } else if (ov.type === "ws_picker") {
-    const list = Object.values(WORKSPACES);
-    ovWrap.innerHTML = `
-      <div class="nvim-float">
-        <div style="display:flex; justify-content:space-between; margin-bottom:6px;">
-          <b>切换 Workspace</b>
-          <span style="color:var(--muted); font-size:11px;"><kbd>j</kbd><kbd>k</kbd> · <kbd>Enter</kbd> 原地切换 · <kbd>t</kbd> 新 Tab · <kbd>Esc</kbd> 关闭</span>
-        </div>
-        ${list.map((w, i) => `
-          <div class="vlist-row ${ov.idx === i ? "selected" : ""}" onclick="applyWorkspaceChoice('${w.id}', false)">
-            <span><b>${esc(w.name)}</b> · <span style="color:var(--subtle);">${esc(w.kind)}</span></span>
-            <span class="wb-seg" onclick="event.stopPropagation(); applyWorkspaceChoice('${w.id}', true)">t 新Tab</span>
-          </div>
-        `).join("")}
+        <div style="color:var(--muted);">Enter 确认 · Esc 关闭</div>
       </div>
     `;
   } else if (ov.type === "model") {
     ovWrap.innerHTML = `
       <div class="nvim-float">
-        <div style="display:flex; justify-content:space-between; margin-bottom:8px;">
+        <div style="display:flex; justify-content:space-between;">
           <b>切换当前 Thread 模型</b>
-          <span style="color:var(--muted); font-size:11px;"><kbd>j</kbd><kbd>k</kbd> 移动 · <kbd>Enter</kbd> 确认 · <kbd>Esc</kbd> 关闭</span>
         </div>
         ${MODELS.map((m, i) => `
           <div class="vlist-row ${ov.idx === i ? "selected" : ""}" onclick="confirmModelChoice(${i})">
@@ -2975,28 +2858,7 @@ function renderOverlay() {
             ${threadModelIndex() === i ? `<span class="tag tag-foam">当前</span>` : ""}
           </div>
         `).join("")}
-      </div>
-    `;
-  } else if (ov.type === "question") {
-    const opts = [
-      ["方案 A（推荐）：大小写无关 Bearer + 30s 容差", "header:lower():match('^bearer%s+')"],
-      ["方案 B：双 Header 兼容过渡期", "header or req.headers['x-auth-token']"]
-    ];
-    ovWrap.innerHTML = `
-      <div class="nvim-float">
-        <div style="display:flex; justify-content:space-between; margin-bottom:6px;">
-          <b>需要你的确认 · 鉴权兼容方案对比</b>
-          <span style="color:var(--muted); font-size:11px;">j/k/1/2 选择 · Enter 确认 · Esc 稍后</span>
-        </div>
-        <div style="display:flex; flex-direction:column; gap:4px; margin-top:6px;">
-          ${opts.map((o, i) => `
-            <div class="vlist-row ${ov.idx === i ? "selected" : ""}" style="align-items:flex-start; flex-direction:column; gap:2px;"
-                 onclick="state.overlay.idx=${i}; confirmQuestion();">
-              <div><b>[${i + 1}] ${esc(o[0])}</b></div>
-              <div style="color:var(--foam); padding-left:20px;">${esc(o[1])}</div>
-            </div>
-          `).join("")}
-        </div>
+        <div style="color:var(--muted);">Enter 确认 · Esc 关闭</div>
       </div>
     `;
   }
@@ -3020,8 +2882,7 @@ function resetLeaderSeq() {
 
 function armLeaderSeq(next) {
   leaderSeq = next;
-  if (leaderTimer) clearTimeout(leaderTimer);
-  leaderTimer = setTimeout(() => { leaderSeq = ""; renderStatusAndCmd(); }, 1100);
+  if (leaderTimer) { clearTimeout(leaderTimer); leaderTimer = null; }
   renderStatusAndCmd();
 }
 
@@ -3056,13 +2917,7 @@ document.addEventListener("keydown", (e) => {
   if (state.overlay) {
     if (e.key === "Escape" || e.key === "q") { e.preventDefault(); closeOverlay(); return; }
     const ov = state.overlay;
-    if (ov.type === "ws_picker") {
-      const ids = Object.keys(WORKSPACES);
-      if (e.key === "j") { ov.idx = Math.min(ids.length - 1, ov.idx + 1); render(); }
-      else if (e.key === "k") { ov.idx = Math.max(0, ov.idx - 1); render(); }
-      else if (e.key === "Enter") applyWorkspaceChoice(ids[ov.idx], false);
-      else if (e.key === "t") applyWorkspaceChoice(ids[ov.idx], true);
-    } else if (ov.type === "model") {
+    if (ov.type === "model") {
       if (e.key === "j") { ov.idx = Math.min(MODELS.length - 1, ov.idx + 1); render(); }
       else if (e.key === "k") { ov.idx = Math.max(0, ov.idx - 1); render(); }
       else if (e.key === "Enter") confirmModelChoice(ov.idx);
@@ -3071,10 +2926,8 @@ document.addEventListener("keydown", (e) => {
       if (e.key === "j") { ov.idx = Math.min(targets.length - 1, ov.idx + 1); render(); }
       else if (e.key === "k") { ov.idx = Math.max(0, ov.idx - 1); render(); }
       else if (e.key === "Enter") selectSendTarget(targets[ov.idx].id);
-    } else if (ov.type === "question") {
-      if (e.key === "1" || e.key === "h" || e.key === "k") { ov.idx = 0; render(); }
-      else if (e.key === "2" || e.key === "l" || e.key === "j") { ov.idx = 1; render(); }
-      else if (e.key === "Enter") confirmQuestion();
+    } else if (ov.type === "comment_view" && e.key === "e") {
+      openCommentCreator(true, ov.commentId);
     }
     return;
   }
@@ -3101,31 +2954,34 @@ document.addEventListener("keydown", (e) => {
     return;
   }
 
+  if (leaderSeq && e.key === "Escape") {
+    e.preventDefault();
+    resetLeaderSeq();
+    renderStatusAndCmd();
+    return;
+  }
+
   // 3. <leader>a… (<Space>a…) Global Plugin Prefix Sequence
   if (leaderSeq === "space_a") {
     resetLeaderSeq();
+    renderStatusAndCmd();
     e.preventDefault();
-    if (e.key === "c") openCommentCreator(false);
-    else if (e.key === "C") openCommentCreator(true);
-    else if (e.key === "v") openCurrentLineCommentThread();
+    if (e.key === "c") openCommentCreator(true);
     else if (e.key === "s") sendFromCode(false);
     else if (e.key === "S") sendFromCode(true);
-    else if (e.key === "d") enterDiffReview();
-    else if (e.key === "b" && state.centerMode === "diff") { state.diffSide = state.diffSide === "base" ? "modified" : "base"; render(); }
     else if (e.key === "q") toggleShelf("queue");
     else if (e.key === "t") openThreadTree();
     else if (e.key === "m") openMergeView();
-    else if (e.key === "w") openWorkspacePicker();
-    else if (e.key === "i") focusChatInput();
-    else if (e.key === "r") openQuestionFloat();
     else if (e.key === "M") openModelFloat();
-    else if (e.key === "n") toggleLeftNav();
-    else if (e.key === "a") toggleDock();
+    else if (e.key === "a") openActiveThread();
+    else if (e.key === "r") toggleDock();
+    else if (e.key === "l") toggleLeftNav();
     return;
   }
   if (leaderSeq === "space") {
     if (e.key === "a") { e.preventDefault(); armLeaderSeq("space_a"); return; }
     resetLeaderSeq();
+    renderStatusAndCmd();
   }
 
   const inEditableCode = state.focusedPane === "code" && (state.centerMode === "code" || state.centerMode === "diff");
@@ -3152,20 +3008,21 @@ document.addEventListener("keydown", (e) => {
   }
 
   if (state.focusedPane === "nav" && state.leftNavOpen) {
-    const wsIds = Object.keys(WORKSPACES);
-    const ths = currentWsData().threads;
-    const maxLen = state.leftNavKind === "threads" ? ths.length : (state.leftNavKind === "artifacts" ? 3 : 2);
-    if (e.key === "j") { state.leftNavIdx = Math.min(Math.max(0, maxLen - 1), state.leftNavIdx + 1); render(); }
+    const ths = allThreads();
+    if (e.key === "j") { state.leftNavIdx = Math.min(Math.max(0, ths.length - 1), state.leftNavIdx + 1); render(); }
     else if (e.key === "k") { state.leftNavIdx = Math.max(0, state.leftNavIdx - 1); render(); }
-    else if (e.key === "Enter" && state.leftNavKind === "workspaces") applyWorkspaceChoice(wsIds[state.leftNavIdx] || "auth", false);
-    else if (e.key === "Enter" && state.leftNavKind === "threads" && ths[state.leftNavIdx]) { switchActiveThread(ths[state.leftNavIdx].id); openActiveThread(); }
-    else if (e.key === "t" && state.leftNavKind === "workspaces") applyWorkspaceChoice(wsIds[state.leftNavIdx] || "auth", true);
+    else if (e.key === "Enter" && ths[state.leftNavIdx]) { switchActiveThread(ths[state.leftNavIdx].id); openActiveThread(); }
     else if (e.key === "q") toggleLeftNav();
     return;
   }
 
   if (state.centerMode === "thread" && state.focusedPane === "thread") {
-    if (e.key === "q") popCenterView();
+    const total = threadBufferLines(currentThread()).length;
+    const cur = Math.min(state.threadCursorLine || total, total) || 1;
+    if (e.key === "j") { state.threadCursorLine = Math.min(total, cur + 1); render(); }
+    else if (e.key === "k") { state.threadCursorLine = Math.max(1, cur - 1); render(); }
+    else if (e.key === "v") { state.threadVisualAnchor = state.threadVisualAnchor == null ? cur : null; render(); }
+    else if (e.key === "Escape") { state.threadVisualAnchor = null; state.threadMenuOpen = false; state.composerMenuOpen = false; render(); }
     else if (e.key === "i") focusChatInput();
     else if (e.key === "n") newIndependentThread();
     else if (e.key === "f") forkActiveThread();
@@ -3179,8 +3036,8 @@ document.addEventListener("keydown", (e) => {
     else if (e.key === "1") { state.dockOpen = false; render(); }
     else if (e.key === "Tab") {
       e.preventDefault();
-      const ths = currentWsData().threads;
-      const idx = ths.findIndex(t => t.id === currentWsData().activeThreadId);
+      const ths = allThreads();
+      const idx = ths.findIndex(t => t.id === state.activeThreadId);
       const direction = e.shiftKey ? -1 : 1;
       switchActiveThread(ths[(idx + direction + ths.length) % ths.length].id);
     }
@@ -3195,14 +3052,14 @@ document.addEventListener("keydown", (e) => {
       else if (e.key === "k") { state.dockIdx = Math.max(0, state.dockIdx - 1); render(); }
       else if (e.key === " ") { e.preventDefault(); if (c) toggleCommentSelection(c.id); }
       else if (e.key === "e" && c) openCommentCreator(true, c.id);
-      else if (e.key === "t") openTargetPicker();
+      else if (e.key === "T") openTargetPicker();
       else if (e.key === "s" || e.key === "S") {
         const ids = state.comments.filter(x => x.selected && x.persisted === "draft").map(x => x.id);
         dispatchComments(ids, e.key === "S");
       }
       else if (e.key === "r" && c) handleCommentAction(c.id, "resolve");
       else if (e.key === "R" && c) handleCommentAction(c.id, "reopen");
-      else if (e.key === "v" && c && c.persisted !== "draft") handleCommentAction(c.id, "view_thread");
+      else if (e.key === "t" && c && c.persisted !== "draft") handleCommentAction(c.id, "view_thread");
       else if (e.key === "d" && c) handleCommentAction(c.id, "dismiss");
       else if ((e.key === "Enter" || e.key === "o") && c) jumpToCommentLocation(c);
       else if (e.key === "q") { state.dockOpen = false; state.focusedPane = state.centerMode === "thread" ? "thread" : "code"; render(); }
