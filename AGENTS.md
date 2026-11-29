@@ -83,9 +83,9 @@ If you're tempted to add a comment to explain what a block does, prefer extracti
 
 ### Plans
 
-Plan documents are transient working notes, not committed artifacts. Write all plan docs to `doc/plans/`. This directory is gitignored — do not commit anything in it.
+Plan documents are working notes in `doc/plans/`, tracked in git. Delete plans that are outdated or no longer needed.
 
-Once a plan is concrete enough to execute, turn it into **tickets** (GitHub issues — see Issue tracker above) instead of keeping it as a plan doc. A plan doc that's no longer needed can be deleted; it was never versioned.
+Once a plan is concrete enough to execute, turn it into **tickets** (GitHub issues — see Issue tracker above) instead of keeping it as a plan doc.
 
 **Not plans:** ADRs (see Architecture decisions below) record *decisions* that are committed and persistent — don't put those in `doc/plans/`. Specs and issues live in the issue tracker, not here.
 
