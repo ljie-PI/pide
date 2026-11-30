@@ -176,51 +176,52 @@ pide 是一个以 Neovim 为中心的 Agentic IDE：用户从需求、Spec 或 i
 
 ### 6.2 Comment 内容
 
-每条 comment 保存：
+每条 comment 以 `[C-<id>]` 贯穿全生命周期追踪，保存：
 
-- 唯一 ID；
-- 正文；
+- 唯一 ID（`C-<id>`）；
+- 追加式多轮对话消息列表 `messages`（`{ role: "user" | "agent", text, turn_ref?, ts }`）：新建 `draft` 阶段的首条 `user` 消息可直接编辑；一旦发送，所有已发送的 `user` 与 `agent` 消息均**不可修改**；
+- 可选未发送追问草稿 `pending_user_message`（对未 Resolved 的已发送评论追加新 `user` message 时暂存，待批量投递后锁定并追加进 `messages`）；
 - 来源类型：`file`、`diff` 或 `plan`（Spec、artifact 等其他文本文档按 `file` 处理）；
 - 文件路径及所在 workspace；Plan 必须记录 `.pide/plans/` 下的文档路径；
 - diff side（`base` / `modified`）与固定 `base_ref`，仅 Diff 评论需要；
 - 创建时的行范围、原文片段及必要上下文；
 - 内容 hash 和可重新定位的 text quote；
 - 当前状态：`draft`、`sent`、`dismissed`；发送后另向用户展示排队、处理中、待确认和 Resolved 等处理进度；
-- `待确认` 表示 Agent 已关联回复、等待用户核对，不等于问题已解决；用户确认后标记 `Resolved`，折叠但保留评论与锚点，可再次展开；
-- Resolved 评论支持 `Reopen`，恢复为待确认并保留原始 Thread 历史；`dismissed` 仅表示用户主动清理评论与锚点，不代替 Resolved；
+- `待确认` 表示 Agent 已按 `[C-<id>]` 关联回复并追加为 `agent` message、等待用户核对，不等于问题已解决；用户确认后标记 `Resolved`，折叠但保留评论与锚点，可再次展开查看，**且在后续 Thread 问答与批量投递中不再发送**；
+- Resolved 评论支持 `Reopen`，恢复为待确认后才允许继续追加 `user` message，且保留原始对话与 Thread 历史；`dismissed` 仅表示用户主动清理评论与锚点，不代替 Resolved；
 - 锚点状态：`anchored`、`moved`、`outdated`；
 - 发送目标 thread、发送时间与最新回复摘要；
-- 关联的 Thread 消息引用（Thread 为评论回复与后续讨论的唯一事实来源）。
+- 关联的 Thread / Turn 消息引用（Thread 为完整执行上下文与工具过程的事实来源，单条 Comment 的 `messages` 以 `[C-<id>]` 归档属于该评论的多轮「评论—回复」对话）。
 
 代码、Diff 和 Plan 评论共用上述草稿、投递、重定位、回复、Resolved/Reopen 和清理规则。类型专属字段可为空，但不能以另一种来源的字段替代：Diff 必须保存 side 与 `base_ref`，Plan 必须保存文档路径与内容 hash。
 
 ### 6.3 草稿与分批投递管理
 
-- 在普通文件、Diff 或 Plan buffer 中按 `<Space>ac` 打开多行评论编辑浮窗（锚定在所评论行附近）：当前行无草稿时新建，已有草稿时直接载入编辑；不提供单条评论的“发给当前 Thread”或常驻“编辑”按钮，也不区分单行/多行两种编辑器。
-- 默认创建为 `draft`，不立即打断 Agent；原文行保留下划线与行号标记。主工作区默认只显示评论锚点，**不使用 virt_lines 或字符画边框展示评论正文**；确认定位后，在评论行附近以浮窗展示完整评论与回复，长文本在浮窗内部换行；Resolved 评论折叠保留。
-- 右侧评论侧边栏在所有屏幕尺寸下都是唯一评论列表。每条列表项显示行号、截断的原文引用和截断的评论摘要，不展示 Comment ID；截断仅用于列表展示，完整正文、原文快照和发送上下文必须保留。评论行内不放置“定位”“查看 Thread”等按钮，动作全部由 buffer-local 键承担。
-- 在评论侧边栏中移动选择只移动列表高亮（整条多行高亮），不自动切换原文。按 `Enter` 确认后才跳转：原文已打开时复用对应窗口，未打开时在主工作区打开原文并跳转；Diff 评论同时定位到正确的新旧侧，Plan 评论定位到对应文档与段落。跳转不得覆盖用户未保存的修改。定位后在评论行附近以浮窗展示完整评论与回复，浮窗内 `e` 进入编辑、`Esc` 关闭。
-- 评论全文的查看与编辑统一使用锚定在评论行附近的浮窗（同一机制、同一边框样式），浮窗底部可含一行简短按键提示（如 `e 编辑 · Esc 关闭`）；切换 buffer 页签时浮窗自动关闭。草稿直接编辑；已发送评论再次编辑时必须保留原始记录，以修订或所属 Thread 的后续讨论继续，不静默改写已发送历史。
-- 支持跨文件、跨 Diff、跨 Plan 暂存草稿，并支持**勾选任意子集分批投递**：例如先勾选一批草稿发往已有 Thread A，再勾选另一批发往已有 Thread B，剩余草稿发往新建独立 Thread。
+- 在普通文件、Diff 或 Plan buffer 中按 `<Space>ac` 打开锚定在所评论行附近的浮窗：当前行无评论时新建 `draft` 评论；已有未发送草稿（新建 `draft` 或未发送的追问草稿）时直接载入编辑草稿；已有已发送且未 `Resolved` 的评论时打开多轮对话浮窗并可追加新的 `user` message；已 `Resolved` 的评论需先 `R` Reopen 才可继续追问。不提供单条评论的“发给当前 Thread”或常驻“编辑”按钮，也不区分单行/多行两种编辑器。
+- 默认创建为 `draft`，不立即打断 Agent；原文行保留下划线与行号标记。主工作区默认只显示评论锚点，**不使用 virt_lines 或字符画边框展示评论正文**；确认定位后，在评论行附近以浮窗展示完整多轮对话，长文本在浮窗内部换行；Resolved 评论折叠保留。
+- 右侧评论侧边栏在所有屏幕尺寸下都是唯一评论列表。每条列表项显示行号、截断的原文引用、最新评论/回复摘要和状态，不展示 Comment ID；截断仅用于列表展示，完整多轮消息、原文快照和发送上下文必须保留。评论行内不放置“定位”“查看 Thread”等按钮，动作全部由 buffer-local 键承担。
+- 在评论侧边栏中移动选择只移动列表高亮（整条多行高亮），不自动切换原文。按 `Enter` 确认后才跳转：原文已打开时复用对应窗口，未打开时在主工作区打开原文并跳转；Diff 评论同时定位到正确的新旧侧，Plan 评论定位到对应文档与段落。跳转不得覆盖用户未保存的修改。定位后在评论行附近以浮窗以「用户评论 / Agent 回复」的多轮对话形式展示完整历史，浮窗内 `e` 编辑未发草稿或追加新的 `user` message、`Esc` 关闭。
+- 评论全文的查看与草稿/追问编辑统一使用锚定在评论行附近的浮窗（同一机制、同一边框样式），浮窗底部可含一行简短按键提示（如 `e 编辑/追问 · Esc 关闭`）；切换 buffer 页签时浮窗自动关闭。**已发送的 `user` 与 `agent` 消息均不可修改**：新建未发草稿和尚未发送的追问草稿可直接编辑；对已发送且未 `Resolved` 的评论继续讨论时，通过在浮窗内往后追加新的 `user` message 存为待发追问草稿（自动勾选），再经右侧评论侧边栏 `s`/`S` 统一批量投递，绝不改写已发送历史。
+- 支持跨文件、跨 Diff、跨 Plan 暂存草稿与追问草稿，并支持**勾选任意子集分批投递**：例如先勾选一批草稿发往已有 Thread A，再勾选另一批发往已有 Thread B，剩余草稿发往新建独立 Thread；也可把多条未解决评论的新追问合并成同一批次再次发往原所属 Thread。**更早标记 `Resolved` 或 `dismissed` 的评论在后续批量投递与 Thread 问答中不再发送。**
 - 默认发送目标是当前活跃 Thread，可显式切换为其他已有 Thread 或新建独立 Thread；向非活跃 Thread 投递评论不会自动切换当前活跃 Thread，也不会抢走代码区焦点。
-- 评论列表头部清晰展示当前发送目标与已勾选条数，未勾选草稿（`N = 0`）时禁止发送。
+- 评论列表头部清晰展示当前发送目标与已勾选条数，未勾选待发项（`N = 0`）时禁止发送。
 - 发送意味着立即把真实 prompt 交给目标 Thread 或其专属队列，不是填入输入框等待。目标 Thread 空闲时立即执行；运行中默认进入该目标自己的 Follow-up 队列，仅显式触发（`S`）才进入 Steer。
-- 已发送评论的撤回入口统一位于目标 Thread / Queue（按 `r`），不在代码行内重复提供。只有显式撤回尚未消费的排队项（或执行 Stop / Compact / Interrupt 排空）时，才统一回滚文字、引用并将关联未消费评论退回 `draft`；系统队列 `queue.system` 独立保留。
+- 已发送评论的撤回入口统一位于目标 Thread / Queue（按 `r`），不在代码行内重复提供。只有显式撤回尚未消费的排队项（或执行 Stop / Compact / Interrupt 排空）时，才统一回滚文字与引用：首次发送的新评论退回 `draft`，已发送评论的新追问仅退回为待发追问草稿（保留此前已发送的 `messages` 历史）；系统队列 `queue.system` 独立保留。
 
 ### 6.4 发送上下文
 
-发送内容至少包括：
+发送内容按 `[C-<id>]` 块组织，至少包括：
 
-- 用户原始评论；
-- comment ID 与来源类型；
+- 本轮待发送的用户评论或新追加的 `user` message；
+- comment ID（`[C-<id>]`）与来源类型；
 - 相对文件路径；Plan 使用 `.pide/plans/` 下的相对路径；
-- 当前行范围；
+- 最新重定位后的当前行范围；
 - 代码片段、Plan 段落及必要上下文；
 - diff side 和 base ref（如适用）；
 - `anchored/moved/outdated` 状态；
-- 用户要求的处理目标。
+- 用户要求的处理目标，并明确要求 Agent 按 `[C-<id>]` 分段回复以便逐条回写。
 
-默认不附带整个 diff。Agent 可使用自己的文件、Git 和搜索工具继续调查。
+向原所属 Thread 发送后续追问时，仅附带 `[C-<id>]`、最新定位与本轮新追加的 `user` message，不重复灌入原 Thread 已有历史；已 `Resolved` 评论绝不再随后续问答发送。默认不附带整个 diff，Agent 可使用自己的文件、Git 和搜索工具继续调查。
 
 ### 6.5 重新定位与过期
 
@@ -233,8 +234,9 @@ pide 是一个以 Neovim 为中心的 Agentic IDE：用户从需求、Spec 或 i
 
 ### 6.6 处理与后续沟通闭环
 
-- Agent 的关联回复到达后，评论进入 `待确认`，回复摘要回写到右侧评论侧边栏与原文下方的展开内容中。批次回复不能自动把其中每条评论都视为已解决。
-- 用户核对后可在评论侧边栏中将评论标记为 `Resolved`；Resolved 评论折叠保留，可展开查看，也可 `Reopen` 回到待确认。后续追问仍统一回到所属 Thread 主视图，Reopen 不改写原始 Thread 历史。
+- Agent Turn 完成后，系统根据 `[C-<id>]` 从回复中拆解出针对每条评论的回复内容，**append 保存为该评论的 `agent` message**（附对应 Thread/Turn 引用）；若 Agent 回复未按 `[C-<id>]` 标签分段，则兜底用该 Turn 的简短摘要与 Thread 链接 append 为本批次每条评论的 `agent` message。回复到达后评论进入 `待确认`，最新回复摘要同步展示在右侧评论侧边栏，批次回复不能自动把其中每条评论都视为已解决。
+- 用户在评论侧边栏按 `Enter` 定位原文后，浮窗以多轮「用户评论 / Agent 回复」对话形式展示该 `[C-<id>]` 的完整往来记录。核对满意后可按 `r` 标记为 `Resolved`（折叠保留，且后续 Thread 问答不再发送）；仍需继续讨论时，可直接在浮窗按 `e` 往后追加新的 `user` message（存为待发追问草稿并自动勾选，经 Dock `s`/`S` 再次投递后由 Agent 继续按 `[C-<id>]` append 新的 `agent` message，形成单条评论的多轮对话），也可按 `t` 打开所属 Thread 主视图。
+- 已 `Resolved` 的评论可展开查看历史对话，需先按 `R`（`Reopen`）恢复为 `待确认` 后才允许继续追加 `user` message；Reopen 不改写原始对话与 Thread 历史。
 - 在评论列表按 `t` 可打开该评论所属的 Thread（查看 Thread 属于评论上下文操作，在侧边栏内以本地键完成，不占 `<leader>a` 前缀）；按 `d` 执行 `dismissed`，主动清理评论与锚点，不影响目标 Thread 的持久聊天记录。
 
 ## 7. Changes 与 Review
@@ -249,7 +251,7 @@ pide 是一个以 Neovim 为中心的 Agentic IDE：用户从需求、Spec 或 i
 ### 7.2 Review 方式
 
 - 用户在代码、双侧 Diff 或 Plan doc 上逐行留草稿评论，按「代码、Diff 与 Plan Comments」统一流程勾选不同子集分批投递给目标 Thread 或新建 Thread；也可通过 Fork / 拆分 skill 派生子 Thread 并行排查，完成后汇总结论。
-- Review 复用右侧评论侧边栏、原文下方的按需展开评论块和所属 Thread：侧边栏展示摘要，确认跳转后展示完整评论与回复；Agent 回复后进入待确认，用户可 Resolved 或 Reopen。所有追问统一跳转到所属 Thread，不单独拆出与 Thread 脱节的审查页。
+- Review 复用右侧评论侧边栏、评论行附近的多轮对话浮窗和所属 Thread：侧边栏展示摘要，按 `Enter` 确认跳转后以「用户评论 / Agent 回复」多轮对话浮窗展示完整记录；Agent 按 `[C-<id>]` 回复后进入待确认，用户可 `r` 标记 Resolved（后续问答不再发送），或 `e` 追加新的 `user` message 再次批量投递，也可 `R` Reopen 或按 `t` 打开所属 Thread，不单独拆出与 Thread 脱节的审查页。
 - 支持独立 reviewer 子代理从两条轴进行冷审查：
   - **Standards**：仓库规范、架构和代码质量；
   - **Spec**：是否满足原始要求、是否遗漏或扩大范围。
@@ -519,7 +521,7 @@ Merge 后仍可对任意来源再次 fork，形成可追踪的工作图。
 
 ### 14.1 设计目标与原生 TUI 边界
 
-- **纯正 Neovim 0.12+ 原生 TUI**：所有界面完全由普通窗口、真实命名 buffer、单行 `winbar`（含 `%@` 可点击文本段）、`nvim_buf_set_extmark`（行号标记 + 下划线 + 只读 `virt_lines`）和轻量 `minimal` 浮窗构成，**绝不假设存在 Web/HTML 按钮控件**。
+- **纯正 Neovim 0.12+ 原生 TUI**：所有界面完全由普通窗口、真实命名 buffer、单行 `winbar`（含 `%@` 可点击文本段）、`nvim_buf_set_extmark`（行号标记 + 下划线 + 行级高亮）和轻量 `minimal` 浮窗构成，**绝不假设存在 Web/HTML 按钮控件**。
 - **Buffer 模型**：文件与 Thread Buffer 平级，tabline 为 buffer 页签（非原生 Tabpage）；只有 Workspace 使用原生 Tabpage（`:tcd` 绑定工作目录做隔离）。Thread Buffer 为 listed scratch buffer（`buftype=nofile`、`bufhidden=hide`、`swapfile=false`），切走不销毁、内容/草稿/光标状态保留。
 - **统一字符网格**：等宽字体、统一行高；无圆角、阴影、hover 等 Web 质感；原生块状光标与 cursorline；无浏览器滚动条。
 - **键位边界绝对干净**：在可编辑代码、Diff 与 Plan buffer 中，pide 仅注册 `<leader>a…`（如 `<Space>ac`、`<Space>aa`）前缀键，绝不覆盖 `c/C`、`r`、`gd`、`gt`、`gq` 等原生 Vim 操作符，也不篡改原生窗口跳转 `<C-w>h/j/k/l`；单字符短键（`j/k`、`Space`、`s`、`t`、`d`、`q`）仅在 pide 只读插件 buffer 与浮窗内局部生效。
@@ -571,16 +573,16 @@ Merge 后仍可对任意来源再次 fork，形成可追踪的工作图。
 #### 右侧评论列表（Comments Sidebar）
 
 - 右侧评论侧边栏**仅承载评论列表**（不包含 Thread 页和任务页），在宽屏和窄屏下都可切换显示（`<Space>ar`）。
-- 列表项显示行号、截断的原文引用、截断的评论摘要和必要状态，不展示 Comment ID；完整内容在确认跳转后查看。行内不放置“定位”“查看 Thread”等按钮，动作全部由本地键承担。
-- 顶部清晰展示发送目标（`T` 切换）与 `已勾选 N 条草稿 / 发送勾选草稿 (s)`，未勾选时禁止发送。
-- 键盘闭环：`j/k` 只移动列表高亮（整条多行高亮，extmark 行级高亮实现），`Space` 勾选草稿，`e` 编辑，`T` 选择发送目标，`s/S` 批量发送（Follow-up / Steer），`Enter` 确认并跳转到原文，`t` 查看所属 Thread，`r/R` Resolved / Reopen，`d` 清理，`q` 收起评论侧边栏并归还焦点。
-- 按 `Enter` 后，已打开的原文复用对应窗口，未打开的原文在主工作区打开；随后定位到对应行或选区，并在评论行附近以浮窗展示完整评论。移动评论侧边栏选择不自动切换原文。
+- 列表项显示行号、截断的原文引用、最新评论/回复摘要和必要状态（含待发追问标记），不展示 Comment ID；完整多轮对话在确认跳转后查看。行内不放置“定位”“查看 Thread”等按钮，动作全部由本地键承担。
+- 顶部清晰展示发送目标（`T` 切换）与 `已勾选 N 条待发 / 发送勾选评论 (s)`，未勾选时禁止发送；已 `Resolved` 评论不可勾选发送。
+- 键盘闭环：`j/k` 只移动列表高亮（整条多行高亮，extmark 行级高亮实现），`Space` 勾选待发草稿或追问，`e` 编辑未发草稿或追加追问，`T` 选择发送目标，`s/S` 批量发送（Follow-up / Steer），`Enter` 确认并跳转到原文弹多轮对话浮窗，`t` 查看所属 Thread，`r/R` Resolved / Reopen，`d` 清理，`q` 收起评论侧边栏并归还焦点。
+- 按 `Enter` 后，已打开的原文复用对应窗口，未打开的原文在主工作区打开（不覆盖带有 `[+]` 未保存修改的窗口）；随后定位到对应行或选区，并在评论行附近以浮窗展示完整多轮「用户 / Agent」对话。移动评论侧边栏选择不自动切换原文。
 
-#### 评论浮窗（查看与编辑统一）
+#### 评论浮窗（查看与追问编辑统一）
 
-- 定位评论后，在评论行附近以浮窗展示完整正文、原文快照和回复；浮窗内 `e` 进入编辑、`Esc` 关闭。
+- 定位评论后，在评论行附近以浮窗展示原文快照与按 `[C-<id>]` 追踪的完整多轮「用户评论 / Agent 回复」对话（含尚未发送的追问草稿）；浮窗内 `e` 编辑未发草稿或向未 Resolved 评论追加新 `user` message、`Esc` 关闭。
 - 查看与编辑使用同一浮窗机制与同一边框样式（`style = "minimal"` + border），长文本在浮窗内部换行；不使用 virt_lines 或字符画边框承载评论内容。
-- 编辑统一为多行 scratch 浮窗（不区分单行/多行两种），`^Enter` 保存、`Esc` 放弃；浮窗底部可含一行简短按键提示（快捷键 + 一两个词）。
+- 草稿/追问编辑统一为多行 scratch 浮窗（不区分单行/多行两种），已发送的历史消息只读展示、不可修改；`^Enter` 保存为草稿/追问草稿（自动勾选待 Dock 批量投递）、`Esc` 放弃；浮窗底部可含一行简短按键提示（快捷键 + 一两个词）。
 - 切换 buffer 页签时评论浮窗自动关闭。
 
 #### 左侧导航栏与底部 Shelf
@@ -637,9 +639,10 @@ Diff：执行 :PideReview 加载（Base 侧评论定位时自动进入）
 Plan：规划结束写入 .pide/plans/，按 Space ap 或执行 :PidePlanReview 加载
   → 在原文按 Space ac 于评论行附近的多行浮窗中新建/编辑评论草稿
   → 在右侧评论侧边栏查看截断摘要，勾选不同草稿批次发往目标 Thread（T 切换发送目标）
-  → 各目标 Thread 独立执行或入队，Agent 回复后评论进入待确认
-  → 在评论侧边栏按 Enter 定位原文，并在评论行附近的浮窗中查看完整评论与回复，核对后 r Resolved；仍需处理时 R Reopen 或按 t 打开所属 Thread 继续讨论
-  → Resolved 评论折叠保留；按 d 才主动清理评论与锚点
+  → 各目标 Thread 独立执行或入队，Agent 回复按 [C-<id>] 拆解 append 为各评论的 agent message，评论进入待确认
+  → 在评论侧边栏按 Enter 定位原文，在评论行附近的浮窗中以多轮「评论—回复」对话形式核对全文
+  → 核对满意后按 r 标记 Resolved（折叠保留，后续 Thread 问答不再发送）；仍需继续时在浮窗按 e 追加新的 user message（存为待发追问草稿，s/S 再次批量投递并继续 append 新一轮回复），或按 t 打开所属 Thread
+  → Resolved 评论需先 R Reopen 才可继续追问；按 d 才主动清理评论与锚点
 ```
 
 ### 15.3 分叉探索与多 Thread 合并
@@ -669,8 +672,8 @@ Plan：规划结束写入 .pide/plans/，按 Space ap 或执行 :PidePlanReview 
 - Agent 收到的来源类型、文件路径、行号、片段和 comment 内容准确；Diff 的 side、`base_ref` 与 Plan 的 `.pide/plans/` 路径、内容 hash 均正确。
 - 代码文件或 Plan doc 变化后，comment 能通过 `vim.text.diff` 与 quote/hash 重新定位，或明确标记 `outdated`；三类来源遵循相同定位规则。
 - 右侧评论侧边栏在宽屏和窄屏下都是唯一评论列表，列表仅显示行号、截断原文引用和截断评论摘要，不显示 Comment ID；后台完整信息不因此被截断；行内无“定位”“查看 Thread”等按钮，`T` 切换发送目标、`t` 查看所属 Thread。
-- 在评论侧边栏中移动选择不自动跳转；按 `Enter` 后复用已打开的原文窗口，或在主工作区打开原文，再在评论行附近以浮窗展示完整评论与回复，浮窗内 `e` 进入编辑、`Esc` 关闭，切换 buffer 页签时浮窗自动关闭。Resolved 后折叠保留，可 Reopen；按 `d` 才主动清理。
-- 草稿可直接编辑；已发送评论再次编辑时保留原始记录，不静默改写已发送历史。
+- 在评论侧边栏中移动选择不自动跳转；按 `Enter` 后复用已打开的原文窗口，或在主工作区打开原文（不覆盖 `[+]` 未保存窗口），再在评论行附近以浮窗展示完整多轮「用户 / Agent」对话，浮窗内 `e` 编辑未发草稿或追加新的 `user` message、`Esc` 关闭，切换 buffer 页签时浮窗自动关闭。Resolved 后折叠保留且后续问答不再发送，可 Reopen 后再追问；按 `d` 才主动清理。
+- 新建草稿与未发送追问草稿可直接编辑；已发送的 `user`/`agent` 消息均不可修改。Agent 回复按 `[C-<id>]` 拆解并 append 为各评论的 `agent` message（未分段时以 Turn 简短摘要兜底），追加新 `user` message 再次批量投递后继续 append，形成以 `[C-<id>]` 全周期追踪的多轮对话。
 
 ### 16.3 Fork 与 Merge
 
@@ -696,7 +699,7 @@ Plan：规划结束写入 .pide/plans/，按 Space ap 或执行 :PidePlanReview 
 
 ### 16.6 UI（Neovim 0.12+ 原生 TUI）
 
-- 界面全部使用 Neovim 0.12+ 原生 buffer、window、`winbar`、extmark `virt_lines` 与 `minimal` 浮窗实现，不依赖任何 HTML 按钮假设；专用窗口启用 `winfixbuf` 保护。
+- 界面全部使用 Neovim 0.12+ 原生 buffer、window、`winbar`、extmark（行号标记、下划线与行级高亮）与 `minimal` 浮窗实现，不依赖任何 HTML 按钮假设；专用窗口启用 `winfixbuf` 保护。
 - 可编辑代码、Diff 与 Plan buffer 仅使用 `<leader>a…` 前缀键，不覆盖任何原生 Vim 操作符或窗口跳转键。
 - `<Space>aa` 在 tabline 以独立 buffer 页签打开「上只读 Markdown transcript + 下可编辑 composer」的 Thread Buffer，与文件 buffer 平级切换、原内容不丢失；transcript 具备普通文件 buffer 的行号、cursorline、`j/k`/`v`/Esc 行为；右侧评论侧边栏仅承载“评论列表”，不设独立“任务”tab。
 - 宽屏和窄屏都通过可切换的右侧评论侧边栏使用评论列表；底部 Shelf 只用于 Queue、终端或诊断。

@@ -303,13 +303,7 @@
   .clnum { text-align: right; padding-right: 10px; color: var(--muted); user-select: none; }
   .ctext { white-space: pre; overflow-x: auto; }
   .block-cursor { background: var(--text); color: var(--base); }
-  .virt-eol {
-    margin-left: 14px;
-    color: var(--muted);
-  }
-  .virt-eol.warn { color: var(--gold); }
-
-  /* Native Neovim TUI text segments & virt_lines (zero HTML button chrome inside .nvim-tui) */
+  /* Native Neovim TUI text segments (zero HTML button chrome inside .nvim-tui; comments render in minimal floats, not virt_lines) */
   .wb-seg {
     cursor: pointer;
     color: var(--subtle);
@@ -640,20 +634,20 @@
     </div>
     <div id="loopCard2" class="loop-card" onclick="startLoop(2)">
       <div class="loop-head">
-        <span>闭环 2：代码评论与分批投递</span>
-        <span class="tag tag-rose">下划线锚点</span>
+        <span>闭环 2：代码评论、分批投递与多轮追问</span>
+        <span class="tag tag-rose">[C-id] 多轮对话</span>
       </div>
       <div class="loop-steps">
-        <kbd>Space</kbd><kbd>ac</kbd> 打开评论小窗直接编辑（已有评论则直接编辑）→ 侧栏勾选一批发往 Thread A → 再勾选剩余草稿发往 Thread B 或新 Thread
+        <kbd>Space</kbd><kbd>ac</kbd> 新建草稿或查看对话 → 侧栏勾选分批发往目标 Thread → Agent 按 <code>[C-id]</code> 追加回复 → <kbd>Enter</kbd> 浮窗查看多轮对话，<kbd>e</kbd> 追加追问或 <kbd>r</kbd> Resolved
       </div>
     </div>
     <div id="loopCard3" class="loop-card" onclick="startLoop(3)">
       <div class="loop-head">
-        <span>闭环 3：Fork、Skill 拆分与公共前缀 Merge</span>
-        <span class="tag tag-iris">真实谱系</span>
+        <span>闭环 3：Fork 与跨 Thread Merge（含 <span class="tag tag-dim">Phase 2</span> 扩展）</span>
+        <span class="tag tag-iris">Handoff / 谱系</span>
       </div>
       <div class="loop-steps">
-        Thread 内 <kbd>f</kbd> Fork / <kbd>s</kbd> 拆分 skill → <kbd>m</kbd> 选择同一 Project 内至少两个 Threads；同 Workspace 直接合并，跨 Workspace 选择目标；只合并上下文，不合并代码
+        Thread 内 <kbd>f</kbd> 当前节点 Fork（<kbd>s</kbd> 拆分 skill <span class="tag tag-dim">Phase 2</span>）→ <kbd>m</kbd> 选同 Project 至少 2 个 Threads；同 Workspace 直接合并，跨 Workspace 选目标；一期 Handoff（公共前缀 <span class="tag tag-dim">Phase 2</span>），只合并上下文不合并代码
       </div>
     </div>
   </section>
@@ -684,70 +678,71 @@
   <!-- ==================== VIEW 2: SPECIFICATION TABLES (6 MODULES) ==================== -->
   <section id="atlasSection" class="atlas hidden">
     <div class="acard">
-      <h3>1. 键位作用域边界（绝不污染原生 Vim 操作符） <span>规格 §18.3, §19.1–19.6</span></h3>
+      <h3>1. 键位作用域边界（绝不污染原生 Vim 操作符） <span>PRD §14.1, §14.6</span></h3>
       <table class="tbl">
-        <tr><th>Buffer 类型</th><th>允许的键位形式</th><th>禁止事项与原因</th></tr>
-        <tr><td><strong>可编辑代码 / Diff Buffer</strong></td><td>仅注册 <code>&lt;leader&gt;a…</code> 前缀命令（如 <code>ac</code> 新建/编辑评论、<code>aa</code> 打开 Thread、<code>as</code> 发送）；窗口跳转沿用原生 <code>&lt;C-w&gt;h/j/k/l</code>，pide 不新增、不改写任何窗口键</td><td>严禁占用 <code>c/C</code>（修改）、<code>r</code>（替换）、<code>gd</code>（跳定义）、<code>gt</code>（切 Tab）、<code>gq/gw</code>（排版）</td></tr>
-        <tr><td><strong>pide 只读插件 Buffer / 浮窗</strong></td><td>Buffer-local 短键：<code>j/k</code> 移动、<code>Enter</code> 执行/定位、<code>Space</code> 勾选、<code>p</code> 预览、Thread 内 <code>Tab</code> 切换会话、<code>n</code> 新建、<code>f</code> Fork、<code>s</code> 拆分 skill、<code>m</code> Merge、<code>1/2</code> 主会话/相关评论、<code>T</code> 发送目标、<code>S</code> 紧急插话发送、<code>t</code> 查看评论关联 Thread、<code>r/R</code> Resolved/Reopen（评论 Dock）或撤回（Queue）、<code>d</code> 清理/忽略评论、<code>q/Esc</code> 栈式返回</td><td>所有浮窗（模型、发送目标、工作区、提问）均完整支持纯键盘闭环</td></tr>
+        <tr><th>Buffer 类型</th><th>允许的键位形式</th><th>禁止事项与作用域边界</th></tr>
+        <tr><td><strong>可编辑代码 / Diff Buffer</strong></td><td>仅注册 <code>&lt;leader&gt;a…</code> 9 项前缀命令：<code>c</code> 评论、<code>a</code> 打开 Thread、<code>s/S</code> 选区快问（Follow-up/Steer）、<code>r</code> 评论栏、<code>l</code> 左导航、<code>q</code> Queue Shelf、<code>t</code> Thread Tree、<code>m</code> Merge、<code>M</code> 模型；窗口跳转沿用原生 <code>&lt;C-w&gt;h/j/k/l</code>，Workspace 切换沿用原生 <code>gt/gT</code></td><td>严禁占用 <code>c/C</code>（修改）、<code>r</code>（替换）、<code>gd</code>（跳定义）、<code>gt</code>（切 Tabpage）、<code>gq/gw</code>（排版）</td></tr>
+        <tr><td><strong>pide 只读插件 Buffer / 浮窗</strong></td><td>按各自 Buffer 局部绑定短键：<br>• <b>Thread Buffer</b>：<code>j/k</code>、<code>v</code>、<code>Esc</code>、<code>i</code> 进 composer、<code>Tab</code> 切 Thread、<code>n</code> 新建、<code>f</code> Fork、<code>s</code> 拆分 skill <span class="tag tag-dim">Phase 2</span>、<code>m</code> Merge、<code>r</code> 撤回队首、<code>1/2</code> 评论栏（不绑 <code>q</code>，切页签即返回）<br>• <b>右侧评论 Dock</b>：<code>j/k</code> 移动、<code>Space</code> 勾选待发、<code>e</code> 编辑草稿/追加追问、<code>T</code> 发送目标、<code>s/S</code> 批量发送、<code>Enter</code> 定位原文件弹多轮对话浮窗、<code>t</code> 查看所属 Thread、<code>r/R</code> Resolved/Reopen、<code>d</code> 清理、<code>q</code> 收起<br>• <b>Queue Shelf</b>：<code>j/k</code>、<code>r</code> 撤回、<code>q</code> 收起<br>• <b>Thread Tree / Merge</b>：<code>j/k</code>、<code>p</code> 预览（Tree）、<code>f</code> Fork / <code>s</code> 子代理 <span class="tag tag-dim">Phase 2</span>、<code>m</code> Merge、<code>q</code> 栈式返回</td><td>浮窗（评论查看、评论草稿/追问、Merge 摘要、发送目标、模型选择、选区快问）均支持纯键盘闭环；不设工作区选择器浮窗</td></tr>
       </table>
     </div>
 
     <div class="acard">
-      <h3>2. 评论派生生命周期与严格状态动作表 <span>规格 §8.2–8.6</span></h3>
-      <pre class="pre-diagram">草稿 (draft) ──发送──▶ 已排队 ──▶ 处理中 ──关联回复──▶ 待确认 ──r──▶ Resolved（折叠保留）
-   │                     │                                             │ R Reopen
-   └──d──▶ 已清理         └──未消费撤回：回到草稿并还原文字+引用          └──────▶ 待确认</pre>
+      <h3>2. 评论 <code>[C-&lt;id&gt;]</code> 多轮对话生命周期与状态动作表 <span>PRD §6.2–§6.6</span></h3>
+      <pre class="pre-diagram">草稿 (draft) ──s/S 批量发送──▶ 已排队 ──▶ 处理中 ──按 [C-id] append agent msg──▶ 待确认 ──r──▶ Resolved（折叠保留，后续不再发送）
+   │                             │                                                   │  ▲                     │
+   │                             └──未消费撤回：新评论退回 draft；追问退回追问草稿     │  └──再次执行 append────┘ R Reopen 后可追问
+   └──d──▶ 已清理                                                                     └──e 追加 user msg（待发追问草稿）──▶ s/S 批量发送</pre>
       <table class="tbl">
         <tr><th>展示状态</th><th>用户可见行为与按键</th></tr>
-        <tr><td><strong>草稿</strong> / <strong>已清理</strong></td><td>代码行保留下划线与锚点；右侧 Dock 显示截断的原文引用与评论摘要。草稿可直接编辑、勾选并批量投递；<code>d</code> 主动清理。</td></tr>
-        <tr><td><strong>待确认</strong> / <strong>Resolved</strong></td><td>Agent 关联回复后进入待确认。<code>Enter</code> 打开原文并展开评论全文，<code>r</code> 标记 Resolved 并折叠保留，<code>R</code> Reopen，<code>t</code> 查看 Thread。</td></tr>
-        <tr><td><strong>双 Buffer Thread 主视图</strong></td><td>上方只读 transcript + 下方多行输入；Enter 换行，发送键可配置（默认 Ctrl+Enter），并提供 Ex 命令兜底。</td></tr>
-        <tr><td><strong>发送键终端约束</strong></td><td>Ctrl+Enter 依赖 kitty keyboard protocol / modifyOtherKeys，不支持的终端改用可配置键位或 Ex 命令；Cmd(⌘) 不属于 TUI 能力，不作为发送键。</td></tr>
+        <tr><td><strong>草稿</strong> / <strong>待发追问</strong></td><td>代码行保留下划线与锚点；右侧 Dock 显示截断的原文引用与最新摘要。新建 <code>draft</code> 可直接修改或 <code>d</code> 清理；已发送且未 Resolved 的评论可通过 <code>e</code> 往后追加新的 <code>user</code> message（存为待发追问草稿并自动勾选），再经 <code>s/S</code> 批量投递。</td></tr>
+        <tr><td><strong>已发送不可修改 &amp; <code>[C-id]</code> 归属</strong></td><td>已发送的 <code>user</code> 与 <code>agent</code> 消息均<strong>不可修改</strong>。Agent 回复完成后按 <code>[C-&lt;id&gt;]</code> 拆解对应内容并 append 为该评论的 <code>agent</code> message（未按标签分段时用 Turn 简短摘要兜底），形成以 <code>[C-&lt;id&gt;]</code> 全周期追踪的多轮对话。</td></tr>
+        <tr><td><strong>待确认</strong> / <strong>Resolved</strong></td><td>收到 Agent 回复后进入待确认（不自动 Resolved）。Dock 按 <code>Enter</code> 定位原文件并弹出多轮「评论—回复」对话浮窗，<code>t</code> 打开所属 Thread，<code>r</code> 标记 Resolved（折叠保留，且后续 Thread 问答绝不再发送），<code>R</code> Reopen 后才可继续追问。</td></tr>
+        <tr><td><strong>双 Buffer Thread &amp; 发送键约束</strong></td><td>上方只读 Markdown transcript + 下方可编辑 composer；Enter 换行，发送键可配置（默认 Ctrl+Enter，依赖 kitty keyboard protocol / modifyOtherKeys，不支持时用替代键位或 <code>:PideSend</code> 兜底；不使用 Cmd 或 Ctrl+S）。</td></tr>
       </table>
     </div>
 
     <div class="acard">
-      <h3>3. 双侧 Diff、统一 Comment 与现有重定位规则 <span>规格 §8.1–8.5, §19.4</span></h3>
+      <h3>3. 双侧 Diff、统一 Comment 与重定位规则 <span>PRD §6.5, §7.1, §14.4</span></h3>
       <table class="tbl">
         <tr><th>场景</th><th>精确窗口行为</th></tr>
         <tr><td><strong>宽屏 Diff Review</strong></td><td><code>Base (可定位评论) | Modified (可定位评论) | 右侧复用 Dock 评论页</code>（严格最多三栏）；评论携带 <code>side: base | modified</code></td></tr>
-        <tr><td><strong>窄屏单栏 Diff</strong></td><td>窄屏仍通过可切换的右侧 Dock 使用评论列表，不设置底部 Comments Shelf。单栏顶栏提供 <code>Base 旧侧 ⇄ Modified 新侧</code> 切换；从 Dock 按 Enter 确认后自动定位到正确一侧。</td></tr>
-        <tr><td><strong>统一 Comment 模型</strong></td><td>普通文件与 Diff 共用同一评论数据、草稿、发送、队列与回复链接；Diff 只增加 <code>side</code>、固定 <code>base_ref</code> 和可选 hunk 归属，Base 锚定固定 commit</td></tr>
-        <tr><td><strong>quote/hash 与 outdated</strong></td><td>沿用现有创建时快照、内容 hash 与 text quote；原文可唯一定位时更新行号并标记 <code>moved</code>，原文不存在、匹配不唯一或文件删除时标记 <code>outdated</code> 并保留快照，发送前重新计算定位，不新增锚点系统</td></tr>
+        <tr><td><strong>窄屏单栏 Diff</strong></td><td>有效代码列宽 <code>&lt; 78</code> 时切为单栏 Diff，仍通过可切换的右侧 Dock 查看评论，不设置底部 Comments Shelf。单栏顶栏提供 <code>Base 旧侧 ⇄ Modified 新侧</code> 切换；从 Dock 按 <code>Enter</code> 确认后自动定位到正确一侧并弹出多轮对话浮窗。</td></tr>
+        <tr><td><strong>统一 Comment 模型</strong></td><td>普通文件、Diff（及 <span class="tag tag-dim">Phase 2</span> Plan doc）共用同一多轮评论数据、草稿、分批发送、队列与回复归属；Diff 额外保存 <code>side</code> 与固定 <code>base_ref</code>，Base 锚定固定 commit。</td></tr>
+        <tr><td><strong>quote/hash 与 outdated</strong></td><td>沿用创建时快照、内容 hash 与 text quote；结合 <code>vim.text.diff()</code> 与唯一匹配更新行号并标记 <code>moved</code>，原文不存在、匹配不唯一或文件删除时标记 <code>outdated</code> 并保留快照；发送前重新计算定位。</td></tr>
       </table>
     </div>
 
     <div class="acard">
-      <h3>4. 右侧 Dock、原文展开与返回 <span>规格 §19.3–19.6</span></h3>
+      <h3>4. 右侧 Dock、锚定浮窗与底部 Shelf <span>PRD §14.3, §14.6</span></h3>
       <table class="tbl">
         <tr><th>机制</th><th>用户可见行为</th></tr>
-        <tr><td><strong>Dock 摘要</strong></td><td>所有屏幕尺寸都使用可切换的右侧 Dock；每条仅显示行号、截断原文引用和截断评论摘要，不显示 Comment ID。移动选择不自动跳转。</td></tr>
-        <tr><td><strong>确认后展开全文</strong></td><td>按 <code>Enter</code> 后复用已打开的原文窗口，或在主工作区打开原文并跳转；在内容下方以浮窗或带边界的块展示完整评论，可进入编辑。</td></tr>
-        <tr><td><strong>保留与清理</strong></td><td>Resolved 折叠保留且可 Reopen；Dismissed 才清理锚点。Dock 中 <code>q</code> 真正收起面板并归还焦点。</td></tr>
-        <tr><td><strong>底部 Shelf</strong></td><td>仅用于 Queue、终端或诊断，不承载 Comments。</td></tr>
-        <tr><td><strong>winbar 与虚拟行约束</strong></td><td>winbar 为单行文本（<code>%@</code> 可点击段），操作段控制数量，窄窗口按优先级裁剪，低频操作收入 ⋯ 菜单或 leader 键；展开评论为只读 <code>virt_lines</code>，编辑统一走 <code>&lt;leader&gt;ac</code> 浮窗，长评论展开行数有渲染预算。</td></tr>
+        <tr><td><strong>Dock 摘要</strong></td><td>所有屏幕尺寸均使用可切换的右侧 Dock（<code>&lt;Space&gt;ar</code>）；每条仅显示行号、截断原文引用、最新摘要与状态，不显示 Comment ID。移动选择不自动跳转。</td></tr>
+        <tr><td><strong>确认后浮窗展示多轮对话</strong></td><td>按 <code>Enter</code> 后复用已打开的原文窗口，或在主工作区打开原文（不覆盖 <code>[+]</code> 未保存窗口）并跳转；在评论行附近以统一 <code>minimal</code> 浮窗展示多轮「用户 / Agent」对话（内部 wrap），<strong>不使用 <code>virt_lines</code> 承载评论正文</strong>。</td></tr>
+        <tr><td><strong>保留与清理</strong></td><td>Resolved 折叠保留且后续不再发送，可 <code>R</code> Reopen；Dismissed（<code>d</code>）才清理锚点。Dock 中 <code>q</code> 收起面板并归还焦点。</td></tr>
+        <tr><td><strong>底部 Shelf</strong></td><td><code>&lt;Space&gt;aq</code> 仅承载当前 Thread 的 Queue（<code>r</code> 撤回），不承载 Comments；诊断与终端直接复用 Neovim 原生能力。</td></tr>
+        <tr><td><strong>winbar 约束</strong></td><td>winbar 为单行文本（<code>%@</code> 可点击段），操作段控制数量，低频操作收入 <code>⋯</code> 菜单或 <code>&lt;leader&gt;a</code> 前缀键；专用面板统一启用 <code>winfixbuf = true</code>。</td></tr>
       </table>
     </div>
 
     <div class="acard">
-      <h3>5. 统一队列排空回滚与系统通道隔离 <span>规格 §7.2, §8.3, §9.3</span></h3>
+      <h3>5. 统一队列排空回滚与系统通道隔离 <span>PRD §5.2, §6.3, §8.3</span></h3>
       <pre class="pre-diagram">withdrawQueueItem() / stopRunningThread() / runCompact() / submitComposer("interrupt")
   └── 共用 rollbackQueuedItemsToDraft(items):
         1. 合并还原未消费文字 + 去重保留全部引用/附件 (refs)
-        2. 将关联未消费评论持久化状态统一回退为 draft（杜绝 Compact 后出现假「处理中」）
-        3. 独立保留 queue.system（后台子代理与后台命令完成通知绝不丢失）</pre>
+        2. 首次发送的未消费评论退回 draft；已发送评论的未消费追问仅退回待发追问草稿（保留此前已发送 messages）
+        3. 独立保留 queue.system（Phase 1 预留结构，<span class="tag tag-dim">Phase 2</span> 用于子代理与后台命令通知）</pre>
     </div>
 
     <div class="acard">
-      <h3>6. Thread、评论目标与谱系 Merge <span>规格 §7.2, §8.3, §9, §21</span></h3>
+      <h3>6. Thread、评论目标与谱系 Merge <span>PRD §5, §8.4, §14.3, §14.5</span></h3>
       <table class="tbl">
         <tr><th>入口</th><th>统一心智模型</th></tr>
-        <tr><td><strong>Thread 主视图</strong></td><td><code>&lt;leader&gt;ai</code> 打开当前 Thread buffer（没有则创建），在主区域显示完整 transcript、Plan、队列和输入框；<code>Tab</code> 切换 Thread，<code>q</code> 栈式返回代码</td></tr>
-        <tr><td><strong>评论编辑与分批投递</strong></td><td>代码/Diff 中 <code>&lt;leader&gt;ac</code> 新建或编辑评论；Dock 只显示摘要，Enter 跳转后展示全文。所有发送统一通过 Dock 勾选一批投递，<code>N = 0</code> 禁发；已发送评论再次编辑保留原始记录。</td></tr>
-        <tr><td><strong>运行中发送与撤回</strong></td><td>空闲立即发送，运行中默认 Follow-up，显式选择才 Steer；发送不是填入输入框等待，撤回未消费项统一在 Thread/Queue 完成并回滚草稿</td></tr>
-        <tr><td><strong>Fork 与 Skill 拆分</strong></td><td>Thread 内 <code>f</code> 显式 Fork，<code>s</code> 通过拆分 skill 创建子 Threads；记录 parentId、forkEntryId 与 entry lineage，不再需要独立“任务”页</td></tr>
-        <tr><td><strong>Merge 边界与目标</strong></td><td>至少选择同一 Project 内两个 Threads，不支持跨 Project Merge。只合并 Thread 上下文，不合并或移动代码；同一 Workspace 直接合并，跨 Workspace 可选择现有 Workspace 或新建 Managed Workspace，并配置 backend、模型和 thinking level。</td></tr>
-        <tr><td><strong>公共前缀与混合来源</strong></td><td>有共同祖先的来源保留公共前缀，独立来源通过 Handoff 加入；允许混合选择，不伪造共享历史。</td></tr>
+        <tr><td><strong>Thread 主视图</strong></td><td><code>&lt;Space&gt;aa</code> 在 tabline 打开当前 Thread buffer 页签（无则新建），主区域呈现上方只读 Markdown transcript 与下方可编辑 composer；<code>Tab</code> 切换 Thread，切回文件页签即返回代码（不绑 <code>q</code>）</td></tr>
+        <tr><td><strong>评论多轮跟踪与分批投递</strong></td><td>代码/Diff 中 <code>&lt;Space&gt;ac</code> 新建草稿或打开当前行对话浮窗；Dock 只显示摘要，<code>Enter</code> 跳转并弹多轮对话浮窗。所有发送统一经 Dock 勾选批量投递（<code>N = 0</code> 禁发）；已发送消息不可修改，通过追加 <code>user</code> message 形成多轮对话，Resolved 评论后续不再发送。</td></tr>
+        <tr><td><strong>运行中发送与撤回</strong></td><td>空闲立即发送，运行中默认 Follow-up，显式 <code>S</code> 才 Steer；发送即真实入队/执行，撤回未消费项统一在 Thread / Queue 完成并精准回滚草稿</td></tr>
+        <tr><td><strong>Fork 与 Skill 拆分</strong></td><td>Thread 内 <code>f</code> 显式 Fork（一期当前节点；历史节点 Fork <span class="tag tag-dim">Phase 2</span>）；<code>s</code> 拆分 skill 派生子 Thread <span class="tag tag-dim">Phase 2</span>；记录 <code>parentId</code>、<code>forkEntryId</code> 与 <code>entryLineage</code></td></tr>
+        <tr><td><strong>Merge 边界与目标</strong></td><td>至少选择同一 Project 内两个 Threads，阻止跨 Project Merge。只合并 Thread 上下文，不合并或移动代码；同一 Workspace 直接合并，跨 Workspace 可选现有 target 或新建 Managed Workspace，并配置 backend（ACP <span class="tag tag-dim">Phase 2</span>）、模型与 thinking level。</td></tr>
+        <tr><td><strong>Handoff 与公共前缀</strong></td><td>Phase 1 默认使用结构化 Handoff Merge，绝不伪造共享历史；<span class="tag tag-dim">Phase 2</span> 支持真实公共前缀复用与混合来源合并。</td></tr>
       </table>
     </div>
   </section>
@@ -761,7 +756,6 @@ const WORKSPACES = {
     name: "feat/auth",
     kind: "隔离分支 worktree",
     file: "lua/auth/jwt.lua",
-    planStep: "Step 2/3 · 校验过期与时钟容差",
     baseLines: [
       "local M = {}",
       "",
@@ -801,7 +795,6 @@ const WORKSPACES = {
     name: "fix/retry-backoff",
     kind: "隔离分支 worktree",
     file: "lua/net/retry.lua",
-    planStep: "Step 1/2 · 指数退避抖动上限",
     baseLines: [
       "local M = {}",
       "function M.next_delay_ms(attempt, base_ms)",
@@ -900,11 +893,31 @@ function createWorkspaceStore() {
           ]
         }
       ],
-      expandedCommentId: null,
       comments: [
-        { id: "C-1", side: "modified", base_ref: "HEAD~1", line: 7, origLine: 7, selected: true, persisted: "draft", anchor: "anchored", quote: "local token = header:match('^Bearer%s+(.+)$')", text: "是否需要兼容小写 bearer 前缀？", targetLabel: null, reply: null, confirmation: null, revisions: [] },
-        { id: "C-2", side: "modified", base_ref: "HEAD~1", line: 12, origLine: 12, selected: false, persisted: "sent", anchor: "anchored", quote: "if claims.exp < os.time() then", text: "claims.exp 为空时会抛比较错误", targetThreadId: "t1", targetLabel: "鉴权 Thread · JWT 校验", reply: "已加入 type(claims.exp) == 'number' 校验并跑通单测", confirmation: "pending", revisions: [] },
-        { id: "C-3", side: "base", base_ref: "HEAD~1", line: 5, origLine: 5, selected: true, persisted: "draft", anchor: "anchored", quote: "local token = header:sub(8)", text: "旧实现硬编码截取第 8 位，正是多空格 bug 根源", targetLabel: null, reply: null }
+        {
+          id: "C-1", side: "modified", base_ref: "HEAD~1", line: 7, origLine: 7, selected: true,
+          persisted: "draft", anchor: "anchored",
+          quote: "local token = header:match('^Bearer%s+(.+)$')",
+          messages: [{ role: "user", text: "是否需要兼容小写 bearer 前缀？" }],
+          draftFollowUp: null, targetThreadId: null, targetLabel: null, confirmation: null
+        },
+        {
+          id: "C-2", side: "modified", base_ref: "HEAD~1", line: 12, origLine: 12, selected: false,
+          persisted: "sent", anchor: "anchored",
+          quote: "if claims.exp < os.time() then",
+          messages: [
+            { role: "user", text: "claims.exp 为空时会抛比较错误" },
+            { role: "agent", text: "已加入 type(claims.exp) == 'number' 校验并跑通单测", threadId: "t1" }
+          ],
+          draftFollowUp: null, targetThreadId: "t1", targetLabel: "鉴权 Thread · JWT 校验", confirmation: "pending"
+        },
+        {
+          id: "C-3", side: "base", base_ref: "HEAD~1", line: 5, origLine: 5, selected: true,
+          persisted: "draft", anchor: "anchored",
+          quote: "local token = header:sub(8)",
+          messages: [{ role: "user", text: "旧实现硬编码截取第 8 位，正是多空格 bug 根源" }],
+          draftFollowUp: null, targetThreadId: null, targetLabel: null, confirmation: null
+        }
       ],
       mergeSources: [
         { id: "s1", threadId: "t1", checked: true, name: "鉴权 Thread · Bearer 与过期校验", note: "提供基础实现与单测证据" },
@@ -941,9 +954,14 @@ function createWorkspaceStore() {
           ]
         }
       ],
-      expandedCommentId: null,
       comments: [
-        { id: "R-1", side: "modified", base_ref: "HEAD~1", line: 5, origLine: 5, selected: true, persisted: "draft", anchor: "anchored", quote: "local jitter = math.random(0, math.floor(exp_delay * 0.2))", text: "math.random 未播种时多 worker 重试抖动是否同步？", targetLabel: null, reply: null }
+        {
+          id: "R-1", side: "modified", base_ref: "HEAD~1", line: 5, origLine: 5, selected: true,
+          persisted: "draft", anchor: "anchored",
+          quote: "local jitter = math.random(0, math.floor(exp_delay * 0.2))",
+          messages: [{ role: "user", text: "math.random 未播种时多 worker 重试抖动是否同步？" }],
+          draftFollowUp: null, targetThreadId: null, targetLabel: null, confirmation: null
+        }
       ],
       mergeSources: [
         { id: "rs1", threadId: "rt1", checked: false, name: "重试 Thread · 指数退避上限分析", note: "确认 cap_ms 防止指数溢出" }
@@ -969,7 +987,6 @@ function initState() {
     ],
 
     leftNavOpen: false,
-    leftNavKind: "threads",
     leftNavIdx: 0,
 
     dockOpen: true,
@@ -1024,7 +1041,7 @@ function initState() {
   });
   core.activeThreadId = "t1";
 
-  const wsProps = ["baseLines", "codeLines", "lineOffset", "bufferModified", "cursorLine", "baseCursorLine", "comments", "expandedCommentId", "mergeSources", "mergeSummary"];
+  const wsProps = ["baseLines", "codeLines", "lineOffset", "bufferModified", "cursorLine", "baseCursorLine", "comments", "mergeSources", "mergeSummary"];
   wsProps.forEach(prop => {
     Object.defineProperty(core, prop, {
       enumerable: true,
@@ -1124,11 +1141,34 @@ function currentWs() {
   return WORKSPACES[tab?.wsId || "auth"];
 }
 
-/* Derived Comment UI Status & Allowed Actions (Review Fix #2) */
+/* Derived Comment UI Status & Multi-Turn [C-<id>] Helpers */
 function isCommentQueued(id) {
   return allThreads().some(th =>
     [...th.queue.steering, ...th.queue.followUp].some(q => (q.commentIds || []).includes(id))
   );
+}
+
+function isCommentSendable(c) {
+  if (!c || c.persisted === "dismissed" || c.confirmation === "resolved") return false;
+  if (c.persisted === "draft") return true;
+  return c.persisted === "sent" && Boolean(c.draftFollowUp && c.draftFollowUp.trim());
+}
+
+function latestCommentMessage(c, role) {
+  const msgs = c?.messages || [];
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    if (!role || msgs[i].role === role) return msgs[i];
+  }
+  return null;
+}
+
+function latestCommentUserText(c) {
+  if (c?.draftFollowUp && c.draftFollowUp.trim()) return c.draftFollowUp;
+  return latestCommentMessage(c, "user")?.text || "";
+}
+
+function latestCommentAgentText(c) {
+  return latestCommentMessage(c, "agent")?.text || null;
 }
 
 function deriveCommentView(c) {
@@ -1139,13 +1179,16 @@ function deriveCommentView(c) {
     return { key: "dismissed", label: "已清理", tagCls: "tag-dim", actions: ["restore"] };
   }
   // persisted === "sent"
-  if (c.persisted === "sent" && c.confirmation === "resolved") {
+  if (c.confirmation === "resolved") {
     return { key: "resolved", label: "Resolved", tagCls: "tag-dim", actions: ["view_thread", "reopen", "dismiss"] };
   }
   if (isCommentQueued(c.id)) {
     return { key: "queued", label: "已排队", tagCls: "tag-foam", actions: ["view_thread", "dismiss"] };
   }
-  if (c.reply) {
+  if (c.draftFollowUp && c.draftFollowUp.trim()) {
+    return { key: "followup_draft", label: "待发追问", tagCls: "tag-gold", actions: ["view_thread", "resolve", "dismiss"] };
+  }
+  if (c.confirmation === "pending") {
     return { key: "pending", label: "待确认", tagCls: "tag-rose", actions: ["view_thread", "resolve", "dismiss"] };
   }
   return { key: "processing", label: "处理中", tagCls: "tag-iris", actions: ["view_thread", "dismiss"] };
@@ -1156,7 +1199,7 @@ function filteredComments() {
 }
 
 function toggleCommentSelection(id) {
-  const comment = state.comments.find(c => c.id === id && c.persisted === "draft");
+  const comment = state.comments.find(c => c.id === id && isCommentSendable(c));
   if (!comment) return;
   comment.selected = !comment.selected;
   render();
@@ -1216,14 +1259,14 @@ function startLoop(n) {
   state.activeLoop = n;
   if (n === 1) {
     focusChatInput();
-    state.statusNotice = "闭环 1：Space a i 打开主区域 Thread buffer；Tab 切换，q 返回代码。";
+    state.statusNotice = "闭环 1：Space a a 打开主区域 Thread buffer；Tab 切换 Thread，切页签返回代码。";
   } else if (n === 2) {
     state.cursorLine = 7;
     openCommentCreator(false);
-    state.statusNotice = "闭环 2：Space a c 直接在小窗新建/编辑评论；右侧勾选并分批投递。";
+    state.statusNotice = "闭环 2：Space a c 新建草稿或查看对话；右侧勾选分批投递，Enter 浮窗查看多轮对话并按 e 追加追问。";
   } else if (n === 3) {
     openMergeView();
-    state.statusNotice = "闭环 3：同一 Project 至少两个来源；同 Workspace 自动合并，跨 Workspace 选择目标；不合并代码。";
+    state.statusNotice = "闭环 3：同一 Project 至少两个来源；同 Workspace 直接合并，跨 Workspace 选目标；一期 Handoff，不合并代码。";
   }
   render();
 }
@@ -1454,25 +1497,49 @@ function openCommentCreator(multiline, editCommentId) {
   const prev = state.focusedPane;
   const currentSide = state.centerMode === "diff" ? state.diffSide : "modified";
   const [selS, selE] = getSelectionRange();
+  const explicitTarget = Boolean(editCommentId);
   const inlineExisting = !editCommentId && state.visualAnchor === null
-    ? state.comments.find(c => c.id === state.expandedCommentId && c.persisted !== "dismissed")
-      || state.comments.find(c => c.side === currentSide && c.line === selS && c.persisted !== "dismissed")
+    ? state.comments.find(c => c.side === currentSide && c.line === selS && c.persisted !== "dismissed")
     : null;
   const existing = editCommentId ? state.comments.find(c => c.id === editCommentId) : inlineExisting;
   const side = existing ? existing.side : currentSide;
   const baseRef = existing ? existing.base_ref : (state.centerMode === "diff" ? "HEAD~1" : null);
   const [s, e] = existing ? [existing.line, existing.endLine || existing.line] : [selS, selE];
 
+  // Resolved comments are frozen and excluded from subsequent sends until explicitly Reopened.
+  if (existing && existing.confirmation === "resolved") {
+    state.overlay = { type: "comment_view", commentId: existing.id, line: s, side, returnPane: prev };
+    state.statusNotice = `评论 ${existing.id} 已 Resolved（已发送消息不可改且后续不再发送）；按 R Reopen 后才可追加追问`;
+    render();
+    return;
+  }
+
+  // <Space>ac on a sent non-resolved comment without a pending follow-up opens its multi-turn dialogue first.
+  if (existing && existing.persisted === "sent" && !explicitTarget && !existing.draftFollowUp) {
+    state.overlay = { type: "comment_view", commentId: existing.id, line: s, side, returnPane: prev };
+    state.statusNotice = `已打开 ${existing.id} 多轮对话浮窗（按 e 追加新 user message）`;
+    render();
+    return;
+  }
+
+  const mode = !existing ? "create" : existing.persisted === "draft" ? "edit_draft" : "append_followup";
+  const initialText = mode === "edit_draft"
+    ? (existing.messages[0]?.text || "")
+    : mode === "append_followup"
+      ? (existing.draftFollowUp || "")
+      : "建议这里补充两项检查：\n1. 兼容大小写 Bearer 前缀\n2. 允许 30 秒时钟偏移容差";
+
   state.overlay = {
     type: "scratch",
     purpose: "comment",
+    mode,
     editId: existing?.id || null,
     side,
     baseRef,
     returnPane: prev,
     line: s,
     endLine: e,
-    text: existing ? existing.text : "建议这里补充两项检查：\n1. 兼容大小写 Bearer 前缀\n2. 允许 30 秒时钟偏移容差"
+    text: initialText
   };
   render();
   setTimeout(() => {
@@ -1484,33 +1551,30 @@ function openCommentCreator(multiline, editCommentId) {
 function saveCommentFromOverlay(rawText) {
   const ov = state.overlay;
   if (!ov) return;
-  const clean = (rawText || "").trim() || "请确认此分支在异常输入下的行为";
+  const trimmed = (rawText || "").trim();
   let savedId = ov.editId;
 
-  if (ov.editId) {
-    const c = state.comments.find(x => x.id === ov.editId);
-    if (c && c.persisted === "draft") {
-      c.text = clean;
+  if (ov.mode === "edit_draft" && ov.editId) {
+    const c = state.comments.find(x => x.id === ov.editId && x.persisted === "draft");
+    if (c) {
+      c.messages = [{ role: "user", text: trimmed || c.messages[0]?.text || "请确认此分支在异常输入下的行为" }];
       state.statusNotice = `已更新草稿评论 ${ov.editId}`;
-    } else if (c) {
-      c.revisions = c.revisions || [];
-      c.revisions.push({ text: c.text, reply: c.reply, targetThreadId: c.targetThreadId });
-      c.text = clean;
-      c.reply = null;
-      c.confirmation = null;
-      const targetThread = allThreads().find(t => t.id === c.targetThreadId);
-      if (targetThread) {
-        const text = `评论修订 ${c.id}：${clean}\n原评论与历史记录保持不变。`;
-        if (targetThread.status === "idle" || targetThread.status === "unread") {
-          targetThread.status = "running";
-          targetThread.chat.push({ role: "你", text });
-        } else {
-          targetThread.queue.followUp.push({ id: "qr" + Date.now().toString().slice(-3), text, refs: [c.id], commentIds: [c.id] });
-        }
+    }
+  } else if (ov.mode === "append_followup" && ov.editId) {
+    const c = state.comments.find(x => x.id === ov.editId && x.persisted === "sent" && x.confirmation !== "resolved");
+    if (c) {
+      if (trimmed) {
+        c.draftFollowUp = trimmed;
+        c.selected = true;
+        state.statusNotice = `已为 ${c.id} 追加待发追问草稿并自动勾选（历史消息不可改）；按 s 批量发送`;
+      } else {
+        c.draftFollowUp = null;
+        c.selected = false;
+        state.statusNotice = `已清空 ${c.id} 的待发追问草稿`;
       }
-      state.statusNotice = `已保存评论修订 ${ov.editId}，原始记录已保留`;
     }
   } else {
+    const clean = trimmed || "请确认此分支在异常输入下的行为";
     const id = "C-" + (state.comments.length + 1);
     savedId = id;
     const linesArr = ov.side === "base" ? state.baseLines : state.codeLines;
@@ -1527,18 +1591,18 @@ function saveCommentFromOverlay(rawText) {
       persisted: "draft",
       anchor: "anchored",
       quote: linesArr.slice(ov.line - 1, endLine).join("\n").trim(),
-      text: clean,
+      messages: [{ role: "user", text: clean }],
+      draftFollowUp: null,
+      targetThreadId: null,
       targetLabel: null,
-      reply: null,
-      confirmation: null,
-      revisions: []
+      confirmation: null
     });
     state.statusNotice = `已添加草稿评论 ${id}`;
     logEvent("info", `显式创建评论 ${id} [side=${ov.side}, L${ov.line}-${endLine}]。`);
   }
   state.visualAnchor = null;
   const ret = ov.returnPane || "code";
-  state.overlay = savedId ? { type: "comment_view", commentId: savedId, line: ov.line, side: ov.side } : null;
+  state.overlay = savedId ? { type: "comment_view", commentId: savedId, line: ov.line, side: ov.side, returnPane: ret } : null;
   state.dockOpen = true;
   state.dockTab = "review";
   state.focusedPane = ret;
@@ -1654,15 +1718,27 @@ function deliverCommentsToThread(targetThread, targets, explicitSteer) {
   const tIds = targets.map(c => c.id);
   const useSteer = Boolean(explicitSteer && state.backend === "pi");
   const immediate = targetThread.status === "idle" || targetThread.status === "unread";
-  const text = `收到 ${targets.length} 条代码评论：\n${targets.map(c => {
+  const dispatches = [];
+  const blocks = targets.map(c => {
+    const isFollowUp = c.persisted === "sent";
+    const outgoingText = isFollowUp ? c.draftFollowUp.trim() : (c.messages[0]?.text || "");
     const endLine = c.endLine || c.line;
     const lines = c.side === "base" ? state.baseLines : state.codeLines;
     const snippet = lines.slice(c.line - 1, endLine).join("\n");
-    return `- Comment ${c.id}\n  文件：${currentWs().file}:${c.line}${endLine > c.line ? "-" + endLine : ""}\n  side：${c.side}；base_ref：${c.base_ref || "worktree"}；锚点：${c.anchor}\n  原文：${snippet}\n  评论：${c.text}`;
-  }).join("\n")}`;
-  targets.forEach(c => {
-    c.persisted = "sent";
-    c.reply = null;
+    dispatches.push({ id: c.id, isFollowUp, text: outgoingText });
+    return `[${c.id}] (${isFollowUp ? "追问" : "新评论"})\n  文件：${currentWs().file}:${c.line}${endLine > c.line ? "-" + endLine : ""}\n  side：${c.side}；base_ref：${c.base_ref || "worktree"}；锚点：${c.anchor}\n  原文：${snippet}\n  用户消息：${outgoingText}`;
+  });
+  const text = `请处理以下 ${targets.length} 条评论，并按 [${tIds.join("] / [")}] 逐条分段回复：\n${blocks.join("\n")}`;
+
+  targets.forEach((c, idx) => {
+    const d = dispatches[idx];
+    if (d.isFollowUp) {
+      c.messages.push({ role: "user", text: d.text });
+      c.draftFollowUp = null;
+    } else {
+      c.persisted = "sent";
+    }
+    c.selected = false;
     c.confirmation = null;
     c.targetThreadId = targetThread.id;
     c.targetLabel = useSteer ? `${targetThread.title}·Steer` : targetThread.title;
@@ -1677,15 +1753,17 @@ function deliverCommentsToThread(targetThread, targets, explicitSteer) {
     id: "qc" + Date.now().toString().slice(-3),
     text,
     refs: tIds,
-    commentIds: tIds
+    commentIds: tIds,
+    commentDispatches: dispatches
   });
   return { immediate: false, lane };
 }
 
 function dispatchComments(ids, explicitSteer, overrideTargetId) {
-  const targets = state.comments.filter(c => ids.includes(c.id) && c.persisted === "draft");
+  // Only send draft comments or non-Resolved sent comments with a pending follow-up; Resolved comments are never sent.
+  const targets = state.comments.filter(c => ids.includes(c.id) && isCommentSendable(c));
   if (targets.length === 0) {
-    state.statusNotice = "请先按 Space 勾选至少 1 条草稿评论再发送";
+    state.statusNotice = "请先按 Space 勾选至少 1 条草稿或待发追问再发送（Resolved 评论不再发送）";
     render();
     return;
   }
@@ -1720,7 +1798,9 @@ function handleCommentAction(id, action) {
 
   if (action === "dismiss") {
     c.persisted = "dismissed";
-    if (state.expandedCommentId === c.id) state.expandedCommentId = null;
+    c.selected = false;
+    c.draftFollowUp = null;
+    if (state.overlay?.type === "comment_view" && state.overlay.commentId === c.id) state.overlay = null;
     state.dockIdx = Math.max(0, Math.min(state.dockIdx, filteredComments().length - 1));
     state.shelfIdx = Math.max(0, Math.min(state.shelfIdx, filteredComments().length - 1));
     state.statusNotice = `已清理评论 ${c.id}（代码下划线已移除）`;
@@ -1729,11 +1809,12 @@ function handleCommentAction(id, action) {
     state.statusNotice = `已将 ${c.id} 恢复为草稿`;
   } else if (action === "resolve") {
     c.confirmation = "resolved";
-    if (state.expandedCommentId === c.id) state.expandedCommentId = null;
-    state.statusNotice = `评论 ${c.id} 已 Resolved，折叠保留锚点；按 R 可 Reopen`;
+    c.selected = false;
+    c.draftFollowUp = null;
+    state.statusNotice = `评论 ${c.id} 已 Resolved，折叠保留锚点且后续不再发送；按 R 可 Reopen`;
   } else if (action === "reopen") {
     c.confirmation = "pending";
-    state.statusNotice = `评论 ${c.id} 已 Reopen，恢复为待确认`;
+    state.statusNotice = `评论 ${c.id} 已 Reopen，恢复为待确认（可按 e 追加追问）`;
   } else if (action === "view_thread") {
     if (c.targetThreadId) state.activeThreadId = c.targetThreadId;
     openActiveThread();
@@ -1742,21 +1823,46 @@ function handleCommentAction(id, action) {
   render();
 }
 
-function simulateAgentReplyComments() {
-  let count = 0;
-  state.comments.forEach(c => {
-    if (c.persisted === "sent" && !isCommentQueued(c.id) && !c.reply) {
-      c.reply = "已按评论修改实现并补充断言验证";
-      c.confirmation = "pending";
-      count++;
-    }
-  });
-  if (count === 0) {
-    state.statusNotice = "当前没有处于「处理中」的评论（请先发送一条草稿评论）";
-  } else {
-    state.statusNotice = `Agent 已回复 ${count} 条评论 → Enter 定位原文，t 查看所属 Thread`;
-    logEvent("info", `${count} 条处理中评论收到关联回复 → 转为「待确认」。`);
+function parseCommentReplies(turnText, commentIds) {
+  const matched = {};
+  const regex = /\[([A-Z]+-\d+)\]\s*([\s\S]*?)(?=(?:\n\s*\[[A-Z]+-\d+\])|$)/g;
+  let m;
+  while ((m = regex.exec(turnText || "")) !== null) {
+    if (commentIds.includes(m[1])) matched[m[1]] = m[2].trim();
   }
+  const fallback = shortText(turnText || "已按评论处理并更新实现", 140);
+  const result = {};
+  commentIds.forEach(cid => { result[cid] = matched[cid] || fallback; });
+  return result;
+}
+
+function simulateAgentReplyComments(rawTurnText) {
+  const processing = state.comments.filter(c =>
+    c.persisted === "sent" &&
+    c.confirmation !== "resolved" &&
+    !isCommentQueued(c.id) &&
+    !c.draftFollowUp &&
+    latestCommentMessage(c)?.role === "user"
+  );
+  if (processing.length === 0) {
+    state.statusNotice = "当前没有处于「处理中」的评论（请先发送草稿或追问；已 Resolved 评论不再参与）";
+    render();
+    return;
+  }
+  const ids = processing.map(c => c.id);
+  const turnText = rawTurnText || processing.map(c => {
+    const round = c.messages.filter(m => m.role === "user").length;
+    return `[${c.id}] 第 ${round} 轮回复：已按评论修改实现并补充断言验证。`;
+  }).join("\n");
+  const byId = parseCommentReplies(turnText, ids);
+  processing.forEach(c => {
+    c.messages.push({ role: "agent", text: byId[c.id], threadId: c.targetThreadId });
+    c.confirmation = "pending";
+    const th = state.threadRegistry[c.targetThreadId];
+    if (th && th.status === "running") th.status = "idle";
+  });
+  state.statusNotice = `Agent 已按 [C-id] 回复 ${processing.length} 条评论 → Enter 定位原文看多轮对话，r Resolved 或 e 追加追问`;
+  logEvent("info", `${processing.length} 条处理中评论收到按 [C-id] 拆解的回复 → append 为 agent message 并进入「待确认」。`);
   render();
 }
 
@@ -1765,14 +1871,25 @@ function rollbackQueuedItemsToDraft(items) {
   if (!items || items.length === 0) return { count: 0, commentIds: [] };
   const rolledCommentIds = [];
   items.forEach(it => {
-    (it.commentIds || []).forEach(cid => {
-      const c = state.comments.find(x => x.id === cid);
-      if (c) {
+    const dispatches = it.commentDispatches || (it.commentIds || []).map(id => ({ id, isFollowUp: false, text: "" }));
+    dispatches.forEach(d => {
+      const c = state.comments.find(x => x.id === d.id);
+      if (!c) return;
+      if (d.isFollowUp) {
+        if (latestCommentMessage(c)?.role === "user" && c.messages.length > 1) {
+          c.messages.pop();
+        }
+        c.draftFollowUp = d.text || c.draftFollowUp || "";
+        c.selected = true;
+        c.confirmation = latestCommentAgentText(c) ? "pending" : null;
+      } else {
         c.persisted = "draft";
+        c.selected = true;
         c.targetLabel = null;
         c.targetThreadId = null;
-        rolledCommentIds.push(cid);
+        c.confirmation = null;
       }
+      rolledCommentIds.push(d.id);
     });
   });
   state.composerDraft = [state.composerDraft, ...items.map(i => i.text)].filter(Boolean).join("\n");
@@ -1867,7 +1984,9 @@ function toggleDock() {
   state.dockTab = "review";
   if (state.dockOpen) state.focusedPane = "dock";
   else if (state.focusedPane === "dock") state.focusedPane = state.centerMode === "thread" ? "thread" : "code";
-  state.statusNotice = state.dockOpen ? "已展开并聚焦评论侧栏（j/k 移动，Space 勾选，s 发送，CR 定位，v 看Thread）" : "已隐藏评论侧栏（按 Space a a 或点击顶部「评论」重新展开）";
+  state.statusNotice = state.dockOpen
+    ? "已展开并聚焦评论侧栏（j/k 移动，Space 勾选，e 编辑/追问，s 发送，CR 定位，t 看Thread，r/R Resolved/Reopen）"
+    : "已隐藏评论侧栏（按 Space a r 或点击顶部「评论」重新展开）";
   render();
 }
 
@@ -2115,8 +2234,6 @@ function renderBufferLines(linesArr, side, activeLine, isPaneFocused) {
       if (side === "modified" && (lnum === 4 || lnum === 7 || lnum === 12)) diffCls = "diff-add";
     }
 
-    let eolSummary = "";
-
     const rawText = line || " ";
     const codeText = isCur && isPaneFocused
       ? `<span class="block-cursor">${esc(rawText.slice(0, 1))}</span>${esc(rawText.slice(1))}`
@@ -2127,7 +2244,7 @@ function renderBufferLines(linesArr, side, activeLine, isPaneFocused) {
            onclick="event.stopPropagation(); state.focusedPane='code'; state.diffSide='${side}'; setActiveCursorLine(${lnum}); render();">
         <span class="csign">${signHtml}</span>
         <span class="clnum">${lnum}</span>
-        <span class="ctext"><span class="code-text">${codeText}</span>${eolSummary}</span>
+        <span class="ctext"><span class="code-text">${codeText}</span></span>
       </div>
     `;
   }).join("");
@@ -2137,7 +2254,7 @@ function renderCodePane() {
   const ws = currentWs();
   const commentCnt = filteredComments().length;
   const rightActions = !state.dockOpen
-    ? `<span class="wb-seg accent" onclick="event.stopPropagation(); toggleDock()" title="Space a a 打开右侧评论列表">展开评论列表 (${commentCnt})</span>`
+    ? `<span class="wb-seg accent" onclick="event.stopPropagation(); toggleDock()" title="Space a r 打开右侧评论列表">展开评论列表 (${commentCnt})</span>`
     : "";
 
   return `
@@ -2201,9 +2318,9 @@ function renderTreePane() {
         <span>
           <span class="wb-seg" onclick="event.stopPropagation(); state.treePreviewOpen=!state.treePreviewOpen; render();">p 预览</span>
           <span class="wb-sep">·</span>
-          <span class="wb-seg accent" onclick="event.stopPropagation(); spawnSubagentFromTree(true)">s 子代理</span>
+          <span class="wb-seg accent" onclick="event.stopPropagation(); spawnSubagentFromTree(true)">s 子代理 [Phase 2]</span>
           <span class="wb-sep">·</span>
-          <span class="wb-seg" onclick="event.stopPropagation(); spawnSubagentFromTree(false)">f Fork</span>
+          <span class="wb-seg" onclick="event.stopPropagation(); spawnSubagentFromTree(false)">f Fork（历史节点 [Phase 2]）</span>
           <span class="wb-sep">·</span>
           <span class="wb-seg" onclick="event.stopPropagation(); openMergeView()">m Merge</span>
           <span class="wb-sep">·</span>
@@ -2278,8 +2395,8 @@ function mergeStrategyText(sources) {
   const groups = relatedMergeGroups(sources);
   const shared = groups.filter(g => g.length > 1);
   const independent = groups.filter(g => g.length === 1).flat();
-  const parts = shared.map(g => `公共前缀 ${commonMergePrefix(g).join(" → ")} 只继承一次（${g.map(s => s.name).join(" + ")}）`);
-  if (independent.length) parts.push(`独立来源通过 Handoff 加入（${independent.map(s => s.name).join(" + ")}）`);
+  const parts = shared.map(g => `[Phase 2 公共前缀] ${commonMergePrefix(g).join(" → ")} 只继承一次（${g.map(s => s.name).join(" + ")}）`);
+  if (independent.length) parts.push(`Handoff 加入（${independent.map(s => s.name).join(" + ")}）`);
   return parts.join("；") || "无真实公共祖先，全部使用 Handoff，不伪造共享历史";
 }
 
@@ -2400,7 +2517,7 @@ function renderMergePane() {
             <div style="color:var(--foam);">${esc(mergeStrategyText(checked))}</div>
             <div style="margin-top:8px;">${targetConfig}</div>
             <div style="margin-top:8px;">新 Thread 配置：
-              <span class="wb-seg" onclick="event.stopPropagation(); cycleMergeBackend()">b backend: ${esc(state.mergeBackend)}</span>
+              <span class="wb-seg" onclick="event.stopPropagation(); cycleMergeBackend()">b backend: ${esc(state.mergeBackend)}${state.mergeBackend === "acp" ? " [Phase 2]" : ""}</span>
               <span class="wb-seg" onclick="event.stopPropagation(); cycleMergeModel()">M 模型: ${esc(MODELS[state.mergeModelIdx].id)}</span>
               <span class="wb-seg" onclick="event.stopPropagation(); cycleMergeThinking()">T thinking: ${esc(state.mergeThinking)}</span>
             </div>
@@ -2440,7 +2557,6 @@ function createManagedMergeWorkspace() {
     cursorLine: 1,
     baseCursorLine: 1,
     threads: [],
-    expandedCommentId: null,
     comments: [],
     mergeSources: [],
     mergeSummary: "## 合并摘要"
@@ -2520,14 +2636,18 @@ function finishMerge() {
 
 function renderDockPane() {
   const visibleComments = filteredComments();
-  const selectedDraftIds = state.comments.filter(c => c.selected && c.persisted === "draft").map(c => c.id);
+  const selectedSendableIds = state.comments.filter(c => c.selected && isCommentSendable(c)).map(c => c.id);
   const dest = sendTargetById(state.commentTargetId);
   const destName = dest.id === "current" ? currentThread().title : dest.label.split("（")[0].replace(/^Thread：/, "");
 
   const rowsHtml = visibleComments.map((c, idx) => {
     const v = deriveCommentView(c);
     const sideTag = c.side === "base" ? "Base" : "Mod";
-    const checkStr = c.persisted === "draft" ? `[${c.selected ? "x" : " "}]` : "   ";
+    const sendable = isCommentSendable(c);
+    const checkStr = sendable ? `[${c.selected ? "x" : " "}]` : "   ";
+    const userSummary = latestCommentUserText(c);
+    const agentReply = latestCommentAgentText(c);
+    const turnCount = (c.messages || []).length;
     return `
       <div class="vlist-row ${state.dockIdx === idx ? "selected" : ""}" style="align-items:flex-start;"
            onclick="event.stopPropagation(); state.focusedPane='dock'; state.dockIdx=${idx}; render();"
@@ -2538,13 +2658,14 @@ function renderDockPane() {
               <span onclick="event.stopPropagation(); toggleCommentSelection('${c.id}')">${checkStr}</span>
               <span class="tag ${v.tagCls}">${v.label}</span>
               <span style="color:var(--subtle); margin-left:4px;">${sideTag}:L${c.line}</span>
+              ${turnCount > 1 ? `<span style="color:var(--muted); margin-left:4px;">(${turnCount}轮)</span>` : ""}
               ${c.anchor === "outdated" ? `<span style="color:var(--gold); margin-left:4px;">!原文已变</span>` : ""}
             </span>
             <span></span>
           </div>
           <div style="color:var(--muted); padding-left:28px; white-space:nowrap; overflow:hidden; text-overflow:clip;">原文：${esc(shortText(c.quote, 64))}</div>
-          <div style="color:var(--text); padding-left:28px; white-space:nowrap; overflow:hidden; text-overflow:clip;">${esc(shortText(c.text, 72))}</div>
-          ${c.reply ? `<div style="color:var(--foam); padding-left:28px; white-space:nowrap; overflow:hidden; text-overflow:clip;">↳ 回复：${esc(shortText(c.reply, 64))}</div>` : ""}
+          <div style="color:${c.draftFollowUp ? "var(--gold)" : "var(--text)"}; padding-left:28px; white-space:nowrap; overflow:hidden; text-overflow:clip;">${c.draftFollowUp ? "追问草稿：" : ""}${esc(shortText(userSummary, 72))}</div>
+          ${agentReply ? `<div style="color:var(--foam); padding-left:28px; white-space:nowrap; overflow:hidden; text-overflow:clip;">↳ 回复：${esc(shortText(agentReply, 64))}</div>` : ""}
         </div>
       </div>
     `;
@@ -2554,7 +2675,7 @@ function renderDockPane() {
     <div class="tui-win win-dock ${state.focusedPane === "dock" ? "focused" : ""}" onclick="state.focusedPane='dock'; render();">
       <div class="tui-winbar">
         <span>评论列表 (${visibleComments.length})</span>
-        <span class="wb-seg" onclick="event.stopPropagation(); toggleDock()" title="按 q 收起侧栏（Space a a 重新打开）">q 收起</span>
+        <span class="wb-seg" onclick="event.stopPropagation(); toggleDock()" title="按 q 收起侧栏（Space a r 重新打开）">q 收起</span>
       </div>
       <div style="padding:0 10px; border-bottom:1px solid var(--hl-med); background:#1d1b2d;">
         <div style="display:flex; justify-content:space-between; gap:6px;">
@@ -2562,8 +2683,8 @@ function renderDockPane() {
           <span class="wb-seg accent" onclick="event.stopPropagation(); openTargetPicker()">${esc(destName)} ▾ (按 T 切换)</span>
         </div>
         <div style="display:flex; justify-content:space-between; align-items:center;">
-          <span style="color:var(--muted);">已勾选 ${selectedDraftIds.length} 条草稿</span>
-          <span class="wb-seg ${selectedDraftIds.length ? "active" : ""}" style="${selectedDraftIds.length ? "" : "opacity:0.45;"}" onclick="event.stopPropagation(); dispatchComments(${JSON.stringify(selectedDraftIds).replace(/"/g, "'")}, false)">发送勾选草稿 (s)</span>
+          <span style="color:var(--muted);">已勾选 ${selectedSendableIds.length} 条待发</span>
+          <span class="wb-seg ${selectedSendableIds.length ? "active" : ""}" style="${selectedSendableIds.length ? "" : "opacity:0.45;"}" onclick="event.stopPropagation(); dispatchComments(${JSON.stringify(selectedSendableIds).replace(/"/g, "'")}, false)">发送勾选评论 (s)</span>
         </div>
       </div>
       <div class="tui-win-body">${rowsHtml}</div>
@@ -2610,7 +2731,7 @@ function renderThreadPane() {
     <div class="menu-pop" style="top:24px; bottom:auto;" onclick="event.stopPropagation()">
       <div class="menu-row" onclick="state.threadMenuOpen=false; newIndependentThread();">n 新建独立 Thread</div>
       <div class="menu-row" onclick="state.threadMenuOpen=false; forkActiveThread();">f Fork 当前 Thread</div>
-      <div class="menu-row" onclick="state.threadMenuOpen=false; splitActiveThreadWithSkill();">s 拆分 skill 派生子 Thread</div>
+      <div class="menu-row" onclick="state.threadMenuOpen=false; splitActiveThreadWithSkill();">s 拆分 skill 派生子 Thread [Phase 2]</div>
       <div class="menu-row" onclick="state.threadMenuOpen=false; openMergeView();">m 合并 Threads (Merge)</div>
     </div>
   ` : state.composerMenuOpen ? `
@@ -2702,30 +2823,23 @@ function renderShelf() {
   const shelf = document.getElementById("tuiShelf");
   shelf.classList.toggle("hidden", !state.shelfOpen);
   if (!state.shelfOpen) return;
-  if (state.shelfTab === "comments") state.shelfTab = "queue";
+  state.shelfTab = "queue";
 
-  const qTotal = state.queue.steering.length + state.queue.followUp.length;
-  let rowsHtml = "";
-  if (state.shelfTab === "queue") {
-    const items = [
-      ...state.queue.steering.map((it, idx) => ({ ...it, lane: "steering", idx, label: "下一步插话" })),
-      ...state.queue.followUp.map((it, idx) => ({ ...it, lane: "followUp", idx, label: "后续排队" }))
-    ];
-    rowsHtml = items.length ? items.map((it, i) => `
-      <div class="vlist-row ${state.shelfIdx === i ? "selected" : ""}" onclick="state.focusedPane='shelf'; state.shelfIdx=${i}; render();">
-        <div><span class="tag tag-foam">${it.label}</span> <span style="margin-left:6px;">${esc(it.text)}</span></div>
-        <span class="wb-seg accent" onclick="event.stopPropagation(); withdrawQueueItem('${it.lane}', ${it.idx})">r 撤回</span>
-      </div>
-    `).join("") : `<div style="padding:8px 12px; color:var(--muted);">当前无待消费的排队消息</div>`;
-  } else {
-    rowsHtml = `<div style="padding:8px 12px; color:var(--muted);">复用 Neovim 原生诊断与终端；评论始终在右侧 Dock。</div>`;
-  }
+  const items = [
+    ...state.queue.steering.map((it, idx) => ({ ...it, lane: "steering", idx, label: "下一步插话" })),
+    ...state.queue.followUp.map((it, idx) => ({ ...it, lane: "followUp", idx, label: "后续排队" }))
+  ];
+  const rowsHtml = items.length ? items.map((it, i) => `
+    <div class="vlist-row ${state.shelfIdx === i ? "selected" : ""}" onclick="state.focusedPane='shelf'; state.shelfIdx=${i}; render();">
+      <div><span class="tag tag-foam">${it.label}</span> <span style="margin-left:6px;">${esc(it.text)}</span></div>
+      <span class="wb-seg accent" onclick="event.stopPropagation(); withdrawQueueItem('${it.lane}', ${it.idx})">r 撤回</span>
+    </div>
+  `).join("") : `<div style="padding:8px 12px; color:var(--muted);">当前无待消费的排队消息（系统通道 queue.system 独立保留 [Phase 2]）</div>`;
 
   shelf.innerHTML = `
     <div class="shelf-header" onclick="state.focusedPane='shelf'; render();">
       <div style="display:flex; gap:12px; align-items:center;">
-        <span style="cursor:pointer; color:${state.shelfTab==='queue'?'var(--rose)':'var(--muted)'};" onclick="event.stopPropagation(); state.shelfTab='queue'; state.shelfIdx=0; render();">1 排队消息 (${qTotal})</span>
-        <span style="cursor:pointer; color:${state.shelfTab==='diagnostics'?'var(--rose)':'var(--muted)'};" onclick="event.stopPropagation(); state.shelfTab='diagnostics'; render();">2 诊断</span>
+        <span style="color:var(--rose);">排队消息 (${items.length})</span>
       </div>
       <span class="wb-seg" onclick="event.stopPropagation(); toggleShelf()">q 收起</span>
     </div>
@@ -2808,26 +2922,60 @@ function renderOverlay() {
       return;
     }
     const v = deriveCommentView(c);
+    const msgsHtml = (c.messages || []).map(m => {
+      const isAgent = m.role === "agent";
+      return `<div style="margin-top:4px; color:${isAgent ? "var(--foam)" : "var(--text)"}; white-space:pre-wrap;"><b>${isAgent ? "Agent：" : "用户："}</b>${esc(m.text)}</div>`;
+    }).join("");
+    const followUpHtml = c.draftFollowUp
+      ? `<div style="margin-top:6px; padding-top:4px; border-top:1px dashed var(--hl-high); color:var(--gold); white-space:pre-wrap;"><b>待发追问草稿：</b>${esc(c.draftFollowUp)}</div>`
+      : "";
+    const hintText = c.persisted === "draft"
+      ? "e 编辑草稿 · Esc 关闭"
+      : c.confirmation === "resolved"
+        ? "已 Resolved（后续不再发送）· R Reopen · t 查看 Thread · Esc 关闭"
+        : `e ${c.draftFollowUp ? "编辑追问草稿" : "追加追问"} · r Resolved · t 查看 Thread · Esc 关闭`;
+
     ovWrap.innerHTML = `
-      <div class="nvim-float" style="position:absolute; left:60px; top:${anchorTop}px; width:min(560px, 72%); max-height:45%; overflow-y:auto;">
+      <div class="nvim-float" style="position:absolute; left:60px; top:${anchorTop}px; width:min(580px, 72%); max-height:50%; overflow-y:auto;">
         <div style="display:flex; justify-content:space-between;">
-          <b>评论 ${c.id} · ${ov.side === "base" ? "Base" : "Modified"} L${c.line} · ${v.label}</b>
+          <b>[${esc(c.id)}] · ${ov.side === "base" ? "Base" : "Modified"} L${c.line} · ${v.label}</b>
         </div>
         <div style="color:var(--muted); white-space:pre-wrap;">原文引用：${esc(c.quote)}</div>
-        <div style="color:var(--text); white-space:pre-wrap;">${esc(c.text)}</div>
-        ${c.reply ? `<div style="color:var(--foam); white-space:pre-wrap;">↳ 回复：${esc(c.reply)}</div>` : ""}
-        <div style="color:var(--muted);">e 编辑 · Esc 关闭</div>
+        <div style="margin-top:4px; border-top:1px solid var(--hl-med); padding-top:4px;">
+          ${msgsHtml}
+          ${followUpHtml}
+        </div>
+        <div style="color:var(--muted); margin-top:6px;">${hintText}</div>
       </div>
     `;
   } else if (ov.type === "scratch") {
+    const existing = ov.editId ? state.comments.find(x => x.id === ov.editId) : null;
+    const isFollowUp = ov.purpose === "comment" && ov.mode === "append_followup" && existing;
+    const historyHtml = isFollowUp ? `
+      <div style="max-height:110px; overflow-y:auto; margin-bottom:6px; padding-bottom:6px; border-bottom:1px solid var(--hl-med);">
+        <div style="color:var(--muted);">已发送对话 [${esc(existing.id)}]（只读，不可修改）</div>
+        ${(existing.messages || []).map(m => `<div style="color:${m.role === "agent" ? "var(--foam)" : "var(--subtle)"}; white-space:pre-wrap;"><b>${m.role === "agent" ? "Agent：" : "用户："}</b>${esc(m.text)}</div>`).join("")}
+      </div>
+    ` : "";
+    const titleText = ov.purpose === "merge"
+      ? "pide://scratch/merge-summary.md"
+      : isFollowUp
+        ? `追加追问 [${existing.id}] (${ov.side === "base" ? "Base" : "Modified"} L${ov.line})`
+        : `pide://scratch/comment (${ov.side === "base" ? "Base" : "Modified"} L${ov.line})`;
+    const footerHint = isFollowUp
+      ? "^Enter 保存追问草稿（自动勾选，按 s 批量发送）· Esc 放弃"
+      : "^Enter 保存 · Esc 放弃";
+
     ovWrap.innerHTML = `
       <div class="nvim-scratch" style="position:absolute; left:60px; top:${anchorTop}px; width:min(640px, 85%);">
         <div style="display:flex; justify-content:space-between;">
-          <b>${ov.purpose === "merge" ? "pide://scratch/merge-summary.md" : `pide://scratch/comment (${ov.side === "base" ? "Base" : "Modified"} L${ov.line})`}</b>
+          <b>${esc(titleText)}</b>
         </div>
-        <textarea id="overlayInput" style="width:100%; min-height:110px; background:var(--canvas); border:1px solid var(--hl-high); caret-color:var(--rose);"
+        ${historyHtml}
+        <textarea id="overlayInput" placeholder="${isFollowUp ? "输入要追加的新 user message（历史已发送消息不可修改）…" : "输入评论内容…"}"
+                  style="width:100%; min-height:110px; background:var(--canvas); border:1px solid var(--hl-high); caret-color:var(--rose);"
                   onkeydown="if((event.ctrlKey||event.metaKey)&&(event.key.toLowerCase()==='s'||event.key==='Enter')){event.preventDefault(); commitScratch();} if(event.key==='Escape'){event.preventDefault(); closeOverlay();}">${esc(ov.text)}</textarea>
-        <div style="color:var(--muted);">^Enter 保存 · Esc 放弃</div>
+        <div style="color:var(--muted);">${footerHint}</div>
       </div>
     `;
   } else if (ov.type === "target_picker") {
@@ -2913,7 +3061,7 @@ document.addEventListener("keydown", (e) => {
     return;
   }
 
-  // 1. Complete Keyboard Navigation for ALL Modal Floats (ws_picker, model, target_picker, question)
+  // 1. Complete Keyboard Navigation for ALL Modal Floats (model, target_picker, comment_view, scratch, selection_ask)
   if (state.overlay) {
     if (e.key === "Escape" || e.key === "q") { e.preventDefault(); closeOverlay(); return; }
     const ov = state.overlay;
@@ -2926,8 +3074,11 @@ document.addEventListener("keydown", (e) => {
       if (e.key === "j") { ov.idx = Math.min(targets.length - 1, ov.idx + 1); render(); }
       else if (e.key === "k") { ov.idx = Math.max(0, ov.idx - 1); render(); }
       else if (e.key === "Enter") selectSendTarget(targets[ov.idx].id);
-    } else if (ov.type === "comment_view" && e.key === "e") {
-      openCommentCreator(true, ov.commentId);
+    } else if (ov.type === "comment_view") {
+      if (e.key === "e") openCommentCreator(true, ov.commentId);
+      else if (e.key === "r") handleCommentAction(ov.commentId, "resolve");
+      else if (e.key === "R") handleCommentAction(ov.commentId, "reopen");
+      else if (e.key === "t") { state.overlay = null; handleCommentAction(ov.commentId, "view_thread"); }
     }
     return;
   }
@@ -3054,7 +3205,7 @@ document.addEventListener("keydown", (e) => {
       else if (e.key === "e" && c) openCommentCreator(true, c.id);
       else if (e.key === "T") openTargetPicker();
       else if (e.key === "s" || e.key === "S") {
-        const ids = state.comments.filter(x => x.selected && x.persisted === "draft").map(x => x.id);
+        const ids = state.comments.filter(x => x.selected && isCommentSendable(x)).map(x => x.id);
         dispatchComments(ids, e.key === "S");
       }
       else if (e.key === "r" && c) handleCommentAction(c.id, "resolve");
@@ -3100,7 +3251,6 @@ document.addEventListener("keydown", (e) => {
   // 5. Editable Code / Diff Buffer: ONLY standard Vim cursor/visual keys; c/r/gd/gt/gq NOT hijacked!
   if (e.key === "Escape") {
     state.visualAnchor = null;
-    state.expandedCommentId = null;
     state.composerMenuOpen = false;
     render();
   } else if (e.key === "j") {
@@ -3113,7 +3263,7 @@ document.addEventListener("keydown", (e) => {
     state.visualAnchor = state.visualAnchor === null ? activeCursorLine() : null;
     render();
   } else if (["c", "C", "r", "g"].includes(e.key)) {
-    state.statusNotice = `原生 Vim 键 '${e.key}' 未被覆盖 · pide 操作请按 Space a …（Space a c 评论，Space a i 打开 Thread）`;
+    state.statusNotice = `原生 Vim 键 '${e.key}' 未被覆盖 · pide 操作请按 Space a …（Space a c 评论，Space a a 打开 Thread）`;
     renderStatusAndCmd();
   }
 });
