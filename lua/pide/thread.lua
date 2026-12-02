@@ -1,0 +1,502 @@
+--- Thread lifecycle, run control, unified queue rollback, and workspace recovery (ADR-0001/0002).
+local buffer_guard = require("pide.buffer_guard")
+local pide = require("pide")
+local process = require("pide.process")
+local thread_queue = require("pide.thread_queue")
+local thread_runtime = require("pide.thread_runtime")
+local thread_store = require("pide.thread_store")
+local transcript = require("pide.transcript")
+local util = require("pide.util")
+local workspace = require("pide.workspace")
+
+local M = {}
+
+local threads = {}
+local thread_order = {}
+local thread_seq = 0
+local event_listeners = {}
+local turn_complete_listeners = {}
+local comment_rollback_listeners = {}
+local provider_wired = false
+
+local function emit_event(ev)
+  for _, fn in ipairs(event_listeners) do
+    pcall(fn, ev)
+  end
+end
+
+local function emit_turn_complete(th, turn_info)
+  for _, fn in ipairs(turn_complete_listeners) do
+    pcall(fn, th, turn_info)
+  end
+end
+
+local function threads_in_workspace(ws_id)
+  local list = {}
+  for _, id in ipairs(thread_order) do
+    local th = threads[id]
+    if th and th.ws_id == ws_id then
+      table.insert(list, th)
+    end
+  end
+  return list
+end
+
+local function persist_workspace(ws_id)
+  thread_store.save_workspace(ws_id, threads_in_workspace(ws_id), function(th)
+    local rt = thread_runtime.get(th.id)
+    if rt and rt.client and rt.client:is_alive() then
+      return rt.client:process_meta()
+    end
+    return nil
+  end)
+end
+
+local runtime_hooks = {
+  on_event = emit_event,
+  on_turn_complete = emit_turn_complete,
+  on_persist = persist_workspace,
+}
+
+local function runtime_for(th)
+  return thread_runtime.for_thread(th, runtime_hooks)
+end
+
+local function wire_workspace_hooks(ws)
+  if not provider_wired then
+    provider_wired = true
+    workspace.set_thread_status_provider(function(ws_id)
+      local out = {}
+      for _, th in ipairs(threads_in_workspace(ws_id)) do
+        if th.status == "running" or th.status == "needs_input" or th.status == "unread" then
+          table.insert(out, { id = th.id, title = th.title, status = th.status })
+        end
+      end
+      return out
+    end)
+  end
+  thread_store.wire_close_hook(ws, persist_workspace)
+end
+
+local function require_writable_thread(thread_id)
+  local th = threads[thread_id]
+  if not th then
+    return nil, nil, "unknown thread: " .. tostring(thread_id)
+  end
+  if thread_store.is_workspace_read_only(th.ws_id) then
+    return nil, nil, "read_only"
+  end
+  return th, runtime_for(th), nil
+end
+
+local function stop_and_drain(th, rt)
+  th.pending_ui_request = nil
+  rt:abort(true)
+  local drained = thread_queue.drain_user_queues(th)
+  local rolled = M.rollback_queued_items(th, drained)
+  rt:set_status("idle")
+  return rolled
+end
+
+---@param th table
+---@param items table[]
+---@return { count: integer, comment_ids: string[], comment_dispatches: table[] }
+function M.rollback_queued_items(th, items)
+  local result = thread_queue.rollback_items(th, items, comment_rollback_listeners)
+  if result.count > 0 then
+    persist_workspace(th.ws_id)
+  end
+  return result
+end
+
+---@param opts? table
+---@return table|nil, string|nil
+function M.create(opts)
+  opts = opts or {}
+  local ws = opts.ws_id and workspace.get(opts.ws_id) or workspace.current()
+  if not ws then
+    return nil, "no active workspace available"
+  end
+  if thread_store.is_workspace_read_only(ws.id) then
+    return nil, "read_only"
+  end
+
+  wire_workspace_hooks(ws)
+
+  thread_seq = thread_seq + 1
+  -- Use a unique token so threads from separate workspaces/sessions never collide on restore.
+  local id = opts.id or ("t-" .. util.unique_token())
+  local th = thread_store.build_thread(ws, {
+    id = id,
+    title = opts.title or ("Thread #" .. tostring(thread_seq)),
+    parent_id = opts.parent_id,
+    parent_ids = opts.parent_ids,
+    fork_entry_id = opts.fork_entry_id,
+    entry_lineage = opts.entry_lineage,
+    origin = opts.origin,
+    provider = opts.provider or pide.config.agent.provider,
+    model = opts.model or pide.config.agent.model,
+    thinking = opts.thinking or pide.config.agent.thinking,
+    messages = opts.messages,
+    composer_draft = opts.composer_draft,
+    composer_refs = opts.composer_refs,
+    plan = opts.plan,
+    backend_session_id = opts.backend_session_id,
+    session_file = opts.session_file,
+    leaf_entry_id = opts.leaf_entry_id,
+  })
+
+  threads[id] = th
+  table.insert(thread_order, id)
+  local rt = runtime_for(th)
+  transcript.seed_seen(rt.seen_entries, th.messages, th.session_file)
+  persist_workspace(ws.id)
+  return th, nil
+end
+
+---@param thread_id string
+---@param input string|table
+---@param opts? { steer?: boolean, mode?: "follow_up"|"steer" }
+---@return table|nil, string|nil
+function M.send(thread_id, input, opts)
+  opts = opts or {}
+  local th, rt, err = require_writable_thread(thread_id)
+  if not th then
+    return nil, err
+  end
+
+  local payload = thread_queue.normalize_input(input)
+  if vim.trim(payload.text) == "" then
+    return nil, "empty prompt"
+  end
+  if thread_queue.has_dedupe_key(th, payload.dedupe_key) then
+    return nil, "duplicate_queue_item"
+  end
+
+  if th.status == "needs_input" then
+    th.pending_ui_request = nil
+    rt:abort(false)
+    rt:set_status("idle")
+  end
+
+  -- If agent_end already made Pi idle while get_entries reconciliation finishes, wait and prompt.
+  if th.status == "running" and not rt.pi_streaming then
+    rt:wait_for_reconcile()
+    if th.status == "running" and not rt.pi_streaming then
+      rt:set_status("idle")
+    end
+  end
+
+  if th.status == "running" and rt.pi_streaming then
+    local lane = (opts.steer or opts.mode == "steer") and "steering" or "follow_up"
+    local item = thread_queue.enqueue(th, lane, payload)
+    if rt.client and rt.client:is_alive() then
+      if lane == "steering" then
+        rt.client:steer(item.text)
+      else
+        rt.client:follow_up(item.text)
+      end
+    end
+    persist_workspace(th.ws_id)
+    return { queued = true, lane = lane, item = item }, nil
+  end
+
+  -- Idle/unread/interrupted/failed: always use `prompt`, never idle `steer`/`follow_up` (ADR-0001).
+  local ok_p, p_err = rt:start_prompt(payload)
+  if not ok_p then
+    return nil, p_err
+  end
+  return { queued = false, immediate = true }, nil
+end
+
+---@param thread_id string
+---@param lane "steering"|"follow_up"
+---@param index_or_id integer|string
+---@return table|nil, string|nil
+function M.withdraw_queue_item(thread_id, lane, index_or_id)
+  local th, rt, err = require_writable_thread(thread_id)
+  if not th then
+    return nil, err
+  end
+  local removed, rem_err = thread_queue.remove_item(th, lane, index_or_id)
+  if not removed then
+    return nil, rem_err
+  end
+  if th.status == "running" and rt.pi_streaming and rt.client and rt.client:is_alive() then
+    thread_queue.resync_client(th, rt)
+  end
+  return M.rollback_queued_items(th, { removed }), nil
+end
+
+---@param thread_id string
+---@return table|nil, string|nil
+function M.stop(thread_id)
+  local th, rt, err = require_writable_thread(thread_id)
+  if not th then
+    return nil, err
+  end
+  return stop_and_drain(th, rt), nil
+end
+
+---@param thread_id string
+---@param new_input string|table
+---@return table|nil, string|nil
+function M.interrupt(thread_id, new_input)
+  local th, rt, err = require_writable_thread(thread_id)
+  if not th then
+    return nil, err
+  end
+  -- Pi has no native interrupt; drain queues, abort active run, then re-prompt (ADR-0001).
+  local rolled = stop_and_drain(th, rt)
+  local sent, send_err = M.send(thread_id, new_input)
+  if not sent then
+    return nil, send_err
+  end
+  return { rolled = rolled, sent = sent }, nil
+end
+
+---@param thread_id string
+---@return table|nil, string|nil
+function M.compact(thread_id)
+  local th, rt, err = require_writable_thread(thread_id)
+  if not th then
+    return nil, err
+  end
+
+  th.pending_ui_request = nil
+  -- Compact aborts active turns without draining Pi queues; clear & rollback first (ADR-0001).
+  if rt.client and rt.client:is_alive() then
+    rt.client:call_sync("clear_queue", 1000)
+  end
+  local drained = thread_queue.drain_user_queues(th)
+  local rolled = M.rollback_queued_items(th, drained)
+
+  -- Preserve lazy backend_session_id materialization on empty threads.
+  if not th.backend_session_id and not th.session_file then
+    return { rolled = rolled, compacted = false }, nil
+  end
+
+  local ok_c, c_err = rt:compact()
+  if not ok_c then
+    return nil, c_err
+  end
+  persist_workspace(th.ws_id)
+  return { rolled = rolled, compacted = true }, nil
+end
+
+local function update_config_field(thread_id, rpc_method, rpc_args, offline_apply)
+  local th, rt, err = require_writable_thread(thread_id)
+  if not th then
+    return false, err
+  end
+  if rt.client and rt.client:is_alive() then
+    local state, rpc_err = rt.client:call_sync(rpc_method, 3000, unpack(rpc_args))
+    if not state then
+      return false, rpc_err
+    end
+    rt:sync_state_fields(state)
+  else
+    offline_apply(th)
+  end
+  persist_workspace(th.ws_id)
+  return true, nil
+end
+
+---@param thread_id string
+---@param provider string
+---@param model_id string
+---@return boolean, string|nil
+function M.set_model(thread_id, provider, model_id)
+  return update_config_field(thread_id, "set_model", { provider, model_id }, function(th)
+    th.provider = provider
+    th.model = model_id
+  end)
+end
+
+---@param thread_id string
+---@param level string
+---@return boolean, string|nil
+function M.set_thinking(thread_id, level)
+  return update_config_field(thread_id, "set_thinking_level", { level }, function(th)
+    th.thinking = level
+  end)
+end
+
+---@param thread_id string
+---@param opts? { full?: boolean }
+---@return boolean, string|nil
+function M.reconcile(thread_id, opts)
+  local th, rt, err = require_writable_thread(thread_id)
+  if not th then
+    return false, err
+  end
+  if not th.backend_session_id and not th.session_file then
+    return true, nil
+  end
+  local client, client_err = rt:ensure_client()
+  if not client then
+    return false, client_err
+  end
+  local ok, rec_err = transcript.reconcile_client(th, rt.seen_entries, client, opts)
+  if not ok then
+    return false, rec_err
+  end
+  persist_workspace(th.ws_id)
+  return true, nil
+end
+
+---@param ws table
+---@return table[], string|nil
+function M.restore_workspace(ws)
+  local saved, read_err = thread_store.load_workspace(ws)
+  if not saved then
+    return {}, read_err
+  end
+  wire_workspace_hooks(ws)
+
+  local read_only = thread_store.is_workspace_read_only(ws.id)
+  local restored = {}
+
+  for _, raw in ipairs(saved.threads or {}) do
+    if type(raw) == "table" and type(raw.id) == "string" then
+      -- Never kill live processes or spawn Pi in read-only instances (ADR-0001/0002).
+      if not read_only and raw.running_process then
+        process.kill_verified_orphan(raw.running_process)
+      end
+
+      local restored_id = raw.id
+      if threads[restored_id] then
+        if threads[restored_id].ws_id == ws.id then
+          table.insert(restored, threads[restored_id])
+          goto continue
+        end
+        -- Avoid cross-workspace ID collision when two workspaces persisted identical legacy IDs.
+        restored_id = string.format("%s-%s", raw.id, util.unique_token())
+      end
+
+      local was_active = raw.status == "running" or raw.status == "needs_input"
+      local th = thread_store.build_thread(
+        ws,
+        vim.tbl_extend("force", raw, {
+          id = restored_id,
+          status = (not read_only and was_active) and "interrupted" or (raw.status or "idle"),
+          messages = {},
+        })
+      )
+      th.leaf_entry_id = nil
+
+      threads[th.id] = th
+      table.insert(thread_order, th.id)
+      local rt = runtime_for(th)
+
+      local reconciled = false
+      if not read_only and (th.backend_session_id or th.session_file) then
+        reconciled = M.reconcile(th.id, { full = true })
+      end
+      if not reconciled then
+        transcript.load_fallback_messages(th, rt.seen_entries, raw.messages)
+      end
+
+      -- Hanging user turns restore as interrupted and are never auto-resent (ADR-0001).
+      if not read_only and (was_active or transcript.has_hanging_user_turn(th)) then
+        th.status = "interrupted"
+      end
+
+      table.insert(restored, th)
+      ::continue::
+    end
+  end
+
+  if not read_only then
+    persist_workspace(ws.id)
+  end
+  buffer_guard.refresh_external_changes(ws.root)
+  return restored, nil
+end
+
+---@param thread_id string
+function M.detach_ui(thread_id)
+  local th = threads[thread_id]
+  if not th then
+    return
+  end
+  th.tbuf = nil
+  th.cbuf = nil
+  runtime_for(th).viewed = false
+end
+
+---@param thread_id string
+---@return boolean, string|nil
+function M.mark_read(thread_id)
+  local th = threads[thread_id]
+  if not th then
+    return false, "unknown thread: " .. tostring(thread_id)
+  end
+  local rt = runtime_for(th)
+  rt.viewed = true
+  if th.status == "unread" then
+    if thread_store.is_workspace_read_only(th.ws_id) then
+      return false, "read_only"
+    end
+    rt:set_status("idle")
+  end
+  return true, nil
+end
+
+---@param thread_id string
+---@return table|nil
+function M.get_client(thread_id)
+  local rt = thread_runtime.get(thread_id)
+  return rt and rt.client or nil
+end
+
+---@param thread_id string
+---@return table|nil
+function M.get(thread_id)
+  return threads[thread_id]
+end
+
+---@param ws_id? string
+---@return table[]
+function M.list(ws_id)
+  if ws_id then
+    return threads_in_workspace(ws_id)
+  end
+  local out = {}
+  for _, id in ipairs(thread_order) do
+    if threads[id] then
+      table.insert(out, threads[id])
+    end
+  end
+  return out
+end
+
+---@param fn fun(ev: table)
+function M.on_event(fn)
+  table.insert(event_listeners, fn)
+end
+
+---@param fn fun(th: table, turn_info: table)
+function M.on_turn_complete(fn)
+  table.insert(turn_complete_listeners, fn)
+end
+
+---@param fn fun(th: table, comment_dispatches: table[])
+function M.on_comment_rollback(fn)
+  table.insert(comment_rollback_listeners, fn)
+end
+
+function M.reset()
+  thread_runtime.reset()
+  thread_store.reset()
+  thread_queue.reset()
+  threads = {}
+  thread_order = {}
+  thread_seq = 0
+  event_listeners = {}
+  turn_complete_listeners = {}
+  comment_rollback_listeners = {}
+  provider_wired = false
+end
+
+return M
