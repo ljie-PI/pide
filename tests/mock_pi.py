@@ -18,6 +18,7 @@ def parse_args(argv):
         "model": "mock-sonnet",
         "provider": "mock-provider",
         "thinking": "high",
+        "reply_rules": None,
     }
     i = 0
     while i < len(argv):
@@ -27,6 +28,9 @@ def parse_args(argv):
             i += 2
         elif arg == "--session" and i + 1 < len(argv):
             opts["session"] = argv[i + 1]
+            i += 2
+        elif arg == "--reply-rules" and i + 1 < len(argv):
+            opts["reply_rules"] = argv[i + 1]
             i += 2
         elif arg == "--fork" and i + 1 < len(argv):
             opts["fork"] = argv[i + 1]
@@ -67,6 +71,7 @@ class MockPi:
         self.entries = []
         self.entry_seq = 0
         self.children = []
+        self.reply_rules = opts["reply_rules"]
 
         fork_arg = opts["fork"]
         session_arg = opts["session"]
@@ -211,6 +216,30 @@ class MockPi:
         if not success:
             payload["error"] = error or "error"
         self.emit(payload)
+
+    def _resolve_scripted_reply(self, message):
+        if self.reply_rules:
+            try:
+                with open(self.reply_rules, "r", encoding="utf-8") as f:
+                    spec = json.load(f)
+            except FileNotFoundError:
+                return f"echo:{message}"
+            except (OSError, json.JSONDecodeError) as exc:
+                sys.stderr.write(
+                    f"mock_pi: invalid reply_rules {self.reply_rules}: {exc}\n"
+                )
+                sys.stderr.flush()
+                raise
+            for rule in spec.get("rules", []):
+                needle = rule.get("contains")
+                if needle is None or needle in message:
+                    delay_ms = rule.get("delay_ms")
+                    if delay_ms:
+                        self.abort_event.wait(delay_ms / 1000.0)
+                    return rule.get("reply", "")
+            if "default" in spec:
+                return spec["default"]
+        return f"echo:{message}"
 
     def _run_turn(self, message):
         self.abort_event.clear()
@@ -390,7 +419,7 @@ class MockPi:
             self.emit_raw(part1[half:] + "\n" + part2 + "\n")
             reply_text = "part-A part-B"
         else:
-            reply_text = f"echo:{message}"
+            reply_text = self._resolve_scripted_reply(message)
             self.emit({"type": "message_start", "message": {"role": "assistant", "content": []}})
             self.emit(
                 {

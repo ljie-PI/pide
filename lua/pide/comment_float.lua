@@ -153,6 +153,14 @@ function M.open_view(comment_id, opts)
       util.notify("Dismissed comment cannot be edited", vim.log.levels.INFO)
       return
     end
+    local rt_status = comments.inflight_status(cur)
+    if rt_status then
+      util.notify(
+        string.format("Comment is %s; wait for reply or withdraw from Queue Shelf", rt_status),
+        vim.log.levels.WARN
+      )
+      return
+    end
     session.close({ restore_focus = true })
     M.open_editor({ comment_id = cur.id, ws_id = ws_id, origin_win = origin_win })
   end, map_opts)
@@ -199,6 +207,9 @@ local function prepare_editor_spec(opts)
     end
     if c.persisted == "dismissed" then
       return nil, "cannot edit dismissed comment"
+    end
+    if comments.inflight_status(c) then
+      return nil, "cannot edit follow-up while queued or processing"
     end
     local loc = comment_format.format_location(c.file, c.side, c.range)
     if c.persisted == "draft" then
@@ -523,6 +534,7 @@ function M.open_at_cursor(ctx)
 
   if
     existing.persisted == "sent"
+    and not comments.inflight_status(existing)
     and type(existing.draft_follow_up) == "string"
     and vim.trim(existing.draft_follow_up) ~= ""
   then
