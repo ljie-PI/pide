@@ -38,6 +38,7 @@ function M.setup(opts)
   M.config = merged
   require("pide.tabline").enable()
   require("pide.keys").setup(merged.keys)
+  require("pide.comment_anchors").enable()
   return M.config
 end
 

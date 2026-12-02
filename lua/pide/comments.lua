@@ -1,0 +1,628 @@
+---@class PideCommentRange
+---@field start_line integer
+---@field end_line integer
+
+---@class PideCommentSnapshot
+---@field quote string
+---@field hash string
+---@field range PideCommentRange
+
+---@class PideCommentMessage
+---@field role "user"|"agent"
+---@field text string
+---@field turn_ref string|nil
+---@field ts integer
+
+---@class PideComment
+---@field id string
+---@field workspace_id string
+---@field file string
+---@field source_type "file"|"diff"|"plan"
+---@field side "modified"|"base"
+---@field base_ref string|nil
+---@field range PideCommentRange
+---@field orig_range PideCommentRange
+---@field quote string
+---@field hash string
+---@field snapshot PideCommentSnapshot
+---@field basis string
+---@field anchor "anchored"|"moved"|"outdated"
+---@field persisted "draft"|"sent"|"dismissed"
+---@field confirmation "pending"|"resolved"|nil
+---@field messages PideCommentMessage[]
+---@field draft_follow_up string|nil
+---@field selected boolean
+---@field target_thread_id string|nil
+---@field target_label string|nil
+
+---@class PideCommentMarkSentOpts
+---@field target_thread_id? string
+---@field target_label? string
+---@field turn_ref? string
+---@field ts? integer
+
+---@class PideCommentFindOpts
+---@field side? "modified"|"base"
+---@field source_type? "file"|"diff"|"plan"
+---@field include_dismissed? boolean
+
+--- Multi-turn `[C-<id>]` Comment data model, immutability, and per-workspace state machine.
+local comment_store = require("pide.comment_store")
+local workspace = require("pide.workspace")
+
+local M = {}
+
+M.relative_path = comment_store.relative_path
+
+local VALID_SOURCE_TYPES = { file = true, diff = true, plan = true }
+local VALID_SIDES = { modified = true, base = true }
+local VALID_ROLES = { user = true, agent = true }
+
+local store_by_ws = {}
+local ws_store_order = {}
+local change_listeners = {}
+
+local function emit_change(ev)
+  for _, fn in ipairs(vim.list_slice(change_listeners)) do
+    pcall(fn, ev)
+  end
+end
+
+local function ensure_ws_store(ws_id)
+  local ws_store = store_by_ws[ws_id]
+  if not ws_store then
+    ws_store = { by_id = {}, order = {}, next_seq = 1 }
+    store_by_ws[ws_id] = ws_store
+    table.insert(ws_store_order, ws_id)
+  end
+  return ws_store
+end
+
+local function parse_comment_seq(id)
+  if type(id) ~= "string" then
+    return nil
+  end
+  local num = id:match("^C%-(%d+)$")
+  return num and tonumber(num) or nil
+end
+
+local function persist_workspace(ws_id, overrides, next_seq_override, append_comment)
+  local ws = workspace.get(ws_id)
+  if comment_store.is_workspace_read_only(ws) then
+    return false, "read_only"
+  end
+  local ws_store = store_by_ws[ws_id]
+  local items = {}
+  if ws_store then
+    for _, cid in ipairs(ws_store.order) do
+      local entry = (overrides and overrides[cid]) or ws_store.by_id[cid]
+      if entry then
+        table.insert(items, entry)
+      end
+    end
+  end
+  if append_comment then
+    table.insert(items, append_comment)
+  end
+  local seq = next_seq_override or (ws_store and ws_store.next_seq) or 1
+  return comment_store.save_workspace(ws, seq, items)
+end
+
+local function resolve_writable_comment(id, ws_id)
+  local c = M.get(id, ws_id)
+  if not c then
+    return nil, nil, "unknown comment: " .. tostring(id)
+  end
+  local ws = workspace.get(c.workspace_id)
+  if comment_store.is_workspace_read_only(ws) then
+    return nil, nil, "read_only"
+  end
+  return c, ws, nil
+end
+
+-- Clone-mutate-persist-commit so caller references are never mutated on failed writes.
+local function mutate_comment(id, ws_id, event_type, fn)
+  local cur, ws, err = resolve_writable_comment(id, ws_id)
+  if not cur then
+    return nil, err
+  end
+  local draft = vim.deepcopy(cur)
+  local ok_mut, mut_err = fn(draft)
+  if not ok_mut then
+    return nil, mut_err
+  end
+
+  local ok_write, write_err = persist_workspace(ws.id, { [cur.id] = draft })
+  if not ok_write then
+    return nil, write_err
+  end
+
+  for k in pairs(cur) do
+    if draft[k] == nil then
+      cur[k] = nil
+    end
+  end
+  for k, v in pairs(draft) do
+    cur[k] = v
+  end
+
+  emit_change({ type = event_type, comment = cur, ws_id = ws.id })
+  return cur, nil
+end
+
+---@param c PideComment|nil
+---@return boolean
+function M.is_sendable(c)
+  if type(c) ~= "table" then
+    return false
+  end
+  if c.persisted == "dismissed" or c.confirmation == "resolved" then
+    return false
+  end
+  if c.persisted == "draft" then
+    local first = type(c.messages) == "table" and c.messages[1] or nil
+    return type(first) == "table"
+      and first.role == "user"
+      and type(first.text) == "string"
+      and vim.trim(first.text) ~= ""
+  end
+  if c.persisted == "sent" then
+    return type(c.draft_follow_up) == "string" and vim.trim(c.draft_follow_up) ~= ""
+  end
+  return false
+end
+
+---@param opts table
+---@return PideComment|nil, string|nil
+function M.create_comment(opts)
+  opts = opts or {}
+  local buf = (opts.buf and vim.api.nvim_buf_is_valid(opts.buf)) and opts.buf or nil
+  local buf_ctx = buf and comment_store.resolve_buffer_context(buf) or nil
+
+  local ws = (opts.ws_id and workspace.get(opts.ws_id))
+    or (buf_ctx and buf_ctx.ws)
+    or workspace.current()
+  if not ws then
+    return nil, "unknown workspace"
+  end
+  if comment_store.is_workspace_read_only(ws) then
+    return nil, "read_only"
+  end
+
+  local trimmed = vim.trim(opts.text or "")
+  if trimmed == "" then
+    return nil, "comment text cannot be empty"
+  end
+
+  local raw_file = opts.file or (buf_ctx and buf_ctx.file)
+  local rel_file = comment_store.relative_path(ws.root, raw_file)
+  if not rel_file then
+    return nil, "comment file must be within workspace"
+  end
+
+  local side = opts.side or (buf_ctx and buf_ctx.side) or "modified"
+  if not VALID_SIDES[side] then
+    return nil, "invalid side: " .. tostring(side)
+  end
+
+  local source_type = opts.source_type or (buf_ctx and buf_ctx.source_type) or "file"
+  if not VALID_SOURCE_TYPES[source_type] then
+    return nil, "invalid source_type: " .. tostring(source_type)
+  end
+
+  local base_ref = comment_store.resolve_base_ref(ws.root, opts.base_ref)
+  if side == "base" and not base_ref then
+    return nil, "failed to resolve base_ref"
+  end
+
+  local captured =
+    comment_store.capture_source(ws, rel_file, side, base_ref, opts.start_line, opts.end_line, buf)
+
+  local ws_store = ensure_ws_store(ws.id)
+  local seq = ws_store.next_seq
+  while ws_store.by_id["C-" .. tostring(seq)] do
+    seq = seq + 1
+  end
+  local id = "C-" .. tostring(seq)
+  local next_seq = seq + 1
+
+  local comment = {
+    id = id,
+    workspace_id = ws.id,
+    file = rel_file,
+    source_type = source_type,
+    side = side,
+    base_ref = base_ref,
+    range = captured.range,
+    orig_range = captured.orig_range,
+    quote = captured.quote,
+    hash = captured.hash,
+    snapshot = captured.snapshot,
+    basis = captured.basis,
+    anchor = "anchored",
+    persisted = "draft",
+    confirmation = nil,
+    messages = {
+      {
+        role = "user",
+        text = trimmed,
+        turn_ref = nil,
+        ts = os.time(),
+      },
+    },
+    draft_follow_up = nil,
+    selected = opts.selected ~= false,
+    target_thread_id = opts.target_thread_id,
+    target_label = opts.target_label,
+  }
+
+  local ok_write, write_err = persist_workspace(ws.id, nil, next_seq, comment)
+  if not ok_write then
+    return nil, write_err
+  end
+
+  ws_store.by_id[comment.id] = comment
+  table.insert(ws_store.order, comment.id)
+  ws_store.next_seq = next_seq
+
+  emit_change({ type = "created", comment = comment, ws_id = ws.id })
+  return comment, nil
+end
+
+---@param id string
+---@param text string
+---@param ws_id? string
+---@return PideComment|nil, string|nil
+function M.edit_draft(id, text, ws_id)
+  return mutate_comment(id, ws_id, "updated", function(c)
+    -- Sent comments are append-only; historical messages[] must never be mutated in place.
+    if c.persisted ~= "draft" then
+      return false, "cannot edit messages of non-draft comment"
+    end
+    local trimmed = vim.trim(text or "")
+    if trimmed == "" then
+      return false, "comment text cannot be empty"
+    end
+    if c.messages[1] then
+      c.messages[1].text = trimmed
+      c.messages[1].ts = os.time()
+    else
+      c.messages[1] = { role = "user", text = trimmed, turn_ref = nil, ts = os.time() }
+    end
+    return true
+  end)
+end
+
+---@param id string
+---@param text string|nil
+---@param ws_id? string
+---@return PideComment|nil, string|nil
+function M.set_follow_up(id, text, ws_id)
+  return mutate_comment(id, ws_id, "updated", function(c)
+    if c.persisted == "dismissed" then
+      return false, "cannot add follow-up to dismissed comment"
+    end
+    if c.persisted ~= "sent" then
+      return false, "comment must be sent before adding a follow-up"
+    end
+    if c.confirmation == "resolved" then
+      return false, "cannot add follow-up to resolved comment; reopen first"
+    end
+    if text == nil then
+      c.draft_follow_up = nil
+      c.selected = false
+    else
+      local trimmed = type(text) == "string" and vim.trim(text) or ""
+      if trimmed == "" then
+        return false, "follow-up text cannot be empty"
+      end
+      c.draft_follow_up = trimmed
+      c.selected = true
+    end
+    return true
+  end)
+end
+
+---@param id string
+---@param msg { role: "user"|"agent", text: string, turn_ref?: string, ts?: integer }
+---@param ws_id? string
+---@return PideComment|nil, string|nil
+function M.append_message(id, msg, ws_id)
+  return mutate_comment(id, ws_id, "message_appended", function(c)
+    if c.persisted ~= "sent" then
+      return false, "cannot append message to non-sent comment"
+    end
+    if c.confirmation == "resolved" then
+      return false, "cannot append message to resolved comment"
+    end
+    if type(msg) ~= "table" or not VALID_ROLES[msg.role] then
+      return false, "invalid message role"
+    end
+    local trimmed = type(msg.text) == "string" and vim.trim(msg.text) or ""
+    if trimmed == "" then
+      return false, "message text cannot be empty"
+    end
+    table.insert(c.messages, {
+      role = msg.role,
+      text = trimmed,
+      turn_ref = msg.turn_ref,
+      ts = msg.ts or os.time(),
+    })
+    if msg.role == "agent" then
+      c.confirmation = "pending"
+    end
+    return true
+  end)
+end
+
+---@param id string
+---@param opts? PideCommentMarkSentOpts
+---@param ws_id? string
+---@return PideComment|nil, string|nil
+function M.mark_sent(id, opts, ws_id)
+  opts = opts or {}
+  local target_ws_id = ws_id or opts.ws_id
+  return mutate_comment(id, target_ws_id, "sent", function(c)
+    if not M.is_sendable(c) then
+      return false, "comment is not sendable"
+    end
+    if c.persisted == "draft" then
+      c.persisted = "sent"
+      c.confirmation = "pending"
+      c.selected = false
+      if opts.turn_ref and c.messages[1] and c.messages[1].turn_ref == nil then
+        c.messages[1].turn_ref = opts.turn_ref
+      end
+    else
+      table.insert(c.messages, {
+        role = "user",
+        text = vim.trim(c.draft_follow_up),
+        turn_ref = opts.turn_ref,
+        ts = opts.ts or os.time(),
+      })
+      c.draft_follow_up = nil
+      c.confirmation = "pending"
+      c.selected = false
+    end
+    if opts.target_thread_id ~= nil then
+      c.target_thread_id = opts.target_thread_id
+    end
+    if opts.target_label ~= nil then
+      c.target_label = opts.target_label
+    end
+    return true
+  end)
+end
+
+---@param id string
+---@param ws_id? string
+---@return PideComment|nil, string|nil
+function M.set_resolved(id, ws_id)
+  return mutate_comment(id, ws_id, "resolved", function(c)
+    if c.persisted ~= "sent" then
+      return false, "only sent comments can be resolved"
+    end
+    c.confirmation = "resolved"
+    c.selected = false
+    c.draft_follow_up = nil
+    return true
+  end)
+end
+
+---@param id string
+---@param ws_id? string
+---@return PideComment|nil, string|nil
+function M.reopen(id, ws_id)
+  return mutate_comment(id, ws_id, "reopened", function(c)
+    if c.persisted ~= "sent" or c.confirmation ~= "resolved" then
+      return false, "only resolved comments can be reopened"
+    end
+    c.confirmation = "pending"
+    return true
+  end)
+end
+
+---@param id string
+---@param ws_id? string
+---@return PideComment|nil, string|nil
+function M.dismiss(id, ws_id)
+  return mutate_comment(id, ws_id, "dismissed", function(c)
+    c.persisted = "dismissed"
+    c.selected = false
+    return true
+  end)
+end
+
+---@param id string
+---@param ws_id? string
+---@return PideComment|nil
+function M.get(id, ws_id)
+  if ws_id ~= nil then
+    local ws_store = store_by_ws[ws_id]
+    return ws_store and ws_store.by_id[id] or nil
+  end
+  local cur_ws = workspace.current()
+  if cur_ws then
+    local cur_store = store_by_ws[cur_ws.id]
+    if cur_store and cur_store.by_id[id] then
+      return cur_store.by_id[id]
+    end
+  end
+  for _, key in ipairs(ws_store_order) do
+    local ws_store = store_by_ws[key]
+    if ws_store and ws_store.by_id[id] then
+      return ws_store.by_id[id]
+    end
+  end
+  return nil
+end
+
+local function matches_filter(c, filter)
+  if not filter then
+    return true
+  end
+  if type(filter) == "function" then
+    return filter(c) == true
+  end
+  if filter.include_dismissed == false and c.persisted == "dismissed" then
+    return false
+  end
+  if filter.file ~= nil and c.file ~= filter.file then
+    return false
+  end
+  if filter.side ~= nil and c.side ~= filter.side then
+    return false
+  end
+  if filter.source_type ~= nil and c.source_type ~= filter.source_type then
+    return false
+  end
+  if filter.persisted ~= nil and c.persisted ~= filter.persisted then
+    return false
+  end
+  if filter.confirmation ~= nil and c.confirmation ~= filter.confirmation then
+    return false
+  end
+  if filter.anchor ~= nil and c.anchor ~= filter.anchor then
+    return false
+  end
+  if filter.selected ~= nil and c.selected ~= filter.selected then
+    return false
+  end
+  if filter.sendable ~= nil and M.is_sendable(c) ~= filter.sendable then
+    return false
+  end
+  return true
+end
+
+local function append_filtered(out, ws_store, filter)
+  if not ws_store then
+    return
+  end
+  for _, id in ipairs(ws_store.order) do
+    local c = ws_store.by_id[id]
+    if c and matches_filter(c, filter) then
+      table.insert(out, c)
+    end
+  end
+end
+
+---@param ws_id? string
+---@param filter? table|fun(c: PideComment): boolean
+---@return PideComment[]
+function M.list(ws_id, filter)
+  local out = {}
+  if ws_id ~= nil then
+    append_filtered(out, store_by_ws[ws_id], filter)
+    return out
+  end
+  for _, key in ipairs(ws_store_order) do
+    append_filtered(out, store_by_ws[key], filter)
+  end
+  return out
+end
+
+---@param ws_id string
+---@param file string
+---@param line integer
+---@param opts? PideCommentFindOpts
+---@return PideComment|nil, PideComment[]
+function M.find_at_line(ws_id, file, line, opts)
+  opts = opts or {}
+  local ws_store = store_by_ws[ws_id]
+  if not ws_store then
+    return nil, {}
+  end
+  local ws = workspace.get(ws_id)
+  local rel_file = (ws and comment_store.relative_path(ws.root, file)) or file
+  local matches = {}
+  for _, id in ipairs(ws_store.order) do
+    local c = ws_store.by_id[id]
+    if c and c.file == rel_file then
+      local ok_dismissed = opts.include_dismissed == true or c.persisted ~= "dismissed"
+      local ok_side = opts.side == nil or c.side == opts.side
+      local ok_source = opts.source_type == nil or c.source_type == opts.source_type
+      if ok_dismissed and ok_side and ok_source then
+        if line >= c.range.start_line and line <= c.range.end_line then
+          table.insert(matches, c)
+        end
+      end
+    end
+  end
+  if #matches == 0 then
+    return nil, matches
+  end
+
+  local best = matches[1]
+  for i = 2, #matches do
+    local cur = matches[i]
+    local best_resolved = best.confirmation == "resolved"
+    local cur_resolved = cur.confirmation == "resolved"
+    if best_resolved and not cur_resolved then
+      best = cur
+    elseif best_resolved == cur_resolved then
+      local best_span = best.range.end_line - best.range.start_line
+      local cur_span = cur.range.end_line - cur.range.start_line
+      if cur_span <= best_span then
+        best = cur
+      end
+    end
+  end
+  return best, matches
+end
+
+---@param ws table
+---@return PideComment[], string|nil
+function M.restore_workspace(ws)
+  local saved, read_err = comment_store.load_workspace(ws)
+  if not saved then
+    return {}, read_err
+  end
+
+  local ws_store = ensure_ws_store(ws.id)
+  local max_seq = 0
+  local restored = {}
+  for _, raw in ipairs(saved.comments or {}) do
+    if type(raw) == "table" and type(raw.id) == "string" and raw.id ~= "" then
+      local seq = parse_comment_seq(raw.id)
+      if seq and seq > max_seq then
+        max_seq = seq
+      end
+      -- Per-workspace stores keep immutable comment IDs intact across workspaces (ADR-0003).
+      if ws_store.by_id[raw.id] then
+        table.insert(restored, ws_store.by_id[raw.id])
+      else
+        local comment = comment_store.normalize_restored(ws, raw)
+        ws_store.by_id[comment.id] = comment
+        table.insert(ws_store.order, comment.id)
+        table.insert(restored, comment)
+      end
+    end
+  end
+
+  local saved_next = tonumber(saved.next_seq) or 1
+  ws_store.next_seq = math.max(ws_store.next_seq, saved_next, max_seq + 1)
+  emit_change({ type = "restored", ws_id = ws.id, count = #restored })
+  return restored, nil
+end
+
+---@param fn fun(ev: table)
+---@return fun() unsubscribe
+function M.on_change(fn)
+  table.insert(change_listeners, fn)
+  return function()
+    for i = #change_listeners, 1, -1 do
+      if change_listeners[i] == fn then
+        table.remove(change_listeners, i)
+      end
+    end
+  end
+end
+
+function M.reset()
+  store_by_ws = {}
+  ws_store_order = {}
+  emit_change({ type = "reset" })
+  change_listeners = {}
+end
+
+return M
