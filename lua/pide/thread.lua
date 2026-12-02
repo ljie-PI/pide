@@ -454,14 +454,13 @@ end
 ---@param thread_id string
 ---@param viewed boolean
 function M.set_viewed(thread_id, viewed)
-  local th = threads[thread_id]
-  if not th then
+  if viewed then
+    M.mark_read(thread_id)
     return
   end
-  local rt = runtime_for(th)
-  rt.viewed = viewed == true
-  if viewed and th.status == "unread" and not thread_store.is_workspace_read_only(th.ws_id) then
-    rt:set_status("idle")
+  local th = threads[thread_id]
+  if th then
+    runtime_for(th).viewed = false
   end
 end
 

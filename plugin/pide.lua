@@ -6,7 +6,13 @@ vim.g.loaded_pide = 1
 require("pide.buffer_guard").track_new_files()
 
 vim.api.nvim_create_user_command("PideSend", function(command)
-  require("pide.views").send_command(command.args, command.bang)
+  local res, err = require("pide.thread_actions").send_command({
+    args = command.args,
+    bang = command.bang,
+  })
+  if not res and err then
+    vim.notify("pide: PideSend failed: " .. tostring(err), vim.log.levels.WARN)
+  end
 end, { nargs = "*", bang = true, desc = "Send prompt to active Pide thread" })
 
 vim.api.nvim_create_user_command("PideTabNext", function()

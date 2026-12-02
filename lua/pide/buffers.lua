@@ -14,11 +14,10 @@ local registry = {}
 local unsubscribe_events = nil
 local ts_degraded_hooks = {}
 
-local function split_lines(text)
-  if not text or text == "" then
-    return {}
+local function notify_ts_state(thread_id)
+  for _, fn in ipairs(ts_degraded_hooks) do
+    pcall(fn, thread_id)
   end
-  return vim.split(text, "\n", { plain = true })
 end
 
 local function apply_ts_degradation(entry)
@@ -34,9 +33,10 @@ local function apply_ts_degradation(entry)
       vim.wo[win].foldmethod = "manual"
       vim.wo[win].foldenable = false
     end
-    for _, fn in ipairs(ts_degraded_hooks) do
-      pcall(fn, entry.thread_id)
-    end
+    notify_ts_state(entry.thread_id)
+  elseif line_count <= TS_DEGRADE_THRESHOLD and entry.ts_degraded then
+    entry.ts_degraded = false
+    notify_ts_state(entry.thread_id)
   end
 end
 
@@ -103,7 +103,7 @@ local function flush_stream_tail(entry)
 
   local tail_lines =
     transcript_format.format_assistant_block(entry.stream_text, entry.stream_thinking, nil)
-  for _, line in ipairs(entry.live_tools) do
+  for _, line in ipairs(transcript_format.format_live_tools(entry.live_tools)) do
     table.insert(tail_lines, line)
   end
 
@@ -134,11 +134,40 @@ local function schedule_stream_flush(entry)
 end
 
 local function sync_composer_draft(entry)
-  if not entry.cbuf or not vim.api.nvim_buf_is_valid(entry.cbuf) then
+  if entry.syncing_composer or not entry.cbuf or not vim.api.nvim_buf_is_valid(entry.cbuf) then
     return
   end
   local lines = vim.api.nvim_buf_get_lines(entry.cbuf, 0, -1, false)
   thread.update_draft(entry.thread_id, table.concat(lines, "\n"))
+end
+
+local function update_live_tool_end(entry, ev)
+  for i = #entry.live_tools, 1, -1 do
+    local item = entry.live_tools[i]
+    if
+      item.running
+      and (
+        (ev.tool_call_id and item.id == ev.tool_call_id)
+        or (not ev.tool_call_id and item.name == ev.tool_name)
+      )
+    then
+      item.running = false
+      item.is_error = ev.is_error == true
+      if type(ev.result) == "string" and ev.result ~= "" then
+        item.summary = ev.result:match("^([^\n]+)") or ""
+        if #item.summary > 80 then
+          item.summary = item.summary:sub(1, 77) .. "..."
+        end
+      end
+      return
+    end
+  end
+  table.insert(entry.live_tools, {
+    id = ev.tool_call_id,
+    name = ev.tool_name or "tool",
+    running = false,
+    is_error = ev.is_error == true,
+  })
 end
 
 local function wire_thread_events()
@@ -152,18 +181,29 @@ local function wire_thread_events()
     end
     if ev.type == "text_delta" or ev.type == "thinking_delta" then
       M.append_stream_delta(entry.thread_id, ev.type, ev.delta or "")
-    elseif ev.type == "tool_execution_start" then
-      for _, l in ipairs(transcript_format.format_live_tool(ev.tool_name, ev.args)) do
-        table.insert(entry.live_tools, l)
+    elseif ev.type == "turn_end" then
+      if entry.stream_text ~= "" and not vim.endswith(entry.stream_text, "\n\n") then
+        entry.pending_text = entry.pending_text .. "\n\n"
+        schedule_stream_flush(entry)
       end
+    elseif ev.type == "tool_execution_start" then
+      table.insert(entry.live_tools, {
+        id = ev.tool_call_id,
+        name = ev.tool_name or "tool",
+        args = ev.args,
+        running = true,
+      })
+      schedule_stream_flush(entry)
+    elseif ev.type == "tool_execution_end" then
+      update_live_tool_end(entry, ev)
       schedule_stream_flush(entry)
     elseif ev.type == "agent_end" or ev.type == "aborted" or ev.type == "error" then
       -- Reset streaming tail and re-render from authoritative get_entries (ADR-0001).
       reset_stream_state(entry)
-      M.render_thread(entry.thread_id)
+      M.render_thread(entry.thread_id, { preserve_window = true })
     elseif ev.type == "status_changed" and ev.status == "idle" and entry.stream_tail_start then
       reset_stream_state(entry)
-      M.render_thread(entry.thread_id)
+      M.render_thread(entry.thread_id, { preserve_window = true })
     end
   end)
 end
@@ -183,8 +223,6 @@ function M.ensure(thread_id)
     and vim.api.nvim_buf_is_valid(existing.tbuf)
     and vim.api.nvim_buf_is_valid(existing.cbuf)
   then
-    th.tbuf = existing.tbuf
-    th.cbuf = existing.cbuf
     return existing, nil
   end
   if existing then
@@ -193,8 +231,6 @@ function M.ensure(thread_id)
 
   local tbuf = create_named_scratch("pide://thread/" .. thread_id, true)
   local cbuf = create_named_scratch("pide://composer/" .. thread_id, false)
-  th.tbuf = tbuf
-  th.cbuf = cbuf
 
   local entry = {
     thread_id = thread_id,
@@ -212,6 +248,7 @@ function M.ensure(thread_id)
     live_tools = {},
     stream_tail_start = nil,
     stream_timer = nil,
+    syncing_composer = false,
   }
   registry[thread_id] = entry
 
@@ -246,26 +283,62 @@ function M.ensure(thread_id)
       end
     end,
   })
+  vim.api.nvim_create_autocmd("BufWipeout", {
+    group = augroup,
+    buffer = cbuf,
+    callback = function()
+      if registry[thread_id] == entry then
+        stop_stream_timer(entry)
+        registry[thread_id] = nil
+      end
+    end,
+  })
 
-  if th.composer_draft and th.composer_draft ~= "" then
-    vim.api.nvim_buf_set_lines(cbuf, 0, -1, false, split_lines(th.composer_draft))
-  end
-
+  M.sync_composer_from_thread(thread_id)
   M.render_thread(thread_id)
   return entry, nil
 end
 
 ---@param thread_id string
-function M.render_thread(thread_id)
+---@return { tbuf: integer, cbuf: integer }|nil
+function M.get_buffers(thread_id)
+  local entry = registry[thread_id]
+  if entry and vim.api.nvim_buf_is_valid(entry.tbuf) and vim.api.nvim_buf_is_valid(entry.cbuf) then
+    return { tbuf = entry.tbuf, cbuf = entry.cbuf }
+  end
+  return nil
+end
+
+---@param thread_id string
+---@param opts? { preserve_window?: boolean }
+function M.render_thread(thread_id, opts)
+  opts = opts or {}
   local th = thread.get(thread_id)
   local entry = registry[thread_id]
   if not th or not entry or not vim.api.nvim_buf_is_valid(entry.tbuf) then
     return
   end
 
+  local prev_count = vim.api.nvim_buf_line_count(entry.tbuf)
+  local wins = vim.fn.win_findbuf(entry.tbuf)
+  local saved_views = {}
+  for _, win in ipairs(wins) do
+    local ok_v, view = pcall(vim.api.nvim_win_call, win, vim.fn.winsaveview)
+    if ok_v and view then
+      saved_views[win] = {
+        view = view,
+        at_bottom = view.lnum >= prev_count,
+      }
+    end
+  end
+
   local all_lines = transcript_format.render_thread_lines(th)
   entry.all_lines = all_lines
-  local start_idx = math.max(1, #all_lines - LAZY_WINDOW_LINES + 1)
+  local target_window = LAZY_WINDOW_LINES
+  if opts.preserve_window then
+    target_window = math.max(LAZY_WINDOW_LINES, prev_count)
+  end
+  local start_idx = math.max(1, #all_lines - target_window + 1)
   entry.window_start = start_idx
 
   local visible = {}
@@ -276,6 +349,24 @@ function M.render_thread(thread_id)
   write_readonly_range(entry.tbuf, 0, -1, visible)
   entry.full_renders = entry.full_renders + 1
   entry.stream_tail_start = nil
+
+  local new_count = vim.api.nvim_buf_line_count(entry.tbuf)
+  for win, saved in pairs(saved_views) do
+    if vim.api.nvim_win_is_valid(win) then
+      local view = saved.view
+      if saved.at_bottom then
+        view.lnum = new_count
+        view.topline = math.max(1, new_count - vim.api.nvim_win_get_height(win) + 1)
+      else
+        view.lnum = math.min(new_count, math.max(1, view.lnum))
+        view.topline = math.min(new_count, math.max(1, view.topline))
+      end
+      pcall(vim.api.nvim_win_call, win, function()
+        vim.fn.winrestview(view)
+      end)
+    end
+  end
+
   apply_ts_degradation(entry)
 end
 
@@ -298,9 +389,12 @@ function M.prepend_history(thread_id, chunk_size)
   end
 
   local wins = vim.fn.win_findbuf(entry.tbuf)
-  local saved_cursors = {}
+  local saved_views = {}
   for _, win in ipairs(wins) do
-    saved_cursors[win] = vim.api.nvim_win_get_cursor(win)
+    local ok_v, view = pcall(vim.api.nvim_win_call, win, vim.fn.winsaveview)
+    if ok_v and view then
+      saved_views[win] = view
+    end
   end
 
   write_readonly_range(entry.tbuf, 0, 0, prepend)
@@ -309,10 +403,14 @@ function M.prepend_history(thread_id, chunk_size)
     entry.stream_tail_start = entry.stream_tail_start + #prepend
   end
 
-  for win, pos in pairs(saved_cursors) do
+  local max_l = vim.api.nvim_buf_line_count(entry.tbuf)
+  for win, view in pairs(saved_views) do
     if vim.api.nvim_win_is_valid(win) then
-      local max_l = vim.api.nvim_buf_line_count(entry.tbuf)
-      vim.api.nvim_win_set_cursor(win, { math.min(max_l, pos[1] + #prepend), pos[2] })
+      view.lnum = math.min(max_l, view.lnum + #prepend)
+      view.topline = math.min(max_l, view.topline + #prepend)
+      pcall(vim.api.nvim_win_call, win, function()
+        vim.fn.winrestview(view)
+      end)
     end
   end
 
@@ -364,9 +462,25 @@ function M.set_composer_text(thread_id, text)
   if not entry or not vim.api.nvim_buf_is_valid(entry.cbuf) then
     return
   end
-  local lines = text == "" and { "" } or split_lines(text)
+  local lines = (text == nil or text == "") and { "" } or transcript_format.split_lines(text)
+  entry.syncing_composer = true
   vim.api.nvim_buf_set_lines(entry.cbuf, 0, -1, false, lines)
+  entry.syncing_composer = false
   sync_composer_draft(entry)
+end
+
+---@param thread_id string
+function M.sync_composer_from_thread(thread_id)
+  local th = thread.get(thread_id)
+  local entry = registry[thread_id]
+  if not th or not entry or not vim.api.nvim_buf_is_valid(entry.cbuf) then
+    return
+  end
+  local draft = th.composer_draft or ""
+  local lines = draft == "" and { "" } or transcript_format.split_lines(draft)
+  entry.syncing_composer = true
+  vim.api.nvim_buf_set_lines(entry.cbuf, 0, -1, false, lines)
+  entry.syncing_composer = false
 end
 
 ---@param fn fun(thread_id: string)

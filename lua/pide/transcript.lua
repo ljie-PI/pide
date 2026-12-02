@@ -74,6 +74,7 @@ local function normalize_entry_message(entry, session_file)
       tool_name = raw.toolName,
       is_error = raw.isError == true,
       text = M.extract_text(raw.content),
+      details = type(raw.details) == "table" and raw.details or nil,
       ts = entry.timestamp,
       entry_id = entry.id,
       session_file = session_file,
