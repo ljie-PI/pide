@@ -457,7 +457,37 @@ test(
         "winbar must refresh immediately on >2000-line TS degradation"
       )
 
+      -- Switching away from a >500-line Thread and back must preserve row and composer focus.
+      local app_buf = vim.fn.bufadd(ws.root .. "/app.lua")
+      vim.fn.bufload(app_buf)
+      local app_tab_idx = tabline.register_file_tab(ws.id, app_buf)
+      assert(tabline.open_thread(th.id))
+      local layout_perf = assert(require("pide.views").current_thread_windows())
+      vim.api.nvim_win_set_cursor(layout_perf.twin, { 120, 0 })
+      vim.api.nvim_set_current_win(layout_perf.cwin)
+      assert(tabline.activate_tab(app_tab_idx))
+      assert(vim.api.nvim_get_current_buf() == app_buf)
+      assert(vim.wo[0].foldenable == true, "returning to file from >2k thread must restore folding")
+      assert(tabline.open_thread(th.id))
+      local restored_layout = assert(require("pide.views").current_thread_windows())
+      assert(
+        vim.api.nvim_win_get_cursor(restored_layout.twin)[1] == 120,
+        "Thread transcript cursor row must survive Thread -> File -> Thread switch"
+      )
+      assert(
+        vim.api.nvim_get_current_win() == restored_layout.cwin,
+        "Composer focus must survive Thread -> File -> Thread switch"
+      )
+
+      -- Citation split from a >2k degraded Thread must not inherit foldenable=false.
+      local split_res =
+        assert(require("pide.buffer_guard").open_file_safely(ws.root .. "/other.lua", 1))
+      assert(vim.wo[split_res.win].foldenable == true, "citation split must restore foldenable")
+      assert(vim.wo[split_res.win].winbar == "")
+
       -- Switching to a non-degraded Thread restores window foldenable.
+      assert(tabline.open_thread(th.id))
+      twin = assert(require("pide.views").current_thread_windows()).twin
       local short_th = assert(thread.create({
         ws_id = ws.id,
         title = "Short",

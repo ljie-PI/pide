@@ -13,6 +13,7 @@ local last_file_ws_by_tab = {}
 local before_switch_hooks = {}
 local tabline_augroup = nil
 local thread_event_unsub = nil
+local in_switch = false
 
 local function current_tab()
   return vim.api.nvim_get_current_tabpage()
@@ -231,6 +232,9 @@ local function ensure_enabled()
   vim.api.nvim_create_autocmd("BufLeave", {
     group = tabline_augroup,
     callback = function()
+      if in_switch then
+        return
+      end
       local ws = workspace.current()
       if ws then
         capture_tab_view(ws.id)
@@ -240,6 +244,9 @@ local function ensure_enabled()
   vim.api.nvim_create_autocmd("BufEnter", {
     group = tabline_augroup,
     callback = function(ev)
+      if in_switch then
+        return
+      end
       local ws = workspace.current()
       if not ws or not vim.api.nvim_buf_is_valid(ev.buf) then
         return
@@ -363,7 +370,12 @@ function M.activate_tab(idx, ws_id, opts)
   if not handler then
     return nil, "unsupported tab kind: " .. tostring(next_tab.kind)
   end
-  local ok, err = handler.activate(next_tab, target_ws, opts)
+  in_switch = true
+  local call_ok, ok, err = pcall(handler.activate, next_tab, target_ws, opts)
+  in_switch = false
+  if not call_ok then
+    return nil, tostring(ok)
+  end
   if not ok then
     return nil, err
   end
@@ -545,6 +557,7 @@ function M.reset()
   active_idx_by_ws = {}
   last_file_ws_by_tab = {}
   before_switch_hooks = {}
+  in_switch = false
 end
 
 return M

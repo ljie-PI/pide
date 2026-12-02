@@ -298,10 +298,7 @@ function M.open_file_safely(path, line)
 
   local target_win = vim.api.nvim_get_current_win()
   if created_split then
-    -- Clear inherited plugin panel options so code splits never keep Thread winbars/locks.
-    vim.wo[target_win].winfixbuf = false
-    vim.wo[target_win].winfixheight = false
-    vim.wo[target_win].winbar = ""
+    util.clear_panel_window_opts(target_win)
   end
 
   vim.cmd("edit " .. vim.fn.fnameescape(real_path))

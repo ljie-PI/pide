@@ -191,18 +191,23 @@ function M.refresh_winbars(tabpage)
   end
 end
 
----@return { tview: table|nil, cview: table|nil, focused: "thread"|"composer"|nil }
+---@return { tview: table|nil, cview: table|nil, focused: "thread"|"composer"|nil }|nil
 function M.capture_thread_view_state()
   local st, tab = tab_state()
+  local has_twin = is_valid_win_in_tab(st.twin, tab)
+  local has_cwin = is_valid_win_in_tab(st.cwin, tab)
+  if not has_twin and not has_cwin then
+    return nil
+  end
   local cur_win = vim.api.nvim_get_current_win()
   local tview, cview, focused = nil, nil, nil
-  if is_valid_win_in_tab(st.twin, tab) then
+  if has_twin then
     tview = vim.api.nvim_win_call(st.twin, vim.fn.winsaveview)
     if cur_win == st.twin then
       focused = "thread"
     end
   end
-  if is_valid_win_in_tab(st.cwin, tab) then
+  if has_cwin then
     cview = vim.api.nvim_win_call(st.cwin, vim.fn.winsaveview)
     if cur_win == st.cwin then
       focused = "composer"
@@ -326,12 +331,11 @@ local function release_thread_panes(st, tab, keep_win)
 
   local target = is_valid_win_in_tab(st.twin, tab) and st.twin
     or (is_valid_win_in_tab(st.cwin, tab) and st.cwin or pick_non_floating_win(tab))
+  local saved_fold = st.saved_fold
   st.twin = nil
   st.cwin = nil
-  apply_fold_state(st, target, false)
-  vim.wo[target].winfixbuf = false
-  vim.wo[target].winfixheight = false
-  vim.wo[target].winbar = ""
+  st.saved_fold = nil
+  util.clear_panel_window_opts(target, saved_fold)
   return target
 end
 
@@ -421,11 +425,7 @@ function M.reset()
         pcall(vim.api.nvim_win_close, st.cwin, true)
       end
       if is_valid_win_in_tab(st.twin, tab) then
-        pcall(function()
-          vim.wo[st.twin].winfixbuf = false
-          vim.wo[st.twin].winfixheight = false
-          vim.wo[st.twin].winbar = ""
-        end)
+        pcall(util.clear_panel_window_opts, st.twin, st.saved_fold)
       end
     end
   end

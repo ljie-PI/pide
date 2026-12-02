@@ -54,6 +54,7 @@ function M.attach(thread_id, nav)
       once = true,
       callback = function()
         attached_tbufs[tbuf] = nil
+        nav_by_thread[thread_id] = nil
       end,
     })
 
@@ -81,11 +82,13 @@ function M.attach(thread_id, nav)
     end, vim.tbl_extend("force", t_opts, { desc = "New Pide Thread" }))
 
     vim.keymap.set("n", "r", function()
-      local withdrawn = thread.withdraw_head_queue_item(thread_id)
+      local withdrawn, err = thread.withdraw_head_queue_item(thread_id)
       if withdrawn then
         buffers.sync_composer_from_thread(thread_id)
         views.refresh_winbars()
         util.notify("Withdrew queued prompt into composer", vim.log.levels.INFO)
+      elseif err == "read_only" then
+        util.notify("Workspace is read-only", vim.log.levels.WARN)
       else
         util.notify("No queued prompt to withdraw", vim.log.levels.INFO)
       end
@@ -128,7 +131,7 @@ function M.attach(thread_id, nav)
     })
 
     local _, key_err = send_keys.bind_composer(cbuf, pide.config.keys, function()
-      M.send_command({ args = "", bang = false })
+      M.send_command({ thread_id = thread_id, args = "", bang = false })
     end)
     if key_err then
       util.notify(key_err .. " (using safe defaults)", vim.log.levels.WARN)
@@ -172,7 +175,7 @@ function M.send_command(cmd_opts)
   end
 
   if not res then
-    if from_composer then
+    if from_composer and (th.composer_draft or "") == "" then
       thread.update_draft(tid, prev_draft)
     end
     buffers.sync_composer_from_thread(tid)

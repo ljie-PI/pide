@@ -83,6 +83,24 @@ function M.escape_statusline(text)
   return (tostring(text or ""):gsub("%%", "%%%%"))
 end
 
+---@param win integer
+---@param saved_fold? { foldmethod: string, foldenable: boolean }
+function M.clear_panel_window_opts(win, saved_fold)
+  if not win or not vim.api.nvim_win_is_valid(win) then
+    return
+  end
+  vim.wo[win].winfixbuf = false
+  vim.wo[win].winfixheight = false
+  vim.wo[win].winbar = ""
+  if saved_fold then
+    vim.wo[win].foldmethod = saved_fold.foldmethod
+    vim.wo[win].foldenable = saved_fold.foldenable
+  else
+    vim.wo[win].foldmethod = vim.go.foldmethod
+    vim.wo[win].foldenable = vim.go.foldenable
+  end
+end
+
 ---@param msg string
 ---@param level integer
 function M.notify(msg, level)
