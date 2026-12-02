@@ -111,11 +111,10 @@ local function test(name, fn)
 end
 
 test(
-  "fork_thread on unmaterialized Thread copies state, lineage, and enforces read_only",
+  "fork_thread on unmaterialized Thread copies state, lineage, plan, and enforces read_only",
   function()
     with_workspace("fork-unmat", function(ws)
       local thread = require("pide.thread")
-      local thread_fork = require("pide.thread_fork")
 
       local created_events = {}
       thread.on_event(function(ev)
@@ -132,6 +131,7 @@ test(
         thinking = "medium",
         composer_draft = "unsent draft",
         composer_refs = { "app.lua:1-2" },
+        plan = { title = "Plan A", steps = { "step 1" } },
         messages = {
           { role = "user", text = "local question" },
           { role = "assistant", text = "local answer" },
@@ -141,7 +141,7 @@ test(
       table.insert(src.queue.follow_up, { id = "q2", text = "follow1" })
       table.insert(src.queue.system, { id = "q3", text = "sys1" })
 
-      local child = assert(thread_fork.fork_thread(src.id))
+      local child = assert(thread.fork_thread(src.id))
       assert(child.id ~= src.id)
       assert(child.backend_session_id == nil and child.session_file == nil)
       assert(child.parent_id == src.id)
@@ -153,18 +153,21 @@ test(
       assert(child.thinking == "medium")
       assert(child.composer_draft == "unsent draft")
       assert(#child.composer_refs == 1 and child.composer_refs[1] == "app.lua:1-2")
+      assert(child.plan and child.plan.title == "Plan A" and child.plan.steps[1] == "step 1")
       assert(#child.messages == 2 and child.messages[1].text == "local question")
       assert(
         #child.queue.steering == 0 and #child.queue.follow_up == 0 and #child.queue.system == 0
       )
       assert(created_events[#created_events] == child.id)
 
-      -- Mutating child local data must not bleed into source.
+      -- Mutating child local data (including plan) must not bleed into source.
       table.insert(child.messages, { role = "user", text = "child only" })
       table.insert(child.composer_refs, "app.lua:3")
       child.composer_draft = "child draft"
+      child.plan.steps[1] = "mutated step"
       assert(#src.messages == 2)
       assert(#src.composer_refs == 1 and src.composer_draft == "unsent draft")
+      assert(src.plan.steps[1] == "step 1")
       assert(#src.queue.steering == 1 and #src.queue.follow_up == 1 and #src.queue.system == 1)
 
       -- Read-only workspace must reject fork cleanly.
@@ -176,91 +179,253 @@ test(
   end
 )
 
-test("fork_thread on materialized Pi Thread isolates session and guards history", function()
-  with_workspace("fork-mat", function(ws)
-    local thread = require("pide.thread")
-    local thread_fork = require("pide.thread_fork")
+test(
+  "fork_thread on materialized Pi Thread uses --fork, isolates session, guards history",
+  function()
+    with_workspace("fork-mat", function(ws)
+      local thread = require("pide.thread")
+      local thread_fork = require("pide.thread_fork")
 
-    local src = assert(thread.create({
-      ws_id = ws.id,
-      title = "MainPi",
-      provider = "mock-provider",
-      model = "mock-sonnet",
-      thinking = "high",
-    }))
-    assert(thread.send(src.id, "first prompt"))
-    wait_idle(src, 2)
-    assert(thread.send(src.id, "second prompt"))
-    wait_idle(src, 4)
+      local src = assert(thread.create({
+        ws_id = ws.id,
+        title = "MainPi",
+        provider = "mock-provider",
+        model = "mock-sonnet",
+        thinking = "high",
+      }))
+      assert(thread.send(src.id, "first prompt"))
+      wait_idle(src, 2)
+      assert(thread.send(src.id, "second prompt"))
+      wait_idle(src, 4)
 
-    local leaf_before = src.leaf_entry_id
-    local src_session_id = src.backend_session_id
-    local src_session_file = src.session_file
-    local src_client = thread.get_client(src.id)
-    assert(leaf_before ~= nil and src_session_id ~= nil and src_session_file ~= nil)
-    assert(src_client ~= nil and src_client:is_alive())
+      local leaf_before = src.leaf_entry_id
+      local src_session_id = src.backend_session_id
+      local src_session_file = src.session_file
+      local src_client = thread.get_client(src.id)
+      local src_disk_before = read_file(src_session_file)
+      assert(leaf_before ~= nil and src_session_id ~= nil and src_session_file ~= nil)
+      assert(src_client ~= nil and src_client:is_alive())
 
-    -- Historical entry_id must be rejected in Phase 1.
-    local bad, bad_err = thread.fork(src.id, { entry_id = src.messages[1].entry_id })
-    assert(bad == nil and bad_err == thread_fork.PHASE1_HISTORY_FORK_ERR)
-    assert(#thread.list(ws.id) == 1)
+      -- Historical entry_id must be rejected in Phase 1.
+      local bad, bad_err = thread.fork(src.id, { entry_id = src.messages[1].entry_id })
+      assert(bad == nil and bad_err == thread_fork.PHASE1_HISTORY_FORK_ERR)
+      assert(#thread.list(ws.id) == 1)
 
-    -- Fork while source is actively running with queued items; source must remain untouched.
-    assert(thread.send(src.id, "HOLD:active"))
-    assert(thread.send(src.id, "queued parent follow"))
-    assert(thread.send(src.id, "queued parent steer", { steer = true }))
-    table.insert(src.queue.system, { id = "sys-parent", text = "parent sys" })
-    assert(src.status == "running")
+      local child = assert(thread.fork(src.id))
+      assert(child.id ~= src.id)
+      assert(child.origin == "fork")
+      assert(child.parent_id == src.id)
+      assert(#child.parent_ids == 1 and child.parent_ids[1] == src.id)
+      assert(child.fork_entry_id == leaf_before)
+      assert(#child.entry_lineage == 1)
+      assert(child.entry_lineage[1].thread_id == src.id)
+      assert(child.entry_lineage[1].entry_id == leaf_before)
 
-    local child = assert(thread.fork(src.id))
-    assert(child.id ~= src.id)
-    assert(child.origin == "fork")
-    assert(child.parent_id == src.id)
-    assert(#child.parent_ids == 1 and child.parent_ids[1] == src.id)
-    assert(child.fork_entry_id == leaf_before)
-    assert(#child.entry_lineage == 1)
-    assert(child.entry_lineage[1].thread_id == src.id)
-    assert(child.entry_lineage[1].entry_id == leaf_before)
+      assert(child.backend_session_id ~= nil and child.backend_session_id ~= src_session_id)
+      assert(child.session_file ~= nil and child.session_file ~= src_session_file)
+      assert(vim.fn.filereadable(child.session_file) == 1)
+      local child_header = vim.json.decode(vim.fn.readfile(child.session_file, "", 1)[1])
+      assert(child_header.parentSession == src_session_file)
+      assert(read_file(src_session_file) == src_disk_before)
 
-    assert(child.backend_session_id ~= nil and child.backend_session_id ~= src_session_id)
-    assert(child.session_file ~= nil and child.session_file ~= src_session_file)
-    assert(vim.fn.filereadable(child.session_file) == 1)
-    local child_header = vim.json.decode(vim.fn.readfile(child.session_file, "", 1)[1])
-    assert(child_header.parentSession == src_session_file)
+      assert(#child.messages == 4)
+      for _, msg in ipairs(child.messages) do
+        assert(msg.session_file == child.session_file, "dedup key must use child session_file")
+      end
+      assert(
+        #child.queue.steering == 0 and #child.queue.follow_up == 0 and #child.queue.system == 0
+      )
+      assert(child.status == "idle")
+      local child_client = thread.get_client(child.id)
+      assert(child_client ~= nil and child_client ~= src_client and child_client:is_alive())
 
-    assert(#child.messages == 4)
-    for _, msg in ipairs(child.messages) do
-      assert(msg.session_file == child.session_file, "dedup key must use child session_file")
-    end
-    assert(#child.queue.steering == 0 and #child.queue.follow_up == 0 and #child.queue.system == 0)
-    assert(child.status == "idle")
-    local child_client = thread.get_client(child.id)
-    assert(child_client ~= nil and child_client ~= src_client and child_client:is_alive())
+      -- Source's client and session must remain 100% untouched.
+      assert(thread.get_client(src.id) == src_client)
+      assert(src.backend_session_id == src_session_id)
+      assert(src.session_file == src_session_file)
 
-    -- Source's live run, client, session, and queues must be 100% untouched.
-    assert(src.status == "running")
-    assert(thread.get_client(src.id) == src_client)
-    assert(src.backend_session_id == src_session_id)
-    assert(src.session_file == src_session_file)
-    assert(#src.queue.follow_up == 1 and #src.queue.steering == 1 and #src.queue.system == 1)
-    assert(thread.stop(src.id))
+      -- Child can immediately continue chatting and fork a grandchild with chained lineage.
+      assert(thread.send(child.id, "child follow prompt"))
+      wait_idle(child, 6)
+      local grandchild = assert(thread.fork(child.id))
+      assert(grandchild.parent_id == child.id)
+      assert(#grandchild.entry_lineage == 2)
+      assert(
+        grandchild.entry_lineage[1].thread_id == src.id
+          and grandchild.entry_lineage[1].entry_id == leaf_before
+      )
+      assert(
+        grandchild.entry_lineage[2].thread_id == child.id
+          and grandchild.entry_lineage[2].entry_id == child.leaf_entry_id
+      )
+    end)
+  end
+)
 
-    -- Child can immediately continue chatting and fork a grandchild with chained lineage.
-    assert(thread.send(child.id, "child follow prompt"))
-    wait_idle(child, 6)
-    local grandchild = assert(thread.fork(child.id))
-    assert(grandchild.parent_id == child.id)
-    assert(#grandchild.entry_lineage == 2)
-    assert(
-      grandchild.entry_lineage[1].thread_id == src.id
-        and grandchild.entry_lineage[1].entry_id == leaf_before
-    )
-    assert(
-      grandchild.entry_lineage[2].thread_id == child.id
-        and grandchild.entry_lineage[2].entry_id == child.leaf_entry_id
-    )
-  end)
-end)
+test(
+  "forking a running Thread never spawns concurrent Pi writer or leaks in-flight prompt",
+  function()
+    with_workspace("fork-running", function(ws)
+      local thread = require("pide.thread")
+
+      local src = assert(thread.create({
+        ws_id = ws.id,
+        title = "RunningSrc",
+        provider = "mock-provider",
+        model = "mock-sonnet",
+        thinking = "high",
+      }))
+      assert(thread.send(src.id, "committed one"))
+      wait_idle(src, 2)
+      assert(thread.send(src.id, "committed two"))
+      wait_idle(src, 4)
+
+      local leaf_before = src.leaf_entry_id
+      local src_client = thread.get_client(src.id)
+      local src_session_file = src.session_file
+
+      assert(thread.send(src.id, "HOLD:inflight-secret"))
+      assert(thread.send(src.id, "queued parent follow"))
+      assert(thread.send(src.id, "queued parent steer", { steer = true }))
+      table.insert(src.queue.system, { id = "sys-parent", text = "parent sys" })
+      assert(src.status == "running")
+
+      local child = assert(thread.fork(src.id))
+      assert(child.id ~= src.id)
+      assert(child.origin == "fork" and child.parent_id == src.id)
+      assert(#child.parent_ids == 1 and child.parent_ids[1] == src.id)
+      assert(child.fork_entry_id == leaf_before)
+      assert(#child.entry_lineage == 1 and child.entry_lineage[1].entry_id == leaf_before)
+
+      -- ADR-0001 single-writer: no concurrent Pi process on source.session_file!
+      assert(thread.get_client(child.id) == nil)
+      assert(child.backend_session_id == nil and child.session_file == nil)
+      assert(#child.messages == 4)
+      for _, msg in ipairs(child.messages) do
+        assert(
+          not (msg.text or ""):find("HOLD:inflight-secret", 1, true),
+          "in-flight prompt must never leak into forked child"
+        )
+      end
+      assert(
+        #child.queue.steering == 0 and #child.queue.follow_up == 0 and #child.queue.system == 0
+      )
+
+      -- Source's active turn, client, session, and queues remain 100% untouched.
+      assert(src.status == "running")
+      assert(thread.get_client(src.id) == src_client)
+      assert(src.session_file == src_session_file)
+      assert(#src.queue.follow_up == 1 and #src.queue.steering == 1 and #src.queue.system == 1)
+      assert(thread.stop(src.id))
+
+      -- Child lazily materializes its own independent Pi session on first prompt.
+      assert(thread.send(child.id, "child fresh turn"))
+      wait_idle(child, 6)
+      assert(child.session_file ~= nil and child.session_file ~= src_session_file)
+    end)
+  end
+)
+
+test(
+  "backend_session_id-only thread resolves .pide/sessions and interrupted leaf forks cleanly",
+  function()
+    with_workspace("fork-resolve-interrupted", function(ws)
+      local thread = require("pide.thread")
+
+      local sessions_dir = ws.root .. "/.pide/sessions"
+      vim.fn.mkdir(sessions_dir, "p")
+
+      -- 1) backend_session_id-only Thread (session_file = nil) resolves from .pide/sessions/.
+      local sid = "11111111-2222-3333-4444-555555555555"
+      local resolved_path = sessions_dir .. "/2026-12-03T00-00-00Z_" .. sid .. ".jsonl"
+      vim.fn.writefile({
+        vim.json.encode({ type = "session", id = sid, cwd = ws.root }),
+        vim.json.encode({
+          type = "message",
+          id = "e1",
+          parentId = vim.NIL,
+          message = { role = "user", content = { { type = "text", text = "id-only q" } } },
+        }),
+        vim.json.encode({
+          type = "message",
+          id = "e2",
+          parentId = "e1",
+          message = { role = "assistant", content = { { type = "text", text = "id-only a" } } },
+        }),
+      }, resolved_path)
+      local id_disk_before = read_file(resolved_path)
+
+      local id_src = assert(thread.create({
+        ws_id = ws.id,
+        title = "IdOnlySrc",
+        backend_session_id = sid,
+        session_file = nil,
+      }))
+      local id_child = assert(thread.fork(id_src.id))
+      assert(id_child.backend_session_id ~= nil and id_child.backend_session_id ~= sid)
+      assert(id_child.session_file ~= nil and id_child.session_file ~= resolved_path)
+      assert(#id_child.messages == 2 and id_child.messages[2].text == "id-only a")
+      assert(id_child.fork_entry_id == "e2" and id_child.leaf_entry_id == "e2")
+      assert(read_file(resolved_path) == id_disk_before)
+
+      -- 2) Interrupted Thread with hanging user leaf preserves hanging leaf via `--fork`.
+      local hang_sid = "66666666-7777-8888-9999-aaaaaaaaaaaa"
+      local hang_path = sessions_dir .. "/mock_" .. hang_sid .. ".jsonl"
+      vim.fn.writefile({
+        vim.json.encode({ type = "session", id = hang_sid, cwd = ws.root }),
+        vim.json.encode({
+          type = "message",
+          id = "e1",
+          parentId = vim.NIL,
+          message = { role = "user", content = { { type = "text", text = "first q" } } },
+        }),
+        vim.json.encode({
+          type = "message",
+          id = "e2",
+          parentId = "e1",
+          message = { role = "assistant", content = { { type = "text", text = "first a" } } },
+        }),
+        vim.json.encode({
+          type = "message",
+          id = "e3",
+          parentId = "e2",
+          message = { role = "user", content = { { type = "text", text = "hanging user leaf" } } },
+        }),
+      }, hang_path)
+      local hang_disk_before = read_file(hang_path)
+
+      local hang_src = assert(thread.create({
+        ws_id = ws.id,
+        title = "InterruptedSrc",
+        backend_session_id = hang_sid,
+        session_file = hang_path,
+        leaf_entry_id = "e3",
+        messages = {
+          { role = "user", text = "first q", entry_id = "e1", session_file = hang_path },
+          { role = "assistant", text = "first a", entry_id = "e2", session_file = hang_path },
+          {
+            role = "user",
+            text = "hanging user leaf",
+            entry_id = "e3",
+            session_file = hang_path,
+          },
+        },
+      }))
+      hang_src.status = "interrupted"
+
+      local hang_child = assert(thread.fork(hang_src.id))
+      assert(hang_child.session_file ~= nil and hang_child.session_file ~= hang_path)
+      assert(hang_child.fork_entry_id == "e3" and hang_child.leaf_entry_id == "e3")
+      assert(#hang_child.messages == 3)
+      assert(
+        hang_child.messages[3].role == "user"
+          and hang_child.messages[3].text == "hanging user leaf"
+          and hang_child.messages[3].entry_id == "e3"
+      )
+      assert(read_file(hang_path) == hang_disk_before)
+    end)
+  end
+)
 
 test("post-fork sends, queues, drafts, and model/thinking changes are fully isolated", function()
   with_workspace("fork-isolation", function(ws)
@@ -660,6 +825,221 @@ test("Thread buffer f keymap and ⋯ menu Fork / Thread Tree work end-to-end", f
     assert(views.current_thread_windows() ~= nil)
   end)
 end)
+
+test("<leader>at toggles Thread Tree open/closed standalone without pide.setup()", function()
+  local workspace = require("pide.workspace")
+  local keys = require("pide.keys")
+  local thread = require("pide.thread")
+  local thread_tree = require("pide.thread_tree")
+  local view_stack = require("pide.view_stack")
+  local orig_cwd = vim.fn.getcwd()
+  local repo = make_git_repo("tree-toggle-standalone")
+
+  local ok, err = pcall(function()
+    -- Deliberately do NOT call pide.setup() to verify keys.lua direct wiring.
+    local ws = assert(workspace.open_default(repo, { silent = true }))
+    vim.cmd("edit " .. vim.fn.fnameescape(repo .. "/app.lua"))
+    local code_buf = vim.api.nvim_get_current_buf()
+    local th = assert(thread.create({ ws_id = ws.id, title = "ToggleRoot" }))
+
+    assert(keys.dispatch_key("t") == true)
+    assert(view_stack.depth() == 1)
+    local st = assert(thread_tree.current())
+    assert(vim.api.nvim_buf_get_name(st.frame.buf):find("pide://tree/" .. th.id, 1, true))
+
+    -- Second dispatch_key("t") toggles Thread Tree closed and restores code buffer.
+    assert(keys.dispatch_key("t") == true)
+    assert(view_stack.depth() == 0)
+    assert(thread_tree.current() == nil)
+    assert(vim.api.nvim_get_current_buf() == code_buf)
+  end)
+
+  reset_all()
+  cleanup_nvim(orig_cwd)
+  vim.fn.delete(repo, "rf")
+  if not ok then
+    error(err)
+  end
+end)
+
+test(
+  "pop_view reconciles docks, keeps focus on main window, and restores single-pane Thread",
+  function()
+    with_workspace("view-stack-docks-thread", function(ws, repo)
+      local keys = require("pide.keys")
+      local nav = require("pide.nav")
+      local tabline = require("pide.tabline")
+      local thread = require("pide.thread")
+      local view_stack = require("pide.view_stack")
+      local views = require("pide.views")
+
+      vim.cmd("edit " .. vim.fn.fnameescape(repo .. "/app.lua"))
+      local code_buf = vim.api.nvim_get_current_buf()
+      local code_win = vim.api.nvim_get_current_win()
+      local th = assert(thread.create({ ws_id = ws.id, title = "DockRoot" }))
+
+      -- Case 1: Nav open, Shelf closed BEFORE push -> close Nav & open Shelf inside Tree -> pop!
+      assert(nav.open_nav())
+      vim.api.nvim_set_current_win(code_win)
+      assert(nav.current_nav() ~= nil and nav.current_queue_shelf() == nil)
+
+      keys.dispatch_key("t")
+      assert(view_stack.depth() == 1)
+      nav.close_nav()
+      assert(nav.open_queue_shelf())
+      assert(nav.current_nav() == nil and nav.current_queue_shelf() ~= nil)
+
+      assert(view_stack.pop_view())
+      assert(view_stack.depth() == 0)
+      assert(nav.current_nav() ~= nil, "Nav open before push must be re-opened on pop")
+      assert(nav.current_queue_shelf() == nil, "Shelf opened inside Tree must be closed on pop")
+      assert(
+        vim.api.nvim_get_current_win() == code_win,
+        "re-opened dock must never steal focus from restored main window"
+      )
+      assert(vim.api.nvim_get_current_buf() == code_buf)
+      nav.close_nav()
+
+      -- Case 2: Nav closed, Shelf open BEFORE push -> open Nav & close Shelf inside Tree -> pop!
+      assert(nav.open_queue_shelf())
+      vim.api.nvim_set_current_win(code_win)
+      keys.dispatch_key("t")
+      assert(nav.open_nav())
+      nav.close_queue_shelf()
+      assert(nav.current_nav() ~= nil and nav.current_queue_shelf() == nil)
+
+      assert(view_stack.pop_view())
+      assert(nav.current_nav() == nil, "Nav opened inside Tree must be closed on pop")
+      assert(nav.current_queue_shelf() ~= nil, "Shelf open before push must be re-opened on pop")
+      assert(
+        vim.api.nvim_get_current_win() == code_win,
+        "re-opened shelf must never steal focus from restored main window"
+      )
+      nav.close_queue_shelf()
+
+      -- Case 3: Single-pane Thread (cwin closed before push) restores full dual layout + winfixbuf.
+      assert(tabline.open_thread(th.id))
+      local layout = assert(views.current_thread_windows())
+      vim.api.nvim_win_close(layout.cwin, true)
+      assert(views.current_thread_windows() == nil)
+
+      keys.dispatch_key("t")
+      assert(view_stack.depth() == 1)
+      assert(view_stack.pop_view())
+      assert(view_stack.depth() == 0)
+      local restored = assert(
+        views.current_thread_windows(),
+        "single-pane Thread must restore full dual layout on pop_view"
+      )
+      assert(restored.thread_id == th.id)
+      assert(vim.wo[restored.twin].winfixbuf == true)
+      assert(vim.wo[restored.cwin].winfixbuf == true)
+      assert(
+        vim.api.nvim_get_current_win() == restored.twin
+          or vim.api.nvim_get_current_win() == restored.cwin
+      )
+    end)
+  end
+)
+
+test(
+  "multi-tabpage Thread Trees isolate buffers, discard cleans external splits, buried refresh safe",
+  function()
+    with_workspace("tree-multitab-discard", function(ws, repo)
+      local keys = require("pide.keys")
+      local tabline = require("pide.tabline")
+      local thread = require("pide.thread")
+      local thread_tree = require("pide.thread_tree")
+      local view_stack = require("pide.view_stack")
+      local workspace = require("pide.workspace")
+
+      local wt_base = make_temp_dir("tree-wt")
+      local ok, err = pcall(function()
+        vim.fn.writefile({ "local x = 10", "return x" }, repo .. "/other.lua")
+        vim.cmd("edit " .. vim.fn.fnameescape(repo .. "/app.lua"))
+        local app_buf = vim.api.nvim_get_current_buf()
+        local th = assert(thread.create({ ws_id = ws.id, title = "SharedRoot" }))
+
+        -- Open Thread Tree in Tabpage 1 (Default Workspace).
+        local tab1 = vim.api.nvim_get_current_tabpage()
+        keys.dispatch_key("t")
+        local st1 = assert(thread_tree.current(tab1))
+        local buf1 = st1.frame.buf
+        assert(vim.api.nvim_buf_is_valid(buf1))
+
+        -- Open Tabpage 2 (same Project) and open Tree on the EXACT same Thread.
+        local ws2 = assert(workspace.create_managed({
+          source_root = repo,
+          name = "tab2-branch",
+          worktree_base = wt_base,
+          silent = true,
+        }))
+        assert(workspace.switch(ws2.id))
+        local tab2 = vim.api.nvim_get_current_tabpage()
+        assert(tab2 ~= tab1)
+        local st2 = assert(thread_tree.open({ thread_id = th.id }))
+        local buf2 = st2.frame.buf
+        assert(buf2 ~= buf1)
+        assert(vim.api.nvim_buf_is_valid(buf1), "Tab 2 Tree must never wipe Tab 1's Tree buffer")
+        assert(vim.api.nvim_buf_is_valid(buf2))
+        assert(vim.api.nvim_buf_get_name(buf1):find("pide://tree/" .. th.id, 1, true))
+        assert(vim.api.nvim_buf_get_name(buf2):find("pide://tree/" .. th.id, 1, true))
+        assert(vim.api.nvim_buf_get_name(buf1) ~= vim.api.nvim_buf_get_name(buf2))
+
+        -- Stack a view over Tab 2's Tree, fire thread_created, and ensure top cursor stays put.
+        local top_frame = view_stack.push_view({
+          kind = "overlay_stub",
+          name = "pide://merge/test",
+          lines = { "line 1", "line 2", "line 3", "line 4", "line 5" },
+          winbar = " pide://merge/test ",
+        })
+        vim.api.nvim_win_set_cursor(top_frame.win, { 5, 0 })
+        assert(thread.create({ ws_id = ws.id, title = "BgThread" }))
+        vim.wait(100, function()
+          local txt = table.concat(vim.api.nvim_buf_get_lines(buf2, 0, -1, false), "\n")
+          return txt:find("BgThread", 1, true) ~= nil
+        end, 10)
+        assert(
+          vim.api.nvim_win_get_cursor(top_frame.win)[1] == 5,
+          "buried Tree live refresh must never move cursor of active stacked view"
+        )
+
+        -- Close Tab 2's views cleanly and return to Tab 1.
+        assert(view_stack.pop_view(tab2))
+        assert(view_stack.pop_view(tab2))
+        assert(workspace.switch(ws.id))
+        assert(vim.api.nvim_get_current_tabpage() == tab1)
+        assert(vim.api.nvim_buf_is_valid(buf1))
+        assert(view_stack.pop_view(tab1))
+        assert(not vim.api.nvim_buf_is_valid(buf1))
+
+        -- External split discard: Win A has app.lua, Win B has other.lua -> push Tree on Win B ->
+        -- activate_tab(app.lua) focuses Win A and cleans stale Tree buffer/window options in Win B.
+        vim.cmd("vsplit " .. vim.fn.fnameescape(repo .. "/other.lua"))
+        local other_buf = vim.api.nvim_get_current_buf()
+        local other_win = vim.api.nvim_get_current_win()
+        keys.dispatch_key("t")
+        local st_split = assert(thread_tree.current())
+        local split_tree_buf = st_split.frame.buf
+        assert(vim.api.nvim_win_get_buf(other_win) == split_tree_buf)
+
+        assert(tabline.activate_tab(1))
+        assert(view_stack.depth() == 0)
+        assert(vim.api.nvim_get_current_buf() == app_buf)
+        assert(
+          not vim.api.nvim_buf_is_valid(split_tree_buf),
+          "stale Tree buffer must be wiped even when show_file focuses external split"
+        )
+        assert(vim.api.nvim_win_get_buf(other_win) == other_buf)
+        assert(vim.wo[other_win].winfixbuf == false)
+      end)
+      vim.fn.delete(wt_base, "rf")
+      if not ok then
+        error(err)
+      end
+    end)
+  end
+)
 
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)

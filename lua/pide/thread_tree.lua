@@ -1,15 +1,14 @@
---- Minimal read-only Thread Tree view (`<Space>at`, `pide://tree/<id>`) over `view_stack`.
+--- Minimal read-only Thread Tree view (`<leader>at`, `pide://tree/<id>`) over `view_stack`.
 local keys = require("pide.keys")
 local tabline = require("pide.tabline")
 local thread = require("pide.thread")
+local thread_actions = require("pide.thread_actions")
 local thread_fork = require("pide.thread_fork")
 local util = require("pide.util")
 local view_stack = require("pide.view_stack")
 local workspace = require("pide.workspace")
 
 local M = {}
-
-M.PHASE1_FORK_NOTICE = thread_fork.PHASE1_HISTORY_FORK_ERR
 
 local MAX_HISTORY_ENTRIES = 20
 local MAX_SNIPPET_LEN = 64
@@ -144,23 +143,7 @@ local function append_preview_lines(lines, indent, node)
   table.insert(lines, string.format("%s[preview] %s", indent, snippet(msg.text, 80)))
 end
 
-local function build_tree_lines(ws, active_id, preview_key)
-  local scoped = project_threads(ws)
-  local lines = {
-    string.format(
-      "Thread Tree · %s  (★ current node · Phase 1: current-node fork only)",
-      ws.name or ws.id
-    ),
-    string.rep("─", 74),
-  }
-  local nodes_by_row = {}
-  local row_by_key = {}
-
-  if #scoped == 0 then
-    table.insert(lines, "  (no threads in workspace)")
-    return lines, nodes_by_row, row_by_key
-  end
-
+local function build_forest(scoped)
   local by_id = {}
   local children_by_parent = {}
   for _, th in ipairs(scoped) do
@@ -176,111 +159,144 @@ local function build_tree_lines(ws, active_id, preview_key)
       table.insert(roots, th)
     end
   end
+  return roots, children_by_parent
+end
 
-  local visited = {}
+local function collect_history_entries(th)
+  local entries = {}
+  local msgs = th.messages or {}
+  -- Earlier messages before the current leaf render as inspectable Phase-2 history nodes.
+  local hist_end = #msgs - 1
+  local hist_start = math.max(1, hist_end - MAX_HISTORY_ENTRIES + 1)
+  if hist_start > 1 then
+    table.insert(entries, { truncated = hist_start - 1 })
+  end
+  for idx = hist_start, hist_end do
+    table.insert(entries, { msg_index = idx, message = msgs[idx] })
+  end
+  return entries
+end
 
-  local function render_thread_node(th, prefix, child_indent)
-    if visited[th.id] then
-      return
-    end
-    visited[th.id] = true
-
-    local is_current = th.id == active_id
-    local key = "thread:" .. th.id
-    local node = {
-      key = key,
-      kind = "thread",
-      thread_id = th.id,
-      entry_id = thread_fork.resolve_fork_entry_id(th),
-      is_current = is_current,
-      thread = th,
-    }
-    local row = #lines + 1
-    table.insert(lines, format_thread_line(prefix, th, is_current))
-    nodes_by_row[row] = node
-    row_by_key[key] = row
-
-    local child_threads = children_by_parent[th.id] or {}
-    local hist_entries = {}
-    if is_current then
-      local msgs = th.messages or {}
-      -- Earlier messages before the current leaf render as inspectable Phase-2 history nodes.
-      local hist_end = #msgs - 1
-      local hist_start = math.max(1, hist_end - MAX_HISTORY_ENTRIES + 1)
-      if hist_start > 1 then
-        table.insert(hist_entries, { truncated = hist_start - 1 })
-      end
-      for idx = hist_start, hist_end do
-        table.insert(hist_entries, { msg_index = idx, message = msgs[idx] })
-      end
-    end
-
-    local total_children = #hist_entries + #child_threads
-    if preview_key == key then
-      local preview_indent = child_indent .. (total_children > 0 and "│  " or "   ")
-      append_preview_lines(lines, preview_indent, node)
-    end
-
-    local child_pos = 0
-    for _, h in ipairs(hist_entries) do
-      child_pos = child_pos + 1
-      local is_last = child_pos == total_children
-      local branch = child_indent .. (is_last and "└─ " or "├─ ")
-      local next_indent = child_indent .. (is_last and "   " or "│  ")
-      if h.truncated then
-        table.insert(lines, string.format("%s… (%d earlier entries)", branch, h.truncated))
-      else
-        local hkey = string.format("history:%s:%d", th.id, h.msg_index)
-        local eid_tag = h.message.entry_id and (" (" .. h.message.entry_id .. ")") or ""
-        local hnode = {
-          key = hkey,
-          kind = "history",
-          thread_id = th.id,
-          msg_index = h.msg_index,
-          entry_id = h.message.entry_id,
-          is_current = false,
-          message = h.message,
-          thread = th,
-        }
-        local hrow = #lines + 1
-        table.insert(
-          lines,
-          string.format(
-            "%s○ [history] #%d %s: %s%s [Phase 2]",
-            branch,
-            h.msg_index,
-            h.message.role or "message",
-            snippet(h.message.text, 48),
-            eid_tag
-          )
+local function append_history_nodes(ctx, th, hist_entries, child_indent, total_children)
+  local child_pos = 0
+  for _, h in ipairs(hist_entries) do
+    child_pos = child_pos + 1
+    local is_last = child_pos == total_children
+    local branch = child_indent .. (is_last and "└─ " or "├─ ")
+    local next_indent = child_indent .. (is_last and "   " or "│  ")
+    if h.truncated then
+      table.insert(ctx.lines, string.format("%s… (%d earlier entries)", branch, h.truncated))
+    else
+      local hkey = string.format("history:%s:%d", th.id, h.msg_index)
+      local eid_tag = h.message.entry_id and (" (" .. h.message.entry_id .. ")") or ""
+      local hnode = {
+        key = hkey,
+        kind = "history",
+        thread_id = th.id,
+        msg_index = h.msg_index,
+        entry_id = h.message.entry_id,
+        is_current = false,
+        message = h.message,
+        thread = th,
+      }
+      local hrow = #ctx.lines + 1
+      table.insert(
+        ctx.lines,
+        string.format(
+          "%s○ [history] #%d %s: %s%s [Phase 2]",
+          branch,
+          h.msg_index,
+          h.message.role or "message",
+          snippet(h.message.text, 48),
+          eid_tag
         )
-        nodes_by_row[hrow] = hnode
-        row_by_key[hkey] = hrow
-        if preview_key == hkey then
-          append_preview_lines(lines, next_indent, hnode)
-        end
+      )
+      ctx.nodes_by_row[hrow] = hnode
+      ctx.row_by_key[hkey] = hrow
+      if ctx.preview_key == hkey then
+        append_preview_lines(ctx.lines, next_indent, hnode)
       end
-    end
-
-    for _, child in ipairs(child_threads) do
-      child_pos = child_pos + 1
-      local is_last = child_pos == total_children
-      local branch = child_indent .. (is_last and "└─ " or "├─ ")
-      local next_indent = child_indent .. (is_last and "   " or "│  ")
-      render_thread_node(child, branch, next_indent)
     end
   end
+  return child_pos
+end
+
+local function append_thread_subtree(ctx, th, prefix, child_indent)
+  if ctx.visited[th.id] then
+    return
+  end
+  ctx.visited[th.id] = true
+
+  local is_current = th.id == ctx.active_id
+  local key = "thread:" .. th.id
+  local node = {
+    key = key,
+    kind = "thread",
+    thread_id = th.id,
+    entry_id = thread_fork.resolve_fork_entry_id(th),
+    is_current = is_current,
+    thread = th,
+  }
+  local row = #ctx.lines + 1
+  table.insert(ctx.lines, format_thread_line(prefix, th, is_current))
+  ctx.nodes_by_row[row] = node
+  ctx.row_by_key[key] = row
+
+  local child_threads = ctx.children_by_parent[th.id] or {}
+  local hist_entries = is_current and collect_history_entries(th) or {}
+  local total_children = #hist_entries + #child_threads
+
+  if ctx.preview_key == key then
+    local preview_indent = child_indent .. (total_children > 0 and "│  " or "   ")
+    append_preview_lines(ctx.lines, preview_indent, node)
+  end
+
+  local child_pos = append_history_nodes(ctx, th, hist_entries, child_indent, total_children)
+  for _, child in ipairs(child_threads) do
+    child_pos = child_pos + 1
+    local is_last = child_pos == total_children
+    local branch = child_indent .. (is_last and "└─ " or "├─ ")
+    local next_indent = child_indent .. (is_last and "   " or "│  ")
+    append_thread_subtree(ctx, child, branch, next_indent)
+  end
+end
+
+local function build_tree_lines(ws, active_id, preview_key)
+  local scoped = project_threads(ws)
+  local ctx = {
+    lines = {
+      string.format(
+        "Thread Tree · %s  (★ current node · Phase 1: current-node fork only)",
+        ws.name or ws.id
+      ),
+      string.rep("─", 74),
+    },
+    nodes_by_row = {},
+    row_by_key = {},
+    active_id = active_id,
+    preview_key = preview_key,
+    children_by_parent = {},
+    visited = {},
+  }
+
+  if #scoped == 0 then
+    table.insert(ctx.lines, "  (no threads in workspace)")
+    return ctx.lines, ctx.nodes_by_row, ctx.row_by_key
+  end
+
+  local roots, children_by_parent = build_forest(scoped)
+  ctx.children_by_parent = children_by_parent
 
   for _, root in ipairs(roots) do
-    render_thread_node(root, "", "")
+    append_thread_subtree(ctx, root, "", "")
   end
   for _, th in ipairs(scoped) do
-    if not visited[th.id] then
-      render_thread_node(th, "", "")
+    if not ctx.visited[th.id] then
+      append_thread_subtree(ctx, th, "", "")
     end
   end
 
-  return lines, nodes_by_row, row_by_key
+  return ctx.lines, ctx.nodes_by_row, ctx.row_by_key
 end
 
 local function sorted_rows(nodes_by_row)
@@ -292,6 +308,15 @@ local function sorted_rows(nodes_by_row)
   return rows
 end
 
+local function is_tree_win_visible(st)
+  return st.frame ~= nil
+    and st.frame.win ~= nil
+    and st.frame.buf ~= nil
+    and vim.api.nvim_win_is_valid(st.frame.win)
+    and vim.api.nvim_buf_is_valid(st.frame.buf)
+    and vim.api.nvim_win_get_buf(st.frame.win) == st.frame.buf
+end
+
 local function render_state(st, focus_key)
   if not st.frame or not vim.api.nvim_buf_is_valid(st.frame.buf) then
     return
@@ -300,9 +325,8 @@ local function render_state(st, focus_key)
   if not ws then
     return
   end
-  local prev_row = (st.frame.win and vim.api.nvim_win_is_valid(st.frame.win))
-      and vim.api.nvim_win_get_cursor(st.frame.win)[1]
-    or nil
+  local visible = is_tree_win_visible(st)
+  local prev_row = visible and vim.api.nvim_win_get_cursor(st.frame.win)[1] or nil
   local prev_node = prev_row and st.nodes_by_row[prev_row] or nil
   local wanted_key = focus_key
     or (prev_node and prev_node.key)
@@ -317,7 +341,7 @@ local function render_state(st, focus_key)
   vim.bo[st.frame.buf].modifiable = false
   vim.bo[st.frame.buf].modified = false
 
-  if st.frame.win and vim.api.nvim_win_is_valid(st.frame.win) then
+  if visible then
     local target_row = row_by_key[wanted_key] or sorted_rows(nodes_by_row)[1]
     if target_row then
       pcall(vim.api.nvim_win_set_cursor, st.frame.win, { target_row, 0 })
@@ -326,7 +350,7 @@ local function render_state(st, focus_key)
 end
 
 local function move_selection(st, delta)
-  if not st.frame or not vim.api.nvim_win_is_valid(st.frame.win) then
+  if not is_tree_win_visible(st) then
     return
   end
   local rows = sorted_rows(st.nodes_by_row)
@@ -349,11 +373,25 @@ local function move_selection(st, delta)
 end
 
 local function focused_node(st)
-  if not st.frame or not vim.api.nvim_win_is_valid(st.frame.win) then
+  if not is_tree_win_visible(st) then
     return nil
   end
   local row = vim.api.nvim_win_get_cursor(st.frame.win)[1]
   return st.nodes_by_row[row]
+end
+
+local function refresh_open_trees()
+  for tab, st in pairs(open_trees) do
+    if
+      vim.api.nvim_tabpage_is_valid(tab)
+      and st.frame
+      and vim.api.nvim_buf_is_valid(st.frame.buf)
+    then
+      render_state(st)
+    else
+      open_trees[tab] = nil
+    end
+  end
 end
 
 local function ensure_live_refresh()
@@ -362,19 +400,7 @@ local function ensure_live_refresh()
   end
   thread_event_unsub = thread.on_event(function(ev)
     if ev and (ev.type == "status_changed" or ev.type == "thread_created") then
-      vim.schedule(function()
-        for tab, st in pairs(open_trees) do
-          if
-            vim.api.nvim_tabpage_is_valid(tab)
-            and st.frame
-            and vim.api.nvim_buf_is_valid(st.frame.buf)
-          then
-            render_state(st)
-          else
-            open_trees[tab] = nil
-          end
-        end
-      end)
+      vim.schedule(refresh_open_trees)
     end
   end)
 end
@@ -415,18 +441,10 @@ local function bind_tree_keys(st, tab)
       return
     end
     if not node.is_current then
-      util.notify(M.PHASE1_FORK_NOTICE, vim.log.levels.WARN)
+      util.notify(thread_fork.PHASE1_HISTORY_FORK_ERR, vim.log.levels.WARN)
       return
     end
-    local child, err = thread.fork(node.thread_id)
-    if not child then
-      local msg = err == "read_only" and "Workspace is read-only"
-        or ("Fork failed: " .. tostring(err))
-      util.notify(msg, vim.log.levels.WARN)
-      return
-    end
-    view_stack.pop_view(tab)
-    tabline.open_thread(child.id)
+    thread_actions.fork_and_open(node.thread_id)
   end, vim.tbl_extend("force", map_opts, { desc = "Fork from current node" }))
 
   vim.keymap.set("n", "m", function()
@@ -467,13 +485,7 @@ function M.open(opts)
 
   local existing = open_trees[tab]
   local top = view_stack.top(tab)
-  if
-    existing
-    and top == existing.frame
-    and existing.frame
-    and vim.api.nvim_win_is_valid(existing.frame.win)
-    and vim.api.nvim_buf_is_valid(existing.frame.buf)
-  then
+  if existing and top == existing.frame and is_tree_win_visible(existing) then
     existing.ws_id = ws.id
     existing.active_id = active_id
     render_state(existing, active_id and ("thread:" .. active_id) or nil)

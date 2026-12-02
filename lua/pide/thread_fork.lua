@@ -44,48 +44,92 @@ local function stop_client_quietly(client)
   end
 end
 
-local function fork_via_dedicated_client(ws, source, fork_entry_id, opts)
-  local timeout_ms = opts.timeout_ms or 5000
-  local base_spawn = {
-    command = opts.command or pide.config.agent.command,
-    cwd = ws.root,
-    session_dir = ws.root .. "/.pide/sessions",
+local function find_session_file_by_id(session_dir, session_id)
+  if type(session_id) ~= "string" or session_id == "" then
+    return nil
+  end
+  if vim.fn.isdirectory(session_dir) ~= 1 then
+    return nil
+  end
+  local files = vim.fn.globpath(session_dir, "*.jsonl", false, true)
+  table.sort(files)
+  for _, path in ipairs(files) do
+    local base = vim.fn.fnamemodify(path, ":t")
+    if base:find(session_id, 1, true) and vim.fn.filereadable(path) == 1 then
+      return path
+    end
+  end
+  for _, path in ipairs(files) do
+    if vim.fn.filereadable(path) == 1 then
+      local first = vim.fn.readfile(path, "", 1)[1]
+      if type(first) == "string" and first ~= "" then
+        local ok, hdr = pcall(vim.json.decode, first)
+        if ok and type(hdr) == "table" and hdr.type == "session" and hdr.id == session_id then
+          return path
+        end
+      end
+    end
+  end
+  return nil
+end
+
+local function resolve_source_session_file(ws, source)
+  if
+    type(source.session_file) == "string"
+    and source.session_file ~= ""
+    and vim.fn.filereadable(source.session_file) == 1
+  then
+    return source.session_file
+  end
+  return find_session_file_by_id(ws.root .. "/.pide/sessions", source.backend_session_id)
+end
+
+local function build_child_spec(source, opts, fork_entry_id, overrides)
+  -- `thread_store.build_thread` deep-copies messages, composer_refs, plan, parent_ids, and lineage.
+  return vim.tbl_extend("force", {
+    id = opts.id,
+    title = opts.title or (source.title .. " (fork)"),
+    parent_id = source.id,
+    parent_ids = { source.id },
+    fork_entry_id = fork_entry_id,
+    entry_lineage = M.build_entry_lineage(source, fork_entry_id),
+    origin = "fork",
     provider = source.provider,
     model = source.model,
     thinking = source.thinking,
-  }
+    messages = source.messages or {},
+    composer_draft = source.composer_draft or "",
+    composer_refs = source.composer_refs or {},
+    plan = source.plan,
+    backend_session_id = nil,
+    session_file = nil,
+    leaf_entry_id = fork_entry_id,
+  }, overrides or {})
+end
 
-  -- Spawn a dedicated child client so source's live Pi process, turn, and queues stay untouched.
-  local child_client, spawn_err =
-    agent.spawn(vim.tbl_extend("force", base_spawn, { session_file = source.session_file }))
+local function fork_via_dedicated_client(ws, source, source_session_file, opts)
+  local timeout_ms = opts.timeout_ms or 5000
+  -- `--fork` clones the active branch tip into a new immutable-source session in a single spawn.
+  local child_client, spawn_err = agent.spawn({
+    command = opts.command or pide.config.agent.command,
+    cwd = ws.root,
+    session_dir = ws.root .. "/.pide/sessions",
+    fork_session = source_session_file,
+    provider = source.provider,
+    model = source.model,
+    thinking = source.thinking,
+  })
   if not child_client then
     return nil, spawn_err
   end
 
-  local forked, fork_err = child_client:call_sync("fork", timeout_ms, fork_entry_id)
-  local state = forked and forked.state or nil
-
-  -- Real Pi rejects assistant leaf entry IDs on RPC `fork`; fall back to `--fork <session_file>`.
-  if
-    not state
-    and type(fork_err) == "string"
-    and fork_err:find("Invalid entry ID for forking", 1, true)
-  then
-    stop_client_quietly(child_client)
-    child_client, spawn_err =
-      agent.spawn(vim.tbl_extend("force", base_spawn, { fork_session = source.session_file }))
-    if not child_client then
-      return nil, spawn_err
-    end
-    state, fork_err = child_client:call_sync("get_state", timeout_ms)
-  end
-
+  local state, state_err = child_client:call_sync("get_state", timeout_ms)
   if type(state) ~= "table" then
     stop_client_quietly(child_client)
-    return nil, fork_err or "fork failed"
+    return nil, state_err or "fork failed"
   end
 
-  if not state.sessionId or not state.sessionFile or state.sessionFile == source.session_file then
+  if not state.sessionId or not state.sessionFile or state.sessionFile == source_session_file then
     stop_client_quietly(child_client)
     return nil, "fork did not produce a distinct session"
   end
@@ -103,9 +147,13 @@ local function fork_via_dedicated_client(ws, source, fork_entry_id, opts)
   }, nil
 end
 
+---@class PideForkHooks
+---@field register_thread fun(ws: table, spec: table, cb?: fun(th: table, rt: table)): table
+---@field source_running? boolean
+
 ---@param source table
 ---@param opts? table
----@param hooks { register_thread: fun(ws: table, spec: table, cb?: fun(th: table, rt: table)) }
+---@param hooks PideForkHooks
 ---@return table|nil, string|nil
 function M.execute(source, opts, hooks)
   opts = opts or {}
@@ -125,40 +173,30 @@ function M.execute(source, opts, hooks)
     return nil, M.PHASE1_HISTORY_FORK_ERR
   end
 
-  local lineage = M.build_entry_lineage(source, fork_entry_id)
-  local title = opts.title or (source.title .. " (fork)")
-  local materialized = type(source.session_file) == "string"
-    and source.session_file ~= ""
-    and fork_entry_id ~= nil
-    and vim.fn.filereadable(source.session_file) == 1
+  -- Enforce ADR-0001 single-writer: never open source's session while a turn is in flight.
+  local source_running = hooks.source_running == true
+    or source.status == "running"
+    or source.status == "needs_input"
+  local source_session_file = not source_running and resolve_source_session_file(ws, source) or nil
 
-  if materialized then
-    local forked, err = fork_via_dedicated_client(ws, source, fork_entry_id, opts)
+  if source_session_file then
+    local forked, err = fork_via_dedicated_client(ws, source, source_session_file, opts)
     if not forked then
       return nil, err
     end
 
     local state = forked.state
     local state_model = type(state.model) == "table" and state.model or {}
-    local spec = {
-      id = opts.id,
-      title = title,
-      parent_id = source.id,
-      parent_ids = { source.id },
-      fork_entry_id = fork_entry_id,
-      entry_lineage = lineage,
-      origin = "fork",
+    local effective_fork_entry_id = fork_entry_id or forked.entries_data.leafId
+    local spec = build_child_spec(source, opts, effective_fork_entry_id, {
       provider = state_model.provider or source.provider,
       model = state_model.id or source.model,
       thinking = type(state.thinkingLevel) == "string" and state.thinkingLevel or source.thinking,
       messages = {},
-      composer_draft = source.composer_draft or "",
-      composer_refs = source.composer_refs and vim.deepcopy(source.composer_refs) or {},
-      plan = source.plan,
       backend_session_id = state.sessionId,
       session_file = state.sessionFile,
-      leaf_entry_id = forked.entries_data.leafId or fork_entry_id,
-    }
+      leaf_entry_id = forked.entries_data.leafId or effective_fork_entry_id,
+    })
 
     local child = hooks.register_thread(ws, spec, function(th, rt)
       rt:attach_client(forked.client)
@@ -172,33 +210,8 @@ function M.execute(source, opts, hooks)
     return child, nil
   end
 
-  local spec = {
-    id = opts.id,
-    title = title,
-    parent_id = source.id,
-    parent_ids = { source.id },
-    fork_entry_id = fork_entry_id,
-    entry_lineage = lineage,
-    origin = "fork",
-    provider = source.provider,
-    model = source.model,
-    thinking = source.thinking,
-    messages = source.messages and vim.deepcopy(source.messages) or {},
-    composer_draft = source.composer_draft or "",
-    composer_refs = source.composer_refs and vim.deepcopy(source.composer_refs) or {},
-    plan = source.plan,
-    backend_session_id = nil,
-    session_file = nil,
-    leaf_entry_id = fork_entry_id,
-  }
+  local spec = build_child_spec(source, opts, fork_entry_id)
   return hooks.register_thread(ws, spec), nil
-end
-
----@param thread_id string
----@param opts? table
----@return table|nil, string|nil
-function M.fork_thread(thread_id, opts)
-  return require("pide.thread").fork(thread_id, opts)
 end
 
 return M

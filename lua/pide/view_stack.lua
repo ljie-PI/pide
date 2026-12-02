@@ -1,18 +1,30 @@
 --- Per-Tabpage special view stack (`push_view`/`pop_view`) preserving exact code/Thread state.
 local nav = require("pide.nav")
 local tabline = require("pide.tabline")
+local util = require("pide.util")
 local views = require("pide.views")
 local workspace = require("pide.workspace")
 
 local M = {}
 
 local stacks = {}
+local discarded_by_tab = {}
+local buf_seq = 0
 local stack_augroup = nil
 local before_switch_unsub = nil
+local after_switch_unsub = nil
 local in_transition = false
 
 local function is_valid_win_in_tab(win, tab)
   return win ~= nil and vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_tabpage(win) == tab
+end
+
+local function with_transition(fn)
+  local prev = in_transition
+  in_transition = true
+  local ok, err = pcall(fn)
+  in_transition = prev
+  return ok, err
 end
 
 local function ensure_stack(tab)
@@ -56,26 +68,90 @@ local function restore_win_opts(win, opts)
   vim.wo[win].winfixbuf = opts.winfixbuf
 end
 
+local function teardown_frame(frame, tab, opts)
+  opts = opts or {}
+  if vim.api.nvim_tabpage_is_valid(tab) and is_valid_win_in_tab(frame.win, tab) then
+    if opts.clear_win_opts ~= false then
+      util.clear_panel_window_opts(frame.win)
+    else
+      vim.wo[frame.win].winfixbuf = false
+    end
+  end
+  if type(frame.on_pop) == "function" then
+    pcall(frame.on_pop, frame)
+  end
+  if opts.delete_buf and frame.buf and vim.api.nvim_buf_is_valid(frame.buf) then
+    pcall(vim.api.nvim_buf_delete, frame.buf, { force = true })
+  end
+end
+
+local function count_non_dock_wins(tab)
+  local count = 0
+  for _, win in ipairs(vim.api.nvim_tabpage_list_wins(tab)) do
+    if vim.api.nvim_win_get_config(win).relative == "" and not vim.w[win].pide_panel then
+      count = count + 1
+    end
+  end
+  return count
+end
+
+local function cleanup_discarded_frame(tab)
+  local pending = discarded_by_tab[tab]
+  if not pending then
+    return
+  end
+  discarded_by_tab[tab] = nil
+  if not vim.api.nvim_tabpage_is_valid(tab) then
+    return
+  end
+  if not pending.buf or not vim.api.nvim_buf_is_valid(pending.buf) then
+    return
+  end
+
+  if
+    is_valid_win_in_tab(pending.win, tab)
+    and vim.api.nvim_win_get_buf(pending.win) == pending.buf
+  then
+    local snap = pending.snapshot
+    if snap and snap.kind == "file" and snap.bufnr and vim.api.nvim_buf_is_valid(snap.bufnr) then
+      vim.wo[pending.win].winfixbuf = false
+      vim.api.nvim_win_set_buf(pending.win, snap.bufnr)
+      restore_win_opts(pending.win, snap.win_opts)
+      if type(snap.view) == "table" then
+        vim.api.nvim_win_call(pending.win, function()
+          pcall(vim.fn.winrestview, snap.view)
+        end)
+      end
+    elseif count_non_dock_wins(tab) > 1 then
+      pcall(vim.api.nvim_win_close, pending.win, true)
+    end
+  end
+
+  if pending.buf and vim.api.nvim_buf_is_valid(pending.buf) then
+    pcall(vim.api.nvim_buf_delete, pending.buf, { force = true })
+  end
+end
+
 local function discard_tab_stack(tab)
   local stack = stacks[tab]
   if not stack or #stack == 0 then
     return
   end
   stacks[tab] = nil
+  local top = stack[#stack]
+  local base_snap = stack[1].snapshot
   for i = #stack, 1, -1 do
-    local frame = stack[i]
-    if is_valid_win_in_tab(frame.win, tab) then
-      vim.wo[frame.win].winfixbuf = false
-      vim.w[frame.win].pide_special_view = nil
-    end
-    if type(frame.on_pop) == "function" then
-      pcall(frame.on_pop, frame)
-    end
-    -- Top frame's buffer has bufhidden=wipe and clears on tab switch; wipe buried ones now.
-    if i < #stack and frame.buf and vim.api.nvim_buf_is_valid(frame.buf) then
-      pcall(vim.api.nvim_buf_delete, frame.buf, { force = true })
-    end
+    -- Top frame's buffer clears on tab switch (or after_switch when an external split wins focus).
+    teardown_frame(stack[i], tab, { clear_win_opts = true, delete_buf = i < #stack })
   end
+  discarded_by_tab[tab] = {
+    win = top.win,
+    buf = top.buf,
+    snapshot = base_snap,
+  }
+  vim.schedule(function()
+    cleanup_discarded_frame(tab)
+  end)
 end
 
 local function ensure_hooks()
@@ -89,6 +165,11 @@ local function ensure_hooks()
             stacks[tab] = nil
           end
         end
+        for tab in pairs(discarded_by_tab) do
+          if not vim.api.nvim_tabpage_is_valid(tab) then
+            discarded_by_tab[tab] = nil
+          end
+        end
       end,
     })
   end
@@ -100,18 +181,32 @@ local function ensure_hooks()
       discard_tab_stack(vim.api.nvim_get_current_tabpage())
     end)
   end
+  if not after_switch_unsub then
+    after_switch_unsub = tabline.on_after_switch(function()
+      if in_transition then
+        return
+      end
+      cleanup_discarded_frame(vim.api.nvim_get_current_tabpage())
+    end)
+  end
 end
 
-local function create_scratch_buffer(opts)
-  if opts.name and opts.name ~= "" then
-    local existing = vim.fn.bufnr("^" .. vim.fn.escape(opts.name, "\\.*[]^$~") .. "$")
-    if existing ~= -1 and vim.api.nvim_buf_is_valid(existing) then
-      pcall(vim.api.nvim_buf_delete, existing, { force = true })
-    end
+local function unique_tab_buf_name(base_name, tab)
+  local candidate = string.format("%s/tab-%d", base_name, tab)
+  if vim.fn.bufnr("^" .. vim.fn.escape(candidate, "\\.*[]^$~") .. "$") == -1 then
+    return candidate
   end
+  repeat
+    buf_seq = buf_seq + 1
+    candidate = string.format("%s/tab-%d-%d", base_name, tab, buf_seq)
+  until vim.fn.bufnr("^" .. vim.fn.escape(candidate, "\\.*[]^$~") .. "$") == -1
+  return candidate
+end
+
+local function create_scratch_buffer(opts, tab)
   local buf = vim.api.nvim_create_buf(false, true)
   if opts.name and opts.name ~= "" then
-    pcall(vim.api.nvim_buf_set_name, buf, opts.name)
+    pcall(vim.api.nvim_buf_set_name, buf, unique_tab_buf_name(opts.name, tab))
   end
   vim.bo[buf].buftype = "nofile"
   vim.bo[buf].bufhidden = "wipe"
@@ -127,7 +222,6 @@ local function create_scratch_buffer(opts)
 end
 
 local function apply_special_win_opts(win, frame_opts)
-  vim.w[win].pide_special_view = true
   vim.wo[win].winfixbuf = true
   vim.wo[win].winfixheight = false
   vim.wo[win].winfixwidth = false
@@ -158,22 +252,18 @@ function M.push_view(opts)
   views.close_floating_overlays()
 
   local tab = vim.api.nvim_get_current_tabpage()
+  cleanup_discarded_frame(tab)
+
   local stack = ensure_stack(tab)
   local ws = workspace.current()
   local ws_id = ws and ws.id or tabline.active_ws_id()
-  local active_tab_idx = tabline.active_tab(ws_id)
-  local cur_win = vim.api.nvim_get_current_win()
-  local cur_nav = nav.current_nav()
-  local cur_shelf = nav.current_queue_shelf()
-  local prev_focused_dock = (cur_nav and cur_nav.win == cur_win) and "nav"
-    or ((cur_shelf and cur_shelf.win == cur_win) and "shelf" or nil)
+  local active_tab_idx, active_tab_entry = tabline.active_tab(ws_id)
 
   local snapshot = {
     ws_id = ws_id,
     active_tab_idx = active_tab_idx,
-    nav_open = cur_nav ~= nil,
-    shelf_open = cur_shelf ~= nil,
-    prev_focused_dock = prev_focused_dock,
+    nav_open = nav.current_nav() ~= nil,
+    shelf_open = nav.current_queue_shelf() ~= nil,
   }
   local target_win
 
@@ -187,10 +277,17 @@ function M.push_view(opts)
     target_win = top.win
   else
     local tw = views.current_thread_windows()
-    if tw then
+    local thread_view = views.capture_thread_view_state()
+    local is_thread_tab = active_tab_entry ~= nil and active_tab_entry.kind == "thread"
+    local thread_id = (tw and tw.thread_id)
+      or (is_thread_tab and active_tab_entry.thread_id)
+      or (thread_view and views.active_thread_id())
+      or nil
+
+    if thread_id then
       snapshot.kind = "thread"
-      snapshot.thread_id = tw.thread_id
-      snapshot.thread_view = views.capture_thread_view_state()
+      snapshot.thread_id = thread_id
+      snapshot.thread_view = thread_view
       target_win = views.acquire_main_window()
     else
       target_win = views.acquire_main_window()
@@ -202,7 +299,7 @@ function M.push_view(opts)
     end
   end
 
-  local buf = create_scratch_buffer(opts)
+  local buf = create_scratch_buffer(opts, tab)
   if vim.wo[target_win].winfixbuf then
     vim.wo[target_win].winfixbuf = false
   end
@@ -231,31 +328,94 @@ function M.push_view(opts)
   return frame
 end
 
-local function restore_docks(snap)
+local function restore_docks(snap, tab, focus_win)
   if snap.nav_open and not nav.current_nav() then
     nav.open_nav()
+  elseif not snap.nav_open and nav.current_nav() then
+    nav.close_nav(tab)
   end
+
   if snap.shelf_open and not nav.current_queue_shelf() then
     nav.open_queue_shelf()
+  elseif not snap.shelf_open and nav.current_queue_shelf() then
+    nav.close_queue_shelf(tab)
   end
-  if snap.prev_focused_dock == "nav" then
-    local st = nav.current_nav()
-    if st and vim.api.nvim_win_is_valid(st.win) then
-      vim.api.nvim_set_current_win(st.win)
+
+  -- Always return focus to the restored main window so re-opened docks never steal it.
+  if is_valid_win_in_tab(focus_win, tab) then
+    vim.api.nvim_set_current_win(focus_win)
+  end
+end
+
+local function restore_snapshot(frame, tab)
+  local snap = frame.snapshot
+  local target_win = is_valid_win_in_tab(frame.win, tab) and frame.win
+    or views.acquire_main_window()
+
+  if
+    snap.kind == "stacked"
+    and snap.prev_frame
+    and vim.api.nvim_buf_is_valid(snap.prev_frame.buf)
+  then
+    local prev = snap.prev_frame
+    vim.wo[target_win].winfixbuf = false
+    vim.api.nvim_win_set_buf(target_win, prev.buf)
+    vim.bo[prev.buf].bufhidden = "wipe"
+    prev.win = target_win
+    apply_special_win_opts(target_win, prev.win_opts)
+    vim.api.nvim_set_current_win(target_win)
+    if type(prev.saved_view) == "table" then
+      vim.api.nvim_win_call(target_win, function()
+        pcall(vim.fn.winrestview, prev.saved_view)
+      end)
     end
-  elseif snap.prev_focused_dock == "shelf" then
-    local st = nav.current_queue_shelf()
-    if st and vim.api.nvim_win_is_valid(st.win) then
-      vim.api.nvim_set_current_win(st.win)
+    restore_docks(snap, tab, target_win)
+    return
+  end
+
+  if snap.kind == "thread" then
+    local tab_list = snap.ws_id and tabline.list_tabs(snap.ws_id) or {}
+    local tab_entry = snap.active_tab_idx and tab_list[snap.active_tab_idx] or nil
+    local restored = false
+    if tab_entry and tab_entry.kind == "thread" and tab_entry.thread_id == snap.thread_id then
+      if snap.thread_view then
+        tab_entry.view = snap.thread_view
+      end
+      restored = tabline.activate_tab(snap.active_tab_idx, snap.ws_id) ~= nil
     end
+    if not restored and snap.thread_id then
+      restored = views.show_thread(snap.thread_id, snap.thread_view) ~= nil
+    end
+    if not restored and snap.active_tab_idx then
+      tabline.activate_tab(snap.active_tab_idx, snap.ws_id)
+    end
+    restore_docks(snap, tab, vim.api.nvim_get_current_win())
+    return
+  end
+
+  if snap.kind == "file" then
+    local focus_win = target_win
+    if snap.bufnr and vim.api.nvim_buf_is_valid(snap.bufnr) then
+      vim.wo[target_win].winfixbuf = false
+      vim.api.nvim_win_set_buf(target_win, snap.bufnr)
+      restore_win_opts(target_win, snap.win_opts)
+      vim.api.nvim_set_current_win(target_win)
+      if type(snap.view) == "table" then
+        vim.api.nvim_win_call(target_win, function()
+          pcall(vim.fn.winrestview, snap.view)
+        end)
+      end
+    elseif snap.active_tab_idx then
+      tabline.activate_tab(snap.active_tab_idx, snap.ws_id)
+      focus_win = vim.api.nvim_get_current_win()
+    end
+    restore_docks(snap, tab, focus_win)
   end
 end
 
 ---@param tabpage? integer
----@param opts? { restore?: boolean }
 ---@return boolean, string|nil
-function M.pop_view(tabpage, opts)
-  opts = opts or {}
+function M.pop_view(tabpage)
   local tab = tabpage or vim.api.nvim_get_current_tabpage()
   local stack = stacks[tab]
   if not stack or #stack == 0 then
@@ -267,77 +427,37 @@ function M.pop_view(tabpage, opts)
     stacks[tab] = nil
   end
 
-  if is_valid_win_in_tab(frame.win, tab) then
-    vim.wo[frame.win].winfixbuf = false
-    vim.w[frame.win].pide_special_view = nil
+  if not vim.api.nvim_tabpage_is_valid(tab) then
+    teardown_frame(frame, tab, { clear_win_opts = false, delete_buf = true })
+    return true, nil
   end
 
-  if type(frame.on_pop) == "function" then
-    pcall(frame.on_pop, frame)
+  local prev_tab = vim.api.nvim_get_current_tabpage()
+  local switched_tab = false
+  if tab ~= prev_tab then
+    local ok_tab, tab_err = pcall(vim.api.nvim_set_current_tabpage, tab)
+    if not ok_tab then
+      teardown_frame(frame, tab, { clear_win_opts = true, delete_buf = true })
+      return false, tostring(tab_err)
+    end
+    switched_tab = true
   end
 
-  local snap = frame.snapshot
-  if opts.restore ~= false and vim.api.nvim_tabpage_is_valid(tab) then
-    local prev_tab = vim.api.nvim_get_current_tabpage()
-    local switched_tab = false
-    if tab ~= prev_tab then
-      pcall(vim.api.nvim_set_current_tabpage, tab)
-      switched_tab = true
-    end
-
-    in_transition = true
-    local target_win = is_valid_win_in_tab(frame.win, tab) and frame.win
-      or views.acquire_main_window()
-
-    if
-      snap.kind == "stacked"
-      and snap.prev_frame
-      and vim.api.nvim_buf_is_valid(snap.prev_frame.buf)
-    then
-      local prev = snap.prev_frame
-      vim.wo[target_win].winfixbuf = false
-      vim.api.nvim_win_set_buf(target_win, prev.buf)
-      vim.bo[prev.buf].bufhidden = "wipe"
-      prev.win = target_win
-      apply_special_win_opts(target_win, prev.win_opts)
-      vim.api.nvim_set_current_win(target_win)
-      if type(prev.saved_view) == "table" then
-        vim.api.nvim_win_call(target_win, function()
-          pcall(vim.fn.winrestview, prev.saved_view)
-        end)
-      end
-    elseif snap.kind == "thread" then
-      local shown = snap.thread_id and views.show_thread(snap.thread_id, snap.thread_view) or nil
-      if not shown and snap.active_tab_idx then
-        tabline.activate_tab(snap.active_tab_idx, snap.ws_id)
-      end
-      restore_docks(snap)
-    elseif snap.kind == "file" then
-      if snap.bufnr and vim.api.nvim_buf_is_valid(snap.bufnr) then
-        vim.wo[target_win].winfixbuf = false
-        vim.api.nvim_win_set_buf(target_win, snap.bufnr)
-        restore_win_opts(target_win, snap.win_opts)
-        vim.api.nvim_set_current_win(target_win)
-        if type(snap.view) == "table" then
-          vim.api.nvim_win_call(target_win, function()
-            pcall(vim.fn.winrestview, snap.view)
-          end)
-        end
-      elseif snap.active_tab_idx then
-        tabline.activate_tab(snap.active_tab_idx, snap.ws_id)
-      end
-      restore_docks(snap)
-    end
-    in_transition = false
+  teardown_frame(frame, tab, { clear_win_opts = true, delete_buf = false })
+  local ok_trans, trans_err = with_transition(function()
+    restore_snapshot(frame, tab)
     pcall(vim.cmd, "redrawtabline")
+  end)
 
-    if switched_tab and vim.api.nvim_tabpage_is_valid(prev_tab) then
-      pcall(vim.api.nvim_set_current_tabpage, prev_tab)
-    end
+  if switched_tab and vim.api.nvim_tabpage_is_valid(prev_tab) then
+    pcall(vim.api.nvim_set_current_tabpage, prev_tab)
   end
 
   if frame.buf and vim.api.nvim_buf_is_valid(frame.buf) then
     pcall(vim.api.nvim_buf_delete, frame.buf, { force = true })
+  end
+  if not ok_trans then
+    return false, tostring(trans_err)
   end
   return true, nil
 end
@@ -363,26 +483,27 @@ function M.reset()
     before_switch_unsub()
     before_switch_unsub = nil
   end
+  if after_switch_unsub then
+    after_switch_unsub()
+    after_switch_unsub = nil
+  end
   if stack_augroup then
     pcall(vim.api.nvim_del_augroup_by_id, stack_augroup)
     stack_augroup = nil
   end
   for tab, stack in pairs(stacks) do
     for i = #stack, 1, -1 do
-      local frame = stack[i]
-      if vim.api.nvim_tabpage_is_valid(tab) and is_valid_win_in_tab(frame.win, tab) then
-        vim.wo[frame.win].winfixbuf = false
-        vim.w[frame.win].pide_special_view = nil
-      end
-      if type(frame.on_pop) == "function" then
-        pcall(frame.on_pop, frame)
-      end
-      if frame.buf and vim.api.nvim_buf_is_valid(frame.buf) then
-        pcall(vim.api.nvim_buf_delete, frame.buf, { force = true })
-      end
+      teardown_frame(stack[i], tab, { clear_win_opts = true, delete_buf = true })
+    end
+  end
+  for _, pending in pairs(discarded_by_tab) do
+    if pending.buf and vim.api.nvim_buf_is_valid(pending.buf) then
+      pcall(vim.api.nvim_buf_delete, pending.buf, { force = true })
     end
   end
   stacks = {}
+  discarded_by_tab = {}
+  buf_seq = 0
   in_transition = false
 end
 

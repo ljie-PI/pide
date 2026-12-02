@@ -184,8 +184,13 @@ function M.fork(thread_id, opts)
   if not source then
     return nil, "unknown thread: " .. tostring(thread_id)
   end
+  local rt = thread_runtime.get(thread_id)
+  local source_running = source.status == "running"
+    or source.status == "needs_input"
+    or (rt ~= nil and (rt.pi_streaming == true or rt.reconciling == true))
   return thread_fork.execute(source, opts, {
     register_thread = register_thread,
+    source_running = source_running,
   })
 end
 

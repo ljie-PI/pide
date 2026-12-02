@@ -40,7 +40,7 @@ function M.build_thread(ws, spec)
     },
     composer_draft = spec.composer_draft or "",
     composer_refs = spec.composer_refs and vim.deepcopy(spec.composer_refs) or {},
-    plan = spec.plan,
+    plan = spec.plan ~= nil and vim.deepcopy(spec.plan) or nil,
     backend_session_id = spec.backend_session_id,
     session_file = spec.session_file,
     leaf_entry_id = spec.leaf_entry_id,
