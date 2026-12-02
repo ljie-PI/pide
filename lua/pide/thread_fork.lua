@@ -9,6 +9,11 @@ local M = {}
 
 M.PHASE1_HISTORY_FORK_ERR =
   "Phase 1 only supports forking from the current node; historical-node fork is Phase 2"
+M.RUNNING_FORK_ERR = "cannot fork while source thread is running; wait or stop first"
+
+local function is_non_empty_string(value)
+  return type(value) == "string" and value ~= ""
+end
 
 ---@param source table
 ---@return string|nil
@@ -86,7 +91,7 @@ end
 
 local function build_child_spec(source, opts, fork_entry_id, overrides)
   -- `thread_store.build_thread` deep-copies messages, composer_refs, plan, parent_ids, and lineage.
-  return vim.tbl_extend("force", {
+  local spec = vim.tbl_extend("force", {
     id = opts.id,
     title = opts.title or (source.title .. " (fork)"),
     parent_id = source.id,
@@ -103,8 +108,13 @@ local function build_child_spec(source, opts, fork_entry_id, overrides)
     plan = source.plan,
     backend_session_id = nil,
     session_file = nil,
-    leaf_entry_id = fork_entry_id,
+    leaf_entry_id = nil,
   }, overrides or {})
+  -- Sessionless children keep `leaf_entry_id = nil` so initial `get_entries` pulls the first turn.
+  if spec.session_file == nil then
+    spec.leaf_entry_id = nil
+  end
+  return spec
 end
 
 local function fork_via_dedicated_client(ws, source, source_session_file, opts)
@@ -173,11 +183,18 @@ function M.execute(source, opts, hooks)
     return nil, M.PHASE1_HISTORY_FORK_ERR
   end
 
-  -- Enforce ADR-0001 single-writer: never open source's session while a turn is in flight.
   local source_running = hooks.source_running == true
     or source.status == "running"
     or source.status == "needs_input"
-  local source_session_file = not source_running and resolve_source_session_file(ws, source) or nil
+  local source_materialized = is_non_empty_string(source.session_file)
+    or is_non_empty_string(source.backend_session_id)
+
+  -- Enforce ADR-0001 single-writer: refuse forking a materialized session mid-turn.
+  if source_materialized and source_running then
+    return nil, M.RUNNING_FORK_ERR
+  end
+
+  local source_session_file = source_materialized and resolve_source_session_file(ws, source) or nil
 
   if source_session_file then
     local forked, err = fork_via_dedicated_client(ws, source, source_session_file, opts)

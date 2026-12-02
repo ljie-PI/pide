@@ -144,6 +144,7 @@ test(
       local child = assert(thread.fork_thread(src.id))
       assert(child.id ~= src.id)
       assert(child.backend_session_id == nil and child.session_file == nil)
+      assert(child.leaf_entry_id == nil)
       assert(child.parent_id == src.id)
       assert(#child.parent_ids == 1 and child.parent_ids[1] == src.id)
       assert(child.fork_entry_id == nil)
@@ -169,6 +170,34 @@ test(
       assert(#src.composer_refs == 1 and src.composer_draft == "unsent draft")
       assert(src.plan.steps[1] == "step 1")
       assert(#src.queue.steering == 1 and #src.queue.follow_up == 1 and #src.queue.system == 1)
+
+      -- Unmaterialized fork with a logical parent entry id must keep `leaf_entry_id == nil`
+      -- so sending its first prompt reconciles and preserves the first turn in `child.messages`.
+      local tagged_src = assert(thread.create({
+        ws_id = ws.id,
+        title = "TaggedDraft",
+        provider = "mock-provider",
+        model = "mock-sonnet",
+        thinking = "medium",
+        leaf_entry_id = "e2",
+        messages = {
+          { role = "user", text = "draft q", entry_id = "e1" },
+          { role = "assistant", text = "draft a", entry_id = "e2" },
+        },
+      }))
+      local tagged_child = assert(thread.fork(tagged_src.id))
+      assert(tagged_child.session_file == nil and tagged_child.backend_session_id == nil)
+      assert(tagged_child.fork_entry_id == "e2")
+      assert(tagged_child.leaf_entry_id == nil)
+      assert(thread.send(tagged_child.id, "first prompt on unmaterialized fork"))
+      wait_idle(tagged_child, 4)
+      assert(tagged_child.session_file ~= nil and tagged_child.backend_session_id ~= nil)
+      assert(
+        tagged_child.messages[3].role == "user"
+          and tagged_child.messages[3].text == "first prompt on unmaterialized fork"
+      )
+      assert(tagged_child.messages[4].role == "assistant")
+      assert(tagged_child.leaf_entry_id ~= nil)
 
       -- Read-only workspace must reject fork cleanly.
       ws.store.read_only = true
@@ -262,69 +291,87 @@ test(
   end
 )
 
-test(
-  "forking a running Thread never spawns concurrent Pi writer or leaks in-flight prompt",
-  function()
-    with_workspace("fork-running", function(ws)
-      local thread = require("pide.thread")
+test("forking a running materialized Thread refuses cleanly and leaves source untouched", function()
+  with_workspace("fork-running", function(ws)
+    local thread = require("pide.thread")
+    local thread_actions = require("pide.thread_actions")
+    local thread_fork = require("pide.thread_fork")
+    local thread_runtime = require("pide.thread_runtime")
 
-      local src = assert(thread.create({
-        ws_id = ws.id,
-        title = "RunningSrc",
-        provider = "mock-provider",
-        model = "mock-sonnet",
-        thinking = "high",
-      }))
-      assert(thread.send(src.id, "committed one"))
-      wait_idle(src, 2)
-      assert(thread.send(src.id, "committed two"))
-      wait_idle(src, 4)
+    local src = assert(thread.create({
+      ws_id = ws.id,
+      title = "RunningSrc",
+      provider = "mock-provider",
+      model = "mock-sonnet",
+      thinking = "high",
+    }))
+    assert(thread.send(src.id, "committed one"))
+    wait_idle(src, 2)
+    assert(thread.send(src.id, "committed two"))
+    wait_idle(src, 4)
 
-      local leaf_before = src.leaf_entry_id
-      local src_client = thread.get_client(src.id)
-      local src_session_file = src.session_file
+    local leaf_before = src.leaf_entry_id
+    local src_client = thread.get_client(src.id)
+    local src_session_file = src.session_file
+    local count_before = #thread.list(ws.id)
 
-      assert(thread.send(src.id, "HOLD:inflight-secret"))
-      assert(thread.send(src.id, "queued parent follow"))
-      assert(thread.send(src.id, "queued parent steer", { steer = true }))
-      table.insert(src.queue.system, { id = "sys-parent", text = "parent sys" })
-      assert(src.status == "running")
+    assert(thread.send(src.id, "HOLD:inflight-secret"))
+    assert(thread.send(src.id, "queued parent follow"))
+    assert(thread.send(src.id, "queued parent steer", { steer = true }))
+    table.insert(src.queue.system, { id = "sys-parent", text = "parent sys" })
+    assert(src.status == "running")
 
-      local child = assert(thread.fork(src.id))
-      assert(child.id ~= src.id)
-      assert(child.origin == "fork" and child.parent_id == src.id)
-      assert(#child.parent_ids == 1 and child.parent_ids[1] == src.id)
-      assert(child.fork_entry_id == leaf_before)
-      assert(#child.entry_lineage == 1 and child.entry_lineage[1].entry_id == leaf_before)
+    local denied, fork_err = thread.fork(src.id)
+    assert(denied == nil)
+    assert(type(fork_err) == "string" and fork_err:find("running", 1, true))
+    assert(fork_err == thread_fork.RUNNING_FORK_ERR)
+    assert(#thread.list(ws.id) == count_before)
 
-      -- ADR-0001 single-writer: no concurrent Pi process on source.session_file!
-      assert(thread.get_client(child.id) == nil)
-      assert(child.backend_session_id == nil and child.session_file == nil)
-      assert(#child.messages == 4)
-      for _, msg in ipairs(child.messages) do
-        assert(
-          not (msg.text or ""):find("HOLD:inflight-secret", 1, true),
-          "in-flight prompt must never leak into forked child"
-        )
-      end
-      assert(
-        #child.queue.steering == 0 and #child.queue.follow_up == 0 and #child.queue.system == 0
-      )
+    -- `thread_actions.fork_and_open` surfaces the refusal cleanly at WARN level.
+    local notices = {}
+    local orig_notify = vim.notify
+    vim.notify = function(msg, level)
+      table.insert(notices, { msg = tostring(msg), level = level })
+    end
+    local ok_act, act_child, act_err = pcall(thread_actions.fork_and_open, src.id)
+    vim.notify = orig_notify
+    assert(ok_act, tostring(act_child))
+    assert(act_child == nil and act_err == thread_fork.RUNNING_FORK_ERR)
+    assert(
+      #notices == 1
+        and notices[1].level == vim.log.levels.WARN
+        and notices[1].msg:find("running", 1, true)
+    )
+    assert(#thread.list(ws.id) == count_before)
 
-      -- Source's active turn, client, session, and queues remain 100% untouched.
-      assert(src.status == "running")
-      assert(thread.get_client(src.id) == src_client)
-      assert(src.session_file == src_session_file)
-      assert(#src.queue.follow_up == 1 and #src.queue.steering == 1 and #src.queue.system == 1)
-      assert(thread.stop(src.id))
+    -- Source's active turn, client, session, and queues remain 100% untouched.
+    assert(src.status == "running")
+    assert(thread.get_client(src.id) == src_client)
+    assert(src.session_file == src_session_file)
+    assert(src.leaf_entry_id == leaf_before)
+    assert(#src.queue.follow_up == 1 and #src.queue.steering == 1 and #src.queue.system == 1)
+    assert(thread.stop(src.id))
 
-      -- Child lazily materializes its own independent Pi session on first prompt.
-      assert(thread.send(child.id, "child fresh turn"))
-      wait_idle(child, 6)
-      assert(child.session_file ~= nil and child.session_file ~= src_session_file)
-    end)
-  end
-)
+    -- `needs_input` and active reconciliation must also refuse cleanly.
+    src.status = "needs_input"
+    local ni_child, ni_err = thread.fork(src.id)
+    src.status = "idle"
+    assert(ni_child == nil and type(ni_err) == "string" and ni_err:find("running", 1, true))
+
+    local rt = assert(thread_runtime.get(src.id))
+    rt.reconciling = true
+    local rec_child, rec_err = thread.fork(src.id)
+    rt.reconciling = false
+    assert(rec_child == nil and type(rec_err) == "string" and rec_err:find("running", 1, true))
+
+    -- Once stopped and idle, forking creates a dedicated materialized `--fork` child.
+    local child = assert(thread.fork(src.id))
+    assert(child.id ~= src.id and child.origin == "fork" and child.parent_id == src.id)
+    assert(child.session_file ~= nil and child.session_file ~= src_session_file)
+    assert(child.backend_session_id ~= nil and child.backend_session_id ~= src.backend_session_id)
+    assert(child.fork_entry_id == src.leaf_entry_id)
+  end)
+end)
 
 test(
   "backend_session_id-only thread resolves .pide/sessions and interrupted leaf forks cleanly",
