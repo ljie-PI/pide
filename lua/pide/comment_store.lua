@@ -61,10 +61,15 @@ local function normalize_possibly_new_path(path)
   return expanded
 end
 
----@param ws table|nil
+---@param ws_or_id table|string|nil
 ---@return boolean
-function M.is_workspace_read_only(ws)
-  return not ws or ws.read_only == true or not ws.store or ws.store.read_only or ws.store.closed
+function M.is_workspace_read_only(ws_or_id)
+  local ws = type(ws_or_id) == "string" and workspace.get(ws_or_id) or ws_or_id
+  return type(ws) ~= "table"
+    or ws.read_only == true
+    or not ws.store
+    or ws.store.read_only
+    or ws.store.closed
 end
 
 ---@param ws_root string

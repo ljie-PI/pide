@@ -1,6 +1,7 @@
 --- Right-hand Comment Dock (`pide://comments`) with multi-line highlight and batch dispatch.
 local buffer_guard = require("pide.buffer_guard")
 local comment_dispatch = require("pide.comment_dispatch")
+local comment_dock_format = require("pide.comment_dock_format")
 local comment_float = require("pide.comment_float")
 local comment_format = require("pide.comment_format")
 local comments = require("pide.comments")
@@ -35,29 +36,6 @@ local function is_valid_win_in_tab(win, tab)
   return win ~= nil and vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_tabpage(win) == tab
 end
 
-local function truncate_single_line(raw, max_cols)
-  local collapsed = vim.trim((raw or ""):gsub("[\r\n\t]+", " "):gsub("%s+", " "))
-  if collapsed == "" then
-    return ""
-  end
-  local limit = math.max(8, max_cols or 24)
-  if vim.fn.strdisplaywidth(collapsed) <= limit then
-    return collapsed
-  end
-  local budget = math.max(1, limit - 3)
-  local total = vim.fn.strchars(collapsed)
-  local lo, hi = 0, total
-  while lo < hi do
-    local mid = math.ceil((lo + hi) / 2)
-    if vim.fn.strdisplaywidth(vim.fn.strcharpart(collapsed, 0, mid)) <= budget then
-      lo = mid
-    else
-      hi = mid - 1
-    end
-  end
-  return vim.trim(vim.fn.strcharpart(collapsed, 0, lo)) .. "..."
-end
-
 local function resolve_ws_id(tab)
   local cur_tab = vim.api.nvim_get_current_tabpage()
   if tab and tab ~= cur_tab then
@@ -75,33 +53,16 @@ local function resolve_ws_id(tab)
   return ws and ws.id or nil
 end
 
-local function derive_status_badge(c, rt_status)
-  if c.persisted == "draft" then
-    return "Draft"
+local function resolve_active_thread_for_ws(ws_id)
+  if not ws_id then
+    return nil
   end
-  if c.confirmation == "resolved" then
-    return "Resolved"
+  local active_id = views.active_thread_id()
+  local active_th = active_id and thread.get(active_id) or nil
+  if active_th and active_th.ws_id == ws_id then
+    return active_th
   end
-  if rt_status == "queued" then
-    return "Queued"
-  end
-  if rt_status == "processing" then
-    return "Processing"
-  end
-  if type(c.draft_follow_up) == "string" and vim.trim(c.draft_follow_up) ~= "" then
-    return "Follow-up"
-  end
-  return "Pending"
-end
-
-local function latest_role_text(messages, role)
-  for i = #(messages or {}), 1, -1 do
-    local msg = messages[i]
-    if msg and msg.role == role and type(msg.text) == "string" and vim.trim(msg.text) ~= "" then
-      return msg.text
-    end
-  end
-  return nil
+  return thread.list(ws_id)[1]
 end
 
 local function resolve_target_label(st, ws_id)
@@ -116,8 +77,8 @@ local function resolve_target_label(st, ws_id)
     st.target_mode = "active"
     st.target_thread_id = nil
   end
-  local active = tabline.resolve_active_thread()
-  if active and (not ws_id or active.ws_id == ws_id) then
+  local active = resolve_active_thread_for_ws(ws_id)
+  if active then
     return "Active: " .. active.title
   end
   return "Active Thread"
@@ -153,90 +114,15 @@ local function render_dock(st)
       and vim.api.nvim_win_get_width(st.win)
     or DOCK_WIDTH
   local prev_id = st.entries[st.selected_idx] and st.entries[st.selected_idx].id or nil
-
   local list = ws_id and comments.list(ws_id, { include_dismissed = false }) or {}
-  local selected_count = 0
-  for _, c in ipairs(list) do
-    if comments.is_sendable(c) and c.selected then
-      selected_count = selected_count + 1
-    end
-  end
 
-  local target_label =
-    truncate_single_line(resolve_target_label(st, ws_id), math.max(12, width - 21))
-  local send_line = selected_count > 0
-      and string.format(" Selected: %d  (s send · S steer)", selected_count)
-    or " Selected: 0  (send disabled · Space)"
-
-  local lines = {
-    string.format(" Target: %s  (T switch)", target_label),
-    send_line,
-    string.rep("─", math.max(20, width - 2)),
-  }
-  local entries = {}
-
-  if #list == 0 then
-    table.insert(lines, "  (no comments)")
-  else
-    for idx, c in ipairs(list) do
-      local rt_status = comment_dispatch.runtime_status(c.workspace_id, c.id)
-      local badge = derive_status_badge(c, rt_status)
-      local checkbox = comments.is_sendable(c) and (c.selected and "[x] " or "[ ] ") or "    "
-      local side_prefix = c.side == "base" and "Base" or "Mod"
-      local loc =
-        string.format("%s:L%s %s", side_prefix, comment_format.format_range(c.range), c.file)
-      local turns = (#(c.messages or {}) >= 2) and string.format(" · %d turns", #c.messages) or ""
-      local anchor_tag = c.anchor == "outdated" and " · !outdated"
-        or (c.anchor == "moved" and " · moved" or "")
-
-      local start_row = #lines + 1
-      -- Never render Comment IDs or inline action buttons in Dock rows.
-      local body1 = truncate_single_line(
-        string.format("[%s] %s%s%s", badge, loc, turns, anchor_tag),
-        math.max(10, width - 6)
-      )
-      table.insert(lines, " " .. checkbox .. body1)
-
-      local raw_quote = (c.anchor == "outdated" and c.snapshot and c.snapshot.quote)
-        or c.quote
-        or ""
-      local quote_excerpt = truncate_single_line(raw_quote, math.max(10, width - 8))
-      table.insert(lines, string.format('     "%s"', quote_excerpt))
-
-      if type(c.draft_follow_up) == "string" and vim.trim(c.draft_follow_up) ~= "" then
-        table.insert(
-          lines,
-          "     Follow-up: " .. truncate_single_line(c.draft_follow_up, math.max(10, width - 17))
-        )
-      else
-        local user_text = latest_role_text(c.messages, "user") or ""
-        table.insert(
-          lines,
-          "     User: " .. truncate_single_line(user_text, math.max(10, width - 12))
-        )
-      end
-
-      local agent_text = latest_role_text(c.messages, "agent")
-      if agent_text then
-        table.insert(
-          lines,
-          "     Agent: " .. truncate_single_line(agent_text, math.max(10, width - 13))
-        )
-      end
-
-      local end_row = #lines
-      table.insert(entries, {
-        id = c.id,
-        ws_id = c.workspace_id,
-        start_row = start_row,
-        end_row = end_row,
-      })
-
-      if idx < #list then
-        table.insert(lines, "")
-      end
-    end
-  end
+  local lines, entries = comment_dock_format.render({
+    comments = list,
+    target_label = resolve_target_label(st, ws_id),
+    width = width,
+    is_sendable = comments.is_sendable,
+    runtime_status = comment_dispatch.runtime_status,
+  })
 
   st.entries = entries
   if #entries == 0 then
@@ -373,7 +259,7 @@ end
 
 local function open_target_picker(st)
   local ws_id = resolve_ws_id(st.tab)
-  local active_th = tabline.resolve_active_thread()
+  local active_th = resolve_active_thread_for_ws(ws_id)
   local active_suffix = active_th and (" (" .. active_th.title .. ")") or " (auto-create)"
   local items = {
     {
@@ -428,6 +314,164 @@ local function dispatch_from_dock(st, steer)
   render_dock(st)
 end
 
+local function action_toggle_select(st)
+  local c = focused_comment(st)
+  if not c then
+    return
+  end
+  if not comments.is_sendable(c) then
+    util.notify("Only draft or follow-up comments can be selected", vim.log.levels.INFO)
+    return
+  end
+  comments.toggle_selected(c.id, c.workspace_id)
+end
+
+local function action_edit_comment(st)
+  local c = focused_comment(st)
+  if not c then
+    return
+  end
+  if c.confirmation == "resolved" then
+    util.notify(comment_format.RESOLVED_NOTICE, vim.log.levels.INFO)
+    return
+  end
+  local rt_status = comments.inflight_status(c)
+  if rt_status then
+    util.notify(
+      string.format("Comment is %s; wait for reply or withdraw from Queue Shelf", rt_status),
+      vim.log.levels.WARN
+    )
+    return
+  end
+  comment_float.open_editor({
+    comment_id = c.id,
+    ws_id = c.workspace_id,
+    origin_win = st.win,
+  })
+end
+
+local function action_open_comment(st)
+  local c = focused_comment(st)
+  if not c then
+    return
+  end
+  local ws = workspace.get(c.workspace_id)
+  if not ws then
+    return
+  end
+  local opened, err = buffer_guard.open_file_safely(ws.root .. "/" .. c.file, c.range.start_line)
+  if not opened then
+    util.notify("Failed to open source file: " .. tostring(err), vim.log.levels.WARN)
+    return
+  end
+  comment_float.open_view(c.id, { ws_id = c.workspace_id, origin_win = opened.win })
+end
+
+local function action_open_thread(st)
+  local c = focused_comment(st)
+  if not c then
+    return
+  end
+  if not c.target_thread_id then
+    util.notify("Comment has no target Thread yet", vim.log.levels.INFO)
+    return
+  end
+  local _, err = tabline.open_thread(c.target_thread_id)
+  if err then
+    util.notify("Failed to open thread: " .. tostring(err), vim.log.levels.WARN)
+  end
+end
+
+local function action_resolve_comment(st)
+  local c = focused_comment(st)
+  if not c then
+    return
+  end
+  local updated, err = comments.set_resolved(c.id, c.workspace_id)
+  if not updated then
+    util.notify("Resolve failed: " .. tostring(err), vim.log.levels.WARN)
+  end
+end
+
+local function action_reopen_comment(st)
+  local c = focused_comment(st)
+  if not c then
+    return
+  end
+  local updated, err = comments.reopen(c.id, c.workspace_id)
+  if not updated then
+    util.notify("Reopen failed: " .. tostring(err), vim.log.levels.WARN)
+  end
+end
+
+local function action_dismiss_comment(st)
+  local c = focused_comment(st)
+  if not c then
+    return
+  end
+  local cur_float = comment_float.current()
+  if cur_float and cur_float.comment_id == c.id then
+    comment_float.close({ restore_focus = false })
+  end
+  local updated, err = comments.dismiss(c.id, c.workspace_id)
+  if not updated then
+    util.notify("Dismiss failed: " .. tostring(err), vim.log.levels.WARN)
+  end
+end
+
+local function action_close_dock(st)
+  M.close(st.tab)
+end
+
+local DOCK_KEYMAPS = {
+  {
+    "j",
+    function(st)
+      move_selection(st, 1)
+    end,
+  },
+  {
+    "<Down>",
+    function(st)
+      move_selection(st, 1)
+    end,
+  },
+  {
+    "k",
+    function(st)
+      move_selection(st, -1)
+    end,
+  },
+  {
+    "<Up>",
+    function(st)
+      move_selection(st, -1)
+    end,
+  },
+  { "<Space>", action_toggle_select },
+  { "e", action_edit_comment },
+  { "T", open_target_picker },
+  {
+    "s",
+    function(st)
+      dispatch_from_dock(st, false)
+    end,
+  },
+  {
+    "S",
+    function(st)
+      dispatch_from_dock(st, true)
+    end,
+  },
+  { "<CR>", action_open_comment },
+  { "t", action_open_thread },
+  { "r", action_resolve_comment },
+  { "R", action_reopen_comment },
+  { "d", action_dismiss_comment },
+  { "q", action_close_dock },
+  { "<Esc>", action_close_dock },
+}
+
 local function create_dock_buf(tab)
   local base_name = "pide://comments"
   local base_used_elsewhere = false
@@ -459,143 +503,12 @@ end
 
 local function bind_dock_keys(st)
   local map_opts = { buffer = st.buf, silent = true, nowait = true }
-
-  vim.keymap.set("n", "j", function()
-    move_selection(st, 1)
-  end, map_opts)
-  vim.keymap.set("n", "<Down>", function()
-    move_selection(st, 1)
-  end, map_opts)
-  vim.keymap.set("n", "k", function()
-    move_selection(st, -1)
-  end, map_opts)
-  vim.keymap.set("n", "<Up>", function()
-    move_selection(st, -1)
-  end, map_opts)
-
-  vim.keymap.set("n", "<Space>", function()
-    local c = focused_comment(st)
-    if not c then
-      return
-    end
-    if not comments.is_sendable(c) then
-      util.notify("Only draft or follow-up comments can be selected", vim.log.levels.INFO)
-      return
-    end
-    comments.toggle_selected(c.id, c.workspace_id)
-  end, map_opts)
-
-  vim.keymap.set("n", "e", function()
-    local c = focused_comment(st)
-    if not c then
-      return
-    end
-    if c.confirmation == "resolved" then
-      util.notify(comment_format.RESOLVED_NOTICE, vim.log.levels.INFO)
-      return
-    end
-    local rt_status = comment_dispatch.runtime_status(c.workspace_id, c.id)
-    if rt_status == "queued" or rt_status == "processing" then
-      util.notify(
-        string.format("Comment is %s; wait for reply or withdraw from Queue Shelf", rt_status),
-        vim.log.levels.INFO
-      )
-      return
-    end
-    comment_float.open_editor({
-      comment_id = c.id,
-      ws_id = c.workspace_id,
-      origin_win = st.win,
-    })
-  end, map_opts)
-
-  vim.keymap.set("n", "T", function()
-    open_target_picker(st)
-  end, map_opts)
-
-  vim.keymap.set("n", "s", function()
-    dispatch_from_dock(st, false)
-  end, map_opts)
-
-  vim.keymap.set("n", "S", function()
-    dispatch_from_dock(st, true)
-  end, map_opts)
-
-  vim.keymap.set("n", "<CR>", function()
-    local c = focused_comment(st)
-    if not c then
-      return
-    end
-    local ws = workspace.get(c.workspace_id)
-    if not ws then
-      return
-    end
-    local opened, err = buffer_guard.open_file_safely(ws.root .. "/" .. c.file, c.range.start_line)
-    if not opened then
-      util.notify("Failed to open source file: " .. tostring(err), vim.log.levels.WARN)
-      return
-    end
-    comment_float.open_view(c.id, { ws_id = c.workspace_id, origin_win = opened.win })
-  end, map_opts)
-
-  vim.keymap.set("n", "t", function()
-    local c = focused_comment(st)
-    if not c then
-      return
-    end
-    local _, err = tabline.open_thread(c.target_thread_id)
-    if err then
-      util.notify("Failed to open thread: " .. tostring(err), vim.log.levels.WARN)
-    end
-  end, map_opts)
-
-  vim.keymap.set("n", "r", function()
-    local c = focused_comment(st)
-    if not c then
-      return
-    end
-    local rt_status = comment_dispatch.runtime_status(c.workspace_id, c.id)
-    if rt_status == "queued" or rt_status == "processing" then
-      util.notify("Wait for reply or withdraw before resolving", vim.log.levels.INFO)
-      return
-    end
-    local updated, err = comments.set_resolved(c.id, c.workspace_id)
-    if not updated then
-      util.notify("Resolve failed: " .. tostring(err), vim.log.levels.WARN)
-    end
-  end, map_opts)
-
-  vim.keymap.set("n", "R", function()
-    local c = focused_comment(st)
-    if not c then
-      return
-    end
-    local updated, err = comments.reopen(c.id, c.workspace_id)
-    if not updated then
-      util.notify("Reopen failed: " .. tostring(err), vim.log.levels.WARN)
-    end
-  end, map_opts)
-
-  vim.keymap.set("n", "d", function()
-    local c = focused_comment(st)
-    if not c then
-      return
-    end
-    local cur_float = comment_float.current()
-    if cur_float and cur_float.comment_id == c.id then
-      comment_float.close({ restore_focus = false })
-    end
-    local updated, err = comments.dismiss(c.id, c.workspace_id)
-    if not updated then
-      util.notify("Dismiss failed: " .. tostring(err), vim.log.levels.WARN)
-    end
-  end, map_opts)
-
-  local function close_self()
-    M.close(st.tab)
+  for _, binding in ipairs(DOCK_KEYMAPS) do
+    local lhs, handler = binding[1], binding[2]
+    vim.keymap.set("n", lhs, function()
+      handler(st)
+    end, map_opts)
   end
-  vim.keymap.set("n", "q", close_self, map_opts)
-  vim.keymap.set("n", "<Esc>", close_self, map_opts)
 end
 
 function M.enable()

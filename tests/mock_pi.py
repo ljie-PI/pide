@@ -218,21 +218,27 @@ class MockPi:
         self.emit(payload)
 
     def _resolve_scripted_reply(self, message):
-        if self.reply_rules and os.path.isfile(self.reply_rules):
+        if self.reply_rules:
             try:
                 with open(self.reply_rules, "r", encoding="utf-8") as f:
                     spec = json.load(f)
-                for rule in spec.get("rules", []):
-                    needle = rule.get("contains")
-                    if needle is None or needle in message:
-                        delay_ms = rule.get("delay_ms")
-                        if delay_ms:
-                            self.abort_event.wait(delay_ms / 1000.0)
-                        return rule.get("reply", "")
-                if "default" in spec:
-                    return spec["default"]
-            except Exception:
-                pass
+            except FileNotFoundError:
+                return f"echo:{message}"
+            except (OSError, json.JSONDecodeError) as exc:
+                sys.stderr.write(
+                    f"mock_pi: invalid reply_rules {self.reply_rules}: {exc}\n"
+                )
+                sys.stderr.flush()
+                raise
+            for rule in spec.get("rules", []):
+                needle = rule.get("contains")
+                if needle is None or needle in message:
+                    delay_ms = rule.get("delay_ms")
+                    if delay_ms:
+                        self.abort_event.wait(delay_ms / 1000.0)
+                    return rule.get("reply", "")
+            if "default" in spec:
+                return spec["default"]
         return f"echo:{message}"
 
     def _run_turn(self, message):

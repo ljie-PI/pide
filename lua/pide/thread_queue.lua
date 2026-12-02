@@ -156,7 +156,7 @@ function M.rollback_items(th, items, rollback_listeners)
     if type(dispatches) ~= "table" or #dispatches == 0 then
       dispatches = {}
       for _, cid in ipairs(item.comment_ids or {}) do
-        table.insert(dispatches, { id = cid, is_follow_up = false, text = "" })
+        table.insert(dispatches, { id = cid, mode = "initial", prev_text = "" })
       end
     end
     for _, d in ipairs(dispatches) do

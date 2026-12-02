@@ -1,0 +1,239 @@
+--- Pure `[C-<id>]` batch prompt assembly, dedupe hashing, and UTF-8-safe reply parsing.
+local comment_format = require("pide.comment_format")
+local util = require("pide.util")
+
+local M = {}
+
+local FALLBACK_MAX_WIDTH = 160
+local PRIOR_CONTEXT_MAX_WIDTH = 180
+
+-- Keep multi-byte UTF-8 punctuation out of Lua `[...]` byte classes so replies starting with
+-- `→`, `✓`, `•`, or `…` never lose their leading `0xE2` byte.
+local UTF8_SEPARATORS = {
+  "–",
+  "—",
+  "：",
+}
+
+---@param c PideComment
+---@return string
+function M.pending_text(c)
+  if c.persisted == "draft" then
+    local first = type(c.messages) == "table" and c.messages[1] or nil
+    return first and vim.trim(first.text or "") or ""
+  end
+  if c.persisted == "sent" and type(c.draft_follow_up) == "string" then
+    return vim.trim(c.draft_follow_up)
+  end
+  return ""
+end
+
+---@param target_thread_id string
+---@param comment_list PideComment[]
+---@return string
+function M.build_dedupe_key(target_thread_id, comment_list)
+  local entries = {}
+  for _, c in ipairs(comment_list or {}) do
+    local payload = table.concat({
+      c.file or "",
+      tostring(c.range and c.range.start_line or 0),
+      tostring(c.range and c.range.end_line or 0),
+      c.side or "modified",
+      c.persisted or "",
+      M.pending_text(c),
+    }, "|")
+    table.insert(entries, {
+      id = c.id,
+      digest = vim.fn.sha256(payload):sub(1, 16),
+    })
+  end
+  table.sort(entries, function(a, b)
+    return a.id < b.id
+  end)
+  local parts = {}
+  for _, item in ipairs(entries) do
+    table.insert(parts, item.id .. "=" .. item.digest)
+  end
+  return "comments:" .. tostring(target_thread_id) .. ":" .. table.concat(parts, ",")
+end
+
+---@param comment_list PideComment[]
+---@param target_thread table|nil
+---@return string
+function M.format_batch_prompt(comment_list, target_thread)
+  local tag_list = {}
+  for _, c in ipairs(comment_list) do
+    table.insert(tag_list, "[" .. c.id .. "]")
+  end
+
+  local header_fmt = "Please address the following %d comment(s) and reply using one "
+    .. "[C-<id>] section per comment (%s):"
+  local out = {
+    string.format(header_fmt, #comment_list, table.concat(tag_list, ", ")),
+    "",
+  }
+
+  for idx, c in ipairs(comment_list) do
+    local is_follow_up = c.persisted == "sent"
+    local same_thread = is_follow_up and target_thread and c.target_thread_id == target_thread.id
+    local kind_tag = is_follow_up and "follow-up" or "comment"
+    local side_desc = c.side == "base"
+        and string.format("base (base_ref: %s)", tostring(c.base_ref or "unknown"))
+      or (c.side or "modified")
+    local anchor_desc = c.anchor == "outdated" and "outdated (!outdated)"
+      or (c.anchor or "anchored")
+    local quote = (c.anchor == "outdated" and c.snapshot and c.snapshot.quote) or c.quote or ""
+    local pending = M.pending_text(c)
+
+    table.insert(
+      out,
+      string.format(
+        "[%s] (%s · %s) %s:L%s",
+        c.id,
+        kind_tag,
+        c.source_type or "file",
+        c.file or "",
+        comment_format.format_range(c.range)
+      )
+    )
+    table.insert(out, string.format("Side: %s | Anchor: %s", side_desc, anchor_desc))
+    if quote ~= "" then
+      table.insert(out, "Quote:")
+      for _, qline in ipairs(vim.split(quote, "\n", { plain = true })) do
+        table.insert(out, "  > " .. qline)
+      end
+    end
+
+    -- Follow-ups targeting the original Thread omit prior messages[] already in that Thread.
+    if is_follow_up and not same_thread and type(c.messages) == "table" and #c.messages > 0 then
+      table.insert(out, "Prior context:")
+      for _, msg in ipairs(c.messages) do
+        local who = msg.role == "agent" and "Agent" or "User"
+        table.insert(
+          out,
+          string.format(
+            "  %s: %s",
+            who,
+            util.truncate_display_width(msg.text, PRIOR_CONTEXT_MAX_WIDTH)
+          )
+        )
+      end
+    end
+
+    table.insert(out, (is_follow_up and "Follow-up: " or "Comment: ") .. pending)
+    if idx < #comment_list then
+      table.insert(out, "")
+    end
+  end
+
+  return table.concat(out, "\n")
+end
+
+local function strip_leading_separators(text)
+  local s = text:gsub("^[%*_`]+", "")
+  local changed = true
+  while changed do
+    changed = false
+    local after_ascii = s:gsub("^%s*[:%-]+%s*", "")
+    if after_ascii ~= s then
+      s = after_ascii
+      changed = true
+    else
+      local trimmed = s:gsub("^%s+", "")
+      for _, sep in ipairs(UTF8_SEPARATORS) do
+        if vim.startswith(trimmed, sep) then
+          s = trimmed:sub(#sep + 1)
+          changed = true
+          break
+        end
+      end
+    end
+  end
+  return s:gsub("^%s+", "")
+end
+
+local function match_section_header(line)
+  local trimmed = line:match("^%s*(.-)%s*$")
+  local stripped =
+    trimmed:gsub("^#+%s*", ""):gsub("^[-*]%s+", ""):gsub("^%d+%.%s+", ""):gsub("^[%*_`]+", "")
+  local id, rest = stripped:match("^%[(C%-%d+)%](.*)$")
+  if not id then
+    return nil, nil
+  end
+  return id, strip_leading_separators(rest)
+end
+
+local function trim_section_lines(lines)
+  local first, last = 1, #lines
+  while first <= last and vim.trim(lines[first]) == "" do
+    first = first + 1
+  end
+  while last >= first and vim.trim(lines[last]) == "" do
+    last = last - 1
+  end
+  if first > last then
+    return ""
+  end
+  local out = {}
+  for i = first, last do
+    table.insert(out, lines[i])
+  end
+  return table.concat(out, "\n")
+end
+
+---@param reply_text string|nil
+---@param expected_ids string[]
+---@param fallback_opts? { thread_label?: string, thread_id?: string }
+---@return table<string, string>, table<string, boolean>
+function M.parse_comment_replies(reply_text, expected_ids, fallback_opts)
+  local expected_set = {}
+  for _, cid in ipairs(expected_ids or {}) do
+    expected_set[cid] = true
+  end
+
+  local sections = {}
+  local current_id = nil
+  local normalized = (reply_text or ""):gsub("\r\n", "\n"):gsub("\r", "\n")
+
+  for _, line in ipairs(vim.split(normalized, "\n", { plain = true })) do
+    local tag_id, rest = match_section_header(line)
+    if tag_id then
+      if expected_set[tag_id] then
+        current_id = tag_id
+        sections[current_id] = sections[current_id] or {}
+        if rest ~= "" then
+          table.insert(sections[current_id], rest)
+        end
+      else
+        -- Unknown [C-N] tag still closes the previous expected section without leaking text.
+        current_id = nil
+      end
+    elseif current_id then
+      table.insert(sections[current_id], line)
+    end
+  end
+
+  local summary = util.truncate_display_width(reply_text or "", FALLBACK_MAX_WIDTH)
+  if summary == "" then
+    summary = "Agent completed turn"
+  end
+  local link_label = fallback_opts and (fallback_opts.thread_label or fallback_opts.thread_id)
+    or nil
+  local fallback = link_label and string.format("%s [%s]", summary, link_label) or summary
+
+  local result = {}
+  local matched = {}
+  for _, cid in ipairs(expected_ids or {}) do
+    local body = sections[cid] and trim_section_lines(sections[cid]) or ""
+    if body ~= "" then
+      result[cid] = body
+      matched[cid] = true
+    else
+      result[cid] = fallback
+      matched[cid] = false
+    end
+  end
+  return result, matched
+end
+
+return M

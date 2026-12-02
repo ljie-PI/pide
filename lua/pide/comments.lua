@@ -47,9 +47,7 @@
 ---@field id string
 ---@field ws_id? string
 ---@field mode? "initial"|"follow_up"
----@field is_follow_up? boolean
 ---@field prev_text? string
----@field text? string
 ---@field prev_confirmation? "pending"|"resolved"|nil
 ---@field prev_target_thread_id? string|nil
 ---@field prev_target_label? string|nil
@@ -74,6 +72,32 @@ local VALID_ROLES = { user = true, agent = true }
 local store_by_ws = {}
 local ws_store_order = {}
 local change_listeners = {}
+local inflight_checker = nil
+
+---@param fn (fun(ws_id: string|nil, comment_id: string): ("queued"|"processing"|boolean|nil))|nil
+function M.set_inflight_checker(fn)
+  inflight_checker = fn
+end
+
+---@param c PideComment|nil
+---@return "queued"|"processing"|nil
+function M.inflight_status(c)
+  if type(c) ~= "table" or type(inflight_checker) ~= "function" then
+    return nil
+  end
+  local status = inflight_checker(c.workspace_id, c.id)
+  if status == "queued" or status == "processing" then
+    return status
+  end
+  if status == true then
+    return "processing"
+  end
+  return nil
+end
+
+local function is_inflight(c)
+  return M.inflight_status(c) ~= nil
+end
 
 local function emit_change(ev)
   for _, fn in ipairs(vim.list_slice(change_listeners)) do
@@ -169,7 +193,7 @@ function M.is_sendable(c)
   if type(c) ~= "table" then
     return false
   end
-  if c.persisted == "dismissed" or c.confirmation == "resolved" then
+  if c.persisted == "dismissed" or c.confirmation == "resolved" or is_inflight(c) then
     return false
   end
   if c.persisted == "draft" then
@@ -321,6 +345,9 @@ function M.set_follow_up(id, text, ws_id)
     if c.confirmation == "resolved" then
       return false, "cannot add follow-up to resolved comment; reopen first"
     end
+    if is_inflight(c) then
+      return false, "cannot edit follow-up while queued or processing"
+    end
     if text == nil then
       c.draft_follow_up = nil
       c.selected = false
@@ -336,36 +363,41 @@ function M.set_follow_up(id, text, ws_id)
   end)
 end
 
----@param id string
----@param msg { role: "user"|"agent", text: string, turn_ref?: string, ts?: integer }
----@param ws_id? string
----@return PideComment|nil, string|nil
-function M.append_message(id, msg, ws_id)
-  return mutate_comment(id, ws_id, "message_appended", function(c)
+local function append_message_internal(id, role, msg, ws_id, event_type)
+  return mutate_comment(id, ws_id, event_type, function(c)
     if c.persisted ~= "sent" then
       return false, "cannot append message to non-sent comment"
     end
     if c.confirmation == "resolved" then
       return false, "cannot append message to resolved comment"
     end
-    if type(msg) ~= "table" or not VALID_ROLES[msg.role] then
+    if not VALID_ROLES[role] then
       return false, "invalid message role"
     end
-    local trimmed = type(msg.text) == "string" and vim.trim(msg.text) or ""
+    local trimmed = type(msg) == "table" and type(msg.text) == "string" and vim.trim(msg.text) or ""
     if trimmed == "" then
       return false, "message text cannot be empty"
     end
     table.insert(c.messages, {
-      role = msg.role,
+      role = role,
       text = trimmed,
       turn_ref = msg.turn_ref,
       ts = msg.ts or os.time(),
     })
-    if msg.role == "agent" then
+    if role == "agent" then
       c.confirmation = "pending"
     end
     return true
   end)
+end
+
+---@param id string
+---@param msg { role: "user"|"agent", text: string, turn_ref?: string, ts?: integer }
+---@param ws_id? string
+---@return PideComment|nil, string|nil
+function M.append_message(id, msg, ws_id)
+  local role = type(msg) == "table" and msg.role or nil
+  return append_message_internal(id, role, msg, ws_id, "message_appended")
 end
 
 ---@param id string
@@ -386,26 +418,7 @@ end
 ---@param ws_id? string
 ---@return PideComment|nil, string|nil
 function M.record_agent_reply(id, msg, ws_id)
-  return mutate_comment(id, ws_id, "agent_reply", function(c)
-    if c.persisted ~= "sent" then
-      return false, "cannot record reply for non-sent comment"
-    end
-    if c.confirmation == "resolved" then
-      return false, "cannot record reply for resolved comment"
-    end
-    local trimmed = type(msg) == "table" and type(msg.text) == "string" and vim.trim(msg.text) or ""
-    if trimmed == "" then
-      return false, "reply text cannot be empty"
-    end
-    table.insert(c.messages, {
-      role = "agent",
-      text = trimmed,
-      turn_ref = msg.turn_ref,
-      ts = msg.ts or os.time(),
-    })
-    c.confirmation = "pending"
-    return true
-  end)
+  return append_message_internal(id, "agent", msg, ws_id, "agent_reply")
 end
 
 ---@param dispatch PideCommentRollbackDispatch
@@ -418,10 +431,8 @@ function M.rollback_dispatch(dispatch)
     if c.persisted == "dismissed" or c.confirmation == "resolved" then
       return false, "cannot roll back closed comment"
     end
-    local is_follow_up = dispatch.mode == "follow_up" or dispatch.is_follow_up == true
-    if is_follow_up then
-      local expected = type(dispatch.prev_text) == "string" and vim.trim(dispatch.prev_text)
-        or (type(dispatch.text) == "string" and vim.trim(dispatch.text) or "")
+    if dispatch.mode == "follow_up" then
+      local expected = type(dispatch.prev_text) == "string" and vim.trim(dispatch.prev_text) or ""
       local popped_text = nil
       local last = c.messages[#c.messages]
       if
@@ -503,6 +514,9 @@ function M.set_resolved(id, ws_id)
   return mutate_comment(id, ws_id, "resolved", function(c)
     if c.persisted ~= "sent" then
       return false, "only sent comments can be resolved"
+    end
+    if is_inflight(c) then
+      return false, "cannot resolve comment while queued or processing"
     end
     c.confirmation = "resolved"
     c.selected = false
@@ -724,6 +738,7 @@ end
 function M.reset()
   store_by_ws = {}
   ws_store_order = {}
+  inflight_checker = nil
   emit_change({ type = "reset" })
   change_listeners = {}
 end
