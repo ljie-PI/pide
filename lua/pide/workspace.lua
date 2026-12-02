@@ -228,8 +228,10 @@ function M.create_managed(opts)
   local display_name = opts.name or opts.branch or ("task-" .. tostring(ws_seq + 1))
   local branch = opts.branch or ("pide/" .. slugify(display_name))
 
-  local target_path = opts.path
-  if not target_path then
+  local target_path
+  if opts.path then
+    target_path = util.resolve_path(source_info.root, opts.path)
+  else
     local repo_name = vim.fn.fnamemodify(source_info.root, ":t")
     local base_dir = opts.worktree_base
       or (vim.fn.fnamemodify(source_info.root, ":h") .. "/.pide-worktrees")

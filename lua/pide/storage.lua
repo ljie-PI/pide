@@ -1,4 +1,5 @@
 --- Atomic `.pide/` workspace persistence and Git local exclude management (ADR-0002).
+local fs = require("pide.fs")
 local lock = require("pide.lock")
 local util = require("pide.util")
 
@@ -6,33 +7,17 @@ local M = {}
 
 local uv = vim.uv
 
-local FILE_MODE_PRIVATE = tonumber("600", 8)
 local SUBDIRS = { "artifacts", "plans", "sessions" }
 local EXCLUDE_ENTRY = ".pide/"
 
 local active_stores = {}
-local tmp_seq = 0
 local leave_autocmd_id = nil
-
-local function next_tmp_suffix()
-  tmp_seq = tmp_seq + 1
-  return string.format("%d-%d-%d", vim.fn.getpid(), uv.hrtime(), tmp_seq)
-end
-
-local function fsync_dir(dir)
-  local fd = uv.fs_open(dir, "r", 0)
-  if not fd then
-    return
-  end
-  pcall(uv.fs_fsync, fd)
-  uv.fs_close(fd)
-end
 
 local function write_file_atomic(target_path, content, sync)
   local dir = vim.fn.fnamemodify(target_path, ":h")
-  local tmp_path = string.format("%s.tmp.%s", target_path, next_tmp_suffix())
+  local tmp_path = string.format("%s.tmp.%s", target_path, util.unique_token())
 
-  local fd, open_err = uv.fs_open(tmp_path, "w", FILE_MODE_PRIVATE)
+  local fd, open_err = uv.fs_open(tmp_path, "w", util.FILE_MODE_PRIVATE)
   if not fd then
     return false, open_err
   end
@@ -62,17 +47,14 @@ local function write_file_atomic(target_path, content, sync)
   end
 
   if sync then
-    fsync_dir(dir)
+    util.fsync_dir(dir)
   end
 
   return true, nil
 end
 
-local function is_temp_artifact(name)
-  return vim.endswith(name, ".tmp")
-    or name:find("%.tmp%.") ~= nil
-    or vim.startswith(name, "lock.stage.")
-    or name == "lock.reclaim"
+local function is_storage_tmp(name)
+  return vim.endswith(name, ".tmp") or name:find("%.tmp%.") ~= nil
 end
 
 local function sweep_tmp_files(dir)
@@ -88,7 +70,7 @@ local function sweep_tmp_files(dir)
     local full = dir .. "/" .. name
     if kind == "directory" then
       sweep_tmp_files(full)
-    elseif kind == "file" and is_temp_artifact(name) then
+    elseif kind == "file" and is_storage_tmp(name) then
       uv.fs_unlink(full)
     end
   end
@@ -173,8 +155,17 @@ end
 ---@param opts? { sync?: boolean }
 ---@return boolean, string|nil
 function Store:write_json(rel_path, value, opts)
+  if self.closed then
+    return false, "closed"
+  end
   if self.read_only then
     return false, "read_only"
+  end
+  local pending = self._pending_writes[rel_path]
+  if pending then
+    pending.timer:stop()
+    pending.timer:close()
+    self._pending_writes[rel_path] = nil
   end
   local ok_enc, encoded = pcall(vim.json.encode, value)
   if not ok_enc then
@@ -186,10 +177,77 @@ function Store:write_json(rel_path, value, opts)
   return write_file_atomic(full_path, encoded .. "\n", sync)
 end
 
+---@param rel_path string
+---@param value any
+---@param delay_ms? integer
+---@return boolean, string|nil
+function Store:write_json_debounced(rel_path, value, delay_ms)
+  if self.closed then
+    return false, "closed"
+  end
+  if self.read_only then
+    return false, "read_only"
+  end
+  local delay = delay_ms or 50
+  local entry = self._pending_writes[rel_path]
+  if not entry then
+    entry = { timer = uv.new_timer(), value = value }
+    self._pending_writes[rel_path] = entry
+  else
+    entry.value = value
+    entry.timer:stop()
+  end
+
+  entry.timer:start(
+    delay,
+    0,
+    vim.schedule_wrap(function()
+      local current = self._pending_writes[rel_path]
+      if current ~= entry then
+        return
+      end
+      self._pending_writes[rel_path] = nil
+      entry.timer:stop()
+      entry.timer:close()
+      if not self.closed and not self.read_only then
+        -- Debounced streaming writes omit fsync to avoid ~10ms APFS stalls (ADR-0002).
+        self:write_json(rel_path, current.value, { sync = false })
+      end
+    end)
+  )
+  return true, nil
+end
+
+---@param fn fun(store: table)
+function Store:on_before_close(fn)
+  table.insert(self._before_close, fn)
+end
+
+function Store:flush()
+  if self.closed or self.read_only then
+    return
+  end
+  local paths = vim.tbl_keys(self._pending_writes)
+  for _, rel_path in ipairs(paths) do
+    local entry = self._pending_writes[rel_path]
+    if entry then
+      self._pending_writes[rel_path] = nil
+      entry.timer:stop()
+      entry.timer:close()
+      self:write_json(rel_path, entry.value, { sync = true })
+    end
+  end
+end
+
 function Store:close()
   if self.closed then
     return
   end
+  for _, hook in ipairs(self._before_close) do
+    pcall(hook, self)
+  end
+  self:flush()
+
   self.closed = true
   active_stores[self.pide_dir] = nil
 
@@ -209,6 +267,8 @@ local function make_store(real_root, state)
     lock_owner = state.lock_owner,
     lock_reason = state.lock_reason,
     closed = false,
+    _pending_writes = {},
+    _before_close = {},
   }, Store)
   active_stores[pide_dir] = store
   return store
@@ -241,8 +301,8 @@ function M.open(root, opts)
     return active_stores[pide_dir], nil
   end
 
-  local fs_type = lock.detect_fs_type(real_root)
-  if lock.is_network_fs_type(fs_type) then
+  local fs_type = fs.detect_type(real_root)
+  if fs.is_network_type(fs_type) then
     return open_read_only(
       real_root,
       nil,
@@ -270,6 +330,7 @@ function M.open(root, opts)
   end
   M.ensure_git_exclude(real_root)
   sweep_tmp_files(pide_dir)
+  lock.sweep_stale_artifacts(pide_dir)
   ensure_leave_autocmd()
 
   return make_store(real_root, {

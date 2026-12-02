@@ -1,7 +1,27 @@
---- Shared path normalization, file reading, Git execution, and notification helpers.
+--- Shared path normalization, file I/O, Git execution, and notification helpers.
 local M = {}
 
 local uv = vim.uv
+
+M.FILE_MODE_PRIVATE = tonumber("600", 8)
+
+local token_seq = 0
+
+---@return string
+function M.unique_token()
+  token_seq = token_seq + 1
+  return string.format("%d-%d-%d", vim.fn.getpid(), uv.hrtime(), token_seq)
+end
+
+---@param dir string
+function M.fsync_dir(dir)
+  local fd = uv.fs_open(dir, "r", 0)
+  if not fd then
+    return
+  end
+  pcall(uv.fs_fsync, fd)
+  uv.fs_close(fd)
+end
 
 ---@param path string
 ---@return string

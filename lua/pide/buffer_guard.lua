@@ -74,7 +74,7 @@ local function build_target_matcher(target)
     local root = util.normalize_path(target)
     return function(real_path)
       return util.is_path_within(real_path, root)
-    end, false
+    end
   end
   if type(target) == "table" then
     local path_set = {}
@@ -83,11 +83,11 @@ local function build_target_matcher(target)
     end
     return function(real_path)
       return path_set[real_path] == true
-    end, true
+    end
   end
   return function()
     return false
-  end, false
+  end
 end
 
 local function refresh_clean_buffer(buf, real_path, curr_snapshot)
@@ -147,7 +147,7 @@ end
 ---@return { refreshed: table[], conflicts: table[] }
 function M.refresh_external_changes(target, opts)
   opts = opts or {}
-  local matches_target, is_explicit_paths = build_target_matcher(target)
+  local matches_target = build_target_matcher(target)
   local refreshed = {}
   local conflicts = {}
   local conflicted_bufs = {}
@@ -159,8 +159,9 @@ function M.refresh_external_changes(target, opts)
       local prev = disk_snapshots[buf]
 
       if vim.bo[buf].modified then
+        -- Without a prior baseline, any existing on-disk file is conservatively a conflict.
         local changed = (prev ~= nil and snapshot_changed(prev, curr))
-          or (prev == nil and is_explicit_paths)
+          or (prev == nil and curr.exists)
         if changed then
           table.insert(conflicts, { buf = buf, path = real_path })
           conflicted_bufs[buf] = true

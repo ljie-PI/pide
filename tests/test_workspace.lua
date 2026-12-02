@@ -116,7 +116,13 @@ test(
       mkdir_p(pide_dir .. "/artifacts")
       vim.fn.writefile({ '{"partial":' }, pide_dir .. "/threads.json.tmp.99999.1")
       vim.fn.writefile({ "half" }, pide_dir .. "/comments.json.tmp")
-      vim.fn.writefile({ "stage" }, pide_dir .. "/lock.stage.old")
+      write_lock_file(pide_dir .. "/lock.stage.old", {
+        pid = 99999999,
+        pgid = 99999999,
+        start_time = "Mon Jan  1 00:00:00 2000",
+        host = uv.os_gethostname() or "unknown",
+        nonce = "stale-stage",
+      })
       vim.fn.writefile({ "nested" }, pide_dir .. "/artifacts/note.json.tmp.1")
 
       local store, open_err = storage.open(repo)
@@ -149,7 +155,24 @@ test(
         end
       end
       assert(count == 1, "info/exclude should contain .pide/ once, got " .. count)
+
+      local flushed_before_close = false
+      store:on_before_close(function(s)
+        flushed_before_close = true
+        assert(s:write_json("final.json", { ok = true }))
+      end)
+      assert(store:write_json_debounced("stream.json", { seq = 1 }, 500))
+      assert(store:write_json_debounced("stream.json", { seq = 2 }, 500))
       store:close()
+
+      assert(flushed_before_close)
+      local closed_ok, closed_err = store:write_json("threads.json", { after_close = true })
+      assert(closed_ok == false and closed_err == "closed")
+
+      local reopened = assert(storage.open(repo, { silent = true }))
+      assert(reopened:read_json("stream.json").seq == 2)
+      assert(reopened:read_json("final.json").ok == true)
+      reopened:close()
     end)
   end
 )
@@ -268,21 +291,87 @@ test("lockfile degrades to read-only on foreign host, invalid pid, or corrupt JS
   end)
 end)
 
+test("lockfile reclaims zombie process lock", function()
+  if vim.fn.executable("python3") ~= 1 then
+    return
+  end
+  with_repo("lock-zombie", function(repo)
+    local storage = require("pide.storage")
+    local py = table.concat({
+      "import os, sys, time",
+      "pid = os.fork()",
+      "if pid == 0:",
+      "    os._exit(0)",
+      "print(pid, flush=True)",
+      "time.sleep(10)",
+    }, "\n")
+    local zombie_pid = nil
+    local parent = vim.system({ "python3", "-c", py }, {
+      text = true,
+      stdout = function(_, data)
+        if data and not zombie_pid then
+          zombie_pid = tonumber(vim.trim(data))
+        end
+      end,
+    })
+
+    local ok, err = pcall(function()
+      assert(
+        vim.wait(2000, function()
+          return zombie_pid ~= nil
+        end),
+        "timed out waiting for zombie pid"
+      )
+      local stat_line = ""
+      assert(
+        vim.wait(2000, function()
+          local ps = vim
+            .system({ "ps", "-o", "pgid=,stat=,lstart=", "-p", tostring(zombie_pid) }, {
+              text = true,
+              env = { LC_ALL = "C" },
+            })
+            :wait()
+          stat_line = vim.trim(ps.stdout or "")
+          return stat_line:match("^%d+%s+Z") ~= nil
+        end),
+        "child did not enter zombie state: " .. stat_line
+      )
+      local pgid_str, _, start_str = stat_line:match("^(%d+)%s+(%S+)%s+(.+)$")
+      write_lock_file(repo .. "/.pide/lock", {
+        pid = zombie_pid,
+        pgid = tonumber(pgid_str),
+        start_time = vim.trim(start_str),
+        host = uv.os_gethostname() or "unknown",
+        nonce = "zombie-1",
+      })
+      local store = storage.open(repo, { silent = true })
+      assert(not store.read_only, "zombie PID lock must be reclaimed as stale")
+      store:close()
+    end)
+
+    pcall(parent.kill, parent, 9)
+    pcall(parent.wait, parent, 1000)
+    if not ok then
+      error(err)
+    end
+  end)
+end)
+
 test("filesystem detection identifies local FS and degrades network FS to read-only", function()
   with_repo("lock-nfs", function(repo)
-    local lock = require("pide.lock")
+    local fs = require("pide.fs")
     local storage = require("pide.storage")
 
-    local real_fs = lock.detect_fs_type(repo)
+    local real_fs = fs.detect_type(repo)
     assert(type(real_fs) == "string" and real_fs ~= "", "expected detected local fs type")
-    assert(not lock.is_network_fs_type(real_fs))
+    assert(not fs.is_network_type(real_fs))
 
-    local orig_detect = lock.detect_fs_type
+    local orig_detect = fs.detect_type
     local notices = {}
     vim.notify = function(msg, level)
       table.insert(notices, { msg = msg, level = level })
     end
-    lock.detect_fs_type = function()
+    fs.detect_type = function()
       return "nfs4"
     end
 
@@ -295,7 +384,7 @@ test("filesystem detection identifies local FS and degrades network FS to read-o
       assert(wrote == false and werr == "read_only")
       store:close()
     end)
-    lock.detect_fs_type = orig_detect
+    fs.detect_type = orig_detect
     if not ok then
       error(err)
     end
@@ -375,6 +464,18 @@ test(
       assert(st.branch == "feat/auth" and st.base_ref == head_a and st.dirty == true)
       assert(#st.changes == 1 and st.changes[1].path == "README.md")
       assert(#st.active_threads == 1 and st.active_threads[1].id == "t-live")
+
+      local rel_target = "../" .. vim.fn.fnamemodify(wt_base, ":t") .. "/rel-wt"
+      local rel_ws = assert(workspace.create_managed({
+        source_root = repo_a,
+        name = "rel-wt",
+        branch = "feat/rel-wt",
+        path = rel_target,
+        silent = true,
+      }))
+      assert(util.normalize_path(rel_ws.root) == util.resolve_path(repo_a, rel_target))
+      assert(assert(workspace.status(rel_ws.id)).branch == "feat/rel-wt")
+      track(rel_ws.root)
     end)
   end
 )
@@ -486,27 +587,34 @@ test(
   end
 )
 
-test("buffer_guard detects dirty [+] conflict on explicit paths even before attach()", function()
-  with_repo("ws-dirty-unattached", function(repo)
-    local buffer_guard = require("pide.buffer_guard")
-    local dirty_file = repo .. "/preopened.lua"
-    vim.fn.writefile({ "initial" }, dirty_file)
-    vim.cmd("edit " .. vim.fn.fnameescape(dirty_file))
-    local buf = vim.api.nvim_get_current_buf()
-    vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "unsaved before attach" })
-    vim.fn.writefile({ "external write before attach" }, dirty_file)
+test(
+  "buffer_guard detects dirty [+] conflict on root and explicit paths before attach()",
+  function()
+    with_repo("ws-dirty-unattached", function(repo)
+      local buffer_guard = require("pide.buffer_guard")
+      local dirty_file = repo .. "/preopened.lua"
+      vim.fn.writefile({ "initial" }, dirty_file)
+      vim.cmd("edit " .. vim.fn.fnameescape(dirty_file))
+      local buf = vim.api.nvim_get_current_buf()
+      vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "unsaved before attach" })
+      vim.fn.writefile({ "external write before attach" }, dirty_file)
 
-    local notices = {}
-    vim.notify = function(msg, level)
-      table.insert(notices, { msg = msg, level = level })
-    end
+      local notices = {}
+      vim.notify = function(msg, level)
+        table.insert(notices, { msg = msg, level = level })
+      end
 
-    local res = buffer_guard.refresh_external_changes({ dirty_file })
-    assert(#res.conflicts == 1 and res.conflicts[1].buf == buf)
-    assert(vim.api.nvim_buf_get_lines(buf, 0, -1, false)[1] == "unsaved before attach")
-    assert(#notices >= 1 and notices[1].level == vim.log.levels.WARN)
-  end)
-end)
+      local root_res = buffer_guard.refresh_external_changes(repo)
+      assert(#root_res.conflicts == 1 and root_res.conflicts[1].buf == buf)
+      assert(vim.api.nvim_buf_get_lines(buf, 0, -1, false)[1] == "unsaved before attach")
+      assert(#notices >= 1 and notices[1].level == vim.log.levels.WARN)
+
+      buffer_guard.reset()
+      local path_res = buffer_guard.refresh_external_changes({ dirty_file }, { silent = true })
+      assert(#path_res.conflicts == 1 and path_res.conflicts[1].buf == buf)
+    end)
+  end
+)
 
 test("VimLeavePre releases workspace lock cleanly on normal Neovim exit", function()
   with_repo("lock-leave", function(repo)

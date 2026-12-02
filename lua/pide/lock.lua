@@ -1,115 +1,9 @@
---- POSIX single-writer lockfile and network-filesystem detection (ADR-0002, ADR-0005).
+--- POSIX single-writer lockfile protocol with stale-lock recovery (ADR-0002).
 local util = require("pide.util")
 
 local M = {}
 
 local uv = vim.uv
-
-local FILE_MODE_PRIVATE = tonumber("600", 8)
-local NETWORK_FS_TYPES = {
-  nfs = true,
-  nfs4 = true,
-  cifs = true,
-  smb = true,
-  smb2 = true,
-  smb3 = true,
-  smbfs = true,
-  sshfs = true,
-  ["fuse.sshfs"] = true,
-  afpfs = true,
-  webdav = true,
-  davfs = true,
-  ["9p"] = true,
-  ceph = true,
-  lustre = true,
-  glusterfs = true,
-  gpfs = true,
-  ncpfs = true,
-  ocfs2 = true,
-  gfs2 = true,
-}
-
-local nonce_seq = 0
-
-local function next_nonce()
-  nonce_seq = nonce_seq + 1
-  return string.format("%d-%d-%d", vim.fn.getpid(), uv.hrtime(), nonce_seq)
-end
-
-local function fsync_dir(dir)
-  local fd = uv.fs_open(dir, "r", 0)
-  if not fd then
-    return
-  end
-  pcall(uv.fs_fsync, fd)
-  uv.fs_close(fd)
-end
-
-local function detect_fs_from_proc_mounts(real_path)
-  local raw = util.read_file("/proc/self/mounts")
-  if not raw or raw == "" then
-    return nil
-  end
-  local best_len = -1
-  local best_type = nil
-  for line in raw:gmatch("[^\r\n]+") do
-    local _, mp, fstype = line:match("^(%S+)%s+(%S+)%s+(%S+)")
-    if mp and fstype then
-      mp = mp:gsub("\\040", " ")
-      -- >= ensures later overmounts (e.g. nfs mounted over autofs at the same path) win.
-      if util.is_path_within(real_path, mp) and #mp >= best_len then
-        best_len = #mp
-        best_type = fstype:lower()
-      end
-    end
-  end
-  return best_type
-end
-
-local function parse_mount_line(line)
-  local mp, fstype = line:match("^.+ on (.+) type (%S+) %(")
-  if mp and fstype then
-    return mp, fstype:lower()
-  end
-  local mac_mp, opts = line:match("^.+ on (.+) %(([^)]+)%)$")
-  if mac_mp and opts then
-    local mac_type = vim.trim(opts:match("^([^,%s]+)") or ""):lower()
-    if mac_type ~= "" then
-      return mac_mp, mac_type
-    end
-  end
-  return nil, nil
-end
-
-local function detect_fs_from_mount_cmd(real_path)
-  local res = vim.system({ "mount" }, { text = true, env = { LC_ALL = "C" } }):wait()
-  if res.code ~= 0 then
-    return nil
-  end
-  local best_len = -1
-  local best_type = nil
-  for line in (res.stdout or ""):gmatch("[^\r\n]+") do
-    local mp, fstype = parse_mount_line(line)
-    if mp and fstype and util.is_path_within(real_path, mp) and #mp >= best_len then
-      best_len = #mp
-      best_type = fstype
-    end
-  end
-  return best_type
-end
-
----@param path string
----@return string|nil
-function M.detect_fs_type(path)
-  local real_path = util.normalize_path(path)
-  return detect_fs_from_proc_mounts(real_path) or detect_fs_from_mount_cmd(real_path)
-end
-
----@param fstype string|nil
----@return boolean
-function M.is_network_fs_type(fstype)
-  return type(fstype) == "string" and NETWORK_FS_TYPES[fstype:lower()] == true
-end
 
 local function read_process_info(pid)
   local res = vim
@@ -144,7 +38,7 @@ local function current_payload()
     pgid = info.pgid or pid,
     start_time = info.start_time or "unknown",
     host = uv.os_gethostname() or "unknown",
-    nonce = next_nonce(),
+    nonce = util.unique_token(),
   }
 end
 
@@ -228,7 +122,7 @@ end
 local function try_create_lock_file(lock_path, payload)
   local encoded = vim.json.encode(payload)
   local staging = string.format("%s.stage.%s", lock_path, payload.nonce)
-  local fd, open_err = uv.fs_open(staging, "w", FILE_MODE_PRIVATE)
+  local fd, open_err = uv.fs_open(staging, "w", util.FILE_MODE_PRIVATE)
   if not fd then
     return false, open_err
   end
@@ -246,10 +140,27 @@ local function try_create_lock_file(lock_path, payload)
   local ok_link, link_err, link_name = uv.fs_link(staging, lock_path)
   uv.fs_unlink(staging)
   if ok_link then
-    fsync_dir(vim.fn.fnamemodify(lock_path, ":h"))
+    util.fsync_dir(vim.fn.fnamemodify(lock_path, ":h"))
     return true, nil
   end
   return false, link_name or link_err
+end
+
+--- Atomically remove a lockfile only if its on-disk nonce matches `expected_nonce`.
+--- Uses hard-link restore on mismatch so a third process's new lock is never overwritten.
+local function remove_matching_lock(path, expected_nonce)
+  local graveyard = string.format("%s.grave.%s", path, util.unique_token())
+  if not uv.fs_rename(path, graveyard) then
+    return false
+  end
+  local moved = read_lock_file(graveyard)
+  if moved and moved.nonce == expected_nonce then
+    uv.fs_unlink(graveyard)
+    return true
+  end
+  pcall(uv.fs_link, graveyard, path)
+  uv.fs_unlink(graveyard)
+  return false
 end
 
 local function acquire_reclaim_guard(reclaim_path, payload)
@@ -263,44 +174,35 @@ local function acquire_reclaim_guard(reclaim_path, payload)
 
   -- Recover if a previous reclaimer died via SIGKILL while holding lock.reclaim.
   local existing = read_lock_file(reclaim_path)
-  local state = classify_lock(existing, payload.host)
-  if state == "stale" then
-    uv.fs_unlink(reclaim_path)
-    return try_create_lock_file(reclaim_path, payload)
+  if classify_lock(existing, payload.host) ~= "stale" then
+    return false
   end
-  return false
-end
-
-local function release_lock_if_owned(path, nonce)
-  local on_disk = read_lock_file(path)
-  if on_disk and on_disk.nonce == nonce then
-    uv.fs_unlink(path)
+  if not remove_matching_lock(reclaim_path, existing.nonce) then
+    return false
   end
+  return try_create_lock_file(reclaim_path, payload)
 end
 
 local function reclaim_stale_lock(lock_path, expected_nonce, payload)
   local reclaim_guard = lock_path .. ".reclaim"
-  local guard_payload = vim.tbl_extend("force", payload, { nonce = next_nonce() })
+  local guard_payload = vim.tbl_extend("force", payload, { nonce = util.unique_token() })
   if not acquire_reclaim_guard(reclaim_guard, guard_payload) then
     return false, read_lock_file(lock_path), "workspace lock is being reclaimed by another instance"
   end
 
-  local ok_lock, lock_err
+  local ok_lock, lock_err = false, "replaced"
   local ok_step = pcall(function()
     local current = read_lock_file(lock_path)
     if
       current
       and current.nonce == expected_nonce
       and classify_lock(current, payload.host) == "stale"
+      and remove_matching_lock(lock_path, expected_nonce)
     then
-      uv.fs_unlink(lock_path)
       ok_lock, lock_err = try_create_lock_file(lock_path, payload)
-    else
-      ok_lock = false
-      lock_err = "replaced"
     end
   end)
-  release_lock_if_owned(reclaim_guard, guard_payload.nonce)
+  remove_matching_lock(reclaim_guard, guard_payload.nonce)
 
   if ok_step and ok_lock then
     return true, payload, nil
@@ -349,7 +251,33 @@ end
 ---@param payload table|nil
 function M.release(lock_path, payload)
   if payload and payload.nonce then
-    release_lock_if_owned(lock_path, payload.nonce)
+    remove_matching_lock(lock_path, payload.nonce)
+  end
+end
+
+---@param pide_dir string
+function M.sweep_stale_artifacts(pide_dir)
+  local host = uv.os_gethostname() or "unknown"
+  local handle = uv.fs_scandir(pide_dir)
+  if not handle then
+    return
+  end
+  while true do
+    local name, kind = uv.fs_scandir_next(handle)
+    if not name then
+      break
+    end
+    local is_transient = vim.startswith(name, "lock.stage.")
+      or vim.startswith(name, "lock.grave.")
+      or name == "lock.reclaim"
+    if kind == "file" and is_transient then
+      local full = pide_dir .. "/" .. name
+      local data = read_lock_file(full)
+      -- Never remove a contender's in-flight lock artifact; only sweep provably stale ones.
+      if data and classify_lock(data, host) == "stale" then
+        remove_matching_lock(full, data.nonce)
+      end
+    end
   end
 end
 
