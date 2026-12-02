@@ -1,0 +1,196 @@
+--- Thread/Composer buffer-local keymaps and `:PideSend` dispatch.
+local buffers = require("pide.buffers")
+local citations = require("pide.citations")
+local pide = require("pide")
+local send_keys = require("pide.send_keys")
+local thread = require("pide.thread")
+local util = require("pide.util")
+local views = require("pide.views")
+local workspace = require("pide.workspace")
+
+local M = {}
+
+local attached_tbufs = {}
+local attached_cbufs = {}
+local nav_by_thread = {}
+
+local function cycle_workspace_thread(thread_id, delta)
+  local th = thread.get(thread_id)
+  local nav = nav_by_thread[thread_id]
+  if not th or not nav then
+    return
+  end
+  local list = thread.list(th.ws_id)
+  if #list <= 1 then
+    return
+  end
+  local idx = 1
+  for i, item in ipairs(list) do
+    if item.id == thread_id then
+      idx = i
+      break
+    end
+  end
+  local next_idx = ((idx - 1 + delta) % #list) + 1
+  nav.open_thread(list[next_idx].id)
+end
+
+---@param thread_id string
+---@param nav { open_thread: fun(id?: string, opts?: table), before_jump?: fun() }
+function M.attach(thread_id, nav)
+  local bufs = buffers.get_buffers(thread_id)
+  if not bufs then
+    return
+  end
+  nav_by_thread[thread_id] = nav
+
+  local tbuf = bufs.tbuf
+  local cbuf = bufs.cbuf
+
+  if not attached_tbufs[tbuf] then
+    attached_tbufs[tbuf] = true
+    vim.api.nvim_create_autocmd("BufWipeout", {
+      buffer = tbuf,
+      once = true,
+      callback = function()
+        attached_tbufs[tbuf] = nil
+        nav_by_thread[thread_id] = nil
+      end,
+    })
+
+    local t_opts = { buffer = tbuf, silent = true, nowait = true }
+    -- Never bind `q` on Thread buffers; users return to code by switching tabs.
+    vim.keymap.set("n", "i", function()
+      if views.focus_composer() then
+        vim.cmd("startinsert")
+      end
+    end, vim.tbl_extend("force", t_opts, { desc = "Focus Pide composer" }))
+
+    vim.keymap.set("n", "<Tab>", function()
+      cycle_workspace_thread(thread_id, 1)
+    end, vim.tbl_extend("force", t_opts, { desc = "Next Pide Thread" }))
+
+    vim.keymap.set("n", "<S-Tab>", function()
+      cycle_workspace_thread(thread_id, -1)
+    end, vim.tbl_extend("force", t_opts, { desc = "Previous Pide Thread" }))
+
+    vim.keymap.set("n", "n", function()
+      local current_nav = nav_by_thread[thread_id]
+      if current_nav then
+        current_nav.open_thread(nil, { create_new = true })
+      end
+    end, vim.tbl_extend("force", t_opts, { desc = "New Pide Thread" }))
+
+    vim.keymap.set("n", "r", function()
+      local withdrawn, err = thread.withdraw_head_queue_item(thread_id)
+      if withdrawn then
+        buffers.sync_composer_from_thread(thread_id)
+        views.refresh_winbars()
+        util.notify("Withdrew queued prompt into composer", vim.log.levels.INFO)
+      elseif err == "read_only" then
+        util.notify("Workspace is read-only", vim.log.levels.WARN)
+      else
+        util.notify("No queued prompt to withdraw", vim.log.levels.INFO)
+      end
+    end, vim.tbl_extend("force", t_opts, { desc = "Withdraw head queued prompt" }))
+
+    local function jump_citation()
+      local th = thread.get(thread_id)
+      local ws = th and workspace.get(th.ws_id) or workspace.current()
+      local current_nav = nav_by_thread[thread_id]
+      local ok, err = citations.jump_under_cursor({
+        base_dir = ws and ws.root or nil,
+        before_jump = current_nav and current_nav.before_jump or nil,
+      })
+      if not ok then
+        util.notify(tostring(err), vim.log.levels.INFO)
+      end
+    end
+    vim.keymap.set(
+      "n",
+      "<CR>",
+      jump_citation,
+      vim.tbl_extend("force", t_opts, { desc = "Jump to file:line citation" })
+    )
+    vim.keymap.set(
+      "n",
+      "gf",
+      jump_citation,
+      vim.tbl_extend("force", t_opts, { desc = "Jump to file:line citation" })
+    )
+  end
+
+  if not attached_cbufs[cbuf] then
+    attached_cbufs[cbuf] = true
+    vim.api.nvim_create_autocmd("BufWipeout", {
+      buffer = cbuf,
+      once = true,
+      callback = function()
+        attached_cbufs[cbuf] = nil
+      end,
+    })
+
+    local _, key_err = send_keys.bind_composer(cbuf, pide.config.keys, function()
+      M.send_command({ thread_id = thread_id, args = "", bang = false })
+    end)
+    if key_err then
+      util.notify(key_err .. " (using safe defaults)", vim.log.levels.WARN)
+    end
+  end
+end
+
+---@param cmd_opts? { args?: string, bang?: boolean, thread_id?: string }
+---@return table|nil, string|nil
+function M.send_command(cmd_opts)
+  cmd_opts = cmd_opts or {}
+  local tid = cmd_opts.thread_id or views.active_thread_id()
+  if not tid then
+    return nil, "no active Pide Thread"
+  end
+  local th = thread.get(tid)
+  if not th then
+    return nil, "unknown Pide Thread"
+  end
+
+  local parsed = send_keys.parse_command_args(cmd_opts.args, cmd_opts.bang == true)
+  local from_composer = parsed.text == ""
+  local text = from_composer and vim.trim(buffers.composer_text(tid)) or parsed.text
+  if text == "" then
+    return nil, "composer is empty"
+  end
+
+  -- Clear draft before sending composer text so interrupt rollbacks stay intact.
+  local prev_draft = th.composer_draft or ""
+  if from_composer then
+    thread.update_draft(tid, "")
+  end
+
+  local res, err
+  if parsed.mode == "interrupt" then
+    res, err = thread.interrupt(tid, text)
+  elseif parsed.mode == "steer" then
+    res, err = thread.send(tid, text, { steer = true })
+  else
+    res, err = thread.send(tid, text)
+  end
+
+  if not res then
+    if from_composer and (th.composer_draft or "") == "" then
+      thread.update_draft(tid, prev_draft)
+    end
+    buffers.sync_composer_from_thread(tid)
+    return nil, err
+  end
+
+  buffers.sync_composer_from_thread(tid)
+  views.refresh_winbars()
+  return res, nil
+end
+
+function M.reset()
+  attached_tbufs = {}
+  attached_cbufs = {}
+  nav_by_thread = {}
+end
+
+return M

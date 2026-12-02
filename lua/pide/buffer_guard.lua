@@ -238,6 +238,76 @@ function M.refresh_external_changes(target, opts)
   }
 end
 
+local function jump_to_line(win, buf, line)
+  if line and line > 0 then
+    local max_line = vim.api.nvim_buf_line_count(buf)
+    vim.api.nvim_win_set_cursor(win, { math.min(line, max_line), 0 })
+  end
+end
+
+local function is_clean_edit_win(win)
+  if vim.api.nvim_win_get_config(win).relative ~= "" then
+    return false
+  end
+  local buf = vim.api.nvim_win_get_buf(win)
+  return not vim.wo[win].winfixbuf and vim.bo[buf].buftype == "" and not vim.bo[buf].modified
+end
+
+local function find_clean_edit_win(tabpage)
+  for _, win in ipairs(vim.api.nvim_tabpage_list_wins(tabpage)) do
+    if is_clean_edit_win(win) then
+      return win
+    end
+  end
+  return nil
+end
+
+---@param path string
+---@param line? integer
+---@return { win: integer, buf: integer }|nil, string|nil
+function M.open_file_safely(path, line)
+  if type(path) ~= "string" or path == "" then
+    return nil, "empty file path"
+  end
+  local real_path = util.normalize_path(path)
+  local cur_tab = vim.api.nvim_get_current_tabpage()
+
+  -- Reuse an existing window displaying the target file without reloading unsaved edits.
+  for _, win in ipairs(vim.api.nvim_tabpage_list_wins(cur_tab)) do
+    local buf = vim.api.nvim_win_get_buf(win)
+    local name = vim.api.nvim_buf_get_name(buf)
+    if name ~= "" and util.normalize_path(name) == real_path then
+      vim.api.nvim_set_current_win(win)
+      jump_to_line(win, buf, line)
+      return { win = win, buf = buf }, nil
+    end
+  end
+
+  local cur_win = vim.api.nvim_get_current_win()
+  local created_split = false
+  if not is_clean_edit_win(cur_win) then
+    local clean_win = find_clean_edit_win(cur_tab)
+    if clean_win then
+      vim.api.nvim_set_current_win(clean_win)
+    else
+      -- Split avoids ever replacing a [+] dirty buffer or winfixbuf plugin panel.
+      vim.cmd("topleft split")
+      created_split = true
+    end
+  end
+
+  local target_win = vim.api.nvim_get_current_win()
+  if created_split then
+    util.clear_panel_window_opts(target_win)
+  end
+
+  vim.cmd("edit " .. vim.fn.fnameescape(real_path))
+  target_win = vim.api.nvim_get_current_win()
+  local target_buf = vim.api.nvim_get_current_buf()
+  jump_to_line(target_win, target_buf, line)
+  return { win = target_win, buf = target_buf }, nil
+end
+
 function M.reset()
   if augroup_id then
     pcall(vim.api.nvim_del_augroup_by_id, augroup_id)

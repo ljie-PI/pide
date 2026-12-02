@@ -1,0 +1,435 @@
+--- Per-Tabpage dual-buffer Thread layout, `winfixbuf` management, and winbar formatting.
+local buffers = require("pide.buffers")
+local pide = require("pide")
+local send_keys = require("pide.send_keys")
+local thread = require("pide.thread")
+local util = require("pide.util")
+
+local M = {}
+
+local COMPOSER_HEIGHT = 5
+
+local state_by_tab = {}
+local views_augroup = nil
+local ts_unsub = nil
+
+local function tab_state(tabpage)
+  local tab = tabpage or vim.api.nvim_get_current_tabpage()
+  local st = state_by_tab[tab]
+  if not st then
+    st = { active_thread_id = nil, twin = nil, cwin = nil, saved_fold = nil }
+    state_by_tab[tab] = st
+  end
+  return st, tab
+end
+
+local function is_valid_win_in_tab(win, tab)
+  return win ~= nil and vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_tabpage(win) == tab
+end
+
+local function is_floating_win(win)
+  return vim.api.nvim_win_get_config(win).relative ~= ""
+end
+
+local function apply_fold_state(st, win, degraded)
+  if not win or not vim.api.nvim_win_is_valid(win) then
+    return
+  end
+  if degraded then
+    if not st.saved_fold then
+      st.saved_fold = {
+        foldmethod = vim.wo[win].foldmethod,
+        foldenable = vim.wo[win].foldenable,
+      }
+    end
+    vim.wo[win].foldmethod = "manual"
+    vim.wo[win].foldenable = false
+  elseif st.saved_fold then
+    vim.wo[win].foldmethod = st.saved_fold.foldmethod
+    vim.wo[win].foldenable = st.saved_fold.foldenable
+    st.saved_fold = nil
+  end
+end
+
+local function prune_closed_tabs()
+  for tab in pairs(state_by_tab) do
+    if not vim.api.nvim_tabpage_is_valid(tab) then
+      state_by_tab[tab] = nil
+    end
+  end
+end
+
+local function handle_ts_degraded(thread_id, degraded)
+  for tab, st in pairs(state_by_tab) do
+    if vim.api.nvim_tabpage_is_valid(tab) and st.active_thread_id == thread_id then
+      if is_valid_win_in_tab(st.twin, tab) then
+        apply_fold_state(st, st.twin, degraded)
+      end
+      M.refresh_winbars(tab)
+    end
+  end
+end
+
+local function ensure_hooks()
+  if not views_augroup then
+    views_augroup = vim.api.nvim_create_augroup("PideViews", { clear = true })
+    vim.api.nvim_create_autocmd("TabClosed", {
+      group = views_augroup,
+      callback = prune_closed_tabs,
+    })
+  end
+  ts_unsub = buffers.on_ts_degraded(handle_ts_degraded)
+end
+
+local function format_thread_winbar(th)
+  local ws_threads = thread.list(th.ws_id)
+  local chips = {}
+  for idx, item in ipairs(ws_threads) do
+    local marker = item.id == th.id and "*" or ""
+    table.insert(chips, string.format("#%d%s %s", idx, marker, util.escape_statusline(item.title)))
+  end
+  local stats = buffers.get_stats(th.id)
+  local ts_note = (stats and stats.ts_degraded) and " · [TS off >2k]" or ""
+  return string.format(
+    " pide://thread/%s | %s%s ",
+    util.escape_statusline(th.id),
+    table.concat(chips, "  "),
+    ts_note
+  )
+end
+
+local function format_composer_winbar(th)
+  local resolved = send_keys.resolve_or_default(pide.config.keys)
+  local model_label = util.escape_statusline(th.model or "pi")
+  local q_count = thread.user_queue_count(th.id)
+  local q_label = q_count > 0 and string.format(" · Q:%d (r withdraw)", q_count) or ""
+  local hint = util.escape_statusline(send_keys.format_hint(resolved))
+  return string.format(
+    " pide://composer/%s · %s%s · %s ",
+    util.escape_statusline(th.id),
+    model_label,
+    q_label,
+    hint
+  )
+end
+
+local function set_win_buf_safely(win, buf)
+  if vim.wo[win].winfixbuf then
+    vim.wo[win].winfixbuf = false
+  end
+  vim.api.nvim_win_set_buf(win, buf)
+end
+
+local function pick_non_floating_win(tab)
+  local cur = vim.api.nvim_get_current_win()
+  if is_valid_win_in_tab(cur, tab) and not is_floating_win(cur) then
+    return cur
+  end
+  for _, win in ipairs(vim.api.nvim_tabpage_list_wins(tab)) do
+    if not is_floating_win(win) then
+      return win
+    end
+  end
+  return cur
+end
+
+local function ensure_dual_layout(st, tab)
+  local has_twin = is_valid_win_in_tab(st.twin, tab)
+  local has_cwin = is_valid_win_in_tab(st.cwin, tab)
+
+  if not has_twin and has_cwin then
+    -- Recover missing transcript pane above the surviving composer instead of collapsing them.
+    vim.api.nvim_set_current_win(st.cwin)
+    vim.cmd("aboveleft split")
+    st.twin = vim.api.nvim_get_current_win()
+    vim.wo[st.twin].winfixheight = false
+  elseif not has_twin then
+    st.twin = pick_non_floating_win(tab)
+    vim.wo[st.twin].winfixheight = false
+  end
+
+  if not has_cwin then
+    vim.api.nvim_set_current_win(st.twin)
+    vim.cmd(string.format("belowright %dsplit", COMPOSER_HEIGHT))
+    st.cwin = vim.api.nvim_get_current_win()
+  end
+
+  return st.twin, st.cwin
+end
+
+function M.close_floating_overlays()
+  local tab = vim.api.nvim_get_current_tabpage()
+  for _, win in ipairs(vim.api.nvim_tabpage_list_wins(tab)) do
+    -- Close only Pide-owned overlays so LSP hover/diagnostic/notification floats stay intact.
+    if vim.api.nvim_win_is_valid(win) and is_floating_win(win) and vim.w[win].pide_overlay then
+      pcall(vim.api.nvim_win_close, win, true)
+    end
+  end
+end
+
+---@param bufnr integer
+---@return table|nil
+function M.capture_file_view(bufnr)
+  if vim.api.nvim_get_current_buf() == bufnr then
+    return vim.fn.winsaveview()
+  end
+  return nil
+end
+
+---@param tabpage? integer
+function M.refresh_winbars(tabpage)
+  local st, tab = tab_state(tabpage)
+  local th = st.active_thread_id and thread.get(st.active_thread_id) or nil
+  if not th then
+    return
+  end
+  if is_valid_win_in_tab(st.twin, tab) then
+    vim.wo[st.twin].winbar = format_thread_winbar(th)
+  end
+  if is_valid_win_in_tab(st.cwin, tab) then
+    vim.wo[st.cwin].winbar = format_composer_winbar(th)
+  end
+end
+
+---@return { tview: table|nil, cview: table|nil, focused: "thread"|"composer"|nil }|nil
+function M.capture_thread_view_state()
+  local st, tab = tab_state()
+  local has_twin = is_valid_win_in_tab(st.twin, tab)
+  local has_cwin = is_valid_win_in_tab(st.cwin, tab)
+  if not has_twin and not has_cwin then
+    return nil
+  end
+  local cur_win = vim.api.nvim_get_current_win()
+  local tview, cview, focused = nil, nil, nil
+  if has_twin then
+    tview = vim.api.nvim_win_call(st.twin, vim.fn.winsaveview)
+    if cur_win == st.twin then
+      focused = "thread"
+    end
+  end
+  if has_cwin then
+    cview = vim.api.nvim_win_call(st.cwin, vim.fn.winsaveview)
+    if cur_win == st.cwin then
+      focused = "composer"
+    end
+  end
+  return { tview = tview, cview = cview, focused = focused }
+end
+
+---@param thread_id string
+---@param saved_view? { tview?: table, cview?: table, focused?: "thread"|"composer" }
+---@param opts? { focus?: "thread"|"composer" }
+---@return { twin: integer, cwin: integer, tbuf: integer, cbuf: integer }|nil, string|nil
+function M.show_thread(thread_id, saved_view, opts)
+  opts = opts or {}
+  local th = thread.get(thread_id)
+  if not th then
+    return nil, "unknown thread: " .. tostring(thread_id)
+  end
+
+  ensure_hooks()
+  local entry, err = buffers.ensure(thread_id)
+  if not entry then
+    return nil, err
+  end
+
+  local st, tab = tab_state()
+  local prev_id = st.active_thread_id
+  if prev_id and prev_id ~= thread_id then
+    thread.set_viewed(prev_id, false)
+  end
+  st.active_thread_id = thread_id
+  thread.set_viewed(thread_id, true)
+
+  local twin, cwin = ensure_dual_layout(st, tab)
+
+  set_win_buf_safely(twin, entry.tbuf)
+  vim.wo[twin].winfixbuf = true
+  vim.wo[twin].winfixheight = false
+  vim.wo[twin].number = true
+  vim.wo[twin].cursorline = true
+  vim.wo[twin].wrap = true
+  apply_fold_state(st, twin, entry.ts_degraded)
+
+  set_win_buf_safely(cwin, entry.cbuf)
+  vim.wo[cwin].winfixbuf = true
+  vim.wo[cwin].winfixheight = true
+  vim.wo[cwin].number = true
+  vim.api.nvim_win_set_height(cwin, COMPOSER_HEIGHT)
+
+  M.refresh_winbars(tab)
+
+  if saved_view and saved_view.tview then
+    vim.api.nvim_win_call(twin, function()
+      pcall(vim.fn.winrestview, saved_view.tview)
+    end)
+  elseif entry.window_start > 1 then
+    -- Start lazy-loaded long transcripts at the latest lines so initial moves do not auto-prepend.
+    local last_line = vim.api.nvim_buf_line_count(entry.tbuf)
+    vim.api.nvim_win_set_cursor(twin, { last_line, 0 })
+  end
+
+  if saved_view and saved_view.cview then
+    vim.api.nvim_win_call(cwin, function()
+      pcall(vim.fn.winrestview, saved_view.cview)
+    end)
+  end
+
+  local want_composer = opts.focus == "composer"
+    or (
+      opts.focus == nil
+      and saved_view
+      and saved_view.tview ~= nil
+      and saved_view.focused == "composer"
+    )
+  vim.api.nvim_set_current_win(want_composer and cwin or twin)
+  return {
+    twin = twin,
+    cwin = cwin,
+    tbuf = entry.tbuf,
+    cbuf = entry.cbuf,
+  }, nil
+end
+
+local function find_external_code_win(tab, st, target_buf)
+  local fallback = nil
+  for _, win in ipairs(vim.api.nvim_tabpage_list_wins(tab)) do
+    if win ~= st.twin and win ~= st.cwin and not is_floating_win(win) then
+      local buf = vim.api.nvim_win_get_buf(win)
+      if buf == target_buf then
+        return win
+      end
+      if not fallback and not vim.wo[win].winfixbuf and not vim.bo[buf].modified then
+        fallback = win
+      end
+    end
+  end
+  return fallback
+end
+
+local function release_thread_panes(st, tab, keep_win)
+  -- Keep active_thread_id persisted per Tabpage so :PideSend and open_thread() resume it.
+  if st.active_thread_id then
+    thread.set_viewed(st.active_thread_id, false)
+  end
+  if is_valid_win_in_tab(st.cwin, tab) and #vim.api.nvim_tabpage_list_wins(tab) > 1 then
+    pcall(vim.api.nvim_win_close, st.cwin, true)
+  end
+  if keep_win and is_valid_win_in_tab(keep_win, tab) then
+    if
+      is_valid_win_in_tab(st.twin, tab)
+      and st.twin ~= keep_win
+      and #vim.api.nvim_tabpage_list_wins(tab) > 1
+    then
+      pcall(vim.api.nvim_win_close, st.twin, true)
+    end
+    st.twin = nil
+    st.cwin = nil
+    st.saved_fold = nil
+    return keep_win
+  end
+
+  local target = is_valid_win_in_tab(st.twin, tab) and st.twin
+    or (is_valid_win_in_tab(st.cwin, tab) and st.cwin or pick_non_floating_win(tab))
+  local saved_fold = st.saved_fold
+  st.twin = nil
+  st.cwin = nil
+  st.saved_fold = nil
+  util.clear_panel_window_opts(target, saved_fold)
+  return target
+end
+
+---@param bufnr integer
+---@param saved_view? table
+---@return integer|nil
+function M.show_file(bufnr, saved_view)
+  if not vim.api.nvim_buf_is_valid(bufnr) then
+    return nil
+  end
+  ensure_hooks()
+  local st, tab = tab_state()
+  local external_win = find_external_code_win(tab, st, bufnr)
+  local target_win = release_thread_panes(st, tab, external_win)
+  if vim.api.nvim_win_get_buf(target_win) ~= bufnr then
+    set_win_buf_safely(target_win, bufnr)
+  end
+
+  vim.api.nvim_set_current_win(target_win)
+  if type(saved_view) == "table" then
+    vim.api.nvim_win_call(target_win, function()
+      pcall(vim.fn.winrestview, saved_view)
+    end)
+  end
+  return target_win
+end
+
+---@param tab_item table
+---@return boolean, string|nil
+function M.show_diff(tab_item)
+  ensure_hooks()
+  local st, tab = tab_state()
+  if type(tab_item.open) == "function" then
+    release_thread_panes(st, tab, nil)
+    local ok, err = pcall(tab_item.open, tab_item)
+    if not ok then
+      return false, tostring(err)
+    end
+    return true, nil
+  end
+  if tab_item.bufnr and vim.api.nvim_buf_is_valid(tab_item.bufnr) then
+    return M.show_file(tab_item.bufnr, tab_item.view) ~= nil, nil
+  end
+  return false, "diff tab has neither open handler nor valid buffer"
+end
+
+---@return boolean
+function M.focus_composer()
+  local st, tab = tab_state()
+  if is_valid_win_in_tab(st.cwin, tab) then
+    vim.api.nvim_set_current_win(st.cwin)
+    return true
+  end
+  return false
+end
+
+---@return { twin: integer, cwin: integer, thread_id: string|nil }|nil
+function M.current_thread_windows()
+  local st, tab = tab_state()
+  if not is_valid_win_in_tab(st.twin, tab) or not is_valid_win_in_tab(st.cwin, tab) then
+    return nil
+  end
+  return {
+    twin = st.twin,
+    cwin = st.cwin,
+    thread_id = st.active_thread_id,
+  }
+end
+
+---@return string|nil
+function M.active_thread_id()
+  return tab_state().active_thread_id
+end
+
+function M.reset()
+  if ts_unsub then
+    ts_unsub()
+    ts_unsub = nil
+  end
+  if views_augroup then
+    pcall(vim.api.nvim_del_augroup_by_id, views_augroup)
+    views_augroup = nil
+  end
+  for tab, st in pairs(state_by_tab) do
+    if vim.api.nvim_tabpage_is_valid(tab) then
+      if is_valid_win_in_tab(st.cwin, tab) and #vim.api.nvim_tabpage_list_wins(tab) > 1 then
+        pcall(vim.api.nvim_win_close, st.cwin, true)
+      end
+      if is_valid_win_in_tab(st.twin, tab) then
+        pcall(util.clear_panel_window_opts, st.twin, st.saved_fold)
+      end
+    end
+  end
+  state_by_tab = {}
+end
+
+return M

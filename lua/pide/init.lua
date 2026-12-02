@@ -34,6 +34,7 @@ function M.setup(opts)
   local merged = vim.tbl_deep_extend("force", vim.deepcopy(defaults), opts or {})
   merged.agent.command = M.normalize_command(merged.agent.command)
   M.config = merged
+  require("pide.tabline").enable()
   return M.config
 end
 

@@ -42,14 +42,16 @@ local function threads_in_workspace(ws_id)
   return list
 end
 
+local function process_meta_for(th)
+  local rt = thread_runtime.get(th.id)
+  if rt and rt.client and rt.client:is_alive() then
+    return rt.client:process_meta()
+  end
+  return nil
+end
+
 local function persist_workspace(ws_id)
-  thread_store.save_workspace(ws_id, threads_in_workspace(ws_id), function(th)
-    local rt = thread_runtime.get(th.id)
-    if rt and rt.client and rt.client:is_alive() then
-      return rt.client:process_meta()
-    end
-    return nil
-  end)
+  thread_store.save_workspace(ws_id, threads_in_workspace(ws_id), process_meta_for)
 end
 
 local runtime_hooks = {
@@ -95,6 +97,7 @@ local function stop_and_drain(th, rt)
   local drained = thread_queue.drain_user_queues(th)
   local rolled = M.rollback_queued_items(th, drained)
   rt:set_status("idle")
+  emit_event({ type = "aborted", thread_id = th.id })
   return rolled
 end
 
@@ -415,6 +418,54 @@ function M.restore_workspace(ws)
 end
 
 ---@param thread_id string
+---@param draft string
+function M.update_draft(thread_id, draft)
+  local th = threads[thread_id]
+  if not th or thread_store.is_workspace_read_only(th.ws_id) then
+    return
+  end
+  th.composer_draft = draft
+  thread_store.save_workspace_debounced(th.ws_id, threads_in_workspace(th.ws_id), process_meta_for)
+end
+
+---@param thread_id string
+---@return table|nil, string|nil
+function M.withdraw_head_queue_item(thread_id)
+  local th = threads[thread_id]
+  if not th then
+    return nil, "unknown thread: " .. tostring(thread_id)
+  end
+  local lane = #th.queue.steering > 0 and "steering" or (#th.queue.follow_up > 0 and "follow_up")
+  if not lane then
+    return nil, "queue empty"
+  end
+  return M.withdraw_queue_item(thread_id, lane, 1)
+end
+
+---@param thread_id string
+---@return integer
+function M.user_queue_count(thread_id)
+  local th = threads[thread_id]
+  if not th then
+    return 0
+  end
+  return #th.queue.steering + #th.queue.follow_up
+end
+
+---@param thread_id string
+---@param viewed boolean
+function M.set_viewed(thread_id, viewed)
+  if viewed then
+    M.mark_read(thread_id)
+    return
+  end
+  local th = threads[thread_id]
+  if th then
+    runtime_for(th).viewed = false
+  end
+end
+
+---@param thread_id string
 function M.detach_ui(thread_id)
   local th = threads[thread_id]
   if not th then
@@ -472,8 +523,17 @@ function M.list(ws_id)
 end
 
 ---@param fn fun(ev: table)
+---@return fun() unsubscribe
 function M.on_event(fn)
   table.insert(event_listeners, fn)
+  return function()
+    for i, item in ipairs(event_listeners) do
+      if item == fn then
+        table.remove(event_listeners, i)
+        break
+      end
+    end
+  end
 end
 
 ---@param fn fun(th: table, turn_info: table)
