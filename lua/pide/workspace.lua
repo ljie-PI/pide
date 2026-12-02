@@ -9,6 +9,7 @@ local workspaces = {}
 local workspace_order = {}
 local ws_seq = 0
 local thread_status_provider = nil
+local tab_augroup_id = nil
 
 local function slugify(text)
   local slug = (text or "workspace")
@@ -107,7 +108,52 @@ local function can_reuse_current_tabpage(ws)
   return true
 end
 
---- Resolve canonical Git Project identifier (`git rev-parse --git-common-dir`).
+local function sync_tabpage_state()
+  local cur_tab = vim.api.nvim_get_current_tabpage()
+  local active_id = nil
+  for id, ws in pairs(workspaces) do
+    if ws.tabpage and not vim.api.nvim_tabpage_is_valid(ws.tabpage) then
+      ws.tabpage = nil
+    end
+    if ws.tabpage == cur_tab then
+      active_id = id
+    end
+  end
+  mark_active(active_id)
+end
+
+local function ensure_tab_autocmds()
+  if tab_augroup_id then
+    return
+  end
+  tab_augroup_id = vim.api.nvim_create_augroup("PideWorkspaceTabs", { clear = true })
+  vim.api.nvim_create_autocmd({ "TabEnter", "TabClosed" }, {
+    group = tab_augroup_id,
+    callback = sync_tabpage_state,
+  })
+end
+
+local function read_persisted_active_threads(ws)
+  if not ws.store then
+    return {}
+  end
+  local data = ws.store:read_json("threads.json", nil)
+  if type(data) ~= "table" then
+    return {}
+  end
+  local list = type(data.threads) == "table" and data.threads or data
+  local out = {}
+  for _, th in ipairs(list) do
+    if
+      type(th) == "table"
+      and (th.status == "running" or th.status == "needs_input" or th.status == "unread")
+    then
+      table.insert(out, { id = th.id, title = th.title, status = th.status })
+    end
+  end
+  return out
+end
+
 ---@param path string
 ---@return string|nil, string|nil
 function M.project_id(path)
@@ -118,7 +164,6 @@ function M.project_id(path)
   return id_info.project_id, nil
 end
 
---- Explicitly open and activate the Default workspace for a Git repository.
 ---@param root string
 ---@param opts? { name?: string, silent?: boolean }
 ---@return table|nil, string|nil
@@ -130,6 +175,7 @@ function M.open_default(root, opts)
   end
 
   buffer_guard.attach()
+  ensure_tab_autocmds()
 
   local existing = find_by_root(id_info.root)
   if existing then
@@ -158,7 +204,6 @@ function M.open_default(root, opts)
   return M.switch(ws.id)
 end
 
---- Create an isolated Managed workspace via `git worktree add -b`.
 ---@param opts table
 ---@return table|nil, string|nil
 function M.create_managed(opts)
@@ -170,6 +215,7 @@ function M.create_managed(opts)
   end
 
   buffer_guard.attach()
+  ensure_tab_autocmds()
 
   local base_input = opts.base_ref or "HEAD"
   local sha_out, sha_err =
@@ -221,7 +267,6 @@ function M.create_managed(opts)
     nil
 end
 
---- Query branch, base_ref, porcelain working-tree changes, and active thread summaries.
 ---@param ws_id string
 ---@return table|nil, string|nil
 function M.status(ws_id)
@@ -252,12 +297,12 @@ function M.status(ws_id)
     end
   end
 
-  local active_threads = {}
+  local active_threads
   if thread_status_provider then
     local ok, res = pcall(thread_status_provider, ws.id)
-    if ok and type(res) == "table" then
-      active_threads = res
-    end
+    active_threads = (ok and type(res) == "table") and res or {}
+  else
+    active_threads = read_persisted_active_threads(ws)
   end
 
   return {
@@ -273,7 +318,6 @@ function M.status(ws_id)
     nil
 end
 
---- Activate a workspace by binding or reusing its dedicated native Tabpage (`:tcd <root>`).
 ---@param ws_id string
 ---@return table|nil, string|nil
 function M.switch(ws_id)
@@ -281,6 +325,8 @@ function M.switch(ws_id)
   if not ws then
     return nil, "unknown workspace: " .. tostring(ws_id)
   end
+
+  ensure_tab_autocmds()
 
   if ws.tabpage and vim.api.nvim_tabpage_is_valid(ws.tabpage) then
     vim.api.nvim_set_current_tabpage(ws.tabpage)
@@ -315,22 +361,16 @@ function M.list()
 end
 
 function M.current()
+  sync_tabpage_state()
   local cur_tab = vim.api.nvim_get_current_tabpage()
-  local tab_ws = find_by_tabpage(cur_tab)
-  if tab_ws then
-    mark_active(tab_ws.id)
-    return tab_ws
-  end
-  for _, id in ipairs(workspace_order) do
-    local ws = workspaces[id]
-    if ws and ws.active then
-      return ws
-    end
-  end
-  return nil
+  return find_by_tabpage(cur_tab)
 end
 
 function M.reset()
+  if tab_augroup_id then
+    pcall(vim.api.nvim_del_augroup_by_id, tab_augroup_id)
+    tab_augroup_id = nil
+  end
   for _, ws in pairs(workspaces) do
     if ws.store then
       ws.store:close()

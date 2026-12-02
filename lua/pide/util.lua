@@ -1,4 +1,4 @@
---- Shared path normalization, Git command execution, and notification helpers.
+--- Shared path normalization, file reading, Git execution, and notification helpers.
 local M = {}
 
 local uv = vim.uv
@@ -31,7 +31,23 @@ end
 function M.is_path_within(path, root)
   local real_path = M.normalize_path(path)
   local real_root = M.normalize_path(root)
+  if real_root == "/" then
+    return vim.startswith(real_path, "/")
+  end
   return real_path == real_root or vim.startswith(real_path, real_root .. "/")
+end
+
+---@param path string
+---@return string|nil, string|nil
+function M.read_file(path)
+  local f, err = io.open(path, "rb")
+  if not f then
+    return nil, err
+  end
+  -- Read via stdio rather than stat.size so zero-size virtual files (e.g. /proc/self/mounts) work.
+  local data = f:read("*a")
+  f:close()
+  return data, nil
 end
 
 ---@param cwd string
