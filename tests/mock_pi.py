@@ -108,6 +108,9 @@ class MockPi:
                 else:
                     self.entries.append(obj)
                     self.entry_seq += 1
+                    eid = obj.get("id")
+                    if isinstance(eid, str) and eid.startswith("e") and eid[1:].isdigit():
+                        self.entry_seq = max(self.entry_seq, int(eid[1:]))
 
     def _persist_entry(self, entry):
         with open(self.session_file, "a", encoding="utf-8") as f:
@@ -495,8 +498,16 @@ class MockPi:
                     for e in kept:
                         f.write(json.dumps(e) + "\n")
                 self.entries = kept
+            last_msg = kept[-1].get("message", {}) if kept else {}
+            content = last_msg.get("content")
+            if isinstance(content, list) and content and isinstance(content[0], dict):
+                fork_text = content[0].get("text", "")
+            elif isinstance(content, str):
+                fork_text = content
+            else:
+                fork_text = last_msg.get("command") or last_msg.get("output") or ""
             # Matches ADR-0001: fork response omits new sessionId/sessionFile.
-            self.respond(req_id, cmd, True, {"text": kept[-1]["message"]["content"][0]["text"]})
+            self.respond(req_id, cmd, True, {"text": fork_text})
         else:
             self.respond(req_id, cmd, False, error=f"Unknown command: {cmd}")
 

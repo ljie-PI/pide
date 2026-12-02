@@ -31,10 +31,15 @@ local function build_command(opts)
     table.insert(cmd, "--session-dir")
     table.insert(cmd, opts.session_dir)
   end
-  local session_ref = opts.session_file or opts.session_id
-  if session_ref then
-    table.insert(cmd, "--session")
-    table.insert(cmd, session_ref)
+  if opts.fork_session then
+    table.insert(cmd, "--fork")
+    table.insert(cmd, opts.fork_session)
+  else
+    local session_ref = opts.session_file or opts.session_id
+    if session_ref then
+      table.insert(cmd, "--session")
+      table.insert(cmd, session_ref)
+    end
   end
   if opts.model then
     local model_arg = opts.provider and (opts.provider .. "/" .. opts.model) or opts.model

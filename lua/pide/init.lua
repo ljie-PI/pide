@@ -37,7 +37,30 @@ function M.setup(opts)
   merged.agent.command = M.normalize_command(merged.agent.command)
   M.config = merged
   require("pide.tabline").enable()
-  require("pide.keys").setup(merged.keys)
+  local keys = require("pide.keys")
+  keys.setup(merged.keys)
+  keys.register_action("t", function()
+    require("pide.thread_tree").open()
+  end)
+  local menus = require("pide.menus")
+  menus.register_action("fork", function(ctx)
+    local tabline = require("pide.tabline")
+    local util = require("pide.util")
+    local th = tabline.resolve_active_thread({ thread_id = ctx and ctx.thread_id or nil })
+    if not th then
+      util.notify("No active Thread to fork", vim.log.levels.WARN)
+      return
+    end
+    local child, err = require("pide.thread").fork(th.id)
+    if not child then
+      util.notify("Fork failed: " .. tostring(err), vim.log.levels.WARN)
+      return
+    end
+    tabline.open_thread(child.id)
+  end)
+  menus.register_action("thread_tree", function(ctx)
+    require("pide.thread_tree").open({ thread_id = ctx and ctx.thread_id or nil })
+  end)
   return M.config
 end
 

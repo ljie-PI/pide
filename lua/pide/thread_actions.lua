@@ -81,6 +81,20 @@ function M.attach(thread_id, nav)
       end
     end, vim.tbl_extend("force", t_opts, { desc = "New Pide Thread" }))
 
+    vim.keymap.set("n", "f", function()
+      local child, err = thread.fork(thread_id)
+      if not child then
+        local msg = err == "read_only" and "Workspace is read-only"
+          or ("Fork failed: " .. tostring(err))
+        util.notify(msg, vim.log.levels.WARN)
+        return
+      end
+      local current_nav = nav_by_thread[thread_id]
+      if current_nav then
+        current_nav.open_thread(child.id)
+      end
+    end, vim.tbl_extend("force", t_opts, { desc = "Fork Pide Thread from current node" }))
+
     vim.keymap.set("n", "r", function()
       local withdrawn, err = thread.withdraw_head_queue_item(thread_id)
       if withdrawn then
