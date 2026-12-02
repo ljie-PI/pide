@@ -123,6 +123,13 @@ test(
         host = uv.os_gethostname() or "unknown",
         nonce = "stale-stage",
       })
+      write_lock_file(pide_dir .. "/lock.reclaim.stage.old", {
+        pid = 99999999,
+        pgid = 99999999,
+        start_time = "Mon Jan  1 00:00:00 2000",
+        host = uv.os_gethostname() or "unknown",
+        nonce = "stale-reclaim-stage",
+      })
       vim.fn.writefile({ "nested" }, pide_dir .. "/artifacts/note.json.tmp.1")
 
       local store, open_err = storage.open(repo)
@@ -135,6 +142,7 @@ test(
       assert(vim.fn.filereadable(pide_dir .. "/threads.json.tmp.99999.1") == 0)
       assert(vim.fn.filereadable(pide_dir .. "/comments.json.tmp") == 0)
       assert(vim.fn.filereadable(pide_dir .. "/lock.stage.old") == 0)
+      assert(vim.fn.filereadable(pide_dir .. "/lock.reclaim.stage.old") == 0)
       assert(vim.fn.filereadable(pide_dir .. "/artifacts/note.json.tmp.1") == 0)
 
       assert(store:write_json("threads.json", { threads = { { id = "t1" } } }))
@@ -328,7 +336,7 @@ test("lockfile reclaims zombie process lock", function()
           local ps = vim
             .system({ "ps", "-o", "pgid=,stat=,lstart=", "-p", tostring(zombie_pid) }, {
               text = true,
-              env = { LC_ALL = "C" },
+              env = { LC_ALL = "C", TZ = "UTC" },
             })
             :wait()
           stat_line = vim.trim(ps.stdout or "")
@@ -383,6 +391,14 @@ test("filesystem detection identifies local FS and degrades network FS to read-o
       local wrote, werr = store:write_json("threads.json", { a = 1 })
       assert(wrote == false and werr == "read_only")
       store:close()
+
+      mkdir_p(repo .. "/.pide/sessions")
+      fs.detect_type = function(p)
+        return vim.endswith(p, "/sessions") and "nfs4" or "ext4"
+      end
+      local sess_store = storage.open(repo, { silent = true })
+      assert(sess_store.read_only == true)
+      sess_store:close()
     end)
     fs.detect_type = orig_detect
     if not ok then
@@ -476,6 +492,25 @@ test(
       assert(util.normalize_path(rel_ws.root) == util.resolve_path(repo_a, rel_target))
       assert(assert(workspace.status(rel_ws.id)).branch == "feat/rel-wt")
       track(rel_ws.root)
+
+      local linked_ws, linked_err = workspace.open_default(managed.root, { silent = true })
+      assert(linked_ws == nil and type(linked_err) == "string")
+
+      local zh_one = assert(workspace.create_managed({
+        source_root = repo_a,
+        name = "鉴权修复",
+        worktree_base = wt_base,
+        silent = true,
+      }))
+      local zh_two = assert(workspace.create_managed({
+        source_root = repo_a,
+        name = "并发重构",
+        worktree_base = wt_base,
+        silent = true,
+      }))
+      assert(zh_one.branch ~= zh_two.branch)
+      track(zh_one.root)
+      track(zh_two.root)
     end)
   end
 )
@@ -608,6 +643,9 @@ test(
       assert(#root_res.conflicts == 1 and root_res.conflicts[1].buf == buf)
       assert(vim.api.nvim_buf_get_lines(buf, 0, -1, false)[1] == "unsaved before attach")
       assert(#notices >= 1 and notices[1].level == vim.log.levels.WARN)
+
+      local repeat_res = buffer_guard.refresh_external_changes(repo, { silent = true })
+      assert(#repeat_res.conflicts == 0)
 
       buffer_guard.reset()
       local path_res = buffer_guard.refresh_external_changes({ dirty_file }, { silent = true })

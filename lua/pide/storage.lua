@@ -17,28 +17,10 @@ local function write_file_atomic(target_path, content, sync)
   local dir = vim.fn.fnamemodify(target_path, ":h")
   local tmp_path = string.format("%s.tmp.%s", target_path, util.unique_token())
 
-  local fd, open_err = uv.fs_open(tmp_path, "w", util.FILE_MODE_PRIVATE)
-  if not fd then
-    return false, open_err
+  local ok_stage, stage_err = fs.write_staged_file(tmp_path, content, sync)
+  if not ok_stage then
+    return false, stage_err
   end
-
-  local ok_write, write_err = uv.fs_write(fd, content, 0)
-  if not ok_write then
-    uv.fs_close(fd)
-    uv.fs_unlink(tmp_path)
-    return false, write_err
-  end
-
-  if sync then
-    local ok_sync, sync_err = uv.fs_fsync(fd)
-    if not ok_sync then
-      uv.fs_close(fd)
-      uv.fs_unlink(tmp_path)
-      return false, sync_err
-    end
-  end
-
-  uv.fs_close(fd)
 
   local ok_ren, ren_err = uv.fs_rename(tmp_path, target_path)
   if not ok_ren then
@@ -47,7 +29,7 @@ local function write_file_atomic(target_path, content, sync)
   end
 
   if sync then
-    util.fsync_dir(dir)
+    fs.fsync_dir(dir)
   end
 
   return true, nil
@@ -111,7 +93,7 @@ function M.ensure_git_exclude(root)
 
   local existing = ""
   if vim.fn.filereadable(exclude_path) == 1 then
-    existing = util.read_file(exclude_path) or ""
+    existing = fs.read_file(exclude_path) or ""
     for line in existing:gmatch("[^\r\n]+") do
       local trimmed = vim.trim(line)
       if trimmed == EXCLUDE_ENTRY or trimmed == ".pide" then
@@ -131,6 +113,27 @@ end
 local Store = {}
 Store.__index = Store
 
+local function check_writable(store)
+  if store.closed then
+    return false, "closed"
+  end
+  if store.read_only then
+    return false, "read_only"
+  end
+  return true, nil
+end
+
+local function cancel_pending(store, rel_path)
+  local entry = store._pending_writes[rel_path]
+  if not entry then
+    return nil
+  end
+  store._pending_writes[rel_path] = nil
+  entry.timer:stop()
+  entry.timer:close()
+  return entry
+end
+
 ---@param rel_path string
 ---@param default any
 ---@return any, string|nil
@@ -139,7 +142,7 @@ function Store:read_json(rel_path, default)
   if vim.fn.filereadable(full_path) == 0 then
     return default, nil
   end
-  local raw, read_err = util.read_file(full_path)
+  local raw, read_err = fs.read_file(full_path)
   if not raw then
     return nil, read_err
   end
@@ -155,18 +158,11 @@ end
 ---@param opts? { sync?: boolean }
 ---@return boolean, string|nil
 function Store:write_json(rel_path, value, opts)
-  if self.closed then
-    return false, "closed"
+  local writable, err = check_writable(self)
+  if not writable then
+    return false, err
   end
-  if self.read_only then
-    return false, "read_only"
-  end
-  local pending = self._pending_writes[rel_path]
-  if pending then
-    pending.timer:stop()
-    pending.timer:close()
-    self._pending_writes[rel_path] = nil
-  end
+  cancel_pending(self, rel_path)
   local ok_enc, encoded = pcall(vim.json.encode, value)
   if not ok_enc then
     return false, encoded
@@ -182,11 +178,9 @@ end
 ---@param delay_ms? integer
 ---@return boolean, string|nil
 function Store:write_json_debounced(rel_path, value, delay_ms)
-  if self.closed then
-    return false, "closed"
-  end
-  if self.read_only then
-    return false, "read_only"
+  local writable, err = check_writable(self)
+  if not writable then
+    return false, err
   end
   local delay = delay_ms or 50
   local entry = self._pending_writes[rel_path]
@@ -202,16 +196,13 @@ function Store:write_json_debounced(rel_path, value, delay_ms)
     delay,
     0,
     vim.schedule_wrap(function()
-      local current = self._pending_writes[rel_path]
-      if current ~= entry then
+      if self._pending_writes[rel_path] ~= entry then
         return
       end
-      self._pending_writes[rel_path] = nil
-      entry.timer:stop()
-      entry.timer:close()
+      cancel_pending(self, rel_path)
       if not self.closed and not self.read_only then
         -- Debounced streaming writes omit fsync to avoid ~10ms APFS stalls (ADR-0002).
-        self:write_json(rel_path, current.value, { sync = false })
+        self:write_json(rel_path, entry.value, { sync = false })
       end
     end)
   )
@@ -227,13 +218,9 @@ function Store:flush()
   if self.closed or self.read_only then
     return
   end
-  local paths = vim.tbl_keys(self._pending_writes)
-  for _, rel_path in ipairs(paths) do
-    local entry = self._pending_writes[rel_path]
+  for _, rel_path in ipairs(vim.tbl_keys(self._pending_writes)) do
+    local entry = cancel_pending(self, rel_path)
     if entry then
-      self._pending_writes[rel_path] = nil
-      entry.timer:stop()
-      entry.timer:close()
       self:write_json(rel_path, entry.value, { sync = true })
     end
   end
@@ -288,6 +275,24 @@ local function open_read_only(real_root, owner, reason, silent)
   })
 end
 
+local function detect_network_fs_path(real_root, pide_dir)
+  local candidates = { real_root }
+  if uv.fs_stat(pide_dir) then
+    table.insert(candidates, pide_dir)
+  end
+  local sessions_dir = pide_dir .. "/sessions"
+  if uv.fs_stat(sessions_dir) then
+    table.insert(candidates, sessions_dir)
+  end
+  for _, candidate in ipairs(candidates) do
+    local fs_type = fs.detect_type(candidate)
+    if fs.is_network_type(fs_type) then
+      return fs_type, candidate
+    end
+  end
+  return nil, nil
+end
+
 ---@param root string
 ---@param opts? { silent?: boolean }
 ---@return table|nil, string|nil
@@ -301,12 +306,12 @@ function M.open(root, opts)
     return active_stores[pide_dir], nil
   end
 
-  local fs_type = fs.detect_type(real_root)
-  if fs.is_network_type(fs_type) then
+  local net_fs, net_path = detect_network_fs_path(real_root, pide_dir)
+  if net_fs then
     return open_read_only(
       real_root,
       nil,
-      string.format("network filesystem (%s) is unsupported for writes", fs_type),
+      string.format("network filesystem (%s at %s) is unsupported for writes", net_fs, net_path),
       opts.silent
     ),
       nil
@@ -328,7 +333,17 @@ function M.open(root, opts)
   for _, sub in ipairs(SUBDIRS) do
     vim.fn.mkdir(pide_dir .. "/" .. sub, "p")
   end
-  M.ensure_git_exclude(real_root)
+  local exclude_ok, exclude_err = M.ensure_git_exclude(real_root)
+  if
+    not exclude_ok
+    and not opts.silent
+    and util.run_git(real_root, { "rev-parse", "--git-dir" })
+  then
+    util.notify(
+      string.format("failed to add .pide/ to git info/exclude: %s", tostring(exclude_err)),
+      vim.log.levels.WARN
+    )
+  end
   sweep_tmp_files(pide_dir)
   lock.sweep_stale_artifacts(pide_dir)
   ensure_leave_autocmd()

@@ -1,9 +1,7 @@
---- Shared path normalization, file I/O, Git execution, and notification helpers.
+--- Shared path normalization, unique tokens, Git execution, and notification helpers.
 local M = {}
 
 local uv = vim.uv
-
-M.FILE_MODE_PRIVATE = tonumber("600", 8)
 
 local token_seq = 0
 
@@ -11,16 +9,6 @@ local token_seq = 0
 function M.unique_token()
   token_seq = token_seq + 1
   return string.format("%d-%d-%d", vim.fn.getpid(), uv.hrtime(), token_seq)
-end
-
----@param dir string
-function M.fsync_dir(dir)
-  local fd = uv.fs_open(dir, "r", 0)
-  if not fd then
-    return
-  end
-  pcall(uv.fs_fsync, fd)
-  uv.fs_close(fd)
 end
 
 ---@param path string
@@ -55,19 +43,6 @@ function M.is_path_within(path, root)
     return vim.startswith(real_path, "/")
   end
   return real_path == real_root or vim.startswith(real_path, real_root .. "/")
-end
-
----@param path string
----@return string|nil, string|nil
-function M.read_file(path)
-  local f, err = io.open(path, "rb")
-  if not f then
-    return nil, err
-  end
-  -- Read via stdio rather than stat.size so zero-size virtual files (e.g. /proc/self/mounts) work.
-  local data = f:read("*a")
-  f:close()
-  return data, nil
 end
 
 ---@param cwd string

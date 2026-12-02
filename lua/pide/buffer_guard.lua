@@ -1,4 +1,5 @@
 --- External-write refresh and dirty `[+]` buffer protection shared across workspaces and review.
+local fs = require("pide.fs")
 local util = require("pide.util")
 
 local M = {}
@@ -13,7 +14,7 @@ local function read_disk_snapshot(path)
   if not st or st.type ~= "file" then
     return { exists = false }
   end
-  local bytes = util.read_file(path)
+  local bytes = fs.read_file(path)
   return {
     exists = true,
     sec = st.mtime and st.mtime.sec or 0,
@@ -150,7 +151,6 @@ function M.refresh_external_changes(target, opts)
   local matches_target = build_target_matcher(target)
   local refreshed = {}
   local conflicts = {}
-  local conflicted_bufs = {}
 
   for _, buf in ipairs(vim.api.nvim_list_bufs()) do
     local real_path = buffer_file_path(buf)
@@ -164,18 +164,18 @@ function M.refresh_external_changes(target, opts)
           or (prev == nil and curr.exists)
         if changed then
           table.insert(conflicts, { buf = buf, path = real_path })
-          conflicted_bufs[buf] = true
         end
+        -- Record the observed disk version so identical state does not repeat stale warnings.
+        disk_snapshots[buf] = curr
       elseif curr.exists and refresh_clean_buffer(buf, real_path, curr) then
         table.insert(refreshed, { buf = buf, path = real_path })
       end
     end
   end
 
-  -- Attach autocmds after checking existing buffers so pre-existing dirty conflicts aren't masked.
   ensure_autocmds()
   for _, buf in ipairs(vim.api.nvim_list_bufs()) do
-    if not disk_snapshots[buf] and not conflicted_bufs[buf] then
+    if not disk_snapshots[buf] then
       record_buf_snapshot(buf)
     end
   end

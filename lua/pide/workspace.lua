@@ -66,6 +66,9 @@ local function read_git_identity(path)
   end
   local project_id = util.resolve_path(root, common_out)
 
+  local git_dir_out = util.run_git(root, { "rev-parse", "--git-dir" })
+  local git_dir = git_dir_out and util.resolve_path(root, git_dir_out) or project_id
+
   local branch_out = util.run_git(root, { "rev-parse", "--abbrev-ref", "HEAD" })
   local branch = branch_out and vim.trim(branch_out) or "HEAD"
 
@@ -75,6 +78,7 @@ local function read_git_identity(path)
   return {
     root = root,
     project_id = project_id,
+    is_linked_worktree = git_dir ~= project_id,
     branch = branch,
     head_sha = head_sha,
   },
@@ -138,12 +142,11 @@ local function read_persisted_active_threads(ws)
     return {}
   end
   local data = ws.store:read_json("threads.json", nil)
-  if type(data) ~= "table" then
+  if type(data) ~= "table" or type(data.threads) ~= "table" then
     return {}
   end
-  local list = type(data.threads) == "table" and data.threads or data
   local out = {}
-  for _, th in ipairs(list) do
+  for _, th in ipairs(data.threads) do
     if
       type(th) == "table"
       and (th.status == "running" or th.status == "needs_input" or th.status == "unread")
@@ -152,6 +155,11 @@ local function read_persisted_active_threads(ws)
     end
   end
   return out
+end
+
+local function activate_hooks()
+  buffer_guard.attach()
+  ensure_tab_autocmds()
 end
 
 ---@param path string
@@ -173,9 +181,11 @@ function M.open_default(root, opts)
   if not id_info then
     return nil, err
   end
+  if id_info.is_linked_worktree then
+    return nil, "linked git worktree cannot be opened as default workspace"
+  end
 
-  buffer_guard.attach()
-  ensure_tab_autocmds()
+  activate_hooks()
 
   local existing = find_by_root(id_info.root)
   if existing then
@@ -214,8 +224,7 @@ function M.create_managed(opts)
     return nil, err
   end
 
-  buffer_guard.attach()
-  ensure_tab_autocmds()
+  activate_hooks()
 
   local base_input = opts.base_ref or "HEAD"
   local sha_out, sha_err =
@@ -226,7 +235,15 @@ function M.create_managed(opts)
   local resolved_base = vim.trim(sha_out)
 
   local display_name = opts.name or opts.branch or ("task-" .. tostring(ws_seq + 1))
-  local branch = opts.branch or ("pide/" .. slugify(display_name))
+  local branch = opts.branch
+  if not branch then
+    local base_slug = slugify(display_name)
+    -- Disambiguate names that collapse to the fallback slug (e.g. non-ASCII display names).
+    if base_slug == "workspace" then
+      base_slug = "task-" .. tostring(ws_seq + 1)
+    end
+    branch = "pide/" .. base_slug
+  end
 
   local target_path
   if opts.path then
@@ -382,7 +399,6 @@ function M.reset()
   workspace_order = {}
   ws_seq = 0
   thread_status_provider = nil
-  buffer_guard.reset()
 end
 
 return M

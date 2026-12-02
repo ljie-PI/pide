@@ -1,4 +1,5 @@
 --- POSIX single-writer lockfile protocol with stale-lock recovery (ADR-0002).
+local fs = require("pide.fs")
 local util = require("pide.util")
 
 local M = {}
@@ -6,10 +7,11 @@ local M = {}
 local uv = vim.uv
 
 local function read_process_info(pid)
+  -- Pin TZ=UTC + LC_ALL=C so lstart strings match across different session timezones and DST.
   local res = vim
     .system({ "ps", "-o", "pgid=,stat=,lstart=", "-p", tostring(pid) }, {
       text = true,
-      env = { LC_ALL = "C" },
+      env = { LC_ALL = "C", TZ = "UTC" },
     })
     :wait()
   if res.code ~= 0 then
@@ -32,14 +34,18 @@ end
 
 local function current_payload()
   local pid = vim.fn.getpid()
-  local info = read_process_info(pid) or {}
+  local info = read_process_info(pid)
+  if not info or info.start_time == "" then
+    return nil, "unable to inspect current process identity via ps"
+  end
   return {
     pid = pid,
-    pgid = info.pgid or pid,
-    start_time = info.start_time or "unknown",
+    pgid = info.pgid,
+    start_time = info.start_time,
     host = uv.os_gethostname() or "unknown",
     nonce = util.unique_token(),
-  }
+  },
+    nil
 end
 
 local function is_process_alive(pid)
@@ -108,7 +114,7 @@ local function format_reason(state, lock_data)
 end
 
 local function read_lock_file(lock_path)
-  local raw = util.read_file(lock_path)
+  local raw = fs.read_file(lock_path)
   if not raw or vim.trim(raw) == "" then
     return nil
   end
@@ -119,20 +125,23 @@ local function read_lock_file(lock_path)
   return decoded
 end
 
+local function artifact_path(lock_path, kind, token)
+  return string.format("%s.%s.%s", lock_path, kind, token)
+end
+
+local function is_transient_artifact_name(name)
+  return name == "lock.reclaim"
+    or name:match("^lock%.stage%.") ~= nil
+    or name:match("^lock%.grave%.") ~= nil
+    or name:match("^lock%.reclaim%.stage%.") ~= nil
+    or name:match("^lock%.reclaim%.grave%.") ~= nil
+end
+
 local function try_create_lock_file(lock_path, payload)
   local encoded = vim.json.encode(payload)
-  local staging = string.format("%s.stage.%s", lock_path, payload.nonce)
-  local fd, open_err = uv.fs_open(staging, "w", util.FILE_MODE_PRIVATE)
-  if not fd then
-    return false, open_err
-  end
-  local ok_w, w_err = uv.fs_write(fd, encoded, 0)
-  if ok_w then
-    pcall(uv.fs_fsync, fd)
-  end
-  uv.fs_close(fd)
+  local staging = artifact_path(lock_path, "stage", payload.nonce)
+  local ok_w, w_err = fs.write_staged_file(staging, encoded, true)
   if not ok_w then
-    uv.fs_unlink(staging)
     return false, w_err
   end
 
@@ -140,16 +149,15 @@ local function try_create_lock_file(lock_path, payload)
   local ok_link, link_err, link_name = uv.fs_link(staging, lock_path)
   uv.fs_unlink(staging)
   if ok_link then
-    util.fsync_dir(vim.fn.fnamemodify(lock_path, ":h"))
+    fs.fsync_dir(vim.fn.fnamemodify(lock_path, ":h"))
     return true, nil
   end
   return false, link_name or link_err
 end
 
---- Atomically remove a lockfile only if its on-disk nonce matches `expected_nonce`.
---- Uses hard-link restore on mismatch so a third process's new lock is never overwritten.
+-- Uses hard-link restore on nonce mismatch so a third process's new lock is never overwritten.
 local function remove_matching_lock(path, expected_nonce)
-  local graveyard = string.format("%s.grave.%s", path, util.unique_token())
+  local graveyard = artifact_path(path, "grave", util.unique_token())
   if not uv.fs_rename(path, graveyard) then
     return false
   end
@@ -229,7 +237,10 @@ end
 ---@param lock_path string
 ---@return boolean, table|nil, string|nil
 function M.acquire(lock_path)
-  local payload = current_payload()
+  local payload, payload_err = current_payload()
+  if not payload then
+    return false, nil, payload_err
+  end
   local ok, err = try_create_lock_file(lock_path, payload)
   if ok then
     return true, payload, nil
@@ -267,10 +278,7 @@ function M.sweep_stale_artifacts(pide_dir)
     if not name then
       break
     end
-    local is_transient = vim.startswith(name, "lock.stage.")
-      or vim.startswith(name, "lock.grave.")
-      or name == "lock.reclaim"
-    if kind == "file" and is_transient then
+    if kind == "file" and is_transient_artifact_name(name) then
       local full = pide_dir .. "/" .. name
       local data = read_lock_file(full)
       -- Never remove a contender's in-flight lock artifact; only sweep provably stale ones.

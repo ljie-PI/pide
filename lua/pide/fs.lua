@@ -1,7 +1,11 @@
---- Mount-table filesystem probing for network-FS read-only enforcement (ADR-0005).
+--- Low-level POSIX filesystem I/O and mount-table network-FS probing (ADR-0002, ADR-0005).
 local util = require("pide.util")
 
 local M = {}
+
+local uv = vim.uv
+
+M.FILE_MODE_PRIVATE = tonumber("600", 8)
 
 local NETWORK_FS_TYPES = {
   nfs = true,
@@ -25,6 +29,59 @@ local NETWORK_FS_TYPES = {
   ocfs2 = true,
   gfs2 = true,
 }
+
+---@param path string
+---@return string|nil, string|nil
+function M.read_file(path)
+  local f, err = io.open(path, "rb")
+  if not f then
+    return nil, err
+  end
+  -- Read via stdio rather than stat.size so zero-size virtual files (e.g. /proc/self/mounts) work.
+  local data = f:read("*a")
+  f:close()
+  return data, nil
+end
+
+---@param dir string
+function M.fsync_dir(dir)
+  local fd = uv.fs_open(dir, "r", 0)
+  if not fd then
+    return
+  end
+  pcall(uv.fs_fsync, fd)
+  uv.fs_close(fd)
+end
+
+---@param path string
+---@param content string
+---@param sync boolean
+---@return boolean, string|nil
+function M.write_staged_file(path, content, sync)
+  local fd, open_err = uv.fs_open(path, "w", M.FILE_MODE_PRIVATE)
+  if not fd then
+    return false, open_err
+  end
+
+  local ok_write, write_err = uv.fs_write(fd, content, 0)
+  if not ok_write then
+    uv.fs_close(fd)
+    uv.fs_unlink(path)
+    return false, write_err
+  end
+
+  if sync then
+    local ok_sync, sync_err = uv.fs_fsync(fd)
+    if not ok_sync then
+      uv.fs_close(fd)
+      uv.fs_unlink(path)
+      return false, sync_err
+    end
+  end
+
+  uv.fs_close(fd)
+  return true, nil
+end
 
 local function find_mount_type(real_path, text, parse_line)
   if not text or text == "" then
@@ -71,7 +128,7 @@ end
 function M.detect_type(path)
   local real_path = util.normalize_path(path)
   local from_proc =
-    find_mount_type(real_path, util.read_file("/proc/self/mounts"), parse_proc_mount_line)
+    find_mount_type(real_path, M.read_file("/proc/self/mounts"), parse_proc_mount_line)
   if from_proc then
     return from_proc
   end
