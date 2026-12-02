@@ -69,6 +69,58 @@ function M.open_model_picker(thread_id)
     nil
 end
 
+local function run_prompt_action(tid, label, fn)
+  if not tid then
+    util.notify("No active Thread", vim.log.levels.WARN)
+    return
+  end
+  floats.open_input({
+    relative = "editor",
+    title = label .. " prompt",
+    on_submit = function(text)
+      local res, err = fn(tid, text)
+      if not res then
+        util.notify(label .. " failed: " .. tostring(err), vim.log.levels.WARN)
+        return
+      end
+      buffers.sync_composer_from_thread(tid)
+      views.refresh_winbars()
+    end,
+  })
+end
+
+local BUILTIN_MORE_HANDLERS = {
+  new_thread = function()
+    tabline.open_thread(nil, { create_new = true })
+  end,
+  model = function(tid)
+    M.open_model_picker(tid)
+  end,
+  compact = function(tid)
+    if not tid then
+      util.notify("No active Thread", vim.log.levels.WARN)
+      return
+    end
+    local res, err = thread.compact(tid)
+    if not res then
+      util.notify("Compact failed: " .. tostring(err), vim.log.levels.WARN)
+      return
+    end
+    buffers.sync_composer_from_thread(tid)
+    views.refresh_winbars()
+  end,
+  steer = function(tid)
+    run_prompt_action(tid, "Steer", function(id, text)
+      return thread.send(id, text, { steer = true })
+    end)
+  end,
+  interrupt = function(tid)
+    run_prompt_action(tid, "Interrupt", function(id, text)
+      return thread.interrupt(id, text)
+    end)
+  end,
+}
+
 ---@param thread_id? string
 ---@return table|nil, string|nil
 function M.open_more_menu(thread_id)
@@ -95,45 +147,9 @@ function M.open_more_menu(thread_id)
         custom({ thread_id = tid })
         return
       end
-      if item.id == "new_thread" then
-        tabline.open_thread(nil, { create_new = true })
-      elseif item.id == "model" then
-        M.open_model_picker(tid)
-      elseif item.id == "compact" then
-        if not tid then
-          util.notify("No active Thread", vim.log.levels.WARN)
-          return
-        end
-        local res, err = thread.compact(tid)
-        if not res then
-          util.notify("Compact failed: " .. tostring(err), vim.log.levels.WARN)
-          return
-        end
-        buffers.sync_composer_from_thread(tid)
-        views.refresh_winbars()
-      elseif item.id == "steer" or item.id == "interrupt" then
-        if not tid then
-          util.notify("No active Thread", vim.log.levels.WARN)
-          return
-        end
-        floats.open_input({
-          relative = "editor",
-          title = item.id == "steer" and "Steer prompt" or "Interrupt prompt",
-          on_submit = function(text)
-            local res, err
-            if item.id == "steer" then
-              res, err = thread.send(tid, text, { steer = true })
-            else
-              res, err = thread.interrupt(tid, text)
-            end
-            if not res then
-              util.notify(item.id .. " failed: " .. tostring(err), vim.log.levels.WARN)
-              return
-            end
-            buffers.sync_composer_from_thread(tid)
-            views.refresh_winbars()
-          end,
-        })
+      local builtin = BUILTIN_MORE_HANDLERS[item.id]
+      if builtin then
+        builtin(tid)
       else
         util.notify("Action not registered yet: " .. item.label, vim.log.levels.INFO)
       end
@@ -142,6 +158,7 @@ function M.open_more_menu(thread_id)
     nil
 end
 
+-- Statusline `%@` click handlers receive `(minwid, clicks, button, mods)`; discard them.
 function M._open_model_picker()
   M.open_model_picker()
 end

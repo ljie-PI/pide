@@ -278,6 +278,12 @@ end
 ---@return table handle
 function M.open_input(opts)
   local initial = opts.initial and vim.split(opts.initial, "\n", { plain = true }) or { "" }
+  local function leave_insert()
+    if vim.fn.mode():sub(1, 1) == "i" then
+      vim.cmd("stopinsert")
+    end
+  end
+
   local open_fn = (opts.relative == nil or opts.relative == "cursor" or opts.relative == "win")
       and M.open_anchored
     or M.open
@@ -290,13 +296,8 @@ function M.open_input(opts)
     footer = opts.footer or "Enter send · Esc cancel",
     focus = true,
     modifiable = true,
+    on_close = leave_insert,
   })
-
-  local function leave_insert()
-    if vim.fn.mode():sub(1, 1) == "i" then
-      vim.cmd("stopinsert")
-    end
-  end
 
   local function submit()
     if not handle.is_open() then

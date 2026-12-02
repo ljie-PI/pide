@@ -136,33 +136,31 @@ test("leader guide never auto-times out and dismisses cleanly on all unmatched e
     assert(keys.is_armed(), "guide must stay open without auto-dismiss timer")
 
     vim.api.nvim_feedkeys("x", "x", false)
-    assert(vim.wait(200, function()
-      return not keys.is_armed()
-    end))
-    assert(vim.api.nvim_get_current_win() == code_win)
+    assert(not keys.is_armed() and vim.api.nvim_get_current_win() == code_win)
     assert(
       vim.api.nvim_buf_get_lines(code_buf, 0, 1, false)[1] == "local a = 1",
-      "unmatched destructive key must not mutate code buffer"
+      "unmatched edit key must not mutate code buffer"
     )
+
+    keys.arm_leader_seq()
+    vim.api.nvim_feedkeys("dj", "x", false)
+    assert(not keys.is_armed() and vim.fn.mode() == "n")
+    assert(
+      vim.api.nvim_buf_line_count(code_buf) == 4,
+      "unmatched operator key 'd' must not carry operator-pending mode into code buffer"
+    )
+
+    keys.arm_leader_seq()
+    vim.api.nvim_feedkeys(":", "x", false)
+    assert(not keys.is_armed() and vim.fn.mode() == "n", "':' must not leak into cmdline mode")
 
     keys.arm_leader_seq()
     vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Down>", true, false, true), "x", false)
-    assert(
-      vim.wait(200, function()
-        return not keys.is_armed()
-      end),
-      "special unmatched key <Down> must dismiss guide"
-    )
-    assert(vim.api.nvim_get_current_win() == code_win)
+    assert(not keys.is_armed() and vim.api.nvim_get_current_win() == code_win)
 
     keys.arm_leader_seq()
     vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<C-d>", true, false, true), "x", false)
-    assert(
-      vim.wait(200, function()
-        return not keys.is_armed()
-      end),
-      "special unmatched key <C-d> must dismiss guide"
-    )
+    assert(not keys.is_armed())
 
     keys.arm_leader_seq()
     vim.api.nvim_set_current_win(code_win)
@@ -323,6 +321,18 @@ test(
 
       assert(vim.api.nvim_get_current_win() == code_win)
       assert(#th.queue.steering == 1 and th.queue.steering[1].refs[1] == "app.lua:1-2")
+
+      -- Closing an open Insert-mode input float via activate_tab must exit Insert mode cleanly.
+      local tabline = require("pide.tabline")
+      local th_tab = tabline.open_thread(th.id)
+      assert(th_tab)
+      assert(tabline.activate_tab(1))
+      keys.arm_leader_seq({ start_line = 1, end_line = 1 })
+      keys.dispatch_key("s")
+      assert(#require("pide.floats").active_floats() == 1)
+      assert(tabline.activate_tab(2))
+      assert(#require("pide.floats").active_floats() == 0)
+      assert(vim.fn.mode() == "n", "tab switch closing input float must leave Normal mode")
       assert(thread.stop(th.id))
     end)
   end

@@ -224,8 +224,39 @@ function M.arm_leader_seq(opts)
   local function dismiss()
     M.reset_leader_seq({ restore_focus = true })
   end
-  vim.keymap.set("n", "<Esc>", dismiss, map_opts)
-  vim.keymap.set("n", "<C-c>", dismiss, map_opts)
+  -- Consume all unmatched printable/control/nav keys on guide_buf so operators (d/y),
+  -- cmdline (:/?), edit keys (x/i/o), and <C-w> never leak into the code buffer.
+  for _, special in ipairs({
+    "<Esc>",
+    "<C-c>",
+    "<CR>",
+    "<Tab>",
+    "<S-Tab>",
+    "<BS>",
+    "<Space>",
+    "<Down>",
+    "<Up>",
+    "<Left>",
+    "<Right>",
+    "<PageUp>",
+    "<PageDown>",
+    "<Home>",
+    "<End>",
+    "<C-d>",
+    "<C-u>",
+    "<C-f>",
+    "<C-b>",
+    "<C-w>",
+  }) do
+    vim.keymap.set("n", special, dismiss, map_opts)
+  end
+  for code = 33, 126 do
+    local ch = string.char(code)
+    if not VALID_KEYS[ch] then
+      local lhs = ch == "<" and "<lt>" or (ch == "|" and "<Bar>" or ch)
+      vim.keymap.set("n", lhs, dismiss, map_opts)
+    end
+  end
 
   vim.api.nvim_create_autocmd("WinLeave", {
     buffer = handle.buf,
@@ -237,7 +268,7 @@ function M.arm_leader_seq(opts)
     end,
   })
 
-  -- Dismiss on any unmatched key (including <Down>, <C-d>, etc.) after it hits readonly guide_buf.
+  -- Catch any exotic function/modifier keys not listed above.
   vim.on_key(function(key)
     if not armed_state or armed_state.handle ~= handle then
       return

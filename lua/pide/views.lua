@@ -12,6 +12,7 @@ local COMPOSER_HEIGHT = 5
 local state_by_tab = {}
 local views_augroup = nil
 local ts_unsub = nil
+local thread_event_unsub = nil
 local comments_winbar_provider = nil
 
 local function tab_state(tabpage)
@@ -86,13 +87,22 @@ local function ensure_hooks()
     })
   end
   ts_unsub = buffers.on_ts_degraded(handle_ts_degraded)
+  if not thread_event_unsub then
+    thread_event_unsub = thread.on_event(function(ev)
+      if ev and (ev.type == "queue_changed" or ev.type == "thread_created") then
+        vim.schedule(function()
+          M.refresh_winbars()
+        end)
+      end
+    end)
+  end
 end
 
 local WINBAR_WIDE = 84
 local WINBAR_COMPACT = 52
 
-local function click_seg(eval_target, arg, text)
-  return string.format("%%%d@v:lua.require'%s'@%s%%X", arg, eval_target, text)
+local function click_seg(mod, fn, arg, text)
+  return string.format("%%%d@v:lua.require'%s'.%s@%s%%X", arg, mod, fn, text)
 end
 
 local function format_thread_winbar(th, width)
@@ -104,7 +114,7 @@ local function format_thread_winbar(th, width)
     local marker = item.id == th.id and "*" or ""
     local plain = string.format("#%d%s %s", idx, marker, item.title)
     local label = util.escape_statusline(plain)
-    local seg = click_seg("pide.tabline'._click_thread_chip", idx, label)
+    local seg = click_seg("pide.tabline", "_click_thread_chip", idx, label)
     table.insert(chips, { seg = seg, plain = plain, active = item.id == th.id })
     if item.id == th.id then
       active_chip = seg
@@ -117,7 +127,7 @@ local function format_thread_winbar(th, width)
   local comments_seg = type(comments_winbar_provider) == "function" and comments_winbar_provider(th)
     or ""
   local right_tail = (comments_seg ~= "" and (comments_seg .. " · ") or "")
-    .. click_seg("pide.menus'._open_more_menu", 0, " ⋯ ")
+    .. click_seg("pide.menus", "_open_more_menu", 0, " ⋯ ")
   local w = width or 120
   local reserved = vim.fn.strdisplaywidth(ts_note) + (comments_seg ~= "" and 16 or 0) + 8
 
@@ -158,20 +168,21 @@ local function format_composer_winbar(th, width)
   local resolved = send_keys.resolve_or_default(pide.config.keys)
   local thinking = th.thinking and ("(" .. th.thinking .. ")") or ""
   local model_label = util.escape_statusline((th.model or "pi") .. thinking)
-  local model_seg = click_seg("pide.menus'._open_model_picker", 0, model_label)
+  local model_seg = click_seg("pide.menus", "_open_model_picker", 0, model_label)
   local q_count = thread.user_queue_count(th.id)
   local q_full = q_count > 0
       and (" · " .. click_seg(
-        "pide.nav'._toggle_queue_shelf",
+        "pide.nav",
+        "toggle_queue_shelf",
         0,
         string.format("Q:%d (r withdraw)", q_count)
       ))
     or ""
   local q_short = q_count > 0
-      and (" · " .. click_seg("pide.nav'._toggle_queue_shelf", 0, string.format("Q:%d", q_count)))
+      and (" · " .. click_seg("pide.nav", "toggle_queue_shelf", 0, string.format("Q:%d", q_count)))
     or ""
   local hint = util.escape_statusline(send_keys.format_hint(resolved))
-  local more = click_seg("pide.menus'._open_more_menu", 0, " ⋯ ")
+  local more = click_seg("pide.menus", "_open_more_menu", 0, " ⋯ ")
   local w = width or 120
 
   if w < WINBAR_COMPACT then
@@ -507,6 +518,10 @@ end
 
 function M.reset()
   comments_winbar_provider = nil
+  if thread_event_unsub then
+    thread_event_unsub()
+    thread_event_unsub = nil
+  end
   if ts_unsub then
     ts_unsub()
     ts_unsub = nil

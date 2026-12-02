@@ -151,13 +151,16 @@ end
 local SPECS
 
 local function refresh_open_panels()
-  for kind, map in pairs(panels) do
-    local spec = SPECS[kind]
-    for tab, st in pairs(map) do
-      if vim.api.nvim_tabpage_is_valid(tab) and is_valid_win_in_tab(st.win, tab) then
-        spec.render(st)
-      end
+  local cur_tab = vim.api.nvim_get_current_tabpage()
+  for tab, st in pairs(panels.nav) do
+    if vim.api.nvim_tabpage_is_valid(tab) and is_valid_win_in_tab(st.win, tab) then
+      render_nav(st)
     end
+  end
+  -- Shelf content depends on the current Tabpage's active Thread; refresh current tab only.
+  local shelf_st = panels.shelf[cur_tab]
+  if shelf_st and is_valid_win_in_tab(shelf_st.win, cur_tab) then
+    render_shelf(shelf_st)
   end
 end
 
@@ -174,6 +177,12 @@ local function ensure_hooks()
             end
           end
         end
+      end,
+    })
+    vim.api.nvim_create_autocmd("TabEnter", {
+      group = panel_augroup,
+      callback = function()
+        vim.schedule(refresh_open_panels)
       end,
     })
   end
@@ -365,10 +374,6 @@ end
 ---@return table|nil
 function M.toggle_queue_shelf()
   return toggle_panel("shelf")
-end
-
-function M._toggle_queue_shelf()
-  M.toggle_queue_shelf()
 end
 
 ---@return table|nil
