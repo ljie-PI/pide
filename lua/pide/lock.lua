@@ -33,18 +33,14 @@ local function current_payload()
     nil
 end
 
-local function is_positive_int(n)
-  return type(n) == "number" and n > 0 and math.floor(n) == n
-end
-
 ---@param lock_data table|nil
 ---@param current_host string
 ---@return "stale"|"alive"|"foreign"|"corrupt"
 local function classify_lock(lock_data, current_host)
   if
     type(lock_data) ~= "table"
-    or not is_positive_int(lock_data.pid)
-    or not is_positive_int(lock_data.pgid)
+    or not process.is_positive_int(lock_data.pid)
+    or not process.is_positive_int(lock_data.pgid)
     or type(lock_data.start_time) ~= "string"
     or lock_data.start_time == ""
     or type(lock_data.host) ~= "string"

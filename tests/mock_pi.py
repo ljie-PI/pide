@@ -273,11 +273,11 @@ class MockPi:
             )
 
         with self.lock:
-            entry = self._append_entry("assistant", reply_text)
+            self._append_entry("assistant", reply_text)
+        # Matches real Pi: message_end carries message/usage without entryId (ADR-0001).
         self.emit(
             {
                 "type": "message_end",
-                "entryId": entry["id"],
                 "message": {
                     "role": "assistant",
                     "content": [{"type": "text", "text": reply_text}],

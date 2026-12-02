@@ -16,13 +16,23 @@ local defaults = {
 
 M.config = vim.deepcopy(defaults)
 
+---@param command string|string[]|nil
+---@return string[]
+function M.normalize_command(command)
+  if type(command) == "string" then
+    return { command }
+  end
+  if type(command) == "table" then
+    return vim.deepcopy(command)
+  end
+  return {}
+end
+
 ---@param opts? table
 ---@return table
 function M.setup(opts)
   local merged = vim.tbl_deep_extend("force", vim.deepcopy(defaults), opts or {})
-  if type(merged.agent.command) == "string" then
-    merged.agent.command = { merged.agent.command }
-  end
+  merged.agent.command = M.normalize_command(merged.agent.command)
   M.config = merged
   return M.config
 end

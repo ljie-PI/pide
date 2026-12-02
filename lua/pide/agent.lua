@@ -23,19 +23,11 @@ local function ensure_leave_autocmd()
 end
 
 local function build_command(opts)
-  local base = opts.command or pide.config.agent.command or { "pi" }
-  if type(base) == "string" then
-    base = { base }
-  end
-  local cmd = {}
-  for _, part in ipairs(base) do
-    table.insert(cmd, part)
-  end
+  local cmd = pide.normalize_command(opts.command or pide.config.agent.command or { "pi" })
   table.insert(cmd, "--mode")
   table.insert(cmd, "rpc")
 
   if opts.session_dir then
-    vim.fn.mkdir(opts.session_dir, "p")
     table.insert(cmd, "--session-dir")
     table.insert(cmd, opts.session_dir)
   end
@@ -53,6 +45,15 @@ local function build_command(opts)
     table.insert(cmd, opts.thinking)
   end
   return cmd
+end
+
+local function defer_error(cb, msg)
+  if cb then
+    vim.schedule(function()
+      cb(false, nil, msg)
+    end)
+  end
+  return nil, msg
 end
 
 local Client = {}
@@ -136,12 +137,7 @@ end
 ---@return string|nil, string|nil
 function Client:request(payload, cb)
   if not self:is_alive() then
-    if cb then
-      vim.schedule(function()
-        cb(false, nil, "agent process is not running")
-      end)
-    end
-    return nil, "agent process is not running"
+    return defer_error(cb, "agent process is not running")
   end
 
   self._req_seq = self._req_seq + 1
@@ -149,12 +145,7 @@ function Client:request(payload, cb)
   local wire = vim.tbl_extend("force", payload, { id = req_id })
   local ok_enc, encoded = pcall(vim.json.encode, wire)
   if not ok_enc then
-    if cb then
-      vim.schedule(function()
-        cb(false, nil, encoded)
-      end)
-    end
-    return nil, encoded
+    return defer_error(cb, encoded)
   end
 
   if cb then
@@ -164,25 +155,27 @@ function Client:request(payload, cb)
   local ok_write, write_err = pcall(self._proc.sys.write, self._proc.sys, encoded .. "\n")
   if not ok_write then
     self._pending[req_id] = nil
-    if cb then
-      vim.schedule(function()
-        cb(false, nil, tostring(write_err))
-      end)
-    end
-    return nil, tostring(write_err)
+    return defer_error(cb, tostring(write_err))
   end
   return req_id, nil
 end
 
-local function await_async(timeout_ms, starter)
+---@param method string
+---@param timeout_ms? integer
+---@param ... any
+---@return any, string|nil
+function Client:call_sync(method, timeout_ms, ...)
+  local argc = select("#", ...)
+  local args = { ... }
   local done = false
   local out_ok, out_data, out_err = false, nil, "timeout"
-  starter(function(ok, data, err)
+  args[argc + 1] = function(ok, data, err)
     out_ok = ok
     out_data = data
     out_err = err
     done = true
-  end)
+  end
+  self[method](self, unpack(args, 1, argc + 1))
   vim.wait(timeout_ms or 5000, function()
     return done
   end, 10)
@@ -208,14 +201,6 @@ function Client:get_state(cb)
   end)
 end
 
----@param timeout_ms? integer
----@return table|nil, string|nil
-function Client:get_state_sync(timeout_ms)
-  return await_async(timeout_ms, function(cb)
-    self:get_state(cb)
-  end)
-end
-
 ---@param since_id? string|nil
 ---@param cb fun(ok: boolean, data: table|nil, err: string|nil)
 function Client:get_entries(since_id, cb)
@@ -235,28 +220,10 @@ function Client:get_entries(since_id, cb)
   end)
 end
 
----@param since_id? string|nil
----@param timeout_ms? integer
----@return table|nil, string|nil
-function Client:get_entries_sync(since_id, timeout_ms)
-  return await_async(timeout_ms, function(cb)
-    self:get_entries(since_id, cb)
-  end)
-end
-
 ---@param message string
 ---@param cb? fun(ok: boolean, data: any, err: string|nil)
 function Client:prompt(message, cb)
   self:request({ type = "prompt", message = message }, cb)
-end
-
----@param message string
----@param timeout_ms? integer
----@return any, string|nil
-function Client:prompt_sync(message, timeout_ms)
-  return await_async(timeout_ms, function(cb)
-    self:prompt(message, cb)
-  end)
 end
 
 ---@param message string
@@ -276,38 +243,14 @@ function Client:abort(cb)
   self:request({ type = "abort" }, cb)
 end
 
----@param timeout_ms? integer
----@return any, string|nil
-function Client:abort_sync(timeout_ms)
-  return await_async(timeout_ms, function(cb)
-    self:abort(cb)
-  end)
-end
-
 ---@param cb? fun(ok: boolean, data: any, err: string|nil)
 function Client:clear_queue(cb)
   self:request({ type = "clear_queue" }, cb)
 end
 
----@param timeout_ms? integer
----@return table|nil, string|nil
-function Client:clear_queue_sync(timeout_ms)
-  return await_async(timeout_ms, function(cb)
-    self:clear_queue(cb)
-  end)
-end
-
 ---@param cb? fun(ok: boolean, data: any, err: string|nil)
 function Client:compact(cb)
   self:request({ type = "compact" }, cb)
-end
-
----@param timeout_ms? integer
----@return any, string|nil
-function Client:compact_sync(timeout_ms)
-  return await_async(timeout_ms, function(cb)
-    self:compact(cb)
-  end)
 end
 
 ---@param provider string
@@ -325,16 +268,6 @@ function Client:set_model(provider, model_id, cb)
   end)
 end
 
----@param provider string
----@param model_id string
----@param timeout_ms? integer
----@return table|nil, string|nil
-function Client:set_model_sync(provider, model_id, timeout_ms)
-  return await_async(timeout_ms, function(cb)
-    self:set_model(provider, model_id, cb)
-  end)
-end
-
 ---@param level string
 ---@param cb? fun(ok: boolean, state: table|nil, err: string|nil)
 function Client:set_thinking_level(level, cb)
@@ -348,25 +281,6 @@ function Client:set_thinking_level(level, cb)
     -- Pi silently rewrites invalid thinking levels; always resync from get_state (ADR-0001).
     self:get_state(cb)
   end)
-end
-
----@param level string
----@param timeout_ms? integer
----@return table|nil, string|nil
-function Client:set_thinking_level_sync(level, timeout_ms)
-  return await_async(timeout_ms, function(cb)
-    self:set_thinking_level(level, cb)
-  end)
-end
-
----@param cb fun(ok: boolean, data: table|nil, err: string|nil)
-function Client:get_fork_messages(cb)
-  self:request({ type = "get_fork_messages" }, cb)
-end
-
----@param cb fun(ok: boolean, data: table|nil, err: string|nil)
-function Client:get_tree(cb)
-  self:request({ type = "get_tree" }, cb)
 end
 
 ---@param entry_id string
@@ -408,6 +322,9 @@ function M.spawn(opts)
   local cmd = build_command(opts)
   if #cmd == 0 or vim.fn.executable(cmd[1]) ~= 1 then
     return nil, string.format("agent executable not found: %s", tostring(cmd[1]))
+  end
+  if opts.session_dir then
+    vim.fn.mkdir(opts.session_dir, "p")
   end
 
   client_seq = client_seq + 1
