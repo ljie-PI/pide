@@ -81,35 +81,74 @@ local function ensure_hooks()
   ts_unsub = buffers.on_ts_degraded(handle_ts_degraded)
 end
 
-local function format_thread_winbar(th)
+local function format_thread_winbar(th, width)
   local ws_threads = thread.list(th.ws_id)
   local chips = {}
+  local active_chip = ""
   for idx, item in ipairs(ws_threads) do
     local marker = item.id == th.id and "*" or ""
-    table.insert(chips, string.format("#%d%s %s", idx, marker, util.escape_statusline(item.title)))
+    local label = string.format("#%d%s %s", idx, marker, util.escape_statusline(item.title))
+    local seg =
+      string.format("%%%d@v:lua.require'pide.tabline'._click_thread_chip@%s%%X", idx, label)
+    table.insert(chips, seg)
+    if item.id == th.id then
+      active_chip = seg
+    end
   end
   local stats = buffers.get_stats(th.id)
   local ts_note = (stats and stats.ts_degraded) and " · [TS off >2k]" or ""
+  local more = "%0@v:lua.require'pide.floats'._open_more_menu@ ⋯ %X"
+  local w = width or 120
+
+  -- Trim lower-priority segments in narrow windows so winbar remains single-line.
+  if w < 52 then
+    return string.format(" %s%s%%=%s", active_chip, ts_note, more)
+  end
+  if w < 80 then
+    return string.format(" %s%s%%=%s", table.concat(chips, "  "), ts_note, more)
+  end
   return string.format(
-    " pide://thread/%s | %s%s ",
+    " pide://thread/%s | %s%s%%=%s",
     util.escape_statusline(th.id),
     table.concat(chips, "  "),
-    ts_note
+    ts_note,
+    more
   )
 end
 
-local function format_composer_winbar(th)
+local function format_composer_winbar(th, width)
   local resolved = send_keys.resolve_or_default(pide.config.keys)
-  local model_label = util.escape_statusline(th.model or "pi")
+  local thinking = th.thinking and ("(" .. th.thinking .. ")") or ""
+  local model_label = util.escape_statusline((th.model or "pi") .. thinking)
+  local model_seg =
+    string.format("%%0@v:lua.require'pide.floats'._open_model_picker@%s%%X", model_label)
   local q_count = thread.user_queue_count(th.id)
-  local q_label = q_count > 0 and string.format(" · Q:%d (r withdraw)", q_count) or ""
+  local q_seg = q_count > 0
+      and string.format(
+        " · %%0@v:lua.require'pide.nav'._toggle_queue_shelf@Q:%d (r withdraw)%%X",
+        q_count
+      )
+    or ""
   local hint = util.escape_statusline(send_keys.format_hint(resolved))
+  local more = "%0@v:lua.require'pide.floats'._open_more_menu@ ⋯ %X"
+  local w = width or 120
+
+  if w < 52 then
+    local short_q = q_count > 0
+        and string.format(" · %%0@v:lua.require'pide.nav'._toggle_queue_shelf@Q:%d%%X", q_count)
+      or ""
+    return string.format(" %s%s%%=%s", model_seg, short_q, more)
+  end
+  if w < 85 then
+    return string.format(" %s%s · %s%%=%s", model_seg, q_seg, hint, more)
+  end
   return string.format(
-    " pide://composer/%s · %s%s · %s ",
+    " pide://composer/%s · %s%s · %s%%=%s",
     util.escape_statusline(th.id),
-    model_label,
-    q_label,
-    hint
+    model_seg,
+    q_seg,
+    hint,
+    more
   )
 end
 
@@ -184,10 +223,10 @@ function M.refresh_winbars(tabpage)
     return
   end
   if is_valid_win_in_tab(st.twin, tab) then
-    vim.wo[st.twin].winbar = format_thread_winbar(th)
+    vim.wo[st.twin].winbar = format_thread_winbar(th, vim.api.nvim_win_get_width(st.twin))
   end
   if is_valid_win_in_tab(st.cwin, tab) then
-    vim.wo[st.cwin].winbar = format_composer_winbar(th)
+    vim.wo[st.cwin].winbar = format_composer_winbar(th, vim.api.nvim_win_get_width(st.cwin))
   end
 end
 

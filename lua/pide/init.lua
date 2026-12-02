@@ -35,6 +35,7 @@ function M.setup(opts)
   merged.agent.command = M.normalize_command(merged.agent.command)
   M.config = merged
   require("pide.tabline").enable()
+  require("pide.keys").setup(merged.keys)
   return M.config
 end
 

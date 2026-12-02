@@ -494,6 +494,19 @@ function M._click_tab(idx)
   M.activate_tab(idx)
 end
 
+---@param idx integer
+function M._click_thread_chip(idx)
+  local ws_id = current_ws_id()
+  if not ws_id then
+    return
+  end
+  local list = thread.list(ws_id)
+  local target = list[idx]
+  if target then
+    M.open_thread(target.id)
+  end
+end
+
 ---@return string
 function M.render()
   local ws = workspace.current()

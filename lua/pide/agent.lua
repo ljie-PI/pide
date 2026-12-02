@@ -280,6 +280,11 @@ function Client:set_thinking_level(level, cb)
   request_and_sync_state(self, { type = "set_thinking_level", level = level }, cb)
 end
 
+---@param cb fun(ok: boolean, data: table|nil, err: string|nil)
+function Client:get_available_models(cb)
+  self:request({ type = "get_available_models" }, cb)
+end
+
 ---@param entry_id string
 ---@param cb fun(ok: boolean, data: table|nil, err: string|nil)
 function Client:fork(entry_id, cb)
