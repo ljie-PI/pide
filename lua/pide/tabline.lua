@@ -498,6 +498,18 @@ function M.active_ws_id()
 end
 
 ---@param ws_id? string
+---@return integer|nil, table|nil
+function M.active_tab(ws_id)
+  local id = ws_id or current_ws_id()
+  if not id then
+    return nil, nil
+  end
+  local idx = active_idx_by_ws[id]
+  local list = tabs_by_ws[id]
+  return idx, (list and idx) and list[idx] or nil
+end
+
+---@param ws_id? string
 ---@return table[]
 function M.list_tabs(ws_id)
   local id = ws_id or current_ws_id()

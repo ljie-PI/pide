@@ -14,6 +14,7 @@ def parse_args(argv):
     opts = {
         "session_dir": None,
         "session": None,
+        "fork": None,
         "model": "mock-sonnet",
         "provider": "mock-provider",
         "thinking": "high",
@@ -30,6 +31,9 @@ def parse_args(argv):
             i += 2
         elif arg == "--reply-rules" and i + 1 < len(argv):
             opts["reply_rules"] = argv[i + 1]
+            i += 2
+        elif arg == "--fork" and i + 1 < len(argv):
+            opts["fork"] = argv[i + 1]
             i += 2
         elif arg == "--model" and i + 1 < len(argv):
             val = argv[i + 1]
@@ -69,50 +73,88 @@ class MockPi:
         self.children = []
         self.reply_rules = opts["reply_rules"]
 
+        fork_arg = opts["fork"]
         session_arg = opts["session"]
-        resolved_session = None
-        if session_arg:
-            if os.path.isfile(session_arg):
-                resolved_session = session_arg
-            else:
-                for fname in sorted(os.listdir(self.session_dir)):
-                    if fname.endswith(".jsonl") and session_arg in fname:
-                        resolved_session = os.path.join(self.session_dir, fname)
-                        break
-
-        if resolved_session:
-            self.session_file = resolved_session
-            self._load_session_file(self.session_file)
-        else:
+        if fork_arg:
+            parent_file = self._resolve_session_ref(fork_arg)
+            if not parent_file:
+                sys.stderr.write(f"Session not found: {fork_arg}\n")
+                sys.stderr.flush()
+                sys.exit(1)
+            self._load_session_file(parent_file, keep_session_id=False)
             self.session_id = str(uuid.uuid4())
             self.session_file = os.path.join(
                 self.session_dir, f"mock_{self.session_id}.jsonl"
             )
-            self._write_header()
+            self._write_header(parent_session=parent_file)
+            for entry in self.entries:
+                self._persist_entry(entry)
+        else:
+            resolved_session = self._resolve_session_ref(session_arg)
+            if resolved_session:
+                self.session_file = resolved_session
+                self._load_session_file(self.session_file, keep_session_id=True)
+            else:
+                self.session_id = str(uuid.uuid4())
+                self.session_file = os.path.join(
+                    self.session_dir, f"mock_{self.session_id}.jsonl"
+                )
+                self._write_header()
 
-    def _write_header(self):
+    def _resolve_session_ref(self, session_ref):
+        if not session_ref:
+            return None
+        if os.path.isfile(session_ref):
+            return session_ref
+        candidates = sorted(
+            f for f in os.listdir(self.session_dir) if f.endswith(".jsonl")
+        )
+        for fname in candidates:
+            if session_ref in fname:
+                return os.path.join(self.session_dir, fname)
+        for fname in candidates:
+            full = os.path.join(self.session_dir, fname)
+            try:
+                with open(full, "r", encoding="utf-8") as f:
+                    first = f.readline().strip()
+                if first:
+                    hdr = json.loads(first)
+                    if hdr.get("type") == "session" and hdr.get("id") == session_ref:
+                        return full
+            except (OSError, json.JSONDecodeError):
+                continue
+        return None
+
+    def _write_header(self, parent_session=None):
         header = {
             "type": "session",
             "id": self.session_id,
             "cwd": os.getcwd(),
             "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         }
+        if parent_session:
+            header["parentSession"] = parent_session
         with open(self.session_file, "w", encoding="utf-8") as f:
             f.write(json.dumps(header) + "\n")
 
-    def _load_session_file(self, path):
-        self.session_id = os.path.basename(path).replace(".jsonl", "")
+    def _load_session_file(self, path, keep_session_id=True):
+        if keep_session_id:
+            self.session_id = os.path.basename(path).replace(".jsonl", "")
         with open(path, "r", encoding="utf-8") as f:
             for line in f:
                 line = line.strip()
                 if not line:
                     continue
                 obj = json.loads(line)
-                if obj.get("type") == "session" and obj.get("id"):
-                    self.session_id = obj["id"]
+                if obj.get("type") == "session":
+                    if keep_session_id and obj.get("id"):
+                        self.session_id = obj["id"]
                 else:
                     self.entries.append(obj)
                     self.entry_seq += 1
+                    eid = obj.get("id")
+                    if isinstance(eid, str) and eid.startswith("e") and eid[1:].isdigit():
+                        self.entry_seq = max(self.entry_seq, int(eid[1:]))
 
     def _persist_entry(self, entry):
         with open(self.session_file, "a", encoding="utf-8") as f:
@@ -518,8 +560,16 @@ class MockPi:
                     for e in kept:
                         f.write(json.dumps(e) + "\n")
                 self.entries = kept
+            last_msg = kept[-1].get("message", {}) if kept else {}
+            content = last_msg.get("content")
+            if isinstance(content, list) and content and isinstance(content[0], dict):
+                fork_text = content[0].get("text", "")
+            elif isinstance(content, str):
+                fork_text = content
+            else:
+                fork_text = last_msg.get("command") or last_msg.get("output") or ""
             # Matches ADR-0001: fork response omits new sessionId/sessionFile.
-            self.respond(req_id, cmd, True, {"text": kept[-1]["message"]["content"][0]["text"]})
+            self.respond(req_id, cmd, True, {"text": fork_text})
         else:
             self.respond(req_id, cmd, False, error=f"Unknown command: {cmd}")
 

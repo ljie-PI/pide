@@ -3,6 +3,7 @@ local buffers = require("pide.buffers")
 local floats = require("pide.floats")
 local tabline = require("pide.tabline")
 local thread = require("pide.thread")
+local thread_actions = require("pide.thread_actions")
 local util = require("pide.util")
 local views = require("pide.views")
 
@@ -92,6 +93,12 @@ end
 local BUILTIN_MORE_HANDLERS = {
   new_thread = function()
     tabline.open_thread(nil, { create_new = true })
+  end,
+  fork = function(tid)
+    thread_actions.fork_and_open(tid)
+  end,
+  thread_tree = function(tid)
+    require("pide.thread_tree").open({ thread_id = tid })
   end,
   model = function(tid)
     M.open_model_picker(tid)

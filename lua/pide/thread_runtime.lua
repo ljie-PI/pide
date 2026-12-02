@@ -343,6 +343,29 @@ function Runtime:handle_event(ev)
   end
 end
 
+---@param client table
+function Runtime:attach_client(client)
+  local th = self.thread
+  self.client = client
+  client.on_event = function(ev)
+    self:handle_event(ev)
+  end
+  client.on_error = function(msg)
+    self.hooks.on_event({ type = "transport_error", thread_id = th.id, message = msg })
+  end
+  client.on_exit = function(res)
+    if self.client == client then
+      self.client = nil
+    end
+    self.pi_streaming = false
+    self.abort_settled = true
+    th.pending_ui_request = nil
+    if th.status == "running" or th.status == "needs_input" then
+      self:set_status(res.code == 0 and "interrupted" or "failed")
+    end
+  end
+end
+
 ---@param opts? table
 ---@return table|nil, string|nil
 function Runtime:ensure_client(opts)
@@ -359,8 +382,7 @@ function Runtime:ensure_client(opts)
     return self.client, nil
   end
 
-  local client, err
-  client, err = agent.spawn({
+  local client, err = agent.spawn({
     command = opts.command or pide.config.agent.command,
     cwd = ws.root,
     session_dir = ws.root .. "/.pide/sessions",
@@ -369,29 +391,12 @@ function Runtime:ensure_client(opts)
     provider = th.provider,
     model = th.model,
     thinking = th.thinking,
-    on_event = function(ev)
-      self:handle_event(ev)
-    end,
-    on_error = function(msg)
-      self.hooks.on_event({ type = "transport_error", thread_id = th.id, message = msg })
-    end,
-    on_exit = function(res)
-      if self.client == client then
-        self.client = nil
-      end
-      self.pi_streaming = false
-      self.abort_settled = true
-      th.pending_ui_request = nil
-      if th.status == "running" or th.status == "needs_input" then
-        self:set_status(res.code == 0 and "interrupted" or "failed")
-      end
-    end,
   })
   if not client then
     return nil, err
   end
 
-  self.client = client
+  self:attach_client(client)
   local state, st_err = client:call_sync("get_state", opts.timeout_ms or 5000)
   if not state then
     client:stop()
