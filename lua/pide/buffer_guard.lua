@@ -246,6 +246,9 @@ local function jump_to_line(win, buf, line)
 end
 
 local function is_clean_edit_win(win)
+  if vim.api.nvim_win_get_config(win).relative ~= "" then
+    return false
+  end
   local buf = vim.api.nvim_win_get_buf(win)
   return not vim.wo[win].winfixbuf and vim.bo[buf].buftype == "" and not vim.bo[buf].modified
 end

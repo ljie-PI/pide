@@ -3,6 +3,7 @@ local buffers = require("pide.buffers")
 local pide = require("pide")
 local send_keys = require("pide.send_keys")
 local thread = require("pide.thread")
+local util = require("pide.util")
 
 local M = {}
 
@@ -16,7 +17,7 @@ local function tab_state(tabpage)
   local tab = tabpage or vim.api.nvim_get_current_tabpage()
   local st = state_by_tab[tab]
   if not st then
-    st = { active_thread_id = nil, twin = nil, cwin = nil }
+    st = { active_thread_id = nil, twin = nil, cwin = nil, saved_fold = nil }
     state_by_tab[tab] = st
   end
   return st, tab
@@ -30,6 +31,26 @@ local function is_floating_win(win)
   return vim.api.nvim_win_get_config(win).relative ~= ""
 end
 
+local function apply_fold_state(st, win, degraded)
+  if not win or not vim.api.nvim_win_is_valid(win) then
+    return
+  end
+  if degraded then
+    if not st.saved_fold then
+      st.saved_fold = {
+        foldmethod = vim.wo[win].foldmethod,
+        foldenable = vim.wo[win].foldenable,
+      }
+    end
+    vim.wo[win].foldmethod = "manual"
+    vim.wo[win].foldenable = false
+  elseif st.saved_fold then
+    vim.wo[win].foldmethod = st.saved_fold.foldmethod
+    vim.wo[win].foldenable = st.saved_fold.foldenable
+    st.saved_fold = nil
+  end
+end
+
 local function prune_closed_tabs()
   for tab in pairs(state_by_tab) do
     if not vim.api.nvim_tabpage_is_valid(tab) then
@@ -41,9 +62,8 @@ end
 local function handle_ts_degraded(thread_id, degraded)
   for tab, st in pairs(state_by_tab) do
     if vim.api.nvim_tabpage_is_valid(tab) and st.active_thread_id == thread_id then
-      if degraded and is_valid_win_in_tab(st.twin, tab) then
-        vim.wo[st.twin].foldmethod = "manual"
-        vim.wo[st.twin].foldenable = false
+      if is_valid_win_in_tab(st.twin, tab) then
+        apply_fold_state(st, st.twin, degraded)
       end
       M.refresh_winbars(tab)
     end
@@ -66,20 +86,31 @@ local function format_thread_winbar(th)
   local chips = {}
   for idx, item in ipairs(ws_threads) do
     local marker = item.id == th.id and "*" or ""
-    table.insert(chips, string.format("#%d%s %s", idx, marker, item.title))
+    table.insert(chips, string.format("#%d%s %s", idx, marker, util.escape_statusline(item.title)))
   end
   local stats = buffers.get_stats(th.id)
   local ts_note = (stats and stats.ts_degraded) and " · [TS off >2k]" or ""
-  return string.format(" pide://thread/%s | %s%s ", th.id, table.concat(chips, "  "), ts_note)
+  return string.format(
+    " pide://thread/%s | %s%s ",
+    util.escape_statusline(th.id),
+    table.concat(chips, "  "),
+    ts_note
+  )
 end
 
 local function format_composer_winbar(th)
   local resolved = send_keys.resolve_or_default(pide.config.keys)
-  local model_label = th.model or "pi"
+  local model_label = util.escape_statusline(th.model or "pi")
   local q_count = thread.user_queue_count(th.id)
   local q_label = q_count > 0 and string.format(" · Q:%d (r withdraw)", q_count) or ""
-  local hint = send_keys.format_hint(resolved)
-  return string.format(" pide://composer/%s · %s%s · %s ", th.id, model_label, q_label, hint)
+  local hint = util.escape_statusline(send_keys.format_hint(resolved))
+  return string.format(
+    " pide://composer/%s · %s%s · %s ",
+    util.escape_statusline(th.id),
+    model_label,
+    q_label,
+    hint
+  )
 end
 
 local function set_win_buf_safely(win, buf)
@@ -129,7 +160,8 @@ end
 function M.close_floating_overlays()
   local tab = vim.api.nvim_get_current_tabpage()
   for _, win in ipairs(vim.api.nvim_tabpage_list_wins(tab)) do
-    if vim.api.nvim_win_is_valid(win) and is_floating_win(win) then
+    -- Close only Pide-owned overlays so LSP hover/diagnostic/notification floats stay intact.
+    if vim.api.nvim_win_is_valid(win) and is_floating_win(win) and vim.w[win].pide_overlay then
       pcall(vim.api.nvim_win_close, win, true)
     end
   end
@@ -212,10 +244,7 @@ function M.show_thread(thread_id, saved_view, opts)
   vim.wo[twin].number = true
   vim.wo[twin].cursorline = true
   vim.wo[twin].wrap = true
-  if entry.ts_degraded then
-    vim.wo[twin].foldmethod = "manual"
-    vim.wo[twin].foldenable = false
-  end
+  apply_fold_state(st, twin, entry.ts_degraded)
 
   set_win_buf_safely(cwin, entry.cbuf)
   vim.wo[cwin].winfixbuf = true
@@ -291,6 +320,7 @@ local function release_thread_panes(st, tab, keep_win)
     end
     st.twin = nil
     st.cwin = nil
+    st.saved_fold = nil
     return keep_win
   end
 
@@ -298,6 +328,7 @@ local function release_thread_panes(st, tab, keep_win)
     or (is_valid_win_in_tab(st.cwin, tab) and st.cwin or pick_non_floating_win(tab))
   st.twin = nil
   st.cwin = nil
+  apply_fold_state(st, target, false)
   vim.wo[target].winfixbuf = false
   vim.wo[target].winfixheight = false
   vim.wo[target].winbar = ""

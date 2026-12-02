@@ -1,6 +1,5 @@
 --- Listed scratch dual-buffer registry, lazy transcript windowing, and throttled tail streaming.
 local thread = require("pide.thread")
-local transcript = require("pide.transcript")
 local transcript_format = require("pide.transcript_format")
 
 local M = {}
@@ -161,31 +160,8 @@ local function sync_composer_draft(entry)
   thread.update_draft(entry.thread_id, table.concat(lines, "\n"))
 end
 
-local function summarize_tool_result(result)
-  local text = nil
-  if type(result) == "string" then
-    text = result
-  elseif type(result) == "table" then
-    if type(result.content) == "table" or type(result.content) == "string" then
-      text = transcript.extract_text(result.content)
-    elseif type(result.text) == "string" then
-      text = result.text
-    elseif type(result.path) == "string" then
-      text = result.path
-    end
-  end
-  if not text or text == "" then
-    return ""
-  end
-  local first_line = text:match("^([^\n]+)") or ""
-  if #first_line > 80 then
-    first_line = first_line:sub(1, 77) .. "..."
-  end
-  return first_line
-end
-
 local function update_live_tool_end(entry, ev)
-  local summary = summarize_tool_result(ev.result)
+  local summary = transcript_format.summarize_tool_result(ev.result)
   for i = #entry.live_tools, 1, -1 do
     local item = entry.live_tools[i]
     if

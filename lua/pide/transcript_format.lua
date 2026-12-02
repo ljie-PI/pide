@@ -1,4 +1,6 @@
 --- Markdown transcript and runtime-evidence formatter for Thread buffers.
+local transcript = require("pide.transcript")
+
 local M = {}
 
 ---@param text string|nil
@@ -142,6 +144,31 @@ function M.render_thread_lines(th)
     table.insert(lines, "")
   end
   return lines
+end
+
+---@param result any
+---@return string
+function M.summarize_tool_result(result)
+  local text = nil
+  if type(result) == "string" then
+    text = result
+  elseif type(result) == "table" then
+    if type(result.content) == "table" or type(result.content) == "string" then
+      text = transcript.extract_text(result.content)
+    elseif type(result.text) == "string" then
+      text = result.text
+    elseif type(result.path) == "string" then
+      text = result.path
+    end
+  end
+  if not text or text == "" then
+    return ""
+  end
+  local first_line = text:match("^([^\n]+)") or ""
+  if #first_line > 80 then
+    first_line = first_line:sub(1, 77) .. "..."
+  end
+  return first_line
 end
 
 ---@param tools table[]

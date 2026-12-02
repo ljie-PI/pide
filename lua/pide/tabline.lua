@@ -64,7 +64,7 @@ end
 local TAB_KINDS = {
   file = {
     owns_buf = true,
-    explicit_ws = true,
+    owns_ws_context = true,
     capture_view = function(tab)
       return views.capture_file_view(tab.bufnr)
     end,
@@ -86,7 +86,7 @@ local TAB_KINDS = {
   },
   thread = {
     owns_buf = false,
-    explicit_ws = false,
+    owns_ws_context = false,
     capture_view = function()
       return views.capture_thread_view_state()
     end,
@@ -105,7 +105,7 @@ local TAB_KINDS = {
   },
   diff = {
     owns_buf = true,
-    explicit_ws = true,
+    owns_ws_context = true,
     capture_view = function(tab)
       return tab.bufnr and views.capture_file_view(tab.bufnr) or tab.view
     end,
@@ -228,15 +228,39 @@ local function ensure_enabled()
   vim.o.showtabline = 2
   vim.o.tabline = "%!v:lua.require'pide.tabline'.render()"
   tabline_augroup = vim.api.nvim_create_augroup("PideTabline", { clear = true })
+  vim.api.nvim_create_autocmd("BufLeave", {
+    group = tabline_augroup,
+    callback = function()
+      local ws = workspace.current()
+      if ws then
+        capture_tab_view(ws.id)
+      end
+    end,
+  })
   vim.api.nvim_create_autocmd("BufEnter", {
     group = tabline_augroup,
     callback = function(ev)
       local ws = workspace.current()
-      if not ws or not vim.api.nvim_buf_is_valid(ev.buf) or vim.bo[ev.buf].buftype ~= "" then
+      if not ws or not vim.api.nvim_buf_is_valid(ev.buf) then
         return
       end
       local name = vim.api.nvim_buf_get_name(ev.buf)
-      if name ~= "" and util.is_path_within(name, ws.root) then
+      if name == "" then
+        return
+      end
+      local tid = name:match("^pide://thread/(.+)$") or name:match("^pide://composer/(.+)$")
+      if tid then
+        local th = thread.get(tid)
+        if th and th.ws_id == ws.id then
+          local idx = upsert_thread_tab(ws.id, tid)
+          if idx then
+            active_idx_by_ws[ws.id] = idx
+            vim.cmd("redrawtabline")
+          end
+        end
+        return
+      end
+      if vim.bo[ev.buf].buftype == "" and util.is_path_within(name, ws.root) then
         local idx = upsert_file_tab(ws.id, ev.buf, nil)
         if idx then
           active_idx_by_ws[ws.id] = idx
@@ -363,6 +387,7 @@ function M.open_thread(thread_id, opts)
   capture_current_file_tab(ws.id)
 
   local th
+  local target_ws_id = ws.id
   if opts.create_new then
     local created, err = thread.create({ ws_id = ws.id })
     if not created then
@@ -373,6 +398,13 @@ function M.open_thread(thread_id, opts)
     th = thread.get(thread_id)
     if not th then
       return nil, "unknown thread: " .. tostring(thread_id)
+    end
+    target_ws_id = th.ws_id
+    if target_ws_id ~= ws.id and workspace.get(target_ws_id) then
+      local switched, switch_err = workspace.switch(target_ws_id)
+      if not switched then
+        return nil, switch_err
+      end
     end
   else
     local active_id = views.active_thread_id()
@@ -390,8 +422,8 @@ function M.open_thread(thread_id, opts)
     end
   end
 
-  local idx = upsert_thread_tab(ws.id, th.id)
-  local tab, err = M.activate_tab(idx, ws.id, { focus = opts.focus })
+  local idx = upsert_thread_tab(target_ws_id, th.id)
+  local tab, err = M.activate_tab(idx, target_ws_id, { focus = opts.focus })
   if not tab then
     return nil, err
   end
@@ -408,7 +440,7 @@ function M.active_ws_id()
   local active_tab = list and active_idx and list[active_idx] or nil
 
   local handler = active_tab and TAB_KINDS[active_tab.kind] or nil
-  if handler and handler.explicit_ws and active_tab.ws_id then
+  if handler and handler.owns_ws_context and active_tab.ws_id then
     return active_tab.ws_id
   end
   local last_file_ws = last_file_ws_by_tab[tab]
@@ -461,7 +493,7 @@ function M.render()
   for idx, tab in ipairs(list) do
     local hl = (idx == active_idx) and "%#TabLineSel#" or "%#TabLine#"
     local handler = TAB_KINDS[tab.kind]
-    local label = handler and handler.format_label(tab) or (tab.label or "")
+    local label = util.escape_statusline(handler and handler.format_label(tab) or (tab.label or ""))
     table.insert(
       left_parts,
       string.format("%s%%%d@v:lua.require'pide.tabline'._click_tab@ %s %%X", hl, idx, label)
@@ -472,7 +504,12 @@ function M.render()
   local cur_tab_nr = vim.fn.tabpagenr()
   local tab_indicator = tab_count > 1 and string.format(" [%d/%d]", cur_tab_nr, tab_count) or ""
   local right_label = ws
-      and string.format("%s · %s%s", ws.name, ws.branch or "HEAD", tab_indicator)
+      and string.format(
+        "%s · %s%s",
+        util.escape_statusline(ws.name),
+        util.escape_statusline(ws.branch or "HEAD"),
+        tab_indicator
+      )
     or ("pide" .. tab_indicator)
 
   return table.concat(left_parts, "") .. "%#TabLineFill#%=" .. "%#TabLine# " .. right_label .. " "

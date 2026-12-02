@@ -77,6 +77,12 @@ function M.run_git(cwd, args)
   return res.stdout or "", nil
 end
 
+---@param text any
+---@return string
+function M.escape_statusline(text)
+  return (tostring(text or ""):gsub("%%", "%%%%"))
+end
+
 ---@param msg string
 ---@param level integer
 function M.notify(msg, level)

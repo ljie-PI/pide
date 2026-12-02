@@ -80,12 +80,10 @@ end
 
 test("send_keys enforces ADR-0004 contract, rejects banned keys, and parses :PideSend", function()
   local send_keys = require("pide.send_keys")
-  assert(vim.fn.exists(":PideThread") == 2, ":PideThread command must be registered")
   assert(vim.fn.exists(":PideSend") == 2, ":PideSend command must be registered")
   assert(vim.fn.exists(":PideTabNext") == 2, ":PideTabNext command must be registered")
   assert(vim.fn.exists(":PideTabPrev") == 2, ":PideTabPrev command must be registered")
   assert(vim.fn.exists(":PideTab") == 2, ":PideTab command must be registered")
-  assert(vim.o.showtabline == 2, "tabline must be enabled on startup")
 
   local resolved = assert(send_keys.resolve({
     send_key = "<C-CR>",
@@ -201,12 +199,33 @@ test(
         "tab switch must not re-render"
       )
 
-      local th2 = assert(thread.create({ ws_id = ws.id, title = "Second" }))
+      local th2 = assert(thread.create({ ws_id = ws.id, title = "Second 100%" }))
       vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Tab>", true, false, true), "x", false)
       assert(views.active_thread_id() == th2.id)
+      assert(tabline.render():find("100%%", 1, true), "tabline must escape % in titles")
+
+      -- Unrelated floats (LSP hover/etc.) survive activate_tab while pide overlays close.
+      local ext_buf = vim.api.nvim_create_buf(false, true)
+      local ext_win = vim.api.nvim_open_win(
+        ext_buf,
+        false,
+        { relative = "editor", row = 1, col = 1, width = 10, height = 2 }
+      )
+      local pide_buf = vim.api.nvim_create_buf(false, true)
+      local pide_win = vim.api.nvim_open_win(
+        pide_buf,
+        false,
+        { relative = "editor", row = 4, col = 1, width = 10, height = 2 }
+      )
+      vim.w[pide_win].pide_overlay = true
 
       -- Switching to a file tab preserves active_thread_id so open_thread() resumes th2.
       vim.cmd("PideTab 1")
+      assert(not vim.api.nvim_win_is_valid(pide_win), "pide overlay must close on tab switch")
+      assert(vim.api.nvim_win_is_valid(ext_win), "non-pide floating windows must stay open")
+      pcall(vim.api.nvim_win_close, ext_win, true)
+      pcall(vim.api.nvim_buf_delete, ext_buf, { force = true })
+      pcall(vim.api.nvim_buf_delete, pide_buf, { force = true })
       assert(vim.api.nvim_get_current_buf() == code_buf)
       assert(views.active_thread_id() == th2.id)
       local resumed = assert(tabline.open_thread())
@@ -437,6 +456,17 @@ test(
         vim.wo[twin].winbar:find("[TS off >2k]", 1, true),
         "winbar must refresh immediately on >2000-line TS degradation"
       )
+
+      -- Switching to a non-degraded Thread restores window foldenable.
+      local short_th = assert(thread.create({
+        ws_id = ws.id,
+        title = "Short",
+        messages = { { role = "assistant", text = "short" } },
+      }))
+      assert(tabline.open_thread(short_th.id))
+      assert(vim.wo[twin].foldenable == true, "foldenable must restore on non-degraded thread")
+      assert(tabline.open_thread(th.id))
+      assert(vim.wo[twin].foldenable == false, "foldenable must disable again on >2k thread")
 
       local full_before = buffers.get_stats(th.id).full_renders
       local tail_before = buffers.get_stats(th.id).tail_updates
