@@ -310,10 +310,12 @@ test("interrupt and compact drain user queues into draft and preserve queue.syst
     end))
 
     th.composer_draft = ""
+    thread.detach_ui(th.id)
     assert(thread.send(th.id, "HOLD:3"))
     assert(thread.send(th.id, { text = "queued before compact", refs = { "ref:cmp" } }))
     local cmp_res = assert(thread.compact(th.id))
     assert(cmp_res.compacted == true and cmp_res.rolled.count == 1)
+    assert(th.status == "idle" and vim.o.busy == 0)
     assert(th.composer_draft == "queued before compact")
     assert(#th.queue.follow_up == 0 and #th.queue.steering == 0)
     assert(#th.queue.system == 1 and th.queue.system[1].id == "sys-2")

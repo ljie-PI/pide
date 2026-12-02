@@ -182,14 +182,15 @@ function M.rollback_items(th, items, rollback_listeners)
 end
 
 ---@param th table
----@param client table|nil
-function M.resync_client(th, client)
+---@param rt table|nil
+function M.resync_client(th, rt)
+  local client = rt and rt.client or nil
   if not client or not client:is_alive() then
     return
   end
   client:call_sync("clear_queue", 1000)
-  -- Re-check running state after clear_queue yields; idle steer/follow_up never execute (ADR-0001).
-  if th.status ~= "running" or not client:is_alive() then
+  -- Re-check streaming state after clear_queue yields; idle steer/follow_up never run (ADR-0001).
+  if th.status ~= "running" or not rt.pi_streaming or not client:is_alive() then
     return
   end
   for _, item in ipairs(th.queue.steering) do

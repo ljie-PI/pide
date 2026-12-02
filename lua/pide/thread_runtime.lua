@@ -48,6 +48,7 @@ function M.for_thread(th, hooks)
       in_flight_prompt_text = nil,
       run_gen = 0,
       pi_streaming = false,
+      ignoring_aborted_turn = false,
       abort_settled = true,
       reconciling = false,
       reconcile_waiters = {},
@@ -172,6 +173,9 @@ function Runtime:reconcile_async(on_done)
 end
 
 function Runtime:finish_turn()
+  if self.ignoring_aborted_turn then
+    return
+  end
   local th = self.thread
   local gen = self.run_gen
   local turn_meta = self.active_turn or {}
@@ -305,10 +309,14 @@ function Runtime:handle_event(ev)
     th.pending_ui_request = nil
     -- Pi is already idle on agent_end; prevent concurrent send() from issuing idle steer/follow_up.
     self.pi_streaming = false
+    if self.ignoring_aborted_turn then
+      self.ignoring_aborted_turn = false
+      self.abort_settled = true
+      return
+    end
     local gen = self.run_gen
     local was_aborted = ev.aborted == true or self.last_stop_reason == "aborted"
     self:reconcile_async(function()
-      -- Mark abort settled only after agent_end reconciliation finishes so interrupt cannot race.
       self.abort_settled = true
       if self.run_gen ~= gen then
         return
@@ -406,6 +414,7 @@ function Runtime:start_prompt(payload)
 
   self.run_gen = self.run_gen + 1
   self.pi_streaming = true
+  self.ignoring_aborted_turn = false
   self.in_flight_prompt_text = payload.text
   self.active_turn = {
     comment_ids = payload.comment_ids,
@@ -439,13 +448,15 @@ function Runtime:abort(clear_pi_queue)
   self.pi_streaming = false
   self.in_flight_prompt_text = nil
   self.active_turn = nil
+  self.ignoring_aborted_turn = was_active
   self.abort_settled = not was_active
   client:call_sync("abort", 1000)
   if was_active then
-    -- Wait for the aborted turn's agent_end reconciliation so a following prompt cannot race it.
+    -- Wait for the aborted turn's trailing agent_end so a following prompt cannot race it.
     vim.wait(500, function()
       return self.abort_settled
     end, 10)
+    self.ignoring_aborted_turn = false
   end
 end
 
@@ -456,23 +467,14 @@ function Runtime:compact()
   if not client then
     return false, client_err
   end
-  local was_active = th.status == "running" or th.status == "needs_input"
-  -- Fence any aborted in-flight turn so its trailing turn_end/agent_end cannot race compact.
-  self.run_gen = self.run_gen + 1
-  self.pi_streaming = false
-  self.in_flight_prompt_text = nil
-  self.active_turn = nil
-  self.abort_settled = not was_active
-
+  if th.status == "running" or th.status == "needs_input" then
+    -- Abort and settle the active run before compact so failed compact never leaks busy/running.
+    self:abort(false)
+    self:set_status("idle")
+  end
   local ok_c, c_err = client:call_sync("compact", 5000)
   if not ok_c then
     return false, c_err
-  end
-  if was_active then
-    vim.wait(300, function()
-      return self.abort_settled
-    end, 10)
-    self:set_status("idle")
   end
   return true, nil
 end

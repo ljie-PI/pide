@@ -182,9 +182,12 @@ function M.send(thread_id, input, opts)
   -- If agent_end already made Pi idle while get_entries reconciliation finishes, wait and prompt.
   if th.status == "running" and not rt.pi_streaming then
     rt:wait_for_reconcile()
+    if th.status == "running" and not rt.pi_streaming then
+      rt:set_status("idle")
+    end
   end
 
-  if th.status == "running" then
+  if th.status == "running" and rt.pi_streaming then
     local lane = (opts.steer or opts.mode == "steer") and "steering" or "follow_up"
     local item = thread_queue.enqueue(th, lane, payload)
     if rt.client and rt.client:is_alive() then
@@ -219,8 +222,8 @@ function M.withdraw_queue_item(thread_id, lane, index_or_id)
   if not removed then
     return nil, rem_err
   end
-  if th.status == "running" and rt.client and rt.client:is_alive() then
-    thread_queue.resync_client(th, rt.client)
+  if th.status == "running" and rt.pi_streaming and rt.client and rt.client:is_alive() then
+    thread_queue.resync_client(th, rt)
   end
   return M.rollback_queued_items(th, { removed }), nil
 end
