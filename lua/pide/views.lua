@@ -483,6 +483,16 @@ function M.show_diff(tab_item)
   return false, "diff tab has neither open handler nor valid buffer"
 end
 
+---@return integer main_win
+function M.acquire_main_window()
+  ensure_hooks()
+  local st, tab = tab_state()
+  if is_valid_win_in_tab(st.twin, tab) or is_valid_win_in_tab(st.cwin, tab) then
+    return release_thread_panes(st, tab, nil)
+  end
+  return pick_main_win(tab)
+end
+
 ---@return boolean
 function M.focus_composer()
   local st, tab = tab_state()

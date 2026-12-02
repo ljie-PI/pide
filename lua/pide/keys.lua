@@ -59,7 +59,13 @@ M.LEADER_ITEMS = {
       nav.toggle_queue_shelf()
     end,
   },
-  { key = "t", label = "Toggle Thread Tree", run = unimplemented("t", "Thread Tree") },
+  {
+    key = "t",
+    label = "Toggle Thread Tree",
+    run = function()
+      require("pide.thread_tree").toggle()
+    end,
+  },
   { key = "m", label = "Handoff Merge", run = unimplemented("m", "Handoff Merge") },
   {
     key = "M",

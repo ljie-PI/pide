@@ -2,6 +2,7 @@
 local buffer_guard = require("pide.buffer_guard")
 local pide = require("pide")
 local process = require("pide.process")
+local thread_fork = require("pide.thread_fork")
 local thread_queue = require("pide.thread_queue")
 local thread_runtime = require("pide.thread_runtime")
 local thread_store = require("pide.thread_store")
@@ -115,6 +116,32 @@ function M.rollback_queued_items(th, items)
   return result
 end
 
+local function register_thread(ws, spec, before_emit)
+  wire_workspace_hooks(ws)
+
+  thread_seq = thread_seq + 1
+  -- Use a unique token so threads from separate workspaces/sessions never collide on restore.
+  local id = spec.id or ("t-" .. util.unique_token())
+  local th = thread_store.build_thread(
+    ws,
+    vim.tbl_extend("force", spec, {
+      id = id,
+      title = spec.title or ("Thread #" .. tostring(thread_seq)),
+    })
+  )
+
+  threads[id] = th
+  table.insert(thread_order, id)
+  local rt = runtime_for(th)
+  transcript.seed_seen(rt.seen_entries, th.messages, th.session_file)
+  if type(before_emit) == "function" then
+    before_emit(th, rt)
+  end
+  persist_workspace(ws.id)
+  emit_event({ type = "thread_created", thread_id = th.id })
+  return th
+end
+
 ---@param opts? table
 ---@return table|nil, string|nil
 function M.create(opts)
@@ -127,14 +154,9 @@ function M.create(opts)
     return nil, "read_only"
   end
 
-  wire_workspace_hooks(ws)
-
-  thread_seq = thread_seq + 1
-  -- Use a unique token so threads from separate workspaces/sessions never collide on restore.
-  local id = opts.id or ("t-" .. util.unique_token())
-  local th = thread_store.build_thread(ws, {
-    id = id,
-    title = opts.title or ("Thread #" .. tostring(thread_seq)),
+  local th = register_thread(ws, {
+    id = opts.id,
+    title = opts.title,
     parent_id = opts.parent_id,
     parent_ids = opts.parent_ids,
     fork_entry_id = opts.fork_entry_id,
@@ -151,15 +173,28 @@ function M.create(opts)
     session_file = opts.session_file,
     leaf_entry_id = opts.leaf_entry_id,
   })
-
-  threads[id] = th
-  table.insert(thread_order, id)
-  local rt = runtime_for(th)
-  transcript.seed_seen(rt.seen_entries, th.messages, th.session_file)
-  persist_workspace(ws.id)
-  emit_event({ type = "thread_created", thread_id = th.id })
   return th, nil
 end
+
+---@param thread_id string
+---@param opts? table
+---@return table|nil, string|nil
+function M.fork(thread_id, opts)
+  local source = threads[thread_id]
+  if not source then
+    return nil, "unknown thread: " .. tostring(thread_id)
+  end
+  local rt = thread_runtime.get(thread_id)
+  local source_running = source.status == "running"
+    or source.status == "needs_input"
+    or (rt ~= nil and (rt.pi_streaming == true or rt.reconciling == true))
+  return thread_fork.execute(source, opts, {
+    register_thread = register_thread,
+    source_running = source_running,
+  })
+end
+
+M.fork_thread = M.fork
 
 ---@param thread_id string
 ---@param input string|table
@@ -459,6 +494,7 @@ function M.restore_workspace(ws)
       end
       if not reconciled then
         transcript.load_fallback_messages(th, rt.seen_entries, raw.messages)
+        th.leaf_entry_id = raw.leaf_entry_id
       end
 
       -- Hanging user turns restore as interrupted and are never auto-resent (ADR-0001).
