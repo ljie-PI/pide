@@ -1,5 +1,6 @@
 --- POSIX single-writer lockfile protocol with race-free stale-lock recovery (ADR-0002).
 local fs = require("pide.fs")
+local process = require("pide.process")
 local util = require("pide.util")
 
 local M = {}
@@ -12,43 +13,13 @@ local function lock_path_for(pide_dir)
   return pide_dir .. "/" .. LOCK_FILENAME
 end
 
-local function read_process_info(pid)
-  -- Pin TZ=UTC + LC_ALL=C so lstart strings match across different session timezones and DST.
-  local res = vim
-    .system({ "ps", "-o", "pgid=,stat=,lstart=", "-p", tostring(pid) }, {
-      text = true,
-      env = { LC_ALL = "C", TZ = "UTC" },
-    })
-    :wait()
-  if res.code ~= 0 then
-    return nil
-  end
-  local line = vim.trim(res.stdout or "")
-  if line == "" then
-    return nil
-  end
-  local pgid_str, stat_str, start_str = line:match("^(%d+)%s+(%S+)%s+(.+)$")
-  if not pgid_str then
-    return nil
-  end
-  return {
-    pgid = tonumber(pgid_str),
-    stat = stat_str,
-    start_time = vim.trim(start_str),
-  }
-end
-
-local function hostname()
-  return uv.os_gethostname() or "unknown"
-end
-
 local function make_result(handle, owner, reason)
   return { handle = handle, owner = owner, reason = reason }
 end
 
 local function current_payload()
   local pid = vim.fn.getpid()
-  local info = read_process_info(pid)
+  local info = process.read_info(pid)
   if not info or info.start_time == "" then
     return nil, "unable to inspect current process identity via ps"
   end
@@ -56,37 +27,14 @@ local function current_payload()
     pid = pid,
     pgid = info.pgid,
     start_time = info.start_time,
-    host = hostname(),
+    host = process.hostname(),
     nonce = util.unique_token(),
   },
     nil
 end
 
-local function is_process_alive(pid)
-  local ok, _, err_name = uv.kill(pid, 0)
-  if ok then
-    return true
-  end
-  return err_name == "EPERM"
-end
-
 local function is_positive_int(n)
   return type(n) == "number" and n > 0 and math.floor(n) == n
-end
-
-local function inspect_live_process(pid)
-  if not is_process_alive(pid) then
-    return nil, true
-  end
-  local proc = read_process_info(pid)
-  if not proc then
-    return nil, not is_process_alive(pid)
-  end
-  -- Zombies respond to kill(0) as alive on POSIX (ADR-0002).
-  if proc.stat:find("Z", 1, true) then
-    return nil, true
-  end
-  return proc, false
 end
 
 ---@param lock_data table|nil
@@ -111,7 +59,7 @@ local function classify_lock(lock_data, current_host)
     return "foreign"
   end
 
-  local proc, dead_or_zombie = inspect_live_process(lock_data.pid)
+  local proc, dead_or_zombie = process.inspect_live(lock_data.pid)
   if dead_or_zombie then
     return "stale"
   end
@@ -253,7 +201,7 @@ local function probe_lock(lock_path)
     return "absent", nil, nil
   end
   local existing = read_lock_file(lock_path)
-  local state = classify_lock(existing, hostname())
+  local state = classify_lock(existing, process.hostname())
   if state == "stale" then
     return "stale", existing, nil
   end
@@ -303,13 +251,13 @@ local function is_truncated_dead_stage(name)
   if not stage_pid then
     return false
   end
-  local _, dead_or_zombie = inspect_live_process(stage_pid)
+  local _, dead_or_zombie = process.inspect_live(stage_pid)
   return dead_or_zombie
 end
 
 ---@param pide_dir string
 function M.sweep_stale_artifacts(pide_dir)
-  local host = hostname()
+  local host = process.hostname()
   local handle = uv.fs_scandir(pide_dir)
   if not handle then
     return

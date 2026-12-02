@@ -1,0 +1,444 @@
+#!/usr/bin/env python3
+"""Deterministic mock Pi JSONL RPC server matching pi 1.4/1.7 wire protocol (ADR-0001)."""
+
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+import uuid
+
+
+def parse_args(argv):
+    opts = {
+        "session_dir": None,
+        "session": None,
+        "model": "mock-sonnet",
+        "provider": "mock-provider",
+        "thinking": "high",
+    }
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--session-dir" and i + 1 < len(argv):
+            opts["session_dir"] = argv[i + 1]
+            i += 2
+        elif arg == "--session" and i + 1 < len(argv):
+            opts["session"] = argv[i + 1]
+            i += 2
+        elif arg == "--model" and i + 1 < len(argv):
+            val = argv[i + 1]
+            if "/" in val:
+                opts["provider"], opts["model"] = val.split("/", 1)
+            else:
+                opts["model"] = val
+            i += 2
+        elif arg == "--thinking" and i + 1 < len(argv):
+            opts["thinking"] = argv[i + 1]
+            i += 2
+        else:
+            i += 1
+    return opts
+
+
+class MockPi:
+    VALID_THINKING = {"off", "minimal", "low", "medium", "high", "xhigh", "max"}
+
+    def __init__(self, opts):
+        self.lock = threading.Lock()
+        self.write_lock = threading.Lock()
+        self.session_dir = opts["session_dir"] or os.getcwd()
+        os.makedirs(self.session_dir, exist_ok=True)
+        self.provider = opts["provider"]
+        self.model_id = opts["model"]
+        self.thinking = (
+            opts["thinking"] if opts["thinking"] in self.VALID_THINKING else "minimal"
+        )
+        self.is_streaming = False
+        self.is_compacting = False
+        self.abort_event = threading.Event()
+        self.queue_steering = []
+        self.queue_follow_up = []
+        self.entries = []
+        self.entry_seq = 0
+        self.children = []
+
+        if opts["session"] and os.path.isfile(opts["session"]):
+            self.session_file = opts["session"]
+            self._load_session_file(self.session_file)
+        else:
+            self.session_id = str(uuid.uuid4())
+            self.session_file = os.path.join(
+                self.session_dir, f"mock_{self.session_id}.jsonl"
+            )
+            self._write_header()
+
+    def _write_header(self):
+        header = {
+            "type": "session",
+            "id": self.session_id,
+            "cwd": os.getcwd(),
+            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }
+        with open(self.session_file, "w", encoding="utf-8") as f:
+            f.write(json.dumps(header) + "\n")
+
+    def _load_session_file(self, path):
+        self.session_id = os.path.basename(path).replace(".jsonl", "")
+        with open(path, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                obj = json.loads(line)
+                if obj.get("type") == "session" and obj.get("id"):
+                    self.session_id = obj["id"]
+                else:
+                    self.entries.append(obj)
+                    self.entry_seq += 1
+
+    def _persist_entry(self, entry):
+        with open(self.session_file, "a", encoding="utf-8") as f:
+            f.write(json.dumps(entry) + "\n")
+
+    def _append_entry(self, role, text, persist=True):
+        self.entry_seq += 1
+        parent_id = self.entries[-1]["id"] if self.entries else None
+        eid = f"e{self.entry_seq}"
+        entry = {
+            "type": "message",
+            "id": eid,
+            "parentId": parent_id,
+            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "message": {
+                "role": role,
+                "content": [{"type": "text", "text": text}],
+            },
+        }
+        self.entries.append(entry)
+        if persist:
+            self._persist_entry(entry)
+        return entry
+
+    def emit(self, obj):
+        raw = json.dumps(obj) + "\n"
+        with self.write_lock:
+            sys.stdout.write(raw)
+            sys.stdout.flush()
+
+    def emit_raw(self, raw):
+        with self.write_lock:
+            sys.stdout.write(raw)
+            sys.stdout.flush()
+
+    def state_data(self):
+        return {
+            "model": {"id": self.model_id, "provider": self.provider},
+            "thinkingLevel": self.thinking,
+            "isStreaming": self.is_streaming,
+            "isCompacting": self.is_compacting,
+            "steeringMode": "one-at-a-time",
+            "followUpMode": "one-at-a-time",
+            "sessionFile": self.session_file,
+            "sessionId": self.session_id,
+            "messageCount": len(self.entries),
+            "pendingMessageCount": len(self.queue_steering) + len(self.queue_follow_up),
+        }
+
+    def respond(self, req_id, cmd, success=True, data=None, error=None):
+        payload = {
+            "id": req_id,
+            "type": "response",
+            "command": cmd,
+            "success": success,
+        }
+        if success and data is not None:
+            payload["data"] = data
+        if not success:
+            payload["error"] = error or "error"
+        self.emit(payload)
+
+    def _run_turn(self, message):
+        self.abort_event.clear()
+        with self.lock:
+            self.is_streaming = True
+            self._append_entry("user", message)
+
+        self.emit({"type": "agent_start"})
+        self.emit({"type": "turn_start"})
+        self.emit({"type": "message_start", "message": {"role": "user", "content": message}})
+        self.emit({"type": "message_end", "message": {"role": "user", "content": message}})
+
+        if message.startswith("SPAWN_CHILD:"):
+            # Grandchild inherits stdout pipe to verify ADR-0002 group-kill-then-wait.
+            child = subprocess.Popen(["sleep", "30"], stdout=sys.stdout, stderr=sys.stderr)
+            self.children.append(child)
+            self.emit({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "delta": f"spawned:{child.pid}"}})
+            while not self.abort_event.is_set():
+                time.sleep(0.02)
+            with self.lock:
+                self.is_streaming = False
+            self.emit({"type": "aborted"})
+            self.emit({"type": "agent_end"})
+            return
+
+        if message.startswith("HANG:"):
+            self.emit({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "delta": "working..."}})
+            while not self.abort_event.is_set():
+                time.sleep(0.02)
+            with self.lock:
+                self.is_streaming = False
+            return
+
+        if message.startswith("HOLD:"):
+            self.emit({"type": "message_start", "message": {"role": "assistant", "content": []}})
+            self.emit(
+                {
+                    "type": "message_update",
+                    "assistantMessageEvent": {"type": "thinking_delta", "delta": "thinking..."},
+                }
+            )
+            self.emit(
+                {
+                    "type": "message_update",
+                    "assistantMessageEvent": {"type": "text_delta", "delta": "holding"},
+                }
+            )
+            while not self.abort_event.is_set():
+                time.sleep(0.02)
+            with self.lock:
+                self.is_streaming = False
+            self.emit({"type": "aborted"})
+            self.emit({"type": "agent_end"})
+            return
+
+        if message.startswith("NEEDS_INPUT:"):
+            self.emit(
+                {
+                    "type": "extension_ui_request",
+                    "id": "ui-1",
+                    "method": "confirm",
+                    "title": "Confirm action?",
+                }
+            )
+            while not self.abort_event.is_set():
+                time.sleep(0.02)
+            with self.lock:
+                self.is_streaming = False
+            return
+
+        if message.startswith("EDIT:"):
+            _, rel, content = message.split(":", 2)
+            self.emit({"type": "tool_execution_start", "toolName": "write", "args": {"path": rel}})
+            full = os.path.join(os.getcwd(), rel)
+            os.makedirs(os.path.dirname(full), exist_ok=True)
+            with open(full, "w", encoding="utf-8") as f:
+                f.write(content + "\n")
+            self.emit(
+                {
+                    "type": "tool_execution_end",
+                    "toolName": "write",
+                    "result": {"path": rel},
+                    "isError": False,
+                }
+            )
+            reply_text = f"edited {rel}"
+        elif message.startswith("SPLIT:"):
+            part1 = json.dumps(
+                {
+                    "type": "message_update",
+                    "assistantMessageEvent": {"type": "text_delta", "delta": "part-A "},
+                }
+            )
+            part2 = json.dumps(
+                {
+                    "type": "message_update",
+                    "assistantMessageEvent": {"type": "text_delta", "delta": "part-B"},
+                }
+            )
+            half = len(part1) // 2
+            self.emit_raw(part1[:half])
+            time.sleep(0.01)
+            self.emit_raw(part1[half:] + "\n" + part2 + "\n")
+            reply_text = "part-A part-B"
+        else:
+            reply_text = f"echo:{message}"
+            self.emit({"type": "message_start", "message": {"role": "assistant", "content": []}})
+            self.emit(
+                {
+                    "type": "message_update",
+                    "assistantMessageEvent": {"type": "text_delta", "delta": reply_text},
+                }
+            )
+
+        with self.lock:
+            entry = self._append_entry("assistant", reply_text)
+        self.emit(
+            {
+                "type": "message_end",
+                "entryId": entry["id"],
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": reply_text}],
+                    "usage": {"input": 10, "output": 5},
+                },
+            }
+        )
+        self.emit({"type": "turn_end"})
+
+        next_msg = None
+        with self.lock:
+            if self.queue_steering:
+                next_msg = self.queue_steering.pop(0)
+            elif self.queue_follow_up:
+                next_msg = self.queue_follow_up.pop(0)
+            else:
+                self.is_streaming = False
+
+        if next_msg is not None and not self.abort_event.is_set():
+            self._run_turn(next_msg)
+        else:
+            self.emit({"type": "agent_end"})
+
+    def handle(self, req):
+        req_id = req.get("id")
+        cmd = req.get("type")
+
+        if cmd == "get_state":
+            self.respond(req_id, cmd, True, self.state_data())
+        elif cmd == "get_entries":
+            since = req.get("since")
+            with self.lock:
+                entries = list(self.entries)
+            if since:
+                idx = None
+                for i, e in enumerate(entries):
+                    if e.get("id") == since:
+                        idx = i
+                        break
+                if idx is None:
+                    self.respond(req_id, cmd, False, error=f"Entry not found: {since}")
+                    return
+                entries = entries[idx + 1 :]
+            leaf = self.entries[-1]["id"] if self.entries else None
+            self.respond(req_id, cmd, True, {"entries": entries, "leafId": leaf})
+        elif cmd == "prompt":
+            msg = req.get("message")
+            if not isinstance(msg, str):
+                self.respond(req_id, cmd, False, error="missing message")
+                return
+            self.respond(req_id, cmd, True)
+            t = threading.Thread(target=self._run_turn, args=(msg,), daemon=True)
+            t.start()
+        elif cmd == "steer":
+            msg = req.get("message")
+            if not isinstance(msg, str):
+                self.respond(req_id, cmd, False, error="missing message")
+                return
+            with self.lock:
+                self.queue_steering.append(msg)
+            self.respond(req_id, cmd, True)
+        elif cmd == "follow_up":
+            msg = req.get("message")
+            if not isinstance(msg, str):
+                self.respond(req_id, cmd, False, error="missing message")
+                return
+            with self.lock:
+                self.queue_follow_up.append(msg)
+            self.respond(req_id, cmd, True)
+        elif cmd == "abort":
+            self.abort_event.set()
+            with self.lock:
+                self.is_streaming = False
+            self.respond(req_id, cmd, True)
+        elif cmd == "clear_queue":
+            with self.lock:
+                st = list(self.queue_steering)
+                fu = list(self.queue_follow_up)
+                self.queue_steering.clear()
+                self.queue_follow_up.clear()
+            self.respond(req_id, cmd, True, {"steering": st, "followUp": fu})
+        elif cmd == "compact":
+            # Matches ADR-0001: compact aborts active run and does NOT drain queues.
+            self.abort_event.set()
+            with self.lock:
+                self.is_streaming = False
+                self.is_compacting = True
+            self.emit({"type": "compaction_start"})
+            with self.lock:
+                self.is_compacting = False
+            self.emit({"type": "compaction_end"})
+            self.respond(req_id, cmd, True, {"summary": "compacted"})
+        elif cmd == "set_model":
+            provider = req.get("provider")
+            model_id = req.get("modelId")
+            if not provider or not model_id:
+                self.respond(req_id, cmd, False, error="Model not found")
+                return
+            with self.lock:
+                self.provider = provider
+                self.model_id = model_id
+            self.respond(req_id, cmd, True)
+        elif cmd == "set_thinking_level":
+            level = req.get("level")
+            # Matches ADR-0001: silently clamps illegal thinking values to "minimal".
+            with self.lock:
+                self.thinking = level if level in self.VALID_THINKING else "minimal"
+            self.respond(req_id, cmd, True)
+        elif cmd == "get_fork_messages":
+            with self.lock:
+                msgs = [
+                    {"entryId": e["id"], "text": e["message"]["content"][0]["text"]}
+                    for e in self.entries
+                    if e.get("message", {}).get("role") == "user"
+                ]
+            self.respond(req_id, cmd, True, {"messages": msgs})
+        elif cmd == "fork":
+            entry_id = req.get("entryId")
+            with self.lock:
+                idx = next((i for i, e in enumerate(self.entries) if e["id"] == entry_id), None)
+                if idx is None:
+                    self.respond(req_id, cmd, False, error="Invalid entry ID for forking")
+                    return
+                parent_file = self.session_file
+                kept = list(self.entries[: idx + 1])
+                self.session_id = str(uuid.uuid4())
+                self.session_file = os.path.join(
+                    self.session_dir, f"mock_{self.session_id}.jsonl"
+                )
+                header = {
+                    "type": "session",
+                    "id": self.session_id,
+                    "parentSession": parent_file,
+                    "cwd": os.getcwd(),
+                }
+                with open(self.session_file, "w", encoding="utf-8") as f:
+                    f.write(json.dumps(header) + "\n")
+                    for e in kept:
+                        f.write(json.dumps(e) + "\n")
+                self.entries = kept
+            # Matches ADR-0001: fork response omits new sessionId/sessionFile.
+            self.respond(req_id, cmd, True, {"text": kept[-1]["message"]["content"][0]["text"]})
+        elif cmd == "get_tree":
+            with self.lock:
+                nodes = [{"id": e["id"], "parentId": e.get("parentId")} for e in self.entries]
+            self.respond(req_id, cmd, True, {"nodes": nodes})
+        else:
+            self.respond(req_id, cmd, False, error=f"Unknown command: {cmd}")
+
+    def run(self):
+        for raw in sys.stdin:
+            raw = raw.strip()
+            if not raw:
+                continue
+            try:
+                req = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            self.handle(req)
+        self.abort_event.set()
+
+
+if __name__ == "__main__":
+    MockPi(parse_args(sys.argv[1:])).run()
