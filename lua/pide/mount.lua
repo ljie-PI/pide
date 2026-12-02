@@ -46,7 +46,7 @@ local function resolve_top_level_symlink(mp, cache)
   return resolved_top .. rest
 end
 
-local function find_mount_type(real_path, orig_path, text, parse_line)
+local function find_mount_type(real_path, text, parse_line)
   if not text or text == "" then
     return nil
   end
@@ -57,10 +57,9 @@ local function find_mount_type(real_path, orig_path, text, parse_line)
     local mp, fstype = parse_line(line)
     if mp and fstype then
       local norm_mp = resolve_top_level_symlink(mp, top_cache)
-      local matches = util.is_normalized_path_within(real_path, norm_mp)
-        or util.is_normalized_path_within(orig_path, util.strip_trailing_slash(mp))
+      -- Match strictly against real_path so a local symlink cannot shadow a shorter network mount.
       -- >= ensures later overmounts (e.g. nfs mounted over autofs at the same path) win.
-      if matches and #norm_mp >= best_len then
+      if util.is_normalized_path_within(real_path, norm_mp) and #norm_mp >= best_len then
         best_len = #norm_mp
         best_type = fstype
       end
@@ -95,10 +94,9 @@ end
 ---@param path string
 ---@return string|nil
 function M.detect_type(path)
-  local orig_path = util.expand_path(path)
   local real_path = util.normalize_path(path)
   local from_proc =
-    find_mount_type(real_path, orig_path, fs.read_file("/proc/self/mounts"), parse_proc_mount_line)
+    find_mount_type(real_path, fs.read_file("/proc/self/mounts"), parse_proc_mount_line)
   if from_proc then
     return from_proc
   end
@@ -106,7 +104,7 @@ function M.detect_type(path)
   if res.code ~= 0 then
     return nil
   end
-  return find_mount_type(real_path, orig_path, res.stdout, parse_mount_cmd_line)
+  return find_mount_type(real_path, res.stdout, parse_mount_cmd_line)
 end
 
 ---@param fstype string|nil

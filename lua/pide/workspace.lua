@@ -66,6 +66,7 @@ local function read_git_repo_info(path)
   local git_dir = util.resolve_path(base_dir, lines[3]) or project_id
   return {
     root = root,
+    common_dir = project_id,
     project_id = project_id,
     is_linked_worktree = git_dir ~= project_id,
   },
@@ -96,6 +97,7 @@ local function read_git_identity(path)
 
   return {
     root = dirs.root,
+    common_dir = dirs.common_dir,
     project_id = dirs.project_id,
     is_linked_worktree = dirs.is_linked_worktree,
     branch = branch,
@@ -301,7 +303,7 @@ function M.create_managed(opts)
   else
     -- Anchor default worktree placement to the main repository root so invoking create_managed
     -- from an existing Managed worktree does not nest `.pide-worktrees/`.
-    local main_repo_root = vim.fn.fnamemodify(source_info.project_id, ":h")
+    local main_repo_root = vim.fn.fnamemodify(source_info.common_dir, ":h")
     local repo_name = vim.fn.fnamemodify(main_repo_root, ":t")
     local base_dir = opts.worktree_base
       or (vim.fn.fnamemodify(main_repo_root, ":h") .. "/.pide-worktrees")

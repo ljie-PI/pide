@@ -336,12 +336,6 @@ function M.peek_json(root, rel_path, default)
   return read_json_at(full_path, rel_path, default)
 end
 
----@param root string
----@return boolean
-function M.exists(root)
-  return vim.fn.isdirectory(util.normalize_path(root) .. "/.pide") == 1
-end
-
 function M.close_all()
   for _, store in pairs(active_stores) do
     store:close()
