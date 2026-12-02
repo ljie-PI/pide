@@ -80,15 +80,22 @@ end
 test("send_keys enforces ADR-0004 contract, rejects banned keys, and parses :PideSend", function()
   local send_keys = require("pide.send_keys")
   assert(vim.fn.exists(":PideSend") == 2, ":PideSend command must be registered")
+  assert(vim.fn.exists(":PideTabNext") == 2, ":PideTabNext command must be registered")
+  assert(vim.fn.exists(":PideTabPrev") == 2, ":PideTabPrev command must be registered")
+  assert(vim.fn.exists(":PideTab") == 2, ":PideTab command must be registered")
 
   local resolved = assert(send_keys.resolve({
     send_key = "<C-CR>",
-    composer_send_fallback = "<C-x><CR>",
+    composer_send_fallback = false,
   }))
   assert(resolved.send_key == "<C-CR>" and resolved.fallback_key == "<C-x><CR>")
 
   local hint = send_keys.format_hint(resolved)
+  assert(not hint:find("<C-CR>", 1, true), "hint must not claim Ctrl+Enter capability")
   assert(hint:find("<C-x><CR>", 1, true) and hint:find(":PideSend", 1, true))
+
+  local custom = assert(send_keys.resolve({ send_key = "<M-CR>" }))
+  assert(send_keys.format_hint(custom):find("<M-CR>", 1, true))
 
   local bad_cmd, cmd_err = send_keys.resolve({ send_key = "<D-CR>" })
   assert(bad_cmd == nil and cmd_err:find("banned", 1, true))
@@ -172,10 +179,14 @@ test(
         "tab switch must not re-render"
       )
 
-      -- Switching Thread via Tab inside transcript updates active thread and tabline.
       local th2 = assert(thread.create({ ws_id = ws.id, title = "Second" }))
       vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Tab>", true, false, true), "x", false)
       assert(views.active_thread_id() == th2.id)
+
+      vim.cmd("PideTab 1")
+      assert(vim.api.nvim_get_current_buf() == code_buf)
+      vim.cmd("PideTabNext")
+      assert(views.active_thread_id() == th.id)
 
       local rendered_tabline = tabline.render()
       assert(rendered_tabline:find("app.lua", 1, true))
@@ -183,6 +194,45 @@ test(
     end)
   end
 )
+
+test("multi-Tabpage Workspaces isolate Thread windows without hijacking Tabpage 1", function()
+  with_workspace("tv-multitab", function(ws1)
+    local tabline = require("pide.tabline")
+    local views = require("pide.views")
+    local workspace = require("pide.workspace")
+    local wt_base = make_temp_dir("tv-multitab-wt")
+
+    local ok_inner, err_inner = pcall(function()
+      local th1 = assert(tabline.open_thread())
+      local tab1 = vim.api.nvim_get_current_tabpage()
+      local layout1 = assert(views.current_thread_windows())
+
+      local ws2 = assert(workspace.create_managed({
+        source_root = ws1.root,
+        name = "ws-two",
+        branch = "feat/ws-two",
+        worktree_base = wt_base,
+        silent = true,
+      }))
+      assert(workspace.switch(ws2.id))
+      local tab2 = vim.api.nvim_get_current_tabpage()
+      assert(tab2 ~= tab1)
+
+      local th2 = assert(tabline.open_thread())
+      assert(vim.api.nvim_get_current_tabpage() == tab2, "must stay on Tabpage 2")
+      local layout2 = assert(views.current_thread_windows())
+      assert(layout2.twin ~= layout1.twin and layout2.cwin ~= layout1.cwin)
+      assert(vim.api.nvim_win_get_buf(layout1.twin) == th1.tbuf)
+      assert(vim.api.nvim_win_get_buf(layout2.twin) == th2.tbuf)
+      assert(tabline.active_ws_id() == ws2.id)
+      assert(tabline.render():find("[2/2]", 1, true))
+    end)
+    vim.fn.delete(wt_base, "rf")
+    if not ok_inner then
+      error(err_inner)
+    end
+  end)
+end)
 
 test(":PideSend dispatches composer text and citation jump protects dirty [+] windows", function()
   with_workspace("tv-send-jump", function(_, repo)
@@ -240,6 +290,10 @@ test(
 
       local twin = require("pide.views").current_thread_windows().twin
       vim.api.nvim_set_current_win(twin)
+      assert(
+        vim.api.nvim_win_get_cursor(twin)[1] == 500,
+        "lazy-loaded transcript must start at latest line so initial move does not auto-prepend"
+      )
       vim.api.nvim_win_set_cursor(twin, { 1, 0 })
       local line_before = vim.api.nvim_buf_get_lines(th.tbuf, 0, 1, false)[1]
       local prepended = buffers.prepend_history(th.id, 500)
@@ -258,6 +312,10 @@ test(
       assert(vim.api.nvim_buf_line_count(th.tbuf) > 2000)
       assert(buffers.get_stats(th.id).ts_degraded == true)
       assert(vim.wo[twin].foldenable == false)
+      assert(
+        vim.wo[twin].winbar:find("[TS off >2k]", 1, true),
+        "winbar must refresh immediately on >2000-line TS degradation"
+      )
 
       local full_before = buffers.get_stats(th.id).full_renders
       local tail_before = buffers.get_stats(th.id).tail_updates

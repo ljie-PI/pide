@@ -4,6 +4,11 @@ local M = {}
 local DEFAULT_SEND_KEY = "<C-CR>"
 local DEFAULT_FALLBACK_KEY = "<C-x><CR>"
 
+local function is_ctrl_enter(lhs)
+  local lower = (lhs or ""):lower()
+  return lower == "<c-cr>" or lower == "<c-enter>" or lower == "<c-return>"
+end
+
 ---@param lhs any
 ---@return boolean, string|nil
 function M.is_banned(lhs)
@@ -25,26 +30,24 @@ function M.is_banned(lhs)
 end
 
 ---@param keys_cfg? table
----@return { send_key: string, fallback_key: string|false }|nil, string|nil
+---@return { send_key: string, fallback_key: string }|nil, string|nil
 function M.resolve(keys_cfg)
   keys_cfg = keys_cfg or {}
   local send_key = keys_cfg.send_key ~= nil and keys_cfg.send_key or DEFAULT_SEND_KEY
-  local fallback_key
-  if keys_cfg.composer_send_fallback == false then
-    fallback_key = false
-  else
-    fallback_key = keys_cfg.composer_send_fallback or DEFAULT_FALLBACK_KEY
-  end
+  -- Fallback is always bound unconditionally per ADR-0004.
+  local fallback_key = (
+    type(keys_cfg.composer_send_fallback) == "string" and keys_cfg.composer_send_fallback ~= ""
+  )
+      and keys_cfg.composer_send_fallback
+    or DEFAULT_FALLBACK_KEY
 
   local banned_s, err_s = M.is_banned(send_key)
   if banned_s then
     return nil, err_s
   end
-  if fallback_key ~= false then
-    local banned_f, err_f = M.is_banned(fallback_key)
-    if banned_f then
-      return nil, err_f
-    end
+  local banned_f, err_f = M.is_banned(fallback_key)
+  if banned_f then
+    return nil, err_f
   end
 
   return {
@@ -53,12 +56,17 @@ function M.resolve(keys_cfg)
   }, nil
 end
 
---- Pure winbar hint function: never claims Ctrl+Enter capability alone (ADR-0004).
----@param resolved { send_key: string, fallback_key: string|false }
+-- Pure function of resolved config; never claims Ctrl+Enter when capability is unknown (ADR-0004).
+---@param resolved { send_key: string, fallback_key: string }
 ---@return string
 function M.format_hint(resolved)
-  local parts = { resolved.send_key }
+  local parts = {}
+  if not is_ctrl_enter(resolved.send_key) then
+    table.insert(parts, resolved.send_key)
+  end
   if resolved.fallback_key and resolved.fallback_key ~= resolved.send_key then
+    table.insert(parts, resolved.fallback_key)
+  elseif #parts == 0 and resolved.fallback_key then
     table.insert(parts, resolved.fallback_key)
   end
   table.insert(parts, ":PideSend")
@@ -67,22 +75,21 @@ end
 
 ---@param buf integer
 ---@param keys_cfg? table
----@param on_send fun(mode: "default"|"steer"|"interrupt")
----@return table|nil, string|nil
+---@param on_send fun()
+---@return { send_key: string, fallback_key: string }, string|nil
 function M.bind_composer(buf, keys_cfg, on_send)
   local resolved, err = M.resolve(keys_cfg)
-  if not resolved then
-    return nil, err
-  end
-  local function trigger()
-    on_send("default")
-  end
+  local effective = resolved
+    or {
+      send_key = DEFAULT_SEND_KEY,
+      fallback_key = DEFAULT_FALLBACK_KEY,
+    }
   local map_opts = { buffer = buf, silent = true, nowait = true, desc = "Pide send prompt" }
-  vim.keymap.set({ "n", "i" }, resolved.send_key, trigger, map_opts)
-  if resolved.fallback_key and resolved.fallback_key ~= resolved.send_key then
-    vim.keymap.set({ "n", "i" }, resolved.fallback_key, trigger, map_opts)
+  vim.keymap.set({ "n", "i" }, effective.send_key, on_send, map_opts)
+  if effective.fallback_key ~= effective.send_key then
+    vim.keymap.set({ "n", "i" }, effective.fallback_key, on_send, map_opts)
   end
-  return resolved, nil
+  return effective, err
 end
 
 ---@param raw_args string|nil

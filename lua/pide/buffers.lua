@@ -1,5 +1,6 @@
 --- Listed scratch dual-buffer registry, lazy transcript windowing, and throttled tail streaming.
 local thread = require("pide.thread")
+local transcript_format = require("pide.transcript_format")
 
 local M = {}
 
@@ -10,84 +11,14 @@ local TS_DEGRADE_THRESHOLD = 2000
 local STREAM_THROTTLE_MS = 40
 
 local registry = {}
-local subscribed = false
+local unsubscribe_events = nil
+local ts_degraded_hooks = {}
 
 local function split_lines(text)
   if not text or text == "" then
     return {}
   end
   return vim.split(text, "\n", { plain = true })
-end
-
-local function append_lines(dst, src)
-  for _, line in ipairs(src) do
-    table.insert(dst, line)
-  end
-end
-
-local function format_message_lines(msg)
-  local out = {}
-  local role = msg.role
-  if role == "user" then
-    table.insert(out, "### You")
-    append_lines(out, split_lines(msg.text or ""))
-  elseif role == "assistant" then
-    table.insert(out, "### Agent")
-    if msg.thinking and msg.thinking ~= "" then
-      table.insert(out, "> Thinking:")
-      for _, line in ipairs(split_lines(msg.thinking)) do
-        table.insert(out, "> " .. line)
-      end
-      table.insert(out, "")
-    end
-    if msg.tool_calls then
-      for _, tc in ipairs(msg.tool_calls) do
-        table.insert(out, string.format("- tool `%s`", tostring(tc.name or "tool")))
-      end
-    end
-    append_lines(out, split_lines(msg.text or ""))
-  elseif role == "toolResult" then
-    table.insert(
-      out,
-      string.format(
-        "#### Tool `%s`%s",
-        tostring(msg.tool_name or "tool"),
-        msg.is_error and " (error)" or ""
-      )
-    )
-    table.insert(out, "```text")
-    append_lines(out, split_lines(msg.text or ""))
-    table.insert(out, "```")
-  elseif role == "bashExecution" then
-    table.insert(out, string.format("#### Command `$ %s`", tostring(msg.command or "")))
-    table.insert(out, "```text")
-    append_lines(out, split_lines(msg.output or msg.text or ""))
-    table.insert(out, "```")
-  else
-    append_lines(out, split_lines(msg.text or ""))
-  end
-  table.insert(out, "")
-  return out
-end
-
-local function build_all_lines(th)
-  local lines = {}
-  if type(th.plan) == "table" and #th.plan > 0 then
-    table.insert(lines, "## Plan")
-    for _, item in ipairs(th.plan) do
-      local mark = item.done and "x" or " "
-      table.insert(lines, string.format("- [%s] %s", mark, tostring(item.title or item.text or "")))
-    end
-    table.insert(lines, "")
-  end
-  for _, msg in ipairs(th.messages or {}) do
-    append_lines(lines, format_message_lines(msg))
-  end
-  if #lines == 0 then
-    table.insert(lines, string.format("# %s", th.title or th.id))
-    table.insert(lines, "")
-  end
-  return lines
 end
 
 local function apply_ts_degradation(entry)
@@ -102,6 +33,9 @@ local function apply_ts_degradation(entry)
     for _, win in ipairs(vim.fn.win_findbuf(tbuf)) do
       vim.wo[win].foldmethod = "manual"
       vim.wo[win].foldenable = false
+    end
+    for _, fn in ipairs(ts_degraded_hooks) do
+      pcall(fn, entry.thread_id)
     end
   end
 end
@@ -133,8 +67,26 @@ local function create_named_scratch(name, readonly)
   return buf
 end
 
+local function stop_stream_timer(entry)
+  if entry.stream_timer then
+    pcall(entry.stream_timer.stop, entry.stream_timer)
+    pcall(entry.stream_timer.close, entry.stream_timer)
+    entry.stream_timer = nil
+  end
+end
+
+local function reset_stream_state(entry)
+  stop_stream_timer(entry)
+  entry.pending_text = ""
+  entry.pending_thinking = ""
+  entry.stream_text = ""
+  entry.stream_thinking = ""
+  entry.stream_tail_start = nil
+  entry.live_tools = {}
+end
+
 local function flush_stream_tail(entry)
-  if entry.pending_text == "" and entry.pending_thinking == "" then
+  if entry.pending_text == "" and entry.pending_thinking == "" and #entry.live_tools == 0 then
     return
   end
   local tbuf = entry.tbuf
@@ -149,35 +101,18 @@ local function flush_stream_tail(entry)
   entry.pending_text = ""
   entry.pending_thinking = ""
 
-  local tail_lines = { "### Agent" }
-  if entry.stream_thinking ~= "" then
-    table.insert(tail_lines, "> Thinking:")
-    for _, line in ipairs(split_lines(entry.stream_thinking)) do
-      table.insert(tail_lines, "> " .. line)
-    end
-    table.insert(tail_lines, "")
+  local tail_lines =
+    transcript_format.format_assistant_block(entry.stream_text, entry.stream_thinking, nil)
+  for _, line in ipairs(entry.live_tools) do
+    table.insert(tail_lines, line)
   end
-  append_lines(tail_lines, split_lines(entry.stream_text))
 
-  local start_row
-  if entry.stream_tail_start then
-    start_row = entry.stream_tail_start
-  else
-    start_row = vim.api.nvim_buf_line_count(tbuf)
-    entry.stream_tail_start = start_row
-  end
+  local start_row = entry.stream_tail_start or vim.api.nvim_buf_line_count(tbuf)
+  entry.stream_tail_start = start_row
 
   write_readonly_range(tbuf, start_row, -1, tail_lines)
   entry.tail_updates = entry.tail_updates + 1
   apply_ts_degradation(entry)
-end
-
-local function stop_stream_timer(entry)
-  if entry.stream_timer then
-    pcall(entry.stream_timer.stop, entry.stream_timer)
-    pcall(entry.stream_timer.close, entry.stream_timer)
-    entry.stream_timer = nil
-  end
 end
 
 local function schedule_stream_flush(entry)
@@ -207,24 +142,27 @@ local function sync_composer_draft(entry)
 end
 
 local function wire_thread_events()
-  if subscribed then
+  if unsubscribe_events then
     return
   end
-  subscribed = true
-  thread.on_event(function(ev)
+  unsubscribe_events = thread.on_event(function(ev)
     local entry = ev and ev.thread_id and registry[ev.thread_id] or nil
     if not entry then
       return
     end
     if ev.type == "text_delta" or ev.type == "thinking_delta" then
       M.append_stream_delta(entry.thread_id, ev.type, ev.delta or "")
-    elseif ev.type == "agent_end" then
-      stop_stream_timer(entry)
-      entry.pending_text = ""
-      entry.pending_thinking = ""
-      entry.stream_text = ""
-      entry.stream_thinking = ""
-      entry.stream_tail_start = nil
+    elseif ev.type == "tool_execution_start" then
+      for _, l in ipairs(transcript_format.format_live_tool(ev.tool_name, ev.args)) do
+        table.insert(entry.live_tools, l)
+      end
+      schedule_stream_flush(entry)
+    elseif ev.type == "agent_end" or ev.type == "aborted" or ev.type == "error" then
+      -- Reset streaming tail and re-render from authoritative get_entries (ADR-0001).
+      reset_stream_state(entry)
+      M.render_thread(entry.thread_id)
+    elseif ev.type == "status_changed" and ev.status == "idle" and entry.stream_tail_start then
+      reset_stream_state(entry)
       M.render_thread(entry.thread_id)
     end
   end)
@@ -249,6 +187,9 @@ function M.ensure(thread_id)
     th.cbuf = existing.cbuf
     return existing, nil
   end
+  if existing then
+    stop_stream_timer(existing)
+  end
 
   local tbuf = create_named_scratch("pide://thread/" .. thread_id, true)
   local cbuf = create_named_scratch("pide://composer/" .. thread_id, false)
@@ -268,9 +209,9 @@ function M.ensure(thread_id)
     stream_thinking = "",
     pending_text = "",
     pending_thinking = "",
+    live_tools = {},
     stream_tail_start = nil,
     stream_timer = nil,
-    rendered = false,
   }
   registry[thread_id] = entry
 
@@ -286,12 +227,22 @@ function M.ensure(thread_id)
     group = augroup,
     buffer = tbuf,
     callback = function()
-      if entry.window_start > 1 then
+      if entry.window_start > 1 and vim.api.nvim_get_current_buf() == tbuf then
         local cur_row = vim.api.nvim_win_get_cursor(0)[1]
         local top_row = vim.fn.line("w0")
         if cur_row <= 1 or top_row <= 1 then
           M.prepend_history(thread_id, LAZY_WINDOW_LINES)
         end
+      end
+    end,
+  })
+  vim.api.nvim_create_autocmd("BufWipeout", {
+    group = augroup,
+    buffer = tbuf,
+    callback = function()
+      if registry[thread_id] == entry then
+        stop_stream_timer(entry)
+        registry[thread_id] = nil
       end
     end,
   })
@@ -312,7 +263,7 @@ function M.render_thread(thread_id)
     return
   end
 
-  local all_lines = build_all_lines(th)
+  local all_lines = transcript_format.render_thread_lines(th)
   entry.all_lines = all_lines
   local start_idx = math.max(1, #all_lines - LAZY_WINDOW_LINES + 1)
   entry.window_start = start_idx
@@ -323,13 +274,11 @@ function M.render_thread(thread_id)
   end
 
   write_readonly_range(entry.tbuf, 0, -1, visible)
-  entry.rendered = true
   entry.full_renders = entry.full_renders + 1
   entry.stream_tail_start = nil
   apply_ts_degradation(entry)
 end
 
---- Prepend earlier lazy-loaded transcript lines while keeping cursor anchored on the same line.
 ---@param thread_id string
 ---@param chunk_size? integer
 ---@return integer prepended_count
@@ -420,17 +369,9 @@ function M.set_composer_text(thread_id, text)
   sync_composer_draft(entry)
 end
 
----@param line string|nil
----@return string|nil path, integer|nil line_nr
-function M.extract_citation(line)
-  if type(line) ~= "string" then
-    return nil, nil
-  end
-  local path, line_str = line:match("([%w%._%-%/]+%.[%w]+):(%d+)")
-  if path and line_str then
-    return path, tonumber(line_str)
-  end
-  return nil, nil
+---@param fn fun(thread_id: string)
+function M.on_ts_degraded(fn)
+  table.insert(ts_degraded_hooks, fn)
 end
 
 ---@param thread_id string
@@ -450,6 +391,10 @@ function M.get_stats(thread_id)
 end
 
 function M.reset()
+  if unsubscribe_events then
+    unsubscribe_events()
+    unsubscribe_events = nil
+  end
   for thread_id, entry in pairs(registry) do
     stop_stream_timer(entry)
     pcall(vim.api.nvim_del_augroup_by_name, "PideBuffers_" .. thread_id)
@@ -461,7 +406,7 @@ function M.reset()
     end
   end
   registry = {}
-  subscribed = false
+  ts_degraded_hooks = {}
 end
 
 return M

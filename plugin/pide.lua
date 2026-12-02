@@ -8,3 +8,18 @@ require("pide.buffer_guard").track_new_files()
 vim.api.nvim_create_user_command("PideSend", function(command)
   require("pide.views").send_command(command.args, command.bang)
 end, { nargs = "*", bang = true, desc = "Send prompt to active Pide thread" })
+
+vim.api.nvim_create_user_command("PideTabNext", function()
+  require("pide.tabline").cycle_tab(1)
+end, { desc = "Switch to next Pide workspace tab" })
+
+vim.api.nvim_create_user_command("PideTabPrev", function()
+  require("pide.tabline").cycle_tab(-1)
+end, { desc = "Switch to previous Pide workspace tab" })
+
+vim.api.nvim_create_user_command("PideTab", function(command)
+  local idx = tonumber(vim.trim(command.args))
+  if idx then
+    require("pide.tabline").activate_tab(idx)
+  end
+end, { nargs = 1, desc = "Switch to Pide workspace tab by index" })
