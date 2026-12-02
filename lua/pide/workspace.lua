@@ -12,20 +12,16 @@ local thread_status_provider = nil
 local tab_augroup_id = nil
 
 local function slugify(text)
-  local slug = (text or "workspace")
-    :lower()
-    :gsub("[^a-z0-9]+", "-")
-    :gsub("^%-+", "")
-    :gsub("%-+$", "")
+  local slug = (text or ""):lower():gsub("[^a-z0-9]+", "-"):gsub("^%-+", ""):gsub("%-+$", "")
   if slug == "" then
-    return "workspace"
+    return nil
   end
   return slug
 end
 
 local function next_workspace_id(kind, name)
   ws_seq = ws_seq + 1
-  return string.format("ws-%s-%s-%d", kind, slugify(name), ws_seq)
+  return string.format("ws-%s-%s-%d", kind, slugify(name) or "task", ws_seq)
 end
 
 local function find_by_root(root)
@@ -53,39 +49,68 @@ local function mark_active(active_id)
   end
 end
 
-local function read_git_identity(path)
-  local top_out, top_err = util.run_git(path, { "rev-parse", "--show-toplevel" })
-  if not top_out then
-    return nil, top_err
+local function read_git_dirs(path)
+  local out, err =
+    util.run_git(path, { "rev-parse", "--show-toplevel", "--git-common-dir", "--git-dir" })
+  if not out then
+    return nil, err
   end
-  local root = util.normalize_path(vim.trim(top_out))
-
-  local common_out, common_err = util.run_git(root, { "rev-parse", "--git-common-dir" })
-  if not common_out then
-    return nil, common_err
+  local lines = vim.split(vim.trim(out), "\n", { plain = true })
+  if #lines < 3 then
+    return nil, "unexpected git rev-parse output"
   end
-  local project_id = util.resolve_path(root, common_out)
-
-  local git_dir_out = util.run_git(root, { "rev-parse", "--git-dir" })
-  local git_dir = git_dir_out and util.resolve_path(root, git_dir_out) or project_id
-
-  local branch_out = util.run_git(root, { "rev-parse", "--abbrev-ref", "HEAD" })
-  local branch = branch_out and vim.trim(branch_out) or "HEAD"
-
-  local sha_out = util.run_git(root, { "rev-parse", "HEAD" })
-  local head_sha = sha_out and vim.trim(sha_out) or nil
-
+  local root = util.normalize_path(lines[1])
+  local project_id = util.resolve_path(root, lines[2])
+  local git_dir = util.resolve_path(root, lines[3]) or project_id
   return {
     root = root,
     project_id = project_id,
     is_linked_worktree = git_dir ~= project_id,
+  },
+    nil
+end
+
+local function read_git_identity(path)
+  local dirs, err = read_git_dirs(path)
+  if not dirs then
+    return nil, err
+  end
+
+  local head_out = util.run_git(dirs.root, { "rev-parse", "HEAD", "--abbrev-ref", "HEAD" })
+  local head_sha, branch = nil, "HEAD"
+  if head_out then
+    local head_lines = vim.split(vim.trim(head_out), "\n", { plain = true })
+    head_sha = head_lines[1]
+    branch = head_lines[2] or "HEAD"
+  end
+
+  return {
+    root = dirs.root,
+    project_id = dirs.project_id,
+    is_linked_worktree = dirs.is_linked_worktree,
     branch = branch,
     head_sha = head_sha,
   },
     nil
 end
 
-local function register_workspace(record)
+local function register_workspace(kind, id_info, store, extra)
+  extra = extra or {}
+  local name = extra.name or vim.fn.fnamemodify(id_info.root, ":t")
+  local record = {
+    id = next_workspace_id(kind, name),
+    project_id = id_info.project_id,
+    kind = kind,
+    name = name,
+    root = id_info.root,
+    branch = extra.branch or id_info.branch,
+    base_ref = extra.base_ref or id_info.head_sha,
+    initial_prompt = extra.initial_prompt,
+    tabpage = nil,
+    active = false,
+    read_only = store.read_only,
+    store = store,
+  }
   workspaces[record.id] = record
   table.insert(workspace_order, record.id)
   return record
@@ -165,24 +190,24 @@ end
 ---@param path string
 ---@return string|nil, string|nil
 function M.project_id(path)
-  local id_info, err = read_git_identity(path)
-  if not id_info then
+  local dirs, err = read_git_dirs(path)
+  if not dirs then
     return nil, err
   end
-  return id_info.project_id, nil
+  return dirs.project_id, nil
 end
 
----@param root string
----@param opts? { name?: string, silent?: boolean }
----@return table|nil, string|nil
-function M.open_default(root, opts)
+local function open_existing_workspace(root, expected_kind, opts)
   opts = opts or {}
   local id_info, err = read_git_identity(root)
   if not id_info then
     return nil, err
   end
-  if id_info.is_linked_worktree then
+  if expected_kind == "default" and id_info.is_linked_worktree then
     return nil, "linked git worktree cannot be opened as default workspace"
+  end
+  if expected_kind == "managed" and not id_info.is_linked_worktree then
+    return nil, "main repository root cannot be opened as managed workspace"
   end
 
   activate_hooks()
@@ -192,26 +217,26 @@ function M.open_default(root, opts)
     return M.switch(existing.id)
   end
 
-  local store, store_err = storage.open(id_info.root, { silent = opts.silent })
-  if not store then
-    return nil, store_err
-  end
-
-  local name = opts.name or vim.fn.fnamemodify(id_info.root, ":t")
-  local ws = register_workspace({
-    id = next_workspace_id("default", name),
-    project_id = id_info.project_id,
-    kind = "default",
-    name = name,
-    root = id_info.root,
-    branch = id_info.branch,
-    base_ref = id_info.head_sha,
-    tabpage = nil,
-    active = false,
-    read_only = store.read_only,
-    store = store,
+  local store = storage.open(id_info.root, { silent = opts.silent })
+  local ws = register_workspace(expected_kind, id_info, store, {
+    name = opts.name,
+    base_ref = opts.base_ref,
   })
   return M.switch(ws.id)
+end
+
+---@param root string
+---@param opts? { name?: string, silent?: boolean }
+---@return table|nil, string|nil
+function M.open_default(root, opts)
+  return open_existing_workspace(root, "default", opts)
+end
+
+---@param root string
+---@param opts? { name?: string, base_ref?: string, silent?: boolean }
+---@return table|nil, string|nil
+function M.open_managed(root, opts)
+  return open_existing_workspace(root, "managed", opts)
 end
 
 ---@param opts table
@@ -235,15 +260,7 @@ function M.create_managed(opts)
   local resolved_base = vim.trim(sha_out)
 
   local display_name = opts.name or opts.branch or ("task-" .. tostring(ws_seq + 1))
-  local branch = opts.branch
-  if not branch then
-    local base_slug = slugify(display_name)
-    -- Disambiguate names that collapse to the fallback slug (e.g. non-ASCII display names).
-    if base_slug == "workspace" then
-      base_slug = "task-" .. tostring(ws_seq + 1)
-    end
-    branch = "pide/" .. base_slug
-  end
+  local branch = opts.branch or ("pide/" .. (slugify(display_name) or ("task-" .. (ws_seq + 1))))
 
   local target_path
   if opts.path then
@@ -253,8 +270,12 @@ function M.create_managed(opts)
     local base_dir = opts.worktree_base
       or (vim.fn.fnamemodify(source_info.root, ":h") .. "/.pide-worktrees")
     vim.fn.mkdir(base_dir, "p")
-    target_path =
-      string.format("%s/%s-%s", util.normalize_path(base_dir), repo_name, slugify(branch))
+    target_path = string.format(
+      "%s/%s-%s",
+      util.normalize_path(base_dir),
+      repo_name,
+      slugify(branch) or ("task-" .. (ws_seq + 1))
+    )
   end
 
   local _, wt_err =
@@ -264,25 +285,24 @@ function M.create_managed(opts)
   end
 
   local real_root = util.normalize_path(target_path)
-  local store, store_err = storage.open(real_root, { silent = opts.silent })
-  if not store then
-    return nil, store_err
-  end
+  local store = storage.open(real_root, { silent = opts.silent })
 
-  return register_workspace({
-    id = next_workspace_id("managed", display_name),
-    project_id = source_info.project_id,
-    kind = "managed",
-    name = display_name,
-    root = real_root,
-    branch = branch,
-    base_ref = resolved_base,
-    initial_prompt = opts.initial_prompt,
-    tabpage = nil,
-    active = false,
-    read_only = store.read_only,
-    store = store,
-  }),
+  return register_workspace(
+    "managed",
+    {
+      root = real_root,
+      project_id = source_info.project_id,
+      branch = branch,
+      head_sha = resolved_base,
+    },
+    store,
+    {
+      name = display_name,
+      branch = branch,
+      base_ref = resolved_base,
+      initial_prompt = opts.initial_prompt,
+    }
+  ),
     nil
 end
 

@@ -1,10 +1,16 @@
---- POSIX single-writer lockfile protocol with stale-lock recovery (ADR-0002).
+--- POSIX single-writer lockfile protocol with race-free stale-lock recovery (ADR-0002).
 local fs = require("pide.fs")
 local util = require("pide.util")
 
 local M = {}
 
 local uv = vim.uv
+local LOCK_FILENAME = "lock"
+local MAX_RECLAIM_GENERATIONS = 32
+
+local function lock_path_for(pide_dir)
+  return pide_dir .. "/" .. LOCK_FILENAME
+end
 
 local function read_process_info(pid)
   -- Pin TZ=UTC + LC_ALL=C so lstart strings match across different session timezones and DST.
@@ -113,8 +119,8 @@ local function format_reason(state, lock_data)
   return "workspace lockfile is corrupt or unreadable"
 end
 
-local function read_lock_file(lock_path)
-  local raw = fs.read_file(lock_path)
+local function read_lock_file(path)
+  local raw = fs.read_file(path)
   if not raw or vim.trim(raw) == "" then
     return nil
   end
@@ -125,76 +131,51 @@ local function read_lock_file(lock_path)
   return decoded
 end
 
-local function artifact_path(lock_path, kind, token)
-  return string.format("%s.%s.%s", lock_path, kind, token)
-end
-
-local function is_transient_artifact_name(name)
-  return name == "lock.reclaim"
-    or name:match("^lock%.stage%.") ~= nil
-    or name:match("^lock%.grave%.") ~= nil
-    or name:match("^lock%.reclaim%.stage%.") ~= nil
-    or name:match("^lock%.reclaim%.grave%.") ~= nil
-end
-
-local function try_create_lock_file(lock_path, payload)
+local function try_create_lock_file(target_path, payload)
   local encoded = vim.json.encode(payload)
-  local staging = artifact_path(lock_path, "stage", payload.nonce)
+  local staging = string.format("%s.stage.%s", target_path, payload.nonce)
   local ok_w, w_err = fs.write_staged_file(staging, encoded, true)
   if not ok_w then
     return false, w_err
   end
 
   -- Hard-link guarantees readers never observe a half-written lockfile.
-  local ok_link, link_err, link_name = uv.fs_link(staging, lock_path)
+  local ok_link, link_err, link_name = uv.fs_link(staging, target_path)
   uv.fs_unlink(staging)
   if ok_link then
-    fs.fsync_dir(vim.fn.fnamemodify(lock_path, ":h"))
+    fs.fsync_dir(vim.fn.fnamemodify(target_path, ":h"))
     return true, nil
   end
   return false, link_name or link_err
 end
 
--- Uses hard-link restore on nonce mismatch so a third process's new lock is never overwritten.
-local function remove_matching_lock(path, expected_nonce)
-  local graveyard = artifact_path(path, "grave", util.unique_token())
-  if not uv.fs_rename(path, graveyard) then
-    return false
+-- Uses write-once generational claim files (`lock.reclaim.<stale_nonce>.<gen>`) so a live
+-- reclaimer's guard is never renamed or displaced by a racing process.
+local function claim_reclaim_slot(pide_dir, stale_nonce, payload)
+  local prefix = string.format("%s/%s.reclaim.%s", pide_dir, LOCK_FILENAME, stale_nonce)
+  for gen = 1, MAX_RECLAIM_GENERATIONS do
+    local slot_path = string.format("%s.%d", prefix, gen)
+    local slot_payload = vim.tbl_extend("force", payload, { nonce = util.unique_token() })
+    local ok, err = try_create_lock_file(slot_path, slot_payload)
+    if ok then
+      return slot_path, slot_payload
+    end
+    if err ~= "EEXIST" then
+      return nil, nil
+    end
+
+    local existing = read_lock_file(slot_path)
+    if classify_lock(existing, payload.host) ~= "stale" then
+      return nil, nil
+    end
   end
-  local moved = read_lock_file(graveyard)
-  if moved and moved.nonce == expected_nonce then
-    uv.fs_unlink(graveyard)
-    return true
-  end
-  pcall(uv.fs_link, graveyard, path)
-  uv.fs_unlink(graveyard)
-  return false
+  return nil, nil
 end
 
-local function acquire_reclaim_guard(reclaim_path, payload)
-  local ok, err = try_create_lock_file(reclaim_path, payload)
-  if ok then
-    return true
-  end
-  if err ~= "EEXIST" then
-    return false
-  end
-
-  -- Recover if a previous reclaimer died via SIGKILL while holding lock.reclaim.
-  local existing = read_lock_file(reclaim_path)
-  if classify_lock(existing, payload.host) ~= "stale" then
-    return false
-  end
-  if not remove_matching_lock(reclaim_path, existing.nonce) then
-    return false
-  end
-  return try_create_lock_file(reclaim_path, payload)
-end
-
-local function reclaim_stale_lock(lock_path, expected_nonce, payload)
-  local reclaim_guard = lock_path .. ".reclaim"
-  local guard_payload = vim.tbl_extend("force", payload, { nonce = util.unique_token() })
-  if not acquire_reclaim_guard(reclaim_guard, guard_payload) then
+local function reclaim_stale_lock(pide_dir, expected_nonce, payload)
+  local lock_path = lock_path_for(pide_dir)
+  local slot_path = claim_reclaim_slot(pide_dir, expected_nonce, payload)
+  if not slot_path then
     return false, read_lock_file(lock_path), "workspace lock is being reclaimed by another instance"
   end
 
@@ -205,23 +186,44 @@ local function reclaim_stale_lock(lock_path, expected_nonce, payload)
       current
       and current.nonce == expected_nonce
       and classify_lock(current, payload.host) == "stale"
-      and remove_matching_lock(lock_path, expected_nonce)
     then
+      -- Single winner for expected_nonce: unlink only the proven-stale lock, then atomic link.
+      uv.fs_unlink(lock_path)
       ok_lock, lock_err = try_create_lock_file(lock_path, payload)
     end
   end)
-  remove_matching_lock(reclaim_guard, guard_payload.nonce)
 
   if ok_step and ok_lock then
+    uv.fs_unlink(slot_path)
     return true, payload, nil
   end
   local owner = read_lock_file(lock_path)
   return false, owner, string.format("lock contention (%s)", tostring(lock_err))
 end
 
----@param lock_path string
+local LockHandle = {}
+LockHandle.__index = LockHandle
+
+function LockHandle:release()
+  if self.released then
+    return
+  end
+  self.released = true
+  local on_disk = read_lock_file(self.path)
+  if on_disk and on_disk.nonce == self.payload.nonce then
+    uv.fs_unlink(self.path)
+  end
+end
+
+local function is_transient_artifact_name(name)
+  return name:match("^" .. LOCK_FILENAME .. "%.stage%.") ~= nil
+    or name:match("^" .. LOCK_FILENAME .. "%.reclaim%.") ~= nil
+end
+
+---@param pide_dir string
 ---@return "absent"|"stale"|"alive"|"foreign"|"corrupt", table|nil, string|nil
-function M.probe(lock_path)
+function M.probe(pide_dir)
+  local lock_path = lock_path_for(pide_dir)
   if not uv.fs_stat(lock_path) then
     return "absent", nil, nil
   end
@@ -234,36 +236,50 @@ function M.probe(lock_path)
   return state, existing, format_reason(state, existing)
 end
 
----@param lock_path string
----@return boolean, table|nil, string|nil
-function M.acquire(lock_path)
+---@param pide_dir string
+---@return { handle: table|nil, owner: table|nil, reason: string|nil }
+function M.acquire(pide_dir)
+  local lock_path = lock_path_for(pide_dir)
   local payload, payload_err = current_payload()
   if not payload then
-    return false, nil, payload_err
+    return { handle = nil, owner = nil, reason = payload_err }
   end
+
   local ok, err = try_create_lock_file(lock_path, payload)
   if ok then
-    return true, payload, nil
+    return {
+      handle = setmetatable({ path = lock_path, payload = payload, released = false }, LockHandle),
+      owner = nil,
+      reason = nil,
+    }
   end
 
   if err ~= "EEXIST" then
-    return false, nil, string.format("failed to create lockfile: %s", tostring(err))
+    return {
+      handle = nil,
+      owner = nil,
+      reason = string.format("failed to create lockfile: %s", tostring(err)),
+    }
   end
 
-  local state, existing, reason = M.probe(lock_path)
+  local state, existing, reason = M.probe(pide_dir)
   if state ~= "stale" then
-    return false, existing, reason
+    return { handle = nil, owner = existing, reason = reason }
   end
 
-  return reclaim_stale_lock(lock_path, existing.nonce, payload)
-end
-
----@param lock_path string
----@param payload table|nil
-function M.release(lock_path, payload)
-  if payload and payload.nonce then
-    remove_matching_lock(lock_path, payload.nonce)
+  local reclaimed, reclaimed_or_owner, reclaim_err =
+    reclaim_stale_lock(pide_dir, existing.nonce, payload)
+  if reclaimed then
+    return {
+      handle = setmetatable(
+        { path = lock_path, payload = reclaimed_or_owner, released = false },
+        LockHandle
+      ),
+      owner = nil,
+      reason = nil,
+    }
   end
+  return { handle = nil, owner = reclaimed_or_owner, reason = reclaim_err }
 end
 
 ---@param pide_dir string
@@ -283,7 +299,7 @@ function M.sweep_stale_artifacts(pide_dir)
       local data = read_lock_file(full)
       -- Never remove a contender's in-flight lock artifact; only sweep provably stale ones.
       if data and classify_lock(data, host) == "stale" then
-        remove_matching_lock(full, data.nonce)
+        uv.fs_unlink(full)
       end
     end
   end

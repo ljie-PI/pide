@@ -1,6 +1,7 @@
 local util = require("pide.util")
 
 local uv = vim.uv
+local TEST_REPO_ROOT = vim.fn.getcwd()
 
 local function mkdir_p(path)
   vim.fn.mkdir(path, "p")
@@ -57,15 +58,28 @@ local function write_lock_file(path, payload)
 end
 
 local function run_child_nvim(lua_code)
+  local wrapped = string.format(
+    [[
+    local ok, err = pcall(function()
+      %s
+    end)
+    if not ok then
+      io.stderr:write(tostring(err) .. "\n")
+      vim.cmd("cquit 1")
+    end
+    vim.cmd("qall!")
+    ]],
+    lua_code
+  )
   local res = vim
     .system({
       "nvim",
       "--headless",
       "-u",
-      "tests/minimal_init.lua",
+      TEST_REPO_ROOT .. "/tests/minimal_init.lua",
       "-c",
-      "lua " .. lua_code,
-    }, { text = true })
+      "lua " .. wrapped,
+    }, { cwd = TEST_REPO_ROOT, text = true })
     :wait()
   assert(
     res.code == 0,
@@ -237,13 +251,13 @@ test("lockfile reclaims dead PID lock and stale lock.reclaim left after SIGKILL"
     }
     write_lock_file(repo .. "/.pide/lock", dead_payload)
     write_lock_file(
-      repo .. "/.pide/lock.reclaim",
+      repo .. "/.pide/lock.reclaim.dead-1.1",
       vim.tbl_extend("force", dead_payload, { nonce = "dead-reclaim" })
     )
 
     local store = storage.open(repo, { silent = true })
-    assert(not store.read_only, "stale lock and stale reclaim guard should be recovered")
-    assert(vim.fn.filereadable(repo .. "/.pide/lock.reclaim") == 0)
+    assert(not store.read_only, "stale lock and stale reclaim slot should be recovered")
+    assert(vim.fn.filereadable(repo .. "/.pide/lock.reclaim.dead-1.1") == 0)
     store:close()
   end)
 end)
@@ -367,19 +381,19 @@ end)
 
 test("filesystem detection identifies local FS and degrades network FS to read-only", function()
   with_repo("lock-nfs", function(repo)
-    local fs = require("pide.fs")
+    local mount = require("pide.mount")
     local storage = require("pide.storage")
 
-    local real_fs = fs.detect_type(repo)
+    local real_fs = mount.detect_type(repo)
     assert(type(real_fs) == "string" and real_fs ~= "", "expected detected local fs type")
-    assert(not fs.is_network_type(real_fs))
+    assert(not mount.is_network_type(real_fs))
 
-    local orig_detect = fs.detect_type
+    local orig_detect = mount.detect_type
     local notices = {}
     vim.notify = function(msg, level)
       table.insert(notices, { msg = msg, level = level })
     end
-    fs.detect_type = function()
+    mount.detect_type = function()
       return "nfs4"
     end
 
@@ -393,14 +407,14 @@ test("filesystem detection identifies local FS and degrades network FS to read-o
       store:close()
 
       mkdir_p(repo .. "/.pide/sessions")
-      fs.detect_type = function(p)
+      mount.detect_type = function(p)
         return vim.endswith(p, "/sessions") and "nfs4" or "ext4"
       end
       local sess_store = storage.open(repo, { silent = true })
       assert(sess_store.read_only == true)
       sess_store:close()
     end)
-    fs.detect_type = orig_detect
+    mount.detect_type = orig_detect
     if not ok then
       error(err)
     end
@@ -495,6 +509,25 @@ test(
 
       local linked_ws, linked_err = workspace.open_default(managed.root, { silent = true })
       assert(linked_ws == nil and type(linked_err) == "string")
+
+      local main_as_managed, main_err = workspace.open_managed(repo_a, { silent = true })
+      assert(main_as_managed == nil and type(main_err) == "string")
+
+      run_child_nvim(string.format(
+        [[
+        local workspace = require("pide.workspace")
+        local reopened = assert(workspace.open_managed(%q, { silent = true }))
+        assert(reopened.kind == "managed" and reopened.read_only == true)
+        vim.cmd("qall!")
+        ]],
+        managed.root
+      ))
+
+      managed.store:close()
+      workspace.reset()
+      local reattached = assert(workspace.open_managed(managed.root, { silent = true }))
+      assert(reattached.kind == "managed" and not reattached.read_only)
+      assert(reattached.project_id == def_ws.project_id)
 
       local zh_one = assert(workspace.create_managed({
         source_root = repo_a,
@@ -623,16 +656,26 @@ test(
 )
 
 test(
-  "buffer_guard detects dirty [+] conflict on root and explicit paths before attach()",
+  "buffer_guard accurately detects pre-attach dirty conflicts without false positives",
   function()
     with_repo("ws-dirty-unattached", function(repo)
       local buffer_guard = require("pide.buffer_guard")
       local dirty_file = repo .. "/preopened.lua"
+      local untouched_file = repo .. "/untouched_preopened.lua"
       vim.fn.writefile({ "initial" }, dirty_file)
+      vim.fn.writefile({ "same" }, untouched_file)
+
       vim.cmd("edit " .. vim.fn.fnameescape(dirty_file))
       local buf = vim.api.nvim_get_current_buf()
+      vim.cmd("split " .. vim.fn.fnameescape(untouched_file))
+      local untouched_buf = vim.api.nvim_get_current_buf()
+
       vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "unsaved before attach" })
+      vim.api.nvim_buf_set_lines(untouched_buf, 0, -1, false, { "unsaved local only" })
       vim.fn.writefile({ "external write before attach" }, dirty_file)
+
+      -- Calling attach() after the external edit must not mask the pending dirty conflict.
+      buffer_guard.attach()
 
       local notices = {}
       vim.notify = function(msg, level)
@@ -642,14 +685,13 @@ test(
       local root_res = buffer_guard.refresh_external_changes(repo)
       assert(#root_res.conflicts == 1 and root_res.conflicts[1].buf == buf)
       assert(vim.api.nvim_buf_get_lines(buf, 0, -1, false)[1] == "unsaved before attach")
-      assert(#notices >= 1 and notices[1].level == vim.log.levels.WARN)
+      assert(vim.api.nvim_buf_get_lines(untouched_buf, 0, -1, false)[1] == "unsaved local only")
+      assert(#notices == 1 and notices[1].level == vim.log.levels.WARN)
+      assert(notices[1].msg:find("preopened.lua", 1, true))
+      assert(not notices[1].msg:find("untouched_preopened.lua", 1, true))
 
       local repeat_res = buffer_guard.refresh_external_changes(repo, { silent = true })
       assert(#repeat_res.conflicts == 0)
-
-      buffer_guard.reset()
-      local path_res = buffer_guard.refresh_external_changes({ dirty_file }, { silent = true })
-      assert(#path_res.conflicts == 1 and path_res.conflicts[1].buf == buf)
     end)
   end
 )

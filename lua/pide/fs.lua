@@ -1,34 +1,10 @@
---- Low-level POSIX filesystem I/O and mount-table network-FS probing (ADR-0002, ADR-0005).
+--- Low-level POSIX file reading and atomic write primitives (ADR-0002).
 local util = require("pide.util")
 
 local M = {}
 
 local uv = vim.uv
-
-M.FILE_MODE_PRIVATE = tonumber("600", 8)
-
-local NETWORK_FS_TYPES = {
-  nfs = true,
-  nfs4 = true,
-  cifs = true,
-  smb = true,
-  smb2 = true,
-  smb3 = true,
-  smbfs = true,
-  sshfs = true,
-  ["fuse.sshfs"] = true,
-  afpfs = true,
-  webdav = true,
-  davfs = true,
-  ["9p"] = true,
-  ceph = true,
-  lustre = true,
-  glusterfs = true,
-  gpfs = true,
-  ncpfs = true,
-  ocfs2 = true,
-  gfs2 = true,
-}
+local FILE_MODE_PRIVATE = tonumber("600", 8)
 
 ---@param path string
 ---@return string|nil, string|nil
@@ -58,7 +34,7 @@ end
 ---@param sync boolean
 ---@return boolean, string|nil
 function M.write_staged_file(path, content, sync)
-  local fd, open_err = uv.fs_open(path, "w", M.FILE_MODE_PRIVATE)
+  local fd, open_err = uv.fs_open(path, "w", FILE_MODE_PRIVATE)
   if not fd then
     return false, open_err
   end
@@ -83,66 +59,30 @@ function M.write_staged_file(path, content, sync)
   return true, nil
 end
 
-local function find_mount_type(real_path, text, parse_line)
-  if not text or text == "" then
-    return nil
-  end
-  local best_len = -1
-  local best_type = nil
-  for line in text:gmatch("[^\r\n]+") do
-    local mp, fstype = parse_line(line)
-    -- >= ensures later overmounts (e.g. nfs mounted over autofs at the same path) win.
-    if mp and fstype and util.is_path_within(real_path, mp) and #mp >= best_len then
-      best_len = #mp
-      best_type = fstype
-    end
-  end
-  return best_type
-end
+---@param target_path string
+---@param content string
+---@param sync boolean
+---@return boolean, string|nil
+function M.write_file_atomic(target_path, content, sync)
+  local dir = vim.fn.fnamemodify(target_path, ":h")
+  local tmp_path = string.format("%s.tmp.%s", target_path, util.unique_token())
 
-local function parse_proc_mount_line(line)
-  local _, mp, fstype = line:match("^(%S+)%s+(%S+)%s+(%S+)")
-  if not mp or not fstype then
-    return nil, nil
+  local ok_stage, stage_err = M.write_staged_file(tmp_path, content, sync)
+  if not ok_stage then
+    return false, stage_err
   end
-  return mp:gsub("\\040", " "), fstype:lower()
-end
 
-local function parse_mount_cmd_line(line)
-  local mp, fstype = line:match("^.+ on (.+) type (%S+) %(")
-  if mp and fstype then
-    return mp, fstype:lower()
+  local ok_ren, ren_err = uv.fs_rename(tmp_path, target_path)
+  if not ok_ren then
+    uv.fs_unlink(tmp_path)
+    return false, ren_err
   end
-  local mac_mp, opts = line:match("^.+ on (.+) %(([^)]+)%)$")
-  if mac_mp and opts then
-    local mac_type = vim.trim(opts:match("^([^,%s]+)") or ""):lower()
-    if mac_type ~= "" then
-      return mac_mp, mac_type
-    end
-  end
-  return nil, nil
-end
 
----@param path string
----@return string|nil
-function M.detect_type(path)
-  local real_path = util.normalize_path(path)
-  local from_proc =
-    find_mount_type(real_path, M.read_file("/proc/self/mounts"), parse_proc_mount_line)
-  if from_proc then
-    return from_proc
+  if sync then
+    M.fsync_dir(dir)
   end
-  local res = vim.system({ "mount" }, { text = true, env = { LC_ALL = "C" } }):wait()
-  if res.code ~= 0 then
-    return nil
-  end
-  return find_mount_type(real_path, res.stdout, parse_mount_cmd_line)
-end
 
----@param fstype string|nil
----@return boolean
-function M.is_network_type(fstype)
-  return type(fstype) == "string" and NETWORK_FS_TYPES[fstype:lower()] == true
+  return true, nil
 end
 
 return M

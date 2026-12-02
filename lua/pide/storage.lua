@@ -1,6 +1,7 @@
 --- Atomic `.pide/` workspace persistence and Git local exclude management (ADR-0002).
 local fs = require("pide.fs")
 local lock = require("pide.lock")
+local mount = require("pide.mount")
 local util = require("pide.util")
 
 local M = {}
@@ -12,28 +13,6 @@ local EXCLUDE_ENTRY = ".pide/"
 
 local active_stores = {}
 local leave_autocmd_id = nil
-
-local function write_file_atomic(target_path, content, sync)
-  local dir = vim.fn.fnamemodify(target_path, ":h")
-  local tmp_path = string.format("%s.tmp.%s", target_path, util.unique_token())
-
-  local ok_stage, stage_err = fs.write_staged_file(tmp_path, content, sync)
-  if not ok_stage then
-    return false, stage_err
-  end
-
-  local ok_ren, ren_err = uv.fs_rename(tmp_path, target_path)
-  if not ok_ren then
-    uv.fs_unlink(tmp_path)
-    return false, ren_err
-  end
-
-  if sync then
-    fs.fsync_dir(dir)
-  end
-
-  return true, nil
-end
 
 local function is_storage_tmp(name)
   return vim.endswith(name, ".tmp") or name:find("%.tmp%.") ~= nil
@@ -77,16 +56,16 @@ local function ensure_leave_autocmd()
 end
 
 ---@param root string
----@return boolean, string|nil
+---@return boolean, string|nil, string|nil
 function M.ensure_git_exclude(root)
   local stdout, err = util.run_git(root, { "rev-parse", "--git-path", "info/exclude" })
   if not stdout then
-    return false, err
+    return false, err, "not_git"
   end
 
   local exclude_path = util.resolve_path(root, stdout)
   if not exclude_path then
-    return false, "empty info/exclude path"
+    return false, "empty info/exclude path", "write_failed"
   end
 
   vim.fn.mkdir(vim.fn.fnamemodify(exclude_path, ":h"), "p")
@@ -97,7 +76,7 @@ function M.ensure_git_exclude(root)
     for line in existing:gmatch("[^\r\n]+") do
       local trimmed = vim.trim(line)
       if trimmed == EXCLUDE_ENTRY or trimmed == ".pide" then
-        return true, nil
+        return true, nil, nil
       end
     end
   end
@@ -107,7 +86,12 @@ function M.ensure_git_exclude(root)
     prefix = prefix .. "\n"
   end
 
-  return write_file_atomic(exclude_path, prefix .. EXCLUDE_ENTRY .. "\n", true)
+  local ok_write, write_err =
+    fs.write_file_atomic(exclude_path, prefix .. EXCLUDE_ENTRY .. "\n", true)
+  if not ok_write then
+    return false, write_err, "write_failed"
+  end
+  return true, nil, nil
 end
 
 local Store = {}
@@ -170,7 +154,7 @@ function Store:write_json(rel_path, value, opts)
   local full_path = self.pide_dir .. "/" .. rel_path
   vim.fn.mkdir(vim.fn.fnamemodify(full_path, ":h"), "p")
   local sync = not opts or opts.sync ~= false
-  return write_file_atomic(full_path, encoded .. "\n", sync)
+  return fs.write_file_atomic(full_path, encoded .. "\n", sync)
 end
 
 ---@param rel_path string
@@ -238,8 +222,9 @@ function Store:close()
   self.closed = true
   active_stores[self.pide_dir] = nil
 
-  if not self.read_only then
-    lock.release(self.lock_path, self.lock_payload)
+  if self._lock_handle then
+    self._lock_handle:release()
+    self._lock_handle = nil
   end
 end
 
@@ -248,12 +233,11 @@ local function make_store(real_root, state)
   local store = setmetatable({
     root = real_root,
     pide_dir = pide_dir,
-    lock_path = pide_dir .. "/lock",
     read_only = state.read_only,
-    lock_payload = state.lock_payload,
     lock_owner = state.lock_owner,
     lock_reason = state.lock_reason,
     closed = false,
+    _lock_handle = state.lock_handle,
     _pending_writes = {},
     _before_close = {},
   }, Store)
@@ -285,8 +269,8 @@ local function detect_network_fs_path(real_root, pide_dir)
     table.insert(candidates, sessions_dir)
   end
   for _, candidate in ipairs(candidates) do
-    local fs_type = fs.detect_type(candidate)
-    if fs.is_network_type(fs_type) then
+    local fs_type = mount.detect_type(candidate)
+    if mount.is_network_type(fs_type) then
       return fs_type, candidate
     end
   end
@@ -295,15 +279,14 @@ end
 
 ---@param root string
 ---@param opts? { silent?: boolean }
----@return table|nil, string|nil
+---@return table
 function M.open(root, opts)
   opts = opts or {}
   local real_root = util.normalize_path(root)
   local pide_dir = real_root .. "/.pide"
-  local lock_path = pide_dir .. "/lock"
 
   if active_stores[pide_dir] and not active_stores[pide_dir].closed then
-    return active_stores[pide_dir], nil
+    return active_stores[pide_dir]
   end
 
   local net_fs, net_path = detect_network_fs_path(real_root, pide_dir)
@@ -313,32 +296,27 @@ function M.open(root, opts)
       nil,
       string.format("network filesystem (%s at %s) is unsupported for writes", net_fs, net_path),
       opts.silent
-    ),
-      nil
+    )
   end
 
-  -- Probe any existing lock before mutating directories or Git exclude files.
-  local probe_state, existing_owner, probe_reason = lock.probe(lock_path)
+  -- Avoid mutating directories or Git exclude files when a second instance hits an active lock.
+  local probe_state, existing_owner, probe_reason = lock.probe(pide_dir)
   if probe_state ~= "absent" and probe_state ~= "stale" then
-    return open_read_only(real_root, existing_owner, probe_reason, opts.silent), nil
+    return open_read_only(real_root, existing_owner, probe_reason, opts.silent)
   end
 
   vim.fn.mkdir(pide_dir, "p")
 
-  local locked, payload_or_owner, lock_reason = lock.acquire(lock_path)
-  if not locked then
-    return open_read_only(real_root, payload_or_owner, lock_reason, opts.silent), nil
+  local acquired = lock.acquire(pide_dir)
+  if not acquired.handle then
+    return open_read_only(real_root, acquired.owner, acquired.reason, opts.silent)
   end
 
   for _, sub in ipairs(SUBDIRS) do
     vim.fn.mkdir(pide_dir .. "/" .. sub, "p")
   end
-  local exclude_ok, exclude_err = M.ensure_git_exclude(real_root)
-  if
-    not exclude_ok
-    and not opts.silent
-    and util.run_git(real_root, { "rev-parse", "--git-dir" })
-  then
+  local exclude_ok, exclude_err, exclude_code = M.ensure_git_exclude(real_root)
+  if not exclude_ok and exclude_code ~= "not_git" and not opts.silent then
     util.notify(
       string.format("failed to add .pide/ to git info/exclude: %s", tostring(exclude_err)),
       vim.log.levels.WARN
@@ -350,9 +328,8 @@ function M.open(root, opts)
 
   return make_store(real_root, {
     read_only = false,
-    lock_payload = payload_or_owner,
-  }),
-    nil
+    lock_handle = acquired.handle,
+  })
 end
 
 function M.close_all()
