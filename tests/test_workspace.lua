@@ -529,13 +529,20 @@ test(
         managed.root
       ))
 
+      git(managed.root, "add", "README.md")
+      git(managed.root, "commit", "-m", "worktree commit")
+      local wt_tip = git(managed.root, "rev-parse", "HEAD")
+      assert(wt_tip ~= head_a)
+
       managed.store:close()
       workspace.reset()
-      local reattached =
-        assert(workspace.open_managed(managed.root, { base_ref = "main", silent = true }))
+      local reattached = assert(workspace.open_managed(managed.root, { silent = true }))
       assert(reattached.kind == "managed" and not reattached.read_only)
       assert(reattached.project_id == def_ws.project_id)
-      assert(reattached.base_ref == head_a, "open_managed must resolve base_ref to commit SHA")
+      assert(
+        reattached.base_ref == head_a,
+        "open_managed must retain original persisted base_ref SHA across commits"
+      )
 
       local subdir = repo_a .. "/nested/sub"
       mkdir_p(subdir)
@@ -678,6 +685,8 @@ test(
       vim.o.autoread = false
 
       local ok_inner, err_inner = pcall(function()
+        buffer_guard.track_new_files()
+
         local clean_file = repo .. "/clean_noautoread.lua"
         local dirty_file = repo .. "/preopened.lua"
         local untouched_file = repo .. "/untouched_preopened.lua"
@@ -699,11 +708,11 @@ test(
         vim.api.nvim_buf_set_lines(untouched_buf, 0, -1, false, { "unsaved local only" })
         vim.api.nvim_buf_set_lines(new_buf, 0, -1, false, { "unsaved new before attach" })
 
-        buffer_guard.attach()
-
         vim.fn.writefile({ "clean-v2" }, clean_file)
         vim.fn.writefile({ "external write" }, dirty_file)
         vim.fn.writefile({ "external create" }, new_file)
+
+        buffer_guard.attach()
 
         local notices = {}
         vim.notify = function(msg, level)
@@ -725,12 +734,11 @@ test(
         local repeat_res = buffer_guard.refresh_external_changes(repo, { silent = true })
         assert(#repeat_res.conflicts == 0)
 
-        buffer_guard.reset()
-        local explicit_res = buffer_guard.refresh_external_changes(
-          { dirty_file },
+        local untouched_explicit = buffer_guard.refresh_external_changes(
+          { untouched_file },
           { silent = true }
         )
-        assert(#explicit_res.conflicts == 1 and explicit_res.conflicts[1].buf == buf)
+        assert(#untouched_explicit.conflicts == 0)
       end)
       vim.o.autoread = orig_autoread
       if not ok_inner then

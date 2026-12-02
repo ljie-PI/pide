@@ -217,7 +217,7 @@ function Store:close()
   for _, hook in ipairs(self._before_close) do
     pcall(hook, self)
   end
-  self:flush()
+  pcall(self.flush, self)
 
   self.closed = true
   active_stores[self.pide_dir] = nil
@@ -322,6 +322,12 @@ function M.open(root, opts)
     read_only = false,
     lock_handle = acquired.handle,
   })
+end
+
+---@param root string
+---@return boolean
+function M.exists(root)
+  return vim.fn.isdirectory(util.normalize_path(root) .. "/.pide") == 1
 end
 
 function M.close_all()

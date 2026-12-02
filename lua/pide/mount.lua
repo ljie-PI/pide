@@ -27,6 +27,28 @@ local NETWORK_FS_TYPES = {
   gfs2 = true,
 }
 
+local uv = vim.uv
+
+local function path_within_normalized(real_path, norm_mp)
+  if norm_mp == "/" then
+    return vim.startswith(real_path, "/")
+  end
+  return real_path == norm_mp or vim.startswith(real_path, norm_mp .. "/")
+end
+
+local function normalize_mountpoint(mp)
+  if #mp > 1 and vim.endswith(mp, "/") then
+    mp = mp:sub(1, -2)
+  end
+  -- Avoid calling fs_realpath on arbitrary unrelated mounts (which can stall on dead NFS mounts);
+  -- only resolve symlinks (e.g. macOS /var -> /private/var) when lstat reports a link.
+  local lst = uv.fs_lstat(mp)
+  if lst and lst.type == "link" then
+    return uv.fs_realpath(mp) or mp
+  end
+  return mp
+end
+
 local function find_mount_type(real_path, text, parse_line)
   if not text or text == "" then
     return nil
@@ -36,11 +58,9 @@ local function find_mount_type(real_path, text, parse_line)
   for line in text:gmatch("[^\r\n]+") do
     local mp, fstype = parse_line(line)
     if mp and fstype then
-      -- Compare normalized mount path length so symlinked mounts (e.g. macOS /var -> /private/var)
-      -- rank accurately against canonical parent mounts.
-      local norm_mp = util.normalize_path(mp)
+      local norm_mp = normalize_mountpoint(mp)
       -- >= ensures later overmounts (e.g. nfs mounted over autofs at the same path) win.
-      if util.is_path_within(real_path, norm_mp) and #norm_mp >= best_len then
+      if path_within_normalized(real_path, norm_mp) and #norm_mp >= best_len then
         best_len = #norm_mp
         best_type = fstype
       end

@@ -218,7 +218,7 @@ local function open_existing_workspace(root, expected_kind, opts)
   if expected_kind == "managed" and not id_info.is_linked_worktree then
     return nil, "main repository root cannot be opened as managed workspace"
   end
-  if expected_kind == "managed" and vim.fn.isdirectory(id_info.root .. "/.pide") == 0 then
+  if expected_kind == "managed" and not storage.exists(id_info.root) then
     return nil, "external worktree without .pide/ is not a managed workspace"
   end
 
@@ -229,23 +229,26 @@ local function open_existing_workspace(root, expected_kind, opts)
     return M.switch(existing.id)
   end
 
-  local resolved_base = id_info.head_sha
+  local store = storage.open(id_info.root, { silent = opts.silent })
+  local meta = store:read_json("workspace.json", nil)
+  local resolved_base = (type(meta) == "table" and meta.base_ref) or id_info.head_sha
   if opts.base_ref then
     local sha, sha_err = resolve_commit_sha(id_info.root, opts.base_ref)
     if not sha then
+      store:close()
       return nil, sha_err
     end
     resolved_base = sha
   end
 
-  local store = storage.open(id_info.root, { silent = opts.silent })
   local ws = register_workspace({
     kind = expected_kind,
     project_id = id_info.project_id,
     root = id_info.root,
-    name = opts.name,
+    name = opts.name or (type(meta) == "table" and meta.name) or nil,
     branch = id_info.branch,
     base_ref = resolved_base,
+    initial_prompt = type(meta) == "table" and meta.initial_prompt or nil,
     store = store,
   })
   return M.switch(ws.id)
@@ -310,6 +313,13 @@ function M.create_managed(opts)
 
   local real_root = util.normalize_path(target_path)
   local store = storage.open(real_root, { silent = opts.silent })
+  store:write_json("workspace.json", {
+    kind = "managed",
+    name = display_name,
+    branch = branch,
+    base_ref = resolved_base,
+    initial_prompt = opts.initial_prompt,
+  })
 
   return register_workspace({
     kind = "managed",

@@ -8,6 +8,7 @@ local uv = vim.uv
 
 local disk_snapshots = {}
 local augroup_id = nil
+local new_file_augroup_id = nil
 
 local function read_disk_snapshot(path)
   local st = uv.fs_stat(path)
@@ -75,7 +76,7 @@ local function build_target_matcher(target)
     local root = util.normalize_path(target)
     return function(real_path)
       return util.is_path_within(real_path, root)
-    end, false
+    end
   end
   if type(target) == "table" then
     local path_set = {}
@@ -84,28 +85,35 @@ local function build_target_matcher(target)
     end
     return function(real_path)
       return path_set[real_path] == true
-    end, true
+    end
   end
   return function()
     return false
-  end, false
+  end
 end
 
-local function refresh_clean_buffer(buf, real_path, curr_snapshot)
+local function run_scoped_checktime(buf, on_changed)
+  local grp = vim.api.nvim_create_augroup("PideBufferGuardChecktime", { clear = true })
+  vim.api.nvim_create_autocmd("FileChangedShell", {
+    group = grp,
+    buffer = buf,
+    callback = on_changed,
+  })
+  pcall(vim.cmd, "silent! checktime " .. buf)
+  pcall(vim.api.nvim_del_augroup_by_id, grp)
+end
+
+local function refresh_clean_buffer(buf, real_path, prev_snapshot, curr_snapshot)
+  if prev_snapshot and not snapshot_changed(prev_snapshot, curr_snapshot) then
+    return false
+  end
   local before_lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
   local before_tick = vim.api.nvim_buf_get_changedtick(buf)
 
   -- Scoped FileChangedShell forces non-interactive reload even when 'autoread' is disabled.
-  local grp = vim.api.nvim_create_augroup("PideBufferGuardReload", { clear = true })
-  vim.api.nvim_create_autocmd("FileChangedShell", {
-    group = grp,
-    buffer = buf,
-    callback = function()
-      vim.v.fcs_choice = "reload"
-    end,
-  })
-  vim.cmd("silent! checktime " .. buf)
-  vim.api.nvim_del_augroup_by_id(grp)
+  run_scoped_checktime(buf, function()
+    vim.v.fcs_choice = "reload"
+  end)
 
   local after_lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
   local after_tick = vim.api.nvim_buf_get_changedtick(buf)
@@ -125,7 +133,40 @@ local function refresh_clean_buffer(buf, real_path, curr_snapshot)
   return not lines_equal(before_lines, after_lines)
 end
 
+local function detect_unattached_dirty_conflict(buf, curr)
+  -- BufNewFile triggers a blocking W13 prompt on :checktime; check disk existence directly instead.
+  if vim.b[buf].pide_unwritten_new then
+    return curr.exists
+  end
+  local changed = false
+  run_scoped_checktime(buf, function()
+    changed = true
+    vim.v.fcs_choice = ""
+  end)
+  return changed
+end
+
+function M.track_new_files()
+  if new_file_augroup_id then
+    return
+  end
+  new_file_augroup_id = vim.api.nvim_create_augroup("PideBufferGuardNewFile", { clear = true })
+  vim.api.nvim_create_autocmd("BufNewFile", {
+    group = new_file_augroup_id,
+    callback = function(ev)
+      vim.b[ev.buf].pide_unwritten_new = true
+    end,
+  })
+  vim.api.nvim_create_autocmd({ "BufReadPost", "BufWritePost" }, {
+    group = new_file_augroup_id,
+    callback = function(ev)
+      vim.b[ev.buf].pide_unwritten_new = nil
+    end,
+  })
+end
+
 local function ensure_autocmds()
+  M.track_new_files()
   if augroup_id then
     return
   end
@@ -146,11 +187,6 @@ end
 
 function M.attach()
   ensure_autocmds()
-  for _, buf in ipairs(vim.api.nvim_list_bufs()) do
-    if not disk_snapshots[buf] then
-      record_buf_snapshot(buf)
-    end
-  end
 end
 
 ---@param target string|string[]
@@ -158,7 +194,7 @@ end
 ---@return { refreshed: table[], conflicts: table[] }
 function M.refresh_external_changes(target, opts)
   opts = opts or {}
-  local matches_target, is_explicit_paths = build_target_matcher(target)
+  local matches_target = build_target_matcher(target)
   local refreshed = {}
   local conflicts = {}
 
@@ -169,14 +205,17 @@ function M.refresh_external_changes(target, opts)
       local prev = disk_snapshots[buf]
 
       if vim.bo[buf].modified then
-        -- Never invoke checktime on dirty buffers so interactive W12/W13 prompts cannot stall TUI.
-        local changed = (prev ~= nil and snapshot_changed(prev, curr))
-          or (prev == nil and is_explicit_paths)
+        local changed
+        if prev ~= nil then
+          changed = snapshot_changed(prev, curr)
+        else
+          changed = detect_unattached_dirty_conflict(buf, curr)
+        end
         if changed then
           table.insert(conflicts, { buf = buf, path = real_path })
         end
         disk_snapshots[buf] = curr
-      elseif curr.exists and refresh_clean_buffer(buf, real_path, curr) then
+      elseif curr.exists and refresh_clean_buffer(buf, real_path, prev, curr) then
         table.insert(refreshed, { buf = buf, path = real_path })
       end
     end
@@ -208,6 +247,10 @@ function M.reset()
   if augroup_id then
     pcall(vim.api.nvim_del_augroup_by_id, augroup_id)
     augroup_id = nil
+  end
+  if new_file_augroup_id then
+    pcall(vim.api.nvim_del_augroup_by_id, new_file_augroup_id)
+    new_file_augroup_id = nil
   end
   disk_snapshots = {}
 end
