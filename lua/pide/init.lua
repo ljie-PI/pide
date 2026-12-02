@@ -7,8 +7,10 @@ local defaults = {
     provider = nil,
     model = nil,
     thinking = nil,
+    models = nil,
   },
   keys = {
+    prefix = "<leader>a",
     send_key = "<C-CR>",
     composer_send_fallback = "<C-x><CR>",
   },
@@ -35,6 +37,7 @@ function M.setup(opts)
   merged.agent.command = M.normalize_command(merged.agent.command)
   M.config = merged
   require("pide.tabline").enable()
+  require("pide.keys").setup(merged.keys)
   return M.config
 end
 

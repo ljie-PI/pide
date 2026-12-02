@@ -11,6 +11,7 @@ local tabs_by_ws = {}
 local active_idx_by_ws = {}
 local last_file_ws_by_tab = {}
 local before_switch_hooks = {}
+local after_switch_hooks = {}
 local tabline_augroup = nil
 local thread_event_unsub = nil
 local in_switch = false
@@ -382,6 +383,9 @@ function M.activate_tab(idx, ws_id, opts)
 
   active_idx_by_ws[target_ws] = idx
   vim.cmd("redrawtabline")
+  for _, hook in ipairs(after_switch_hooks) do
+    pcall(hook, next_tab)
+  end
   return next_tab, nil
 end
 
@@ -442,6 +446,37 @@ function M.open_thread(thread_id, opts)
   return th, nil
 end
 
+---@param opts? { thread_id?: string, create?: boolean }
+---@return table|nil, string|nil
+function M.resolve_active_thread(opts)
+  opts = opts or {}
+  if opts.thread_id then
+    local explicit = thread.get(opts.thread_id)
+    if not explicit then
+      return nil, "unknown thread: " .. tostring(opts.thread_id)
+    end
+    return explicit, nil
+  end
+  local ws_id = M.active_ws_id()
+  local ws = (ws_id and workspace.get(ws_id)) or workspace.current()
+  if not ws then
+    return nil, "no active workspace"
+  end
+  local active_id = views.active_thread_id()
+  local th = active_id and thread.get(active_id) or nil
+  if th and th.ws_id == ws.id then
+    return th, nil
+  end
+  local list = thread.list(ws.id)
+  if list[1] then
+    return list[1], nil
+  end
+  if opts.create then
+    return thread.create({ ws_id = ws.id })
+  end
+  return nil, "no active thread"
+end
+
 ---@return string|nil
 function M.active_ws_id()
   local tab = current_tab()
@@ -494,6 +529,19 @@ function M._click_tab(idx)
   M.activate_tab(idx)
 end
 
+---@param idx integer
+function M._click_thread_chip(idx)
+  local ws_id = current_ws_id()
+  if not ws_id then
+    return
+  end
+  local list = thread.list(ws_id)
+  local target = list[idx]
+  if target then
+    M.open_thread(target.id)
+  end
+end
+
 ---@return string
 function M.render()
   local ws = workspace.current()
@@ -544,6 +592,19 @@ function M.on_before_switch(fn)
   end
 end
 
+---@param fn fun(next_tab: table)
+---@return fun() unsubscribe
+function M.on_after_switch(fn)
+  table.insert(after_switch_hooks, fn)
+  return function()
+    for i = #after_switch_hooks, 1, -1 do
+      if after_switch_hooks[i] == fn then
+        table.remove(after_switch_hooks, i)
+      end
+    end
+  end
+end
+
 function M.reset()
   if thread_event_unsub then
     thread_event_unsub()
@@ -557,6 +618,7 @@ function M.reset()
   active_idx_by_ws = {}
   last_file_ws_by_tab = {}
   before_switch_hooks = {}
+  after_switch_hooks = {}
   in_switch = false
 end
 

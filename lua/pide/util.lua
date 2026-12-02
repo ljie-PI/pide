@@ -91,6 +91,7 @@ function M.clear_panel_window_opts(win, saved_fold)
   end
   vim.wo[win].winfixbuf = false
   vim.wo[win].winfixheight = false
+  vim.wo[win].winfixwidth = false
   vim.wo[win].winbar = ""
   if saved_fold then
     vim.wo[win].foldmethod = saved_fold.foldmethod
