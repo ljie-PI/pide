@@ -47,6 +47,7 @@ function M.for_thread(th, hooks)
       active_turn = nil,
       in_flight_prompt_text = nil,
       run_gen = 0,
+      pi_streaming = false,
       abort_settled = true,
       reconciling = false,
       reconcile_waiters = {},
@@ -262,6 +263,7 @@ function Runtime:handle_event(ev)
   local ev_type = ev.type
 
   if ev_type == "agent_start" then
+    self.pi_streaming = true
     self.stream_text = ""
     self.stream_thinking = ""
     self.last_usage = nil
@@ -297,9 +299,12 @@ function Runtime:handle_event(ev)
     self.hooks.on_event({ type = "needs_input", thread_id = th.id, request = ev })
   elseif ev_type == "aborted" then
     th.pending_ui_request = nil
+    self.pi_streaming = false
     self.hooks.on_event({ type = "aborted", thread_id = th.id })
   elseif ev_type == "agent_end" then
     th.pending_ui_request = nil
+    -- Pi is already idle on agent_end; prevent concurrent send() from issuing idle steer/follow_up.
+    self.pi_streaming = false
     local gen = self.run_gen
     local was_aborted = ev.aborted == true or self.last_stop_reason == "aborted"
     self:reconcile_async(function()
@@ -316,6 +321,7 @@ function Runtime:handle_event(ev)
     end)
   elseif ev_type == "error" then
     th.pending_ui_request = nil
+    self.pi_streaming = false
     self:set_status("failed")
     self.hooks.on_event({ type = "error", thread_id = th.id, error = ev.error or ev.message })
   end
@@ -343,6 +349,7 @@ function Runtime:ensure_client(opts)
     cwd = ws.root,
     session_dir = ws.root .. "/.pide/sessions",
     session_file = th.session_file,
+    session_id = th.backend_session_id,
     provider = th.provider,
     model = th.model,
     thinking = th.thinking,
@@ -356,6 +363,7 @@ function Runtime:ensure_client(opts)
       if self.client == client then
         self.client = nil
       end
+      self.pi_streaming = false
       self.abort_settled = true
       th.pending_ui_request = nil
       if th.status == "running" or th.status == "needs_input" then
@@ -379,6 +387,43 @@ function Runtime:ensure_client(opts)
   return client, nil
 end
 
+function Runtime:wait_for_reconcile()
+  if self.reconciling then
+    vim.wait(1000, function()
+      return not self.reconciling
+    end, 10)
+  end
+end
+
+---@param payload table
+---@return boolean, string|nil
+function Runtime:start_prompt(payload)
+  local client, client_err = self:ensure_client()
+  if not client then
+    self:set_status("failed")
+    return false, client_err
+  end
+
+  self.run_gen = self.run_gen + 1
+  self.pi_streaming = true
+  self.in_flight_prompt_text = payload.text
+  self.active_turn = {
+    comment_ids = payload.comment_ids,
+    comment_dispatches = payload.comment_dispatches,
+  }
+  self:set_status("running")
+
+  local ok_p, p_err = client:call_sync("prompt", 5000, payload.text)
+  if not ok_p then
+    self.pi_streaming = false
+    self.in_flight_prompt_text = nil
+    self.active_turn = nil
+    self:set_status("failed")
+    return false, p_err
+  end
+  return true, nil
+end
+
 ---@param clear_pi_queue boolean
 function Runtime:abort(clear_pi_queue)
   local th = self.thread
@@ -391,7 +436,9 @@ function Runtime:abort(clear_pi_queue)
     client:call_sync("clear_queue", 1000)
   end
   self.run_gen = self.run_gen + 1
+  self.pi_streaming = false
   self.in_flight_prompt_text = nil
+  self.active_turn = nil
   self.abort_settled = not was_active
   client:call_sync("abort", 1000)
   if was_active then
@@ -400,6 +447,34 @@ function Runtime:abort(clear_pi_queue)
       return self.abort_settled
     end, 10)
   end
+end
+
+---@return boolean, string|nil
+function Runtime:compact()
+  local th = self.thread
+  local client, client_err = self:ensure_client()
+  if not client then
+    return false, client_err
+  end
+  local was_active = th.status == "running" or th.status == "needs_input"
+  -- Fence any aborted in-flight turn so its trailing turn_end/agent_end cannot race compact.
+  self.run_gen = self.run_gen + 1
+  self.pi_streaming = false
+  self.in_flight_prompt_text = nil
+  self.active_turn = nil
+  self.abort_settled = not was_active
+
+  local ok_c, c_err = client:call_sync("compact", 5000)
+  if not ok_c then
+    return false, c_err
+  end
+  if was_active then
+    vim.wait(300, function()
+      return self.abort_settled
+    end, 10)
+    self:set_status("idle")
+  end
+  return true, nil
 end
 
 function M.reset()

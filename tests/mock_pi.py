@@ -64,8 +64,19 @@ class MockPi:
         self.entry_seq = 0
         self.children = []
 
-        if opts["session"] and os.path.isfile(opts["session"]):
-            self.session_file = opts["session"]
+        session_arg = opts["session"]
+        resolved_session = None
+        if session_arg:
+            if os.path.isfile(session_arg):
+                resolved_session = session_arg
+            else:
+                for fname in sorted(os.listdir(self.session_dir)):
+                    if fname.endswith(".jsonl") and session_arg in fname:
+                        resolved_session = os.path.join(self.session_dir, fname)
+                        break
+
+        if resolved_session:
+            self.session_file = resolved_session
             self._load_session_file(self.session_file)
         else:
             self.session_id = str(uuid.uuid4())

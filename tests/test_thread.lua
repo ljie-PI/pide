@@ -483,6 +483,73 @@ test(
   end
 )
 
+test(
+  "restore isolates cross-workspace legacy IDs and resumes by backend_session_id alone",
+  function()
+    with_workspace("th-cross-ws", function(ws1)
+      local thread = require("pide.thread")
+      local workspace = require("pide.workspace")
+
+      local th1 = assert(thread.create({ ws_id = ws1.id, title = "WS1" }))
+      assert(thread.send(th1.id, "from ws1"))
+      assert(vim.wait(3000, function()
+        return th1.status == "idle"
+      end))
+      local sid = th1.backend_session_id
+      assert(type(sid) == "string" and sid ~= "")
+
+      local wt_base = make_temp_dir("th-cross-wt")
+      local ok_inner, err_inner = pcall(function()
+        local ws2 = assert(workspace.create_managed({
+          source_root = ws1.root,
+          name = "ws2",
+          branch = "feat/ws2-threads",
+          worktree_base = wt_base,
+          silent = true,
+        }))
+
+        assert(ws1.store:write_json("threads.json", {
+          threads = {
+            {
+              id = "t1",
+              title = "Legacy WS1",
+              status = "idle",
+              backend_session_id = sid,
+              messages = {},
+            },
+          },
+        }))
+        assert(ws2.store:write_json("threads.json", {
+          threads = {
+            {
+              id = "t1",
+              title = "Legacy WS2",
+              status = "idle",
+              messages = { { role = "user", text = "ws2 note" } },
+            },
+          },
+        }))
+
+        thread.reset()
+        local r1 = assert(thread.restore_workspace(ws1))
+        local r2 = assert(thread.restore_workspace(ws2))
+        assert(#r1 == 1 and #r2 == 1)
+        assert(r1[1].id ~= r2[1].id, "cross-workspace restore must not collide on thread ID")
+        assert(
+          r1[1].backend_session_id == sid,
+          "must resume existing session by backend_session_id"
+        )
+        assert(#r1[1].messages == 2 and r1[1].messages[2].text == "echo:from ws1")
+        assert(thread.get(r1[1].id).ws_id == ws1.id and thread.get(r2[1].id).ws_id == ws2.id)
+      end)
+      rm_rf(wt_base)
+      if not ok_inner then
+        error(err_inner)
+      end
+    end)
+  end
+)
+
 test("initial prompt matching a queued text does not pop the queued item prematurely", function()
   with_workspace("th-same-text", function(ws)
     local thread = require("pide.thread")

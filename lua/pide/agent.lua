@@ -31,9 +31,10 @@ local function build_command(opts)
     table.insert(cmd, "--session-dir")
     table.insert(cmd, opts.session_dir)
   end
-  if opts.session_file then
+  local session_ref = opts.session_file or opts.session_id
+  if session_ref then
     table.insert(cmd, "--session")
-    table.insert(cmd, opts.session_file)
+    table.insert(cmd, session_ref)
   end
   if opts.model then
     local model_arg = opts.provider and (opts.provider .. "/" .. opts.model) or opts.model
@@ -253,34 +254,30 @@ function Client:compact(cb)
   self:request({ type = "compact" }, cb)
 end
 
----@param provider string
----@param model_id string
----@param cb? fun(ok: boolean, state: table|nil, err: string|nil)
-function Client:set_model(provider, model_id, cb)
-  self:request({ type = "set_model", provider = provider, modelId = model_id }, function(ok, _, err)
+local function request_and_sync_state(client, payload, cb)
+  client:request(payload, function(ok, _, err)
     if not ok then
       if cb then
         cb(false, nil, err)
       end
       return
     end
-    self:get_state(cb)
+    client:get_state(cb)
   end)
+end
+
+---@param provider string
+---@param model_id string
+---@param cb? fun(ok: boolean, state: table|nil, err: string|nil)
+function Client:set_model(provider, model_id, cb)
+  request_and_sync_state(self, { type = "set_model", provider = provider, modelId = model_id }, cb)
 end
 
 ---@param level string
 ---@param cb? fun(ok: boolean, state: table|nil, err: string|nil)
 function Client:set_thinking_level(level, cb)
-  self:request({ type = "set_thinking_level", level = level }, function(ok, _, err)
-    if not ok then
-      if cb then
-        cb(false, nil, err)
-      end
-      return
-    end
-    -- Pi silently rewrites invalid thinking levels; always resync from get_state (ADR-0001).
-    self:get_state(cb)
-  end)
+  -- Pi silently rewrites invalid thinking levels; always resync from get_state (ADR-0001).
+  request_and_sync_state(self, { type = "set_thinking_level", level = level }, cb)
 end
 
 ---@param entry_id string

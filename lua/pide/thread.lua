@@ -6,6 +6,7 @@ local thread_queue = require("pide.thread_queue")
 local thread_runtime = require("pide.thread_runtime")
 local thread_store = require("pide.thread_store")
 local transcript = require("pide.transcript")
+local util = require("pide.util")
 local workspace = require("pide.workspace")
 
 local M = {}
@@ -123,7 +124,8 @@ function M.create(opts)
   wire_workspace_hooks(ws)
 
   thread_seq = thread_seq + 1
-  local id = opts.id or ("t" .. tostring(thread_seq))
+  -- Use a unique token so threads from separate workspaces/sessions never collide on restore.
+  local id = opts.id or ("t-" .. util.unique_token())
   local th = thread_store.build_thread(ws, {
     id = id,
     title = opts.title or ("Thread #" .. tostring(thread_seq)),
@@ -177,6 +179,11 @@ function M.send(thread_id, input, opts)
     rt:set_status("idle")
   end
 
+  -- If agent_end already made Pi idle while get_entries reconciliation finishes, wait and prompt.
+  if th.status == "running" and not rt.pi_streaming then
+    rt:wait_for_reconcile()
+  end
+
   if th.status == "running" then
     local lane = (opts.steer or opts.mode == "steer") and "steering" or "follow_up"
     local item = thread_queue.enqueue(th, lane, payload)
@@ -192,25 +199,8 @@ function M.send(thread_id, input, opts)
   end
 
   -- Idle/unread/interrupted/failed: always use `prompt`, never idle `steer`/`follow_up` (ADR-0001).
-  local client, client_err = rt:ensure_client()
-  if not client then
-    rt:set_status("failed")
-    return nil, client_err
-  end
-
-  rt.run_gen = rt.run_gen + 1
-  rt.in_flight_prompt_text = payload.text
-  rt.active_turn = {
-    comment_ids = payload.comment_ids,
-    comment_dispatches = payload.comment_dispatches,
-  }
-  rt:set_status("running")
-
-  local ok_p, p_err = client:call_sync("prompt", 5000, payload.text)
+  local ok_p, p_err = rt:start_prompt(payload)
   if not ok_p then
-    rt.in_flight_prompt_text = nil
-    rt.active_turn = nil
-    rt:set_status("failed")
     return nil, p_err
   end
   return { queued = false, immediate = true }, nil
@@ -283,16 +273,9 @@ function M.compact(thread_id)
     return { rolled = rolled, compacted = false }, nil
   end
 
-  local client, client_err = rt:ensure_client()
-  if not client then
-    return nil, client_err
-  end
-  local ok_c, c_err = client:call_sync("compact", 5000)
+  local ok_c, c_err = rt:compact()
   if not ok_c then
     return nil, c_err
-  end
-  if th.status == "running" or th.status == "needs_input" then
-    rt:set_status("idle")
   end
   persist_workspace(th.ws_id)
   return { rolled = rolled, compacted = true }, nil
@@ -378,15 +361,21 @@ function M.restore_workspace(ws)
         process.kill_verified_orphan(raw.running_process)
       end
 
-      local num = tonumber(raw.id:match("^t(%d+)$"))
-      if num and num > thread_seq then
-        thread_seq = num
+      local restored_id = raw.id
+      if threads[restored_id] then
+        if threads[restored_id].ws_id == ws.id then
+          table.insert(restored, threads[restored_id])
+          goto continue
+        end
+        -- Avoid cross-workspace ID collision when two workspaces persisted identical legacy IDs.
+        restored_id = string.format("%s-%s", raw.id, util.unique_token())
       end
 
       local was_active = raw.status == "running" or raw.status == "needs_input"
       local th = thread_store.build_thread(
         ws,
         vim.tbl_extend("force", raw, {
+          id = restored_id,
           status = (not read_only and was_active) and "interrupted" or (raw.status or "idle"),
           messages = {},
         })
@@ -411,6 +400,7 @@ function M.restore_workspace(ws)
       end
 
       table.insert(restored, th)
+      ::continue::
     end
   end
 

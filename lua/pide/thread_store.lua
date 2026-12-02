@@ -4,7 +4,7 @@ local workspace = require("pide.workspace")
 local M = {}
 
 local THREADS_FILE = "threads.json"
-local wired_stores = {}
+local wired_stores = setmetatable({}, { __mode = "k" })
 
 ---@param ws_id string
 ---@return boolean
@@ -117,7 +117,7 @@ function M.load_workspace(ws)
 end
 
 function M.reset()
-  wired_stores = {}
+  wired_stores = setmetatable({}, { __mode = "k" })
 end
 
 return M
