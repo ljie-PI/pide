@@ -51,6 +51,7 @@ local function with_workspace(prefix, fn)
 
   views.reset()
   tabline.reset()
+  require("pide.thread_actions").reset()
   buffers.reset()
   thread.reset()
   agent.stop_all({ grace_ms = 50, term_ms = 100 })
@@ -79,10 +80,12 @@ end
 
 test("send_keys enforces ADR-0004 contract, rejects banned keys, and parses :PideSend", function()
   local send_keys = require("pide.send_keys")
+  assert(vim.fn.exists(":PideThread") == 2, ":PideThread command must be registered")
   assert(vim.fn.exists(":PideSend") == 2, ":PideSend command must be registered")
   assert(vim.fn.exists(":PideTabNext") == 2, ":PideTabNext command must be registered")
   assert(vim.fn.exists(":PideTabPrev") == 2, ":PideTabPrev command must be registered")
   assert(vim.fn.exists(":PideTab") == 2, ":PideTab command must be registered")
+  assert(vim.o.showtabline == 2, "tabline must be enabled on startup")
 
   local resolved = assert(send_keys.resolve({
     send_key = "<C-CR>",
@@ -202,6 +205,13 @@ test(
       vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Tab>", true, false, true), "x", false)
       assert(views.active_thread_id() == th2.id)
 
+      -- Switching to a file tab preserves active_thread_id so open_thread() resumes th2.
+      vim.cmd("PideTab 1")
+      assert(vim.api.nvim_get_current_buf() == code_buf)
+      assert(views.active_thread_id() == th2.id)
+      local resumed = assert(tabline.open_thread())
+      assert(resumed.id == th2.id, "open_thread must resume previously active thread")
+
       local diff_opened = false
       local diff_idx = assert(tabline.register_diff_tab({
         id = "review",
@@ -289,6 +299,7 @@ test(
       assert(vim.bo[dirty_buf].modified == true)
 
       local th = assert(tabline.open_thread())
+      local renders_before_send = buffers.get_stats(th.id).full_renders
       buffers.set_composer_text(th.id, "check other.lua:2")
       vim.cmd("PideSend")
       assert(vim.wait(3000, function()
@@ -296,6 +307,38 @@ test(
       end))
       assert(buffers.composer_text(th.id) == "", "composer should clear after successful send")
       assert(#th.messages == 2 and th.messages[2].text == "echo:check other.lua:2")
+      assert(
+        buffers.get_stats(th.id).full_renders == renders_before_send + 1,
+        "turn completion must trigger exactly one full re-render"
+      )
+
+      -- Jumping citation from Thread opens clean code split with no leaked winbar.
+      local twin = assert(require("pide.views").current_thread_windows()).twin
+      vim.api.nvim_set_current_win(twin)
+      local tbuf = assert(buffers.get_buffers(th.id)).tbuf
+      local tlines = vim.api.nvim_buf_get_lines(tbuf, 0, -1, false)
+      local cite_row = nil
+      for i, line in ipairs(tlines) do
+        if line:find("other.lua:2", 1, true) then
+          cite_row = i
+          break
+        end
+      end
+      assert(cite_row ~= nil, "transcript must contain cited file:line")
+      vim.api.nvim_win_set_cursor(twin, { cite_row, 0 })
+      vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<CR>", true, false, true), "x", false)
+      assert(vim.api.nvim_buf_get_name(0):find("other.lua", 1, true))
+      assert(vim.wo[0].winbar == "", "citation split must not inherit Thread winbar")
+      assert(vim.wo[0].winfixheight == false)
+      assert(tabline.activate_tab(1))
+      assert(require("pide.views").current_thread_windows() == nil, "file tab must release Thread")
+
+      -- Inline :PideSend works from a file buffer using persisted active_thread_id.
+      vim.cmd("PideSend ping from file")
+      assert(vim.wait(3000, function()
+        return th.status == "unread" and #th.messages >= 4
+      end))
+      assert(tabline.open_thread(th.id))
 
       -- Interrupt rolls queued items back into composer_draft and syncs cbuf immediately.
       assert(thread.send(th.id, "HOLD:2"))

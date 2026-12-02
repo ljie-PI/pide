@@ -81,17 +81,23 @@ function M.format_hint(resolved)
   return table.concat(parts, " / ")
 end
 
+---@param keys_cfg? table
+---@return { send_key: string, fallback_key: string }, string|nil
+function M.resolve_or_default(keys_cfg)
+  local resolved, err = M.resolve(keys_cfg)
+  return resolved or {
+    send_key = DEFAULT_SEND_KEY,
+    fallback_key = DEFAULT_FALLBACK_KEY,
+  },
+    err
+end
+
 ---@param buf integer
 ---@param keys_cfg? table
 ---@param on_send fun()
 ---@return { send_key: string, fallback_key: string }, string|nil
 function M.bind_composer(buf, keys_cfg, on_send)
-  local resolved, err = M.resolve(keys_cfg)
-  local effective = resolved
-    or {
-      send_key = DEFAULT_SEND_KEY,
-      fallback_key = DEFAULT_FALLBACK_KEY,
-    }
+  local effective, err = M.resolve_or_default(keys_cfg)
   local map_opts = { buffer = buf, silent = true, nowait = true, desc = "Pide send prompt" }
   vim.keymap.set({ "n", "i" }, effective.send_key, on_send, map_opts)
   if effective.fallback_key ~= effective.send_key then

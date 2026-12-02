@@ -97,6 +97,7 @@ local function stop_and_drain(th, rt)
   local drained = thread_queue.drain_user_queues(th)
   local rolled = M.rollback_queued_items(th, drained)
   rt:set_status("idle")
+  emit_event({ type = "aborted", thread_id = th.id })
   return rolled
 end
 

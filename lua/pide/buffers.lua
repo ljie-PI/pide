@@ -1,5 +1,6 @@
 --- Listed scratch dual-buffer registry, lazy transcript windowing, and throttled tail streaming.
 local thread = require("pide.thread")
+local transcript = require("pide.transcript")
 local transcript_format = require("pide.transcript_format")
 
 local M = {}
@@ -14,9 +15,9 @@ local registry = {}
 local unsubscribe_events = nil
 local ts_degraded_hooks = {}
 
-local function notify_ts_state(thread_id)
+local function notify_ts_state(thread_id, degraded)
   for _, fn in ipairs(ts_degraded_hooks) do
-    pcall(fn, thread_id)
+    pcall(fn, thread_id, degraded)
   end
 end
 
@@ -29,14 +30,33 @@ local function apply_ts_degradation(entry)
   if line_count > TS_DEGRADE_THRESHOLD and not entry.ts_degraded then
     entry.ts_degraded = true
     pcall(vim.treesitter.stop, tbuf)
-    for _, win in ipairs(vim.fn.win_findbuf(tbuf)) do
-      vim.wo[win].foldmethod = "manual"
-      vim.wo[win].foldenable = false
-    end
-    notify_ts_state(entry.thread_id)
+    notify_ts_state(entry.thread_id, true)
   elseif line_count <= TS_DEGRADE_THRESHOLD and entry.ts_degraded then
     entry.ts_degraded = false
-    notify_ts_state(entry.thread_id)
+    notify_ts_state(entry.thread_id, false)
+  end
+end
+
+local function capture_buf_views(buf)
+  local prev_count = vim.api.nvim_buf_line_count(buf)
+  local saved = {}
+  for _, win in ipairs(vim.fn.win_findbuf(buf)) do
+    local ok_v, view = pcall(vim.api.nvim_win_call, win, vim.fn.winsaveview)
+    if ok_v and view then
+      saved[win] = { view = view, at_bottom = view.lnum >= prev_count }
+    end
+  end
+  return saved, prev_count
+end
+
+local function restore_buf_views(saved, adjust)
+  for win, item in pairs(saved) do
+    if vim.api.nvim_win_is_valid(win) then
+      adjust(win, item.view, item.at_bottom)
+      pcall(vim.api.nvim_win_call, win, function()
+        vim.fn.winrestview(item.view)
+      end)
+    end
   end
 end
 
@@ -141,7 +161,31 @@ local function sync_composer_draft(entry)
   thread.update_draft(entry.thread_id, table.concat(lines, "\n"))
 end
 
+local function summarize_tool_result(result)
+  local text = nil
+  if type(result) == "string" then
+    text = result
+  elseif type(result) == "table" then
+    if type(result.content) == "table" or type(result.content) == "string" then
+      text = transcript.extract_text(result.content)
+    elseif type(result.text) == "string" then
+      text = result.text
+    elseif type(result.path) == "string" then
+      text = result.path
+    end
+  end
+  if not text or text == "" then
+    return ""
+  end
+  local first_line = text:match("^([^\n]+)") or ""
+  if #first_line > 80 then
+    first_line = first_line:sub(1, 77) .. "..."
+  end
+  return first_line
+end
+
 local function update_live_tool_end(entry, ev)
+  local summary = summarize_tool_result(ev.result)
   for i = #entry.live_tools, 1, -1 do
     local item = entry.live_tools[i]
     if
@@ -153,12 +197,7 @@ local function update_live_tool_end(entry, ev)
     then
       item.running = false
       item.is_error = ev.is_error == true
-      if type(ev.result) == "string" and ev.result ~= "" then
-        item.summary = ev.result:match("^([^\n]+)") or ""
-        if #item.summary > 80 then
-          item.summary = item.summary:sub(1, 77) .. "..."
-        end
-      end
+      item.summary = summary
       return
     end
   end
@@ -167,6 +206,7 @@ local function update_live_tool_end(entry, ev)
     name = ev.tool_name or "tool",
     running = false,
     is_error = ev.is_error == true,
+    summary = summary,
   })
 end
 
@@ -198,10 +238,7 @@ local function wire_thread_events()
       update_live_tool_end(entry, ev)
       schedule_stream_flush(entry)
     elseif ev.type == "agent_end" or ev.type == "aborted" or ev.type == "error" then
-      -- Reset streaming tail and re-render from authoritative get_entries (ADR-0001).
-      reset_stream_state(entry)
-      M.render_thread(entry.thread_id, { preserve_window = true })
-    elseif ev.type == "status_changed" and ev.status == "idle" and entry.stream_tail_start then
+      -- Reset streaming tail and re-render once from authoritative get_entries (ADR-0001).
       reset_stream_state(entry)
       M.render_thread(entry.thread_id, { preserve_window = true })
     end
@@ -252,7 +289,8 @@ function M.ensure(thread_id)
   }
   registry[thread_id] = entry
 
-  local augroup = vim.api.nvim_create_augroup("PideBuffers_" .. thread_id, { clear = true })
+  local group_name = "PideBuffers_" .. thread_id
+  local augroup = vim.api.nvim_create_augroup(group_name, { clear = true })
   vim.api.nvim_create_autocmd({ "TextChanged", "TextChangedI" }, {
     group = augroup,
     buffer = cbuf,
@@ -273,25 +311,22 @@ function M.ensure(thread_id)
       end
     end,
   })
+  local function on_wipeout()
+    if registry[thread_id] == entry then
+      stop_stream_timer(entry)
+      registry[thread_id] = nil
+      pcall(vim.api.nvim_del_augroup_by_name, group_name)
+    end
+  end
   vim.api.nvim_create_autocmd("BufWipeout", {
     group = augroup,
     buffer = tbuf,
-    callback = function()
-      if registry[thread_id] == entry then
-        stop_stream_timer(entry)
-        registry[thread_id] = nil
-      end
-    end,
+    callback = on_wipeout,
   })
   vim.api.nvim_create_autocmd("BufWipeout", {
     group = augroup,
     buffer = cbuf,
-    callback = function()
-      if registry[thread_id] == entry then
-        stop_stream_timer(entry)
-        registry[thread_id] = nil
-      end
-    end,
+    callback = on_wipeout,
   })
 
   M.sync_composer_from_thread(thread_id)
@@ -319,25 +354,11 @@ function M.render_thread(thread_id, opts)
     return
   end
 
-  local prev_count = vim.api.nvim_buf_line_count(entry.tbuf)
-  local wins = vim.fn.win_findbuf(entry.tbuf)
-  local saved_views = {}
-  for _, win in ipairs(wins) do
-    local ok_v, view = pcall(vim.api.nvim_win_call, win, vim.fn.winsaveview)
-    if ok_v and view then
-      saved_views[win] = {
-        view = view,
-        at_bottom = view.lnum >= prev_count,
-      }
-    end
-  end
-
+  local saved_views, prev_count = capture_buf_views(entry.tbuf)
   local all_lines = transcript_format.render_thread_lines(th)
   entry.all_lines = all_lines
-  local target_window = LAZY_WINDOW_LINES
-  if opts.preserve_window then
-    target_window = math.max(LAZY_WINDOW_LINES, prev_count)
-  end
+  local target_window = opts.preserve_window and math.max(LAZY_WINDOW_LINES, prev_count)
+    or LAZY_WINDOW_LINES
   local start_idx = math.max(1, #all_lines - target_window + 1)
   entry.window_start = start_idx
 
@@ -351,21 +372,15 @@ function M.render_thread(thread_id, opts)
   entry.stream_tail_start = nil
 
   local new_count = vim.api.nvim_buf_line_count(entry.tbuf)
-  for win, saved in pairs(saved_views) do
-    if vim.api.nvim_win_is_valid(win) then
-      local view = saved.view
-      if saved.at_bottom then
-        view.lnum = new_count
-        view.topline = math.max(1, new_count - vim.api.nvim_win_get_height(win) + 1)
-      else
-        view.lnum = math.min(new_count, math.max(1, view.lnum))
-        view.topline = math.min(new_count, math.max(1, view.topline))
-      end
-      pcall(vim.api.nvim_win_call, win, function()
-        vim.fn.winrestview(view)
-      end)
+  restore_buf_views(saved_views, function(win, view, at_bottom)
+    if at_bottom then
+      view.lnum = new_count
+      view.topline = math.max(1, new_count - vim.api.nvim_win_get_height(win) + 1)
+    else
+      view.lnum = math.min(new_count, math.max(1, view.lnum))
+      view.topline = math.min(new_count, math.max(1, view.topline))
     end
-  end
+  end)
 
   apply_ts_degradation(entry)
 end
@@ -388,15 +403,7 @@ function M.prepend_history(thread_id, chunk_size)
     return 0
   end
 
-  local wins = vim.fn.win_findbuf(entry.tbuf)
-  local saved_views = {}
-  for _, win in ipairs(wins) do
-    local ok_v, view = pcall(vim.api.nvim_win_call, win, vim.fn.winsaveview)
-    if ok_v and view then
-      saved_views[win] = view
-    end
-  end
-
+  local saved_views = capture_buf_views(entry.tbuf)
   write_readonly_range(entry.tbuf, 0, 0, prepend)
   entry.window_start = new_start
   if entry.stream_tail_start then
@@ -404,15 +411,10 @@ function M.prepend_history(thread_id, chunk_size)
   end
 
   local max_l = vim.api.nvim_buf_line_count(entry.tbuf)
-  for win, view in pairs(saved_views) do
-    if vim.api.nvim_win_is_valid(win) then
-      view.lnum = math.min(max_l, view.lnum + #prepend)
-      view.topline = math.min(max_l, view.topline + #prepend)
-      pcall(vim.api.nvim_win_call, win, function()
-        vim.fn.winrestview(view)
-      end)
-    end
-  end
+  restore_buf_views(saved_views, function(_, view)
+    view.lnum = math.min(max_l, view.lnum + #prepend)
+    view.topline = math.min(max_l, view.topline + #prepend)
+  end)
 
   apply_ts_degradation(entry)
   return #prepend
@@ -483,9 +485,26 @@ function M.sync_composer_from_thread(thread_id)
   entry.syncing_composer = false
 end
 
----@param fn fun(thread_id: string)
+---@param fn fun(thread_id: string, degraded: boolean)
+---@return fun() unsubscribe
 function M.on_ts_degraded(fn)
-  table.insert(ts_degraded_hooks, fn)
+  local found = false
+  for _, existing in ipairs(ts_degraded_hooks) do
+    if existing == fn then
+      found = true
+      break
+    end
+  end
+  if not found then
+    table.insert(ts_degraded_hooks, fn)
+  end
+  return function()
+    for i = #ts_degraded_hooks, 1, -1 do
+      if ts_degraded_hooks[i] == fn then
+        table.remove(ts_degraded_hooks, i)
+      end
+    end
+  end
 end
 
 ---@param thread_id string

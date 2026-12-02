@@ -4,14 +4,20 @@ local citations = require("pide.citations")
 local pide = require("pide")
 local send_keys = require("pide.send_keys")
 local thread = require("pide.thread")
+local util = require("pide.util")
 local views = require("pide.views")
 local workspace = require("pide.workspace")
 
 local M = {}
 
-local function cycle_workspace_thread(thread_id, delta, nav)
+local attached_tbufs = {}
+local attached_cbufs = {}
+local nav_by_thread = {}
+
+local function cycle_workspace_thread(thread_id, delta)
   local th = thread.get(thread_id)
-  if not th then
+  local nav = nav_by_thread[thread_id]
+  if not th or not nav then
     return
   end
   local list = thread.list(th.ws_id)
@@ -36,68 +42,97 @@ function M.attach(thread_id, nav)
   if not bufs then
     return
   end
+  nav_by_thread[thread_id] = nav
+
   local tbuf = bufs.tbuf
   local cbuf = bufs.cbuf
-  local t_opts = { buffer = tbuf, silent = true, nowait = true }
 
-  -- Never bind `q` on Thread buffers; users return to code by switching tabs.
-  vim.keymap.set("n", "i", function()
-    if views.focus_composer() then
-      vim.cmd("startinsert")
-    end
-  end, vim.tbl_extend("force", t_opts, { desc = "Focus Pide composer" }))
-
-  vim.keymap.set("n", "<Tab>", function()
-    cycle_workspace_thread(thread_id, 1, nav)
-  end, vim.tbl_extend("force", t_opts, { desc = "Next Pide Thread" }))
-
-  vim.keymap.set("n", "<S-Tab>", function()
-    cycle_workspace_thread(thread_id, -1, nav)
-  end, vim.tbl_extend("force", t_opts, { desc = "Previous Pide Thread" }))
-
-  vim.keymap.set("n", "n", function()
-    nav.open_thread(nil, { create_new = true })
-  end, vim.tbl_extend("force", t_opts, { desc = "New Pide Thread" }))
-
-  vim.keymap.set("n", "r", function()
-    local withdrawn = thread.withdraw_head_queue_item(thread_id)
-    if withdrawn then
-      buffers.sync_composer_from_thread(thread_id)
-      vim.notify("pide: withdrew queued prompt into composer", vim.log.levels.INFO)
-    else
-      vim.notify("pide: no queued prompt to withdraw", vim.log.levels.INFO)
-    end
-  end, vim.tbl_extend("force", t_opts, { desc = "Withdraw head queued prompt" }))
-
-  local function jump_citation()
-    local th = thread.get(thread_id)
-    local ws = th and workspace.get(th.ws_id) or workspace.current()
-    local ok, err = citations.jump_under_cursor({
-      base_dir = ws and ws.root or nil,
-      before_jump = nav.before_jump,
+  if not attached_tbufs[tbuf] then
+    attached_tbufs[tbuf] = true
+    vim.api.nvim_create_autocmd("BufWipeout", {
+      buffer = tbuf,
+      once = true,
+      callback = function()
+        attached_tbufs[tbuf] = nil
+      end,
     })
-    if not ok then
-      vim.notify("pide: " .. tostring(err), vim.log.levels.INFO)
-    end
-  end
-  vim.keymap.set(
-    "n",
-    "<CR>",
-    jump_citation,
-    vim.tbl_extend("force", t_opts, { desc = "Jump to file:line citation" })
-  )
-  vim.keymap.set(
-    "n",
-    "gf",
-    jump_citation,
-    vim.tbl_extend("force", t_opts, { desc = "Jump to file:line citation" })
-  )
 
-  local _, key_err = send_keys.bind_composer(cbuf, pide.config.keys, function()
-    M.send_command({ args = "", bang = false })
-  end)
-  if key_err then
-    vim.notify("pide: " .. key_err .. " (using safe defaults)", vim.log.levels.WARN)
+    local t_opts = { buffer = tbuf, silent = true, nowait = true }
+    -- Never bind `q` on Thread buffers; users return to code by switching tabs.
+    vim.keymap.set("n", "i", function()
+      if views.focus_composer() then
+        vim.cmd("startinsert")
+      end
+    end, vim.tbl_extend("force", t_opts, { desc = "Focus Pide composer" }))
+
+    vim.keymap.set("n", "<Tab>", function()
+      cycle_workspace_thread(thread_id, 1)
+    end, vim.tbl_extend("force", t_opts, { desc = "Next Pide Thread" }))
+
+    vim.keymap.set("n", "<S-Tab>", function()
+      cycle_workspace_thread(thread_id, -1)
+    end, vim.tbl_extend("force", t_opts, { desc = "Previous Pide Thread" }))
+
+    vim.keymap.set("n", "n", function()
+      local current_nav = nav_by_thread[thread_id]
+      if current_nav then
+        current_nav.open_thread(nil, { create_new = true })
+      end
+    end, vim.tbl_extend("force", t_opts, { desc = "New Pide Thread" }))
+
+    vim.keymap.set("n", "r", function()
+      local withdrawn = thread.withdraw_head_queue_item(thread_id)
+      if withdrawn then
+        buffers.sync_composer_from_thread(thread_id)
+        views.refresh_winbars()
+        util.notify("Withdrew queued prompt into composer", vim.log.levels.INFO)
+      else
+        util.notify("No queued prompt to withdraw", vim.log.levels.INFO)
+      end
+    end, vim.tbl_extend("force", t_opts, { desc = "Withdraw head queued prompt" }))
+
+    local function jump_citation()
+      local th = thread.get(thread_id)
+      local ws = th and workspace.get(th.ws_id) or workspace.current()
+      local current_nav = nav_by_thread[thread_id]
+      local ok, err = citations.jump_under_cursor({
+        base_dir = ws and ws.root or nil,
+        before_jump = current_nav and current_nav.before_jump or nil,
+      })
+      if not ok then
+        util.notify(tostring(err), vim.log.levels.INFO)
+      end
+    end
+    vim.keymap.set(
+      "n",
+      "<CR>",
+      jump_citation,
+      vim.tbl_extend("force", t_opts, { desc = "Jump to file:line citation" })
+    )
+    vim.keymap.set(
+      "n",
+      "gf",
+      jump_citation,
+      vim.tbl_extend("force", t_opts, { desc = "Jump to file:line citation" })
+    )
+  end
+
+  if not attached_cbufs[cbuf] then
+    attached_cbufs[cbuf] = true
+    vim.api.nvim_create_autocmd("BufWipeout", {
+      buffer = cbuf,
+      once = true,
+      callback = function()
+        attached_cbufs[cbuf] = nil
+      end,
+    })
+
+    local _, key_err = send_keys.bind_composer(cbuf, pide.config.keys, function()
+      M.send_command({ args = "", bang = false })
+    end)
+    if key_err then
+      util.notify(key_err .. " (using safe defaults)", vim.log.levels.WARN)
+    end
   end
 end
 
@@ -147,6 +182,12 @@ function M.send_command(cmd_opts)
   buffers.sync_composer_from_thread(tid)
   views.refresh_winbars()
   return res, nil
+end
+
+function M.reset()
+  attached_tbufs = {}
+  attached_cbufs = {}
+  nav_by_thread = {}
 end
 
 return M

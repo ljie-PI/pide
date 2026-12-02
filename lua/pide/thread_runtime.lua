@@ -280,10 +280,12 @@ function Runtime:handle_event(ev)
     self:handle_message_event(ev)
   elseif ev_type == "turn_end" then
     self:finish_turn()
+    self.hooks.on_event({ type = "turn_end", thread_id = th.id })
   elseif ev_type == "tool_execution_start" then
     self.hooks.on_event({
       type = "tool_execution_start",
       thread_id = th.id,
+      tool_call_id = ev.toolCallId,
       tool_name = ev.toolName,
       args = ev.args,
     })
@@ -293,6 +295,7 @@ function Runtime:handle_event(ev)
     self.hooks.on_event({
       type = "tool_execution_end",
       thread_id = th.id,
+      tool_call_id = ev.toolCallId,
       tool_name = ev.toolName,
       result = ev.result,
       is_error = ev.isError == true,

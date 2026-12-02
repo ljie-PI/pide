@@ -281,6 +281,7 @@ function M.open_file_safely(path, line)
   end
 
   local cur_win = vim.api.nvim_get_current_win()
+  local created_split = false
   if not is_clean_edit_win(cur_win) then
     local clean_win = find_clean_edit_win(cur_tab)
     if clean_win then
@@ -288,11 +289,20 @@ function M.open_file_safely(path, line)
     else
       -- Split avoids ever replacing a [+] dirty buffer or winfixbuf plugin panel.
       vim.cmd("topleft split")
+      created_split = true
     end
   end
 
-  vim.cmd("edit " .. vim.fn.fnameescape(real_path))
   local target_win = vim.api.nvim_get_current_win()
+  if created_split then
+    -- Clear inherited plugin panel options so code splits never keep Thread winbars/locks.
+    vim.wo[target_win].winfixbuf = false
+    vim.wo[target_win].winfixheight = false
+    vim.wo[target_win].winbar = ""
+  end
+
+  vim.cmd("edit " .. vim.fn.fnameescape(real_path))
+  target_win = vim.api.nvim_get_current_win()
   local target_buf = vim.api.nvim_get_current_buf()
   jump_to_line(target_win, target_buf, line)
   return { win = target_win, buf = target_buf }, nil

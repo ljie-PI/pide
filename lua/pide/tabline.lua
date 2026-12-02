@@ -12,6 +12,7 @@ local active_idx_by_ws = {}
 local last_file_ws_by_tab = {}
 local before_switch_hooks = {}
 local tabline_augroup = nil
+local thread_event_unsub = nil
 
 local function current_tab()
   return vim.api.nvim_get_current_tabpage()
@@ -47,26 +48,86 @@ local function find_tab(list, predicate)
   return nil
 end
 
-local function close_floating_overlays()
-  local tab = current_tab()
-  for _, win in ipairs(vim.api.nvim_tabpage_list_wins(tab)) do
-    if vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_config(win).relative ~= "" then
-      pcall(vim.api.nvim_win_close, win, true)
-    end
-  end
+local capture_tab_view
+
+local function make_thread_navigator(ws_id)
+  return {
+    open_thread = function(next_id, opts)
+      return M.open_thread(next_id, opts)
+    end,
+    before_jump = function()
+      capture_tab_view(ws_id)
+    end,
+  }
 end
 
-local function capture_tab_view(ws_id)
+local TAB_KINDS = {
+  file = {
+    owns_buf = true,
+    explicit_ws = true,
+    capture_view = function(tab)
+      return views.capture_file_view(tab.bufnr)
+    end,
+    activate = function(tab, target_ws)
+      local win = views.show_file(tab.bufnr, tab.view)
+      if not win then
+        return false, "file buffer is no longer valid"
+      end
+      last_file_ws_by_tab[current_tab()] = tab.ws_id or target_ws
+      return true, nil
+    end,
+    format_label = function(tab)
+      if tab.bufnr and vim.api.nvim_buf_is_valid(tab.bufnr) then
+        local mod = vim.bo[tab.bufnr].modified and " [+]" or ""
+        return (tab.label or "[No Name]") .. mod
+      end
+      return tab.label or "[No Name]"
+    end,
+  },
+  thread = {
+    owns_buf = false,
+    explicit_ws = false,
+    capture_view = function()
+      return views.capture_thread_view_state()
+    end,
+    activate = function(tab, target_ws, opts)
+      local shown, err = views.show_thread(tab.thread_id, tab.view, opts)
+      if not shown then
+        return false, err
+      end
+      thread_actions.attach(tab.thread_id, make_thread_navigator(target_ws))
+      return true, nil
+    end,
+    format_label = function(tab)
+      local th = thread.get(tab.thread_id)
+      return th and string.format("%s (%s)", th.title, th.status) or tab.label
+    end,
+  },
+  diff = {
+    owns_buf = true,
+    explicit_ws = true,
+    capture_view = function(tab)
+      return tab.bufnr and views.capture_file_view(tab.bufnr) or tab.view
+    end,
+    activate = function(tab)
+      return views.show_diff(tab)
+    end,
+    format_label = function(tab)
+      return tab.label or "Diff"
+    end,
+  },
+}
+
+capture_tab_view = function(ws_id)
   local list = tabs_by_ws[ws_id]
   local idx = active_idx_by_ws[ws_id]
   local prev_tab = list and idx and list[idx] or nil
-  if not prev_tab then
-    return
-  end
-  if prev_tab.kind == "file" and vim.api.nvim_get_current_buf() == prev_tab.bufnr then
-    prev_tab.view = vim.fn.winsaveview()
-  elseif prev_tab.kind == "thread" then
-    prev_tab.view = views.capture_thread_view_state()
+  local handler = prev_tab and TAB_KINDS[prev_tab.kind] or nil
+  if handler then
+    local saved = handler.capture_view(prev_tab)
+    if saved ~= nil then
+      prev_tab.view = saved
+    end
   end
 end
 
@@ -121,7 +182,8 @@ local function prune_wiped_buffer(bufnr)
   for ws_id, list in pairs(tabs_by_ws) do
     for i = #list, 1, -1 do
       local tab = list[i]
-      if (tab.kind == "file" or tab.kind == "diff") and tab.bufnr == bufnr then
+      local handler = TAB_KINDS[tab.kind]
+      if handler and handler.owns_buf and tab.bufnr == bufnr then
         table.remove(list, i)
         local cur = active_idx_by_ws[ws_id]
         if cur then
@@ -152,7 +214,7 @@ end
 
 local function capture_current_file_tab(ws_id)
   local buf = vim.api.nvim_get_current_buf()
-  local idx = upsert_file_tab(ws_id, buf, vim.fn.winsaveview())
+  local idx = upsert_file_tab(ws_id, buf, views.capture_file_view(buf))
   if idx then
     active_idx_by_ws[ws_id] = idx
     last_file_ws_by_tab[current_tab()] = ws_id
@@ -194,6 +256,13 @@ local function ensure_enabled()
     group = tabline_augroup,
     callback = prune_closed_tabs,
   })
+  thread_event_unsub = thread.on_event(function(ev)
+    if ev and ev.type == "status_changed" then
+      vim.schedule(function()
+        pcall(vim.cmd, "redrawtabline")
+      end)
+    end
+  end)
 end
 
 ---@param ws_id string
@@ -234,17 +303,6 @@ function M.register_diff_tab(opts)
   return #list, nil
 end
 
-local function make_thread_navigator(ws_id)
-  return {
-    open_thread = function(next_id, opts)
-      return M.open_thread(next_id, opts)
-    end,
-    before_jump = function()
-      capture_tab_view(ws_id)
-    end,
-  }
-end
-
 ---@param idx integer
 ---@param ws_id? string
 ---@param opts? { focus?: "thread"|"composer" }
@@ -270,30 +328,20 @@ function M.activate_tab(idx, ws_id, opts)
     return nil, "invalid tab index: " .. tostring(idx)
   end
 
-  close_floating_overlays()
+  views.close_floating_overlays()
   for _, hook in ipairs(before_switch_hooks) do
     pcall(hook, next_tab)
   end
 
   capture_tab_view(target_ws)
 
-  if next_tab.kind == "thread" then
-    local shown, err = views.show_thread(next_tab.thread_id, next_tab.view, opts)
-    if not shown then
-      return nil, err
-    end
-    thread_actions.attach(next_tab.thread_id, make_thread_navigator(target_ws))
-  elseif next_tab.kind == "file" then
-    local win = views.show_file(next_tab.bufnr, next_tab.view)
-    if not win then
-      return nil, "file buffer is no longer valid"
-    end
-    last_file_ws_by_tab[current_tab()] = next_tab.ws_id or target_ws
-  elseif next_tab.kind == "diff" then
-    local ok, err = views.show_diff(next_tab)
-    if not ok then
-      return nil, err
-    end
+  local handler = TAB_KINDS[next_tab.kind]
+  if not handler then
+    return nil, "unsupported tab kind: " .. tostring(next_tab.kind)
+  end
+  local ok, err = handler.activate(next_tab, target_ws, opts)
+  if not ok then
+    return nil, err
   end
 
   active_idx_by_ws[target_ws] = idx
@@ -359,11 +407,8 @@ function M.active_ws_id()
   local active_idx = ws_id and active_idx_by_ws[ws_id] or nil
   local active_tab = list and active_idx and list[active_idx] or nil
 
-  if
-    active_tab
-    and (active_tab.kind == "file" or active_tab.kind == "diff")
-    and active_tab.ws_id
-  then
+  local handler = active_tab and TAB_KINDS[active_tab.kind] or nil
+  if handler and handler.explicit_ws and active_tab.ws_id then
     return active_tab.ws_id
   end
   local last_file_ws = last_file_ws_by_tab[tab]
@@ -415,16 +460,8 @@ function M.render()
   local left_parts = {}
   for idx, tab in ipairs(list) do
     local hl = (idx == active_idx) and "%#TabLineSel#" or "%#TabLine#"
-    local label = tab.label
-    if tab.kind == "thread" then
-      local th = thread.get(tab.thread_id)
-      label = th and string.format("%s (%s)", th.title, th.status) or tab.label
-    elseif tab.kind == "file" and vim.api.nvim_buf_is_valid(tab.bufnr) then
-      local mod = vim.bo[tab.bufnr].modified and " [+]" or ""
-      label = (tab.label or "[No Name]") .. mod
-    elseif tab.kind == "diff" then
-      label = tab.label or "Diff"
-    end
+    local handler = TAB_KINDS[tab.kind]
+    local label = handler and handler.format_label(tab) or (tab.label or "")
     table.insert(
       left_parts,
       string.format("%s%%%d@v:lua.require'pide.tabline'._click_tab@ %s %%X", hl, idx, label)
@@ -446,11 +483,23 @@ function M.enable()
 end
 
 ---@param fn fun(next_tab: table)
+---@return fun() unsubscribe
 function M.on_before_switch(fn)
   table.insert(before_switch_hooks, fn)
+  return function()
+    for i = #before_switch_hooks, 1, -1 do
+      if before_switch_hooks[i] == fn then
+        table.remove(before_switch_hooks, i)
+      end
+    end
+  end
 end
 
 function M.reset()
+  if thread_event_unsub then
+    thread_event_unsub()
+    thread_event_unsub = nil
+  end
   if tabline_augroup then
     pcall(vim.api.nvim_del_augroup_by_id, tabline_augroup)
     tabline_augroup = nil
