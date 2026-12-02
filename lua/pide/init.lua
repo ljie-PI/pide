@@ -39,6 +39,11 @@ function M.setup(opts)
   require("pide.tabline").enable()
   require("pide.keys").setup(merged.keys)
   require("pide.comment_anchors").enable()
+  require("pide.comment_dispatch").enable()
+  require("pide.comment_dock").enable()
+  require("pide.views").set_comments_winbar_provider(function(th)
+    return require("pide.comment_dock").winbar_segment(th)
+  end)
   return M.config
 end
 

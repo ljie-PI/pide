@@ -44,7 +44,13 @@ M.LEADER_ITEMS = {
   },
   { key = "s", label = "Selection quick-ask (Follow-up)", run = open_selection(false) },
   { key = "S", label = "Selection quick-ask (Steer)", run = open_selection(true) },
-  { key = "r", label = "Toggle Comment Dock", run = unimplemented("r", "Comment Dock") },
+  {
+    key = "r",
+    label = "Toggle Comment Dock",
+    run = function()
+      require("pide.comment_dock").toggle()
+    end,
+  },
   {
     key = "l",
     label = "Toggle Left Thread Nav",

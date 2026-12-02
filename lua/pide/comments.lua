@@ -40,6 +40,19 @@
 ---@field target_label? string
 ---@field turn_ref? string
 ---@field ts? integer
+---@field ws_id? string
+---@field await_reply? boolean
+
+---@class PideCommentRollbackDispatch
+---@field id string
+---@field ws_id? string
+---@field mode? "initial"|"follow_up"
+---@field is_follow_up? boolean
+---@field prev_text? string
+---@field text? string
+---@field prev_confirmation? "pending"|"resolved"|nil
+---@field prev_target_thread_id? string|nil
+---@field prev_target_label? string|nil
 
 ---@class PideCommentFindOpts
 ---@field side? "modified"|"base"
@@ -356,19 +369,108 @@ function M.append_message(id, msg, ws_id)
 end
 
 ---@param id string
+---@param ws_id? string
+---@return PideComment|nil, string|nil
+function M.toggle_selected(id, ws_id)
+  return mutate_comment(id, ws_id, "updated", function(c)
+    if not M.is_sendable(c) then
+      return false, "comment is not sendable"
+    end
+    c.selected = not c.selected
+    return true
+  end)
+end
+
+---@param id string
+---@param msg { text: string, turn_ref?: string, ts?: integer }
+---@param ws_id? string
+---@return PideComment|nil, string|nil
+function M.record_agent_reply(id, msg, ws_id)
+  return mutate_comment(id, ws_id, "agent_reply", function(c)
+    if c.persisted ~= "sent" then
+      return false, "cannot record reply for non-sent comment"
+    end
+    if c.confirmation == "resolved" then
+      return false, "cannot record reply for resolved comment"
+    end
+    local trimmed = type(msg) == "table" and type(msg.text) == "string" and vim.trim(msg.text) or ""
+    if trimmed == "" then
+      return false, "reply text cannot be empty"
+    end
+    table.insert(c.messages, {
+      role = "agent",
+      text = trimmed,
+      turn_ref = msg.turn_ref,
+      ts = msg.ts or os.time(),
+    })
+    c.confirmation = "pending"
+    return true
+  end)
+end
+
+---@param dispatch PideCommentRollbackDispatch
+---@return PideComment|nil, string|nil
+function M.rollback_dispatch(dispatch)
+  if type(dispatch) ~= "table" or type(dispatch.id) ~= "string" then
+    return nil, "invalid rollback dispatch"
+  end
+  return mutate_comment(dispatch.id, dispatch.ws_id, "rolled_back", function(c)
+    if c.persisted == "dismissed" or c.confirmation == "resolved" then
+      return false, "cannot roll back closed comment"
+    end
+    local is_follow_up = dispatch.mode == "follow_up" or dispatch.is_follow_up == true
+    if is_follow_up then
+      local expected = type(dispatch.prev_text) == "string" and vim.trim(dispatch.prev_text)
+        or (type(dispatch.text) == "string" and vim.trim(dispatch.text) or "")
+      local popped_text = nil
+      local last = c.messages[#c.messages]
+      if
+        #c.messages > 1
+        and last
+        and last.role == "user"
+        and (expected == "" or last.text == expected)
+      then
+        popped_text = table.remove(c.messages).text
+      end
+      local restored = expected ~= "" and expected or popped_text or c.draft_follow_up
+      c.draft_follow_up = restored
+      c.selected = restored ~= nil and vim.trim(restored) ~= ""
+      c.confirmation = dispatch.prev_confirmation or "pending"
+      if dispatch.prev_target_thread_id ~= nil then
+        c.target_thread_id = dispatch.prev_target_thread_id
+      end
+      if dispatch.prev_target_label ~= nil then
+        c.target_label = dispatch.prev_target_label
+      end
+    else
+      c.persisted = "draft"
+      c.selected = true
+      c.confirmation = nil
+      c.target_thread_id = dispatch.prev_target_thread_id
+      c.target_label = dispatch.prev_target_label
+    end
+    return true
+  end)
+end
+
+---@param id string
 ---@param opts? PideCommentMarkSentOpts
 ---@param ws_id? string
 ---@return PideComment|nil, string|nil
 function M.mark_sent(id, opts, ws_id)
   opts = opts or {}
   local target_ws_id = ws_id or opts.ws_id
+  local next_confirmation = "pending"
+  if opts.await_reply == true then
+    next_confirmation = nil
+  end
   return mutate_comment(id, target_ws_id, "sent", function(c)
     if not M.is_sendable(c) then
       return false, "comment is not sendable"
     end
     if c.persisted == "draft" then
       c.persisted = "sent"
-      c.confirmation = "pending"
+      c.confirmation = next_confirmation
       c.selected = false
       if opts.turn_ref and c.messages[1] and c.messages[1].turn_ref == nil then
         c.messages[1].turn_ref = opts.turn_ref
@@ -381,7 +483,7 @@ function M.mark_sent(id, opts, ws_id)
         ts = opts.ts or os.time(),
       })
       c.draft_follow_up = nil
-      c.confirmation = "pending"
+      c.confirmation = next_confirmation
       c.selected = false
     end
     if opts.target_thread_id ~= nil then
@@ -429,6 +531,7 @@ function M.dismiss(id, ws_id)
   return mutate_comment(id, ws_id, "dismissed", function(c)
     c.persisted = "dismissed"
     c.selected = false
+    c.draft_follow_up = nil
     return true
   end)
 end

@@ -233,7 +233,11 @@ function Runtime:handle_message_event(ev)
             comment_dispatches = consumed.comment_dispatches,
           }
           self.hooks.on_persist(th.ws_id)
-          self.hooks.on_event({ type = "queue_changed", thread_id = th.id })
+          self.hooks.on_event({
+            type = "queue_changed",
+            thread_id = th.id,
+            consumed_comment_ids = consumed.comment_ids,
+          })
         end
       end
     elseif role == "assistant" then

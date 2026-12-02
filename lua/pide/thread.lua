@@ -583,6 +583,17 @@ function M.list(ws_id)
   return out
 end
 
+---@param thread_id string
+---@param key string|nil
+---@return boolean
+function M.has_dedupe_key(thread_id, key)
+  local th = threads[thread_id]
+  if not th then
+    return false
+  end
+  return thread_queue.has_dedupe_key(th, key)
+end
+
 ---@param fn fun(ev: table)
 ---@return fun() unsubscribe
 function M.on_event(fn)
@@ -598,13 +609,31 @@ function M.on_event(fn)
 end
 
 ---@param fn fun(th: table, turn_info: table)
+---@return fun() unsubscribe
 function M.on_turn_complete(fn)
   table.insert(turn_complete_listeners, fn)
+  return function()
+    for i, item in ipairs(turn_complete_listeners) do
+      if item == fn then
+        table.remove(turn_complete_listeners, i)
+        break
+      end
+    end
+  end
 end
 
 ---@param fn fun(th: table, comment_dispatches: table[])
+---@return fun() unsubscribe
 function M.on_comment_rollback(fn)
   table.insert(comment_rollback_listeners, fn)
+  return function()
+    for i, item in ipairs(comment_rollback_listeners) do
+      if item == fn then
+        table.remove(comment_rollback_listeners, i)
+        break
+      end
+    end
+  end
 end
 
 function M.reset()
