@@ -1,32 +1,22 @@
---- Unified `style = "minimal"` floating window engine, pickers, input floats, and `⋯` menu.
-local buffers = require("pide.buffers")
-local pide = require("pide")
-local tabline = require("pide.tabline")
-local thread = require("pide.thread")
-local util = require("pide.util")
-local views = require("pide.views")
+---@class PideFloatOpts
+---@field lines? string[]
+---@field relative? "editor"|"cursor"|"win"
+---@field win? integer
+---@field width? integer
+---@field height? integer
+---@field row? integer
+---@field col? integer
+---@field title? string
+---@field footer? string
+---@field focus? boolean
+---@field modifiable? boolean
+---@field filetype? string
+---@field on_close? fun()
 
+--- Unified `style = "minimal"` floating window engine with exact focus restoration.
 local M = {}
 
-local THINKING_LEVELS = { "off", "minimal", "low", "medium", "high", "xhigh" }
-local DEFAULT_MODELS = {
-  { provider = "anthropic", id = "claude-sonnet-4-5" },
-  { provider = "anthropic", id = "claude-opus-4-5" },
-  { provider = "openai", id = "gpt-5.2" },
-  { provider = "google", id = "gemini-2.5-pro" },
-}
-
 local active_handles = {}
-local custom_actions = {}
-local tab_switch_unsub = nil
-
-local function ensure_tab_hook()
-  if not tab_switch_unsub then
-    tab_switch_unsub = tabline.on_before_switch(function()
-      M.close_all({ restore_focus = false })
-    end)
-  end
-end
 
 local function clamp(val, min_v, max_v)
   return math.max(min_v, math.min(max_v, val))
@@ -40,11 +30,10 @@ local function remove_handle(handle)
   end
 end
 
----@param opts table
+---@param opts? PideFloatOpts
 ---@return table handle
 function M.open(opts)
   opts = opts or {}
-  ensure_tab_hook()
 
   local origin_win = vim.api.nvim_get_current_win()
   local buf = vim.api.nvim_create_buf(false, true)
@@ -161,14 +150,22 @@ function M.open(opts)
   return handle
 end
 
----@param opts table
+---@param opts? PideFloatOpts
 ---@return table handle
 function M.open_anchored(opts)
   opts = vim.tbl_extend("force", { relative = "cursor", row = 1, col = 0 }, opts or {})
   return M.open(opts)
 end
 
----@param opts table
+---@class PidePickerOpts
+---@field title? string
+---@field footer? string
+---@field items table[]
+---@field width? integer
+---@field on_select fun(item: table)
+---@field on_cancel? fun()
+
+---@param opts PidePickerOpts
 ---@return table handle
 function M.open_picker(opts)
   local items = opts.items or {}
@@ -267,11 +264,24 @@ function M.open_picker(opts)
   return handle
 end
 
----@param opts table
+---@class PideInputOpts
+---@field title? string
+---@field footer? string
+---@field relative? "editor"|"cursor"|"win"
+---@field initial? string
+---@field width? integer
+---@field height? integer
+---@field on_submit fun(text: string)
+---@field on_cancel? fun()
+
+---@param opts PideInputOpts
 ---@return table handle
 function M.open_input(opts)
   local initial = opts.initial and vim.split(opts.initial, "\n", { plain = true }) or { "" }
-  local handle = M.open({
+  local open_fn = (opts.relative == nil or opts.relative == "cursor" or opts.relative == "win")
+      and M.open_anchored
+    or M.open
+  local handle = open_fn({
     relative = opts.relative or "cursor",
     lines = initial,
     width = opts.width or 56,
@@ -282,15 +292,19 @@ function M.open_input(opts)
     modifiable = true,
   })
 
+  local function leave_insert()
+    if vim.fn.mode():sub(1, 1) == "i" then
+      vim.cmd("stopinsert")
+    end
+  end
+
   local function submit()
     if not handle.is_open() then
       return
     end
     local lines = vim.api.nvim_buf_get_lines(handle.buf, 0, -1, false)
     local text = vim.trim(table.concat(lines, "\n"))
-    if vim.fn.mode():sub(1, 1) == "i" then
-      vim.cmd("stopinsert")
-    end
+    leave_insert()
     handle.close({ restore_focus = true })
     if text ~= "" and type(opts.on_submit) == "function" then
       opts.on_submit(text)
@@ -298,9 +312,7 @@ function M.open_input(opts)
   end
 
   local function cancel()
-    if vim.fn.mode():sub(1, 1) == "i" then
-      vim.cmd("stopinsert")
-    end
+    leave_insert()
     handle.close({ restore_focus = true })
     if type(opts.on_cancel) == "function" then
       opts.on_cancel()
@@ -308,211 +320,15 @@ function M.open_input(opts)
   end
 
   local map_opts = { buffer = handle.buf, silent = true, nowait = true }
+  -- Never bind Normal `q` on input floats so typing text cannot accidentally cancel/leak.
   vim.keymap.set({ "n", "i" }, "<CR>", submit, map_opts)
   vim.keymap.set({ "n", "i" }, "<Esc>", cancel, map_opts)
-  vim.keymap.set("n", "q", cancel, map_opts)
 
+  -- Start in Insert mode so typing immediately after opening enters text cleanly.
+  vim.cmd("startinsert!")
   handle.submit = submit
   handle.cancel = cancel
   return handle
-end
-
-local function resolve_active_thread(thread_id)
-  local tid = thread_id or views.active_thread_id()
-  local th = tid and thread.get(tid) or nil
-  if th then
-    return th
-  end
-  local ws_id = tabline.active_ws_id()
-  local list = ws_id and thread.list(ws_id) or {}
-  return list[1]
-end
-
-local function collect_model_choices(th)
-  local choices = {}
-  local seen = {}
-  local function add_model(provider, id)
-    if type(id) ~= "string" or id == "" then
-      return
-    end
-    local prov = type(provider) == "string" and provider or ""
-    local key = prov .. "/" .. id
-    if seen[key] then
-      return
-    end
-    seen[key] = true
-    table.insert(choices, { provider = prov, id = id })
-  end
-
-  local client = thread.get_client(th.id)
-  if client and client:is_alive() then
-    local data = client:call_sync("get_available_models", 1500)
-    if type(data) == "table" and type(data.models) == "table" then
-      for _, m in ipairs(data.models) do
-        if type(m) == "table" then
-          add_model(m.provider, m.id or m.name)
-        end
-      end
-    end
-  end
-
-  if #choices == 0 then
-    if type(pide.config.models) == "table" then
-      for _, m in ipairs(pide.config.models) do
-        if type(m) == "table" then
-          add_model(m.provider, m.id)
-        end
-      end
-    end
-    if #choices == 0 then
-      for _, m in ipairs(DEFAULT_MODELS) do
-        add_model(m.provider, m.id)
-      end
-    end
-  end
-  if th.model then
-    add_model(th.provider, th.model)
-  end
-  return choices
-end
-
----@param thread_id? string
----@return table|nil, string|nil
-function M.open_model_picker(thread_id)
-  local th = resolve_active_thread(thread_id)
-  if not th then
-    util.notify("No active Thread for model picker", vim.log.levels.WARN)
-    return nil, "no active thread"
-  end
-
-  local items = { { header = true, label = "Model (" .. th.title .. ")" } }
-  for _, m in ipairs(collect_model_choices(th)) do
-    local active = (m.id == th.model) and " *" or ""
-    local prov = m.provider ~= "" and (m.provider .. "/") or ""
-    table.insert(items, {
-      kind = "model",
-      provider = m.provider,
-      model = m.id,
-      label = prov .. m.id .. active,
-    })
-  end
-
-  table.insert(items, { header = true, label = "Thinking Level" })
-  for _, level in ipairs(THINKING_LEVELS) do
-    local active = (level == th.thinking) and " *" or ""
-    table.insert(items, {
-      kind = "thinking",
-      level = level,
-      label = "thinking: " .. level .. active,
-    })
-  end
-
-  return M.open_picker({
-    title = "Model & Thinking · " .. th.title,
-    footer = "j/k move · Enter apply to current Thread · Esc close",
-    items = items,
-    on_select = function(item)
-      local ok, err
-      if item.kind == "model" then
-        ok, err = thread.set_model(th.id, item.provider, item.model)
-      elseif item.kind == "thinking" then
-        ok, err = thread.set_thinking(th.id, item.level)
-      end
-      if not ok then
-        util.notify("Model update failed: " .. tostring(err), vim.log.levels.WARN)
-        return
-      end
-      views.refresh_winbars()
-    end,
-  }),
-    nil
-end
-
----@param name string
----@param fn fun(ctx?: table)
-function M.register_action(name, fn)
-  custom_actions[name] = fn
-end
-
----@param thread_id? string
----@return table|nil, string|nil
-function M.open_more_menu(thread_id)
-  local th = resolve_active_thread(thread_id)
-  local tid = th and th.id or nil
-  local items = {
-    { id = "new_thread", label = "New Thread" },
-    { id = "fork", label = "Fork from current node" },
-    { id = "merge", label = "Merge handoff" },
-    { id = "steer", label = "Steer active run" },
-    { id = "interrupt", label = "Interrupt & re-prompt" },
-    { id = "compact", label = "Compact context" },
-    { id = "thread_tree", label = "Thread Tree" },
-    { id = "model", label = "Switch Model / Thinking" },
-  }
-
-  return M.open_picker({
-    title = "Thread Actions (⋯)",
-    footer = "j/k move · Enter run · Esc close",
-    items = items,
-    on_select = function(item)
-      local custom = custom_actions[item.id]
-      if type(custom) == "function" then
-        custom({ thread_id = tid })
-        return
-      end
-      if item.id == "new_thread" then
-        tabline.open_thread(nil, { create_new = true })
-      elseif item.id == "model" then
-        M.open_model_picker(tid)
-      elseif item.id == "compact" then
-        if not tid then
-          util.notify("No active Thread", vim.log.levels.WARN)
-          return
-        end
-        local res, err = thread.compact(tid)
-        if not res then
-          util.notify("Compact failed: " .. tostring(err), vim.log.levels.WARN)
-          return
-        end
-        buffers.sync_composer_from_thread(tid)
-        views.refresh_winbars()
-      elseif item.id == "steer" or item.id == "interrupt" then
-        if not tid then
-          util.notify("No active Thread", vim.log.levels.WARN)
-          return
-        end
-        M.open_input({
-          relative = "editor",
-          title = item.id == "steer" and "Steer prompt" or "Interrupt prompt",
-          on_submit = function(text)
-            local res, err
-            if item.id == "steer" then
-              res, err = thread.send(tid, text, { steer = true })
-            else
-              res, err = thread.interrupt(tid, text)
-            end
-            if not res then
-              util.notify(item.id .. " failed: " .. tostring(err), vim.log.levels.WARN)
-              return
-            end
-            buffers.sync_composer_from_thread(tid)
-            views.refresh_winbars()
-          end,
-        })
-      else
-        util.notify("Action not registered yet: " .. item.label, vim.log.levels.INFO)
-      end
-    end,
-  }),
-    nil
-end
-
-function M._open_model_picker()
-  M.open_model_picker()
-end
-
-function M._open_more_menu()
-  M.open_more_menu()
 end
 
 ---@param opts? { restore_focus?: boolean }
@@ -536,12 +352,7 @@ end
 
 function M.reset()
   M.close_all({ restore_focus = false })
-  if tab_switch_unsub then
-    tab_switch_unsub()
-    tab_switch_unsub = nil
-  end
   active_handles = {}
-  custom_actions = {}
 end
 
 return M

@@ -118,6 +118,10 @@ function M.attach(thread_id, nav)
       jump_citation,
       vim.tbl_extend("force", t_opts, { desc = "Jump to file:line citation" })
     )
+    -- `.` has no edit to repeat in a read-only transcript, providing a conflict-free `⋯` key.
+    vim.keymap.set("n", ".", function()
+      require("pide.menus").open_more_menu(thread_id)
+    end, vim.tbl_extend("force", t_opts, { desc = "Open Pide Thread actions menu (⋯)" }))
   end
 
   if not attached_cbufs[cbuf] then

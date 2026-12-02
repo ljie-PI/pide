@@ -1,3 +1,10 @@
+---@class PideSelectionAskOpts
+---@field steer? boolean
+---@field buf? integer
+---@field start_line? integer
+---@field end_line? integer
+---@field origin_win? integer
+
 --- Selection quick-ask (`<leader>as` Follow-up / `<leader>aS` Steer) keeping editor focus.
 local floats = require("pide.floats")
 local tabline = require("pide.tabline")
@@ -43,25 +50,7 @@ function M.capture_ref(opts)
   return string.format("%s%s:%d-%d", prefix, rel, s, e)
 end
 
-local function resolve_or_create_target_thread()
-  local ws_id = tabline.active_ws_id()
-  local ws = (ws_id and workspace.get(ws_id)) or workspace.current()
-  if not ws then
-    return nil, "no active workspace"
-  end
-  local active_id = views.active_thread_id()
-  local th = active_id and thread.get(active_id) or nil
-  if th and th.ws_id == ws.id then
-    return th, nil
-  end
-  local list = thread.list(ws.id)
-  if list[1] then
-    return list[1], nil
-  end
-  return thread.create({ ws_id = ws.id })
-end
-
----@param opts? table
+---@param opts? PideSelectionAskOpts
 ---@return table|nil, string|nil
 function M.open(opts)
   opts = opts or {}
@@ -70,7 +59,7 @@ function M.open(opts)
     vim.api.nvim_set_current_win(origin_win)
   end
 
-  local th, th_err = resolve_or_create_target_thread()
+  local th, th_err = tabline.resolve_active_thread({ create = true })
   if not th then
     util.notify("Selection ask failed: " .. tostring(th_err), vim.log.levels.WARN)
     return nil, th_err

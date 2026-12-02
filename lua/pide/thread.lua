@@ -97,6 +97,9 @@ local function stop_and_drain(th, rt)
   local drained = thread_queue.drain_user_queues(th)
   local rolled = M.rollback_queued_items(th, drained)
   rt:set_status("idle")
+  if #drained > 0 then
+    emit_event({ type = "queue_changed", thread_id = th.id })
+  end
   emit_event({ type = "aborted", thread_id = th.id })
   return rolled
 end
@@ -154,6 +157,7 @@ function M.create(opts)
   local rt = runtime_for(th)
   transcript.seed_seen(rt.seen_entries, th.messages, th.session_file)
   persist_workspace(ws.id)
+  emit_event({ type = "thread_created", thread_id = th.id })
   return th, nil
 end
 
@@ -201,6 +205,7 @@ function M.send(thread_id, input, opts)
       end
     end
     persist_workspace(th.ws_id)
+    emit_event({ type = "queue_changed", thread_id = th.id })
     return { queued = true, lane = lane, item = item }, nil
   end
 
@@ -228,7 +233,9 @@ function M.withdraw_queue_item(thread_id, lane, index_or_id)
   if th.status == "running" and rt.pi_streaming and rt.client and rt.client:is_alive() then
     thread_queue.resync_client(th, rt)
   end
-  return M.rollback_queued_items(th, { removed }), nil
+  local rolled = M.rollback_queued_items(th, { removed })
+  emit_event({ type = "queue_changed", thread_id = th.id })
+  return rolled, nil
 end
 
 ---@param thread_id string
@@ -273,6 +280,9 @@ function M.compact(thread_id)
   end
   local drained = thread_queue.drain_user_queues(th)
   local rolled = M.rollback_queued_items(th, drained)
+  if #drained > 0 then
+    emit_event({ type = "queue_changed", thread_id = th.id })
+  end
 
   -- Preserve lazy backend_session_id materialization on empty threads.
   if not th.backend_session_id and not th.session_file then
@@ -323,6 +333,57 @@ function M.set_thinking(thread_id, level)
   return update_config_field(thread_id, "set_thinking_level", { level }, function(th)
     th.thinking = level
   end)
+end
+
+local DEFAULT_MODELS = {
+  { provider = "anthropic", id = "claude-sonnet-4-5" },
+  { provider = "anthropic", id = "claude-opus-4-5" },
+  { provider = "openai", id = "gpt-5.2" },
+  { provider = "google", id = "gemini-2.5-pro" },
+}
+
+---@param thread_id string
+---@return { provider: string, id: string }[]
+function M.available_models(thread_id)
+  local th = threads[thread_id]
+  local choices = {}
+  local seen = {}
+  local function add_model(provider, id)
+    if type(id) ~= "string" or id == "" then
+      return
+    end
+    local prov = type(provider) == "string" and provider or ""
+    local key = prov .. "/" .. id
+    if not seen[key] then
+      seen[key] = true
+      table.insert(choices, { provider = prov, id = id })
+    end
+  end
+
+  local rt = th and thread_runtime.get(thread_id) or nil
+  if rt and rt.client and rt.client:is_alive() then
+    local data = rt.client:call_sync("get_available_models", 1500)
+    if type(data) == "table" and type(data.models) == "table" then
+      for _, m in ipairs(data.models) do
+        if type(m) == "table" then
+          add_model(m.provider, m.id or m.name)
+        end
+      end
+    end
+  end
+
+  if #choices == 0 then
+    local configured = pide.config.agent and pide.config.agent.models or nil
+    for _, m in ipairs(type(configured) == "table" and configured or DEFAULT_MODELS) do
+      if type(m) == "table" then
+        add_model(m.provider, m.id)
+      end
+    end
+  end
+  if th and th.model then
+    add_model(th.provider, th.model)
+  end
+  return choices
 end
 
 ---@param thread_id string

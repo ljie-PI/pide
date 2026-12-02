@@ -7,8 +7,10 @@ local defaults = {
     provider = nil,
     model = nil,
     thinking = nil,
+    models = nil,
   },
   keys = {
+    prefix = "<leader>a",
     send_key = "<C-CR>",
     composer_send_fallback = "<C-x><CR>",
   },

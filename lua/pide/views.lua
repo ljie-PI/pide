@@ -12,6 +12,7 @@ local COMPOSER_HEIGHT = 5
 local state_by_tab = {}
 local views_augroup = nil
 local ts_unsub = nil
+local comments_winbar_provider = nil
 
 local function tab_state(tabpage)
   local tab = tabpage or vim.api.nvim_get_current_tabpage()
@@ -77,76 +78,113 @@ local function ensure_hooks()
       group = views_augroup,
       callback = prune_closed_tabs,
     })
+    vim.api.nvim_create_autocmd({ "WinResized", "VimResized" }, {
+      group = views_augroup,
+      callback = function()
+        M.refresh_winbars()
+      end,
+    })
   end
   ts_unsub = buffers.on_ts_degraded(handle_ts_degraded)
+end
+
+local WINBAR_WIDE = 84
+local WINBAR_COMPACT = 52
+
+local function click_seg(eval_target, arg, text)
+  return string.format("%%%d@v:lua.require'%s'@%s%%X", arg, eval_target, text)
 end
 
 local function format_thread_winbar(th, width)
   local ws_threads = thread.list(th.ws_id)
   local chips = {}
   local active_chip = ""
+  local active_plain = ""
   for idx, item in ipairs(ws_threads) do
     local marker = item.id == th.id and "*" or ""
-    local label = string.format("#%d%s %s", idx, marker, util.escape_statusline(item.title))
-    local seg =
-      string.format("%%%d@v:lua.require'pide.tabline'._click_thread_chip@%s%%X", idx, label)
-    table.insert(chips, seg)
+    local plain = string.format("#%d%s %s", idx, marker, item.title)
+    local label = util.escape_statusline(plain)
+    local seg = click_seg("pide.tabline'._click_thread_chip", idx, label)
+    table.insert(chips, { seg = seg, plain = plain, active = item.id == th.id })
     if item.id == th.id then
       active_chip = seg
+      active_plain = plain
     end
   end
+
   local stats = buffers.get_stats(th.id)
   local ts_note = (stats and stats.ts_degraded) and " · [TS off >2k]" or ""
-  local more = "%0@v:lua.require'pide.floats'._open_more_menu@ ⋯ %X"
+  local comments_seg = type(comments_winbar_provider) == "function" and comments_winbar_provider(th)
+    or ""
+  local right_tail = (comments_seg ~= "" and (comments_seg .. " · ") or "")
+    .. click_seg("pide.menus'._open_more_menu", 0, " ⋯ ")
   local w = width or 120
+  local reserved = vim.fn.strdisplaywidth(ts_note) + (comments_seg ~= "" and 16 or 0) + 8
 
-  -- Trim lower-priority segments in narrow windows so winbar remains single-line.
-  if w < 52 then
-    return string.format(" %s%s%%=%s", active_chip, ts_note, more)
+  -- Trim lower-priority segments dynamically by display width so winbar stays single-line.
+  if w < WINBAR_COMPACT then
+    return string.format(" %s%s%%=%s", active_chip, ts_note, right_tail)
   end
-  if w < 80 then
-    return string.format(" %s%s%%=%s", table.concat(chips, "  "), ts_note, more)
+
+  local prefix = w >= WINBAR_WIDE and ("pide://thread/" .. th.id .. " | ") or ""
+  local budget = math.max(12, w - reserved - vim.fn.strdisplaywidth(prefix))
+  local fitted = {}
+  local used = vim.fn.strdisplaywidth(active_plain)
+  for _, c in ipairs(chips) do
+    if c.active then
+      table.insert(fitted, c.seg)
+    else
+      local add = vim.fn.strdisplaywidth(c.plain) + 2
+      if used + add <= budget then
+        used = used + add
+        table.insert(fitted, c.seg)
+      end
+    end
   end
-  return string.format(
-    " pide://thread/%s | %s%s%%=%s",
-    util.escape_statusline(th.id),
-    table.concat(chips, "  "),
-    ts_note,
-    more
-  )
+  local chip_bar = #fitted > 0 and table.concat(fitted, "  ") or active_chip
+  if prefix ~= "" then
+    return string.format(
+      " %s%s%s%%=%s",
+      util.escape_statusline(prefix),
+      chip_bar,
+      ts_note,
+      right_tail
+    )
+  end
+  return string.format(" %s%s%%=%s", chip_bar, ts_note, right_tail)
 end
 
 local function format_composer_winbar(th, width)
   local resolved = send_keys.resolve_or_default(pide.config.keys)
   local thinking = th.thinking and ("(" .. th.thinking .. ")") or ""
   local model_label = util.escape_statusline((th.model or "pi") .. thinking)
-  local model_seg =
-    string.format("%%0@v:lua.require'pide.floats'._open_model_picker@%s%%X", model_label)
+  local model_seg = click_seg("pide.menus'._open_model_picker", 0, model_label)
   local q_count = thread.user_queue_count(th.id)
-  local q_seg = q_count > 0
-      and string.format(
-        " · %%0@v:lua.require'pide.nav'._toggle_queue_shelf@Q:%d (r withdraw)%%X",
-        q_count
-      )
+  local q_full = q_count > 0
+      and (" · " .. click_seg(
+        "pide.nav'._toggle_queue_shelf",
+        0,
+        string.format("Q:%d (r withdraw)", q_count)
+      ))
+    or ""
+  local q_short = q_count > 0
+      and (" · " .. click_seg("pide.nav'._toggle_queue_shelf", 0, string.format("Q:%d", q_count)))
     or ""
   local hint = util.escape_statusline(send_keys.format_hint(resolved))
-  local more = "%0@v:lua.require'pide.floats'._open_more_menu@ ⋯ %X"
+  local more = click_seg("pide.menus'._open_more_menu", 0, " ⋯ ")
   local w = width or 120
 
-  if w < 52 then
-    local short_q = q_count > 0
-        and string.format(" · %%0@v:lua.require'pide.nav'._toggle_queue_shelf@Q:%d%%X", q_count)
-      or ""
-    return string.format(" %s%s%%=%s", model_seg, short_q, more)
+  if w < WINBAR_COMPACT then
+    return string.format(" %s%s%%=%s", model_seg, q_short, more)
   end
-  if w < 85 then
-    return string.format(" %s%s · %s%%=%s", model_seg, q_seg, hint, more)
+  if w < WINBAR_WIDE then
+    return string.format(" %s%s · %s%%=%s", model_seg, q_short, hint, more)
   end
   return string.format(
     " pide://composer/%s · %s%s · %s%%=%s",
     util.escape_statusline(th.id),
     model_seg,
-    q_seg,
+    q_full,
     hint,
     more
   )
@@ -159,17 +197,30 @@ local function set_win_buf_safely(win, buf)
   vim.api.nvim_win_set_buf(win, buf)
 end
 
-local function pick_non_floating_win(tab)
+local function is_dock_panel(win)
+  return vim.w[win].pide_panel == true
+end
+
+local function pick_main_win(tab)
   local cur = vim.api.nvim_get_current_win()
-  if is_valid_win_in_tab(cur, tab) and not is_floating_win(cur) then
+  if
+    is_valid_win_in_tab(cur, tab)
+    and not is_floating_win(cur)
+    and not is_dock_panel(cur)
+    and not vim.wo[cur].winfixbuf
+  then
     return cur
   end
   for _, win in ipairs(vim.api.nvim_tabpage_list_wins(tab)) do
-    if not is_floating_win(win) then
+    if not is_floating_win(win) and not is_dock_panel(win) and not vim.wo[win].winfixbuf then
       return win
     end
   end
-  return cur
+  -- Never hijack a winfixbuf dock panel (Left Nav / Queue Shelf); open a fresh main split.
+  vim.cmd("rightbelow vsplit")
+  local fresh = vim.api.nvim_get_current_win()
+  util.clear_panel_window_opts(fresh)
+  return fresh
 end
 
 local function ensure_dual_layout(st, tab)
@@ -183,7 +234,7 @@ local function ensure_dual_layout(st, tab)
     st.twin = vim.api.nvim_get_current_win()
     vim.wo[st.twin].winfixheight = false
   elseif not has_twin then
-    st.twin = pick_non_floating_win(tab)
+    st.twin = pick_main_win(tab)
     vim.wo[st.twin].winfixheight = false
   end
 
@@ -369,7 +420,7 @@ local function release_thread_panes(st, tab, keep_win)
   end
 
   local target = is_valid_win_in_tab(st.twin, tab) and st.twin
-    or (is_valid_win_in_tab(st.cwin, tab) and st.cwin or pick_non_floating_win(tab))
+    or (is_valid_win_in_tab(st.cwin, tab) and st.cwin or pick_main_win(tab))
   local saved_fold = st.saved_fold
   st.twin = nil
   st.cwin = nil
@@ -449,7 +500,13 @@ function M.active_thread_id()
   return tab_state().active_thread_id
 end
 
+---@param fn (fun(th: table): string)|nil
+function M.set_comments_winbar_provider(fn)
+  comments_winbar_provider = fn
+end
+
 function M.reset()
+  comments_winbar_provider = nil
   if ts_unsub then
     ts_unsub()
     ts_unsub = nil

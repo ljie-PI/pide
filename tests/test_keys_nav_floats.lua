@@ -56,6 +56,7 @@ local function with_workspace(prefix, fn)
   end)
 
   keys.reset()
+  require("pide.menus").reset()
   nav.reset()
   floats.reset()
   views.reset()
@@ -87,16 +88,11 @@ local function test(name, fn)
   table.insert(tests, { name = name, fn = fn })
 end
 
-test("code buffer keeps native Vim keys clean and <leader>a guide never auto-times out", function()
-  with_workspace("knf-keys", function(_, repo)
+test("code buffer preserves native Vim keys and rejects banned leader prefixes", function()
+  with_workspace("knf-boundary", function(_, repo)
     local keys = require("pide.keys")
-    local tabline = require("pide.tabline")
 
     vim.cmd("edit " .. vim.fn.fnameescape(repo .. "/app.lua"))
-    local code_win = vim.api.nvim_get_current_win()
-    local code_buf = vim.api.nvim_get_current_buf()
-
-    -- Verify strict key boundary: native Vim keys must have zero overrides.
     for _, lhs in ipairs({
       "c",
       "C",
@@ -111,40 +107,76 @@ test("code buffer keeps native Vim keys clean and <leader>a guide never auto-tim
       "<C-w>k",
       "<C-w>l",
     }) do
-      local mapped = vim.fn.maparg(lhs, "n", false, true)
-      assert(next(mapped) == nil, "native key must not be overridden: " .. lhs)
+      assert(next(vim.fn.maparg(lhs, "n", false, true)) == nil, "native key overridden: " .. lhs)
     end
-    assert(#keys.LEADER_ITEMS == 10, "<leader>a exposes exact 9 entries (s/S share selection ask)")
+    assert(#keys.LEADER_ITEMS == 10)
 
-    -- Arm guide float and ensure it does not auto-dismiss after waiting.
+    keys.setup({ prefix = "<C-s>" })
+    assert(next(vim.fn.maparg("<C-s>", "n", false, true)) == nil, "banned <C-s> must not bind")
+    keys.setup({ prefix = "<D-a>" })
+    assert(next(vim.fn.maparg("<D-a>", "n", false, true)) == nil, "banned <D-a> must not bind")
+  end)
+end)
+
+test("leader guide never auto-times out and dismisses cleanly on all unmatched exits", function()
+  with_workspace("knf-guide", function(_, repo)
+    local keys = require("pide.keys")
+    local tabline = require("pide.tabline")
+
+    vim.cmd("edit " .. vim.fn.fnameescape(repo .. "/app.lua"))
+    local code_win = vim.api.nvim_get_current_win()
+    local code_buf = vim.api.nvim_get_current_buf()
+
     local guide = keys.arm_leader_seq()
     assert(keys.is_armed() and guide.is_open())
-    assert(vim.w[guide.win].pide_overlay == true)
-    assert(vim.wo[guide.win].winfixbuf == true)
+    assert(vim.w[guide.win].pide_overlay == true and vim.wo[guide.win].winfixbuf == true)
     vim.wait(300, function()
       return false
     end)
-    assert(keys.is_armed(), "leader guide must never auto-dismiss on a timer")
+    assert(keys.is_armed(), "guide must stay open without auto-dismiss timer")
 
-    -- Pressing an invalid key dismisses guide without mutating code buffer and restores focus.
-    vim.api.nvim_feedkeys("z", "x", false)
-    assert(not keys.is_armed())
+    vim.api.nvim_feedkeys("x", "x", false)
+    assert(vim.wait(200, function()
+      return not keys.is_armed()
+    end))
     assert(vim.api.nvim_get_current_win() == code_win)
-    assert(vim.api.nvim_buf_get_lines(code_buf, 0, 1, false)[1] == "local a = 1")
+    assert(
+      vim.api.nvim_buf_get_lines(code_buf, 0, 1, false)[1] == "local a = 1",
+      "unmatched destructive key must not mutate code buffer"
+    )
 
-    -- Pressing Esc dismisses guide cleanly.
     keys.arm_leader_seq()
-    assert(keys.is_armed())
+    vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Down>", true, false, true), "x", false)
+    assert(
+      vim.wait(200, function()
+        return not keys.is_armed()
+      end),
+      "special unmatched key <Down> must dismiss guide"
+    )
+    assert(vim.api.nvim_get_current_win() == code_win)
+
+    keys.arm_leader_seq()
+    vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<C-d>", true, false, true), "x", false)
+    assert(
+      vim.wait(200, function()
+        return not keys.is_armed()
+      end),
+      "special unmatched key <C-d> must dismiss guide"
+    )
+
+    keys.arm_leader_seq()
+    vim.api.nvim_set_current_win(code_win)
+    assert(not keys.is_armed(), "leaving guide window must dismiss armed guide")
+
+    keys.arm_leader_seq()
     vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Esc>", true, false, true), "x", false)
     assert(not keys.is_armed() and vim.api.nvim_get_current_win() == code_win)
 
-    -- Pressing valid key 'a' opens Thread tab and closes guide.
     keys.arm_leader_seq()
     vim.api.nvim_feedkeys("a", "x", false)
     assert(not keys.is_armed())
     assert(require("pide.views").active_thread_id() ~= nil)
 
-    -- Switching tabs automatically closes any armed guide overlay.
     keys.arm_leader_seq()
     assert(keys.is_armed())
     assert(tabline.activate_tab(1))
@@ -152,47 +184,56 @@ test("code buffer keeps native Vim keys clean and <leader>a guide never auto-tim
   end)
 end)
 
+test("left Thread Nav lists only Threads, live-refreshes, and resists winfixbuf hijack", function()
+  with_workspace("knf-nav", function(ws, repo)
+    local nav = require("pide.nav")
+    local tabline = require("pide.tabline")
+    local thread = require("pide.thread")
+    local views = require("pide.views")
+
+    vim.cmd("edit " .. vim.fn.fnameescape(repo .. "/app.lua"))
+    local th1 = assert(thread.create({ ws_id = ws.id, title = "Alpha" }))
+    local panel = assert(nav.toggle_nav())
+    assert(vim.wo[panel.win].winfixbuf == true and vim.wo[panel.win].winfixwidth == true)
+    assert(vim.w[panel.win].pide_panel == true)
+
+    local th2 = assert(thread.create({ ws_id = ws.id, title = "Beta" }))
+    assert(
+      vim.wait(200, function()
+        local txt = table.concat(vim.api.nvim_buf_get_lines(panel.buf, 0, -1, false), "\n")
+        return txt:find("Beta", 1, true) ~= nil
+      end),
+      "open nav must live-refresh on thread creation"
+    )
+
+    local text = table.concat(vim.api.nvim_buf_get_lines(panel.buf, 0, -1, false), "\n")
+    assert(
+      text:find("Alpha", 1, true) and text:find(ws.name, 1, true) and text:find("Idle", 1, true)
+    )
+    assert(not text:find("Current target", 1, true))
+
+    assert(tabline.open_thread(th1.id))
+    assert(vim.api.nvim_win_is_valid(panel.win))
+    assert(vim.api.nvim_win_get_buf(panel.win) == panel.buf)
+
+    vim.api.nvim_set_current_win(panel.win)
+    vim.api.nvim_feedkeys("j", "x", false)
+    vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<CR>", true, false, true), "x", false)
+    assert(views.active_thread_id() == th2.id)
+    assert(nav.current_nav() == nil)
+
+    assert(tabline.activate_tab(1))
+    local code_win = vim.api.nvim_get_current_win()
+    assert(nav.toggle_nav() ~= nil)
+    vim.api.nvim_feedkeys("q", "x", false)
+    assert(nav.current_nav() == nil and vim.api.nvim_get_current_win() == code_win)
+  end)
+end)
+
 test(
-  "left Thread Nav lists only Threads with winfixbuf and opens/closes with focus restore",
+  "Queue Shelf live-refreshes, protects winfixbuf, withdraws via rollback, and restores focus",
   function()
-    with_workspace("knf-nav", function(ws, repo)
-      local nav = require("pide.nav")
-      local thread = require("pide.thread")
-      local views = require("pide.views")
-
-      vim.cmd("edit " .. vim.fn.fnameescape(repo .. "/app.lua"))
-
-      local th1 = assert(thread.create({ ws_id = ws.id, title = "Alpha" }))
-      local th2 = assert(thread.create({ ws_id = ws.id, title = "Beta" }))
-
-      local panel = assert(nav.toggle_nav())
-      assert(vim.wo[panel.win].winfixbuf == true and vim.wo[panel.win].winfixwidth == true)
-      local text = table.concat(vim.api.nvim_buf_get_lines(panel.buf, 0, -1, false), "\n")
-      assert(text:find("Alpha", 1, true) and text:find("Beta", 1, true))
-      assert(text:find(ws.name, 1, true) and text:find("Idle", 1, true))
-      assert(not text:find("Current target", 1, true), "nav must only list Threads")
-
-      -- Move to second Thread and press Enter to open it.
-      vim.api.nvim_feedkeys("j", "x", false)
-      vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<CR>", true, false, true), "x", false)
-      assert(views.active_thread_id() == th2.id)
-      assert(nav.current_nav() == nil)
-
-      -- Re-open nav from file tab and close with q restoring exact focus.
-      assert(require("pide.tabline").activate_tab(1))
-      local code_win = vim.api.nvim_get_current_win()
-      assert(nav.toggle_nav() ~= nil)
-      vim.api.nvim_feedkeys("q", "x", false)
-      assert(nav.current_nav() == nil and vim.api.nvim_get_current_win() == code_win)
-      assert(thread.get(th1.id) ~= nil)
-    end)
-  end
-)
-
-test(
-  "Queue Shelf shows only user queue items, withdraws via rollback pipeline, and restores focus",
-  function()
-    with_workspace("knf-queue", function(ws)
+    with_workspace("knf-queue", function()
       local buffers = require("pide.buffers")
       local nav = require("pide.nav")
       local tabline = require("pide.tabline")
@@ -202,40 +243,44 @@ test(
       table.insert(th.queue.system, { id = "sys-keep", text = "background status" })
       assert(thread.send(th.id, "HOLD:2"))
       assert(thread.send(th.id, { text = "queued followup item", refs = { "app.lua:1-2" } }))
-      assert(
-        thread.send(th.id, { text = "queued steer item", refs = { "app.lua:3" } }, { steer = true })
-      )
 
       local twin = assert(require("pide.views").current_thread_windows()).twin
       vim.api.nvim_set_current_win(twin)
 
       local shelf = assert(nav.toggle_queue_shelf())
       assert(vim.wo[shelf.win].winfixbuf == true and vim.wo[shelf.win].winfixheight == true)
-      local lines = table.concat(vim.api.nvim_buf_get_lines(shelf.buf, 0, -1, false), "\n")
+
       assert(
-        lines:find("queued steer item", 1, true) and lines:find("queued followup item", 1, true)
+        thread.send(th.id, { text = "queued steer item", refs = { "app.lua:3" } }, { steer = true })
       )
+      assert(
+        vim.wait(200, function()
+          local txt = table.concat(vim.api.nvim_buf_get_lines(shelf.buf, 0, -1, false), "\n")
+          return txt:find("queued steer item", 1, true) ~= nil
+        end),
+        "open Queue Shelf must live-refresh on enqueue"
+      )
+
+      local lines = table.concat(vim.api.nvim_buf_get_lines(shelf.buf, 0, -1, false), "\n")
+      assert(lines:find("queued followup item", 1, true))
       assert(
         not lines:find("Diagnostics", 1, true) and not lines:find("background status", 1, true)
       )
 
-      -- Press r on selected steer item to withdraw into composer draft while keeping queue.system.
       vim.api.nvim_feedkeys("r", "x", false)
       assert(buffers.composer_text(th.id):find("queued steer item", 1, true))
       assert(th.composer_refs[1] == "app.lua:3")
       assert(#th.queue.system == 1 and th.queue.system[1].id == "sys-keep")
 
-      -- Press q closes shelf and returns focus to transcript window.
       vim.api.nvim_feedkeys("q", "x", false)
       assert(nav.current_queue_shelf() == nil and vim.api.nvim_get_current_win() == twin)
       assert(thread.stop(th.id))
-      assert(ws.id ~= nil)
     end)
   end
 )
 
 test(
-  "selection quick-ask captures range & Base prefix, sends Follow-up/Steer, never steals focus",
+  "selection quick-ask starts in Insert mode, handles 'q', captures Base prefix, keeps focus",
   function()
     with_workspace("knf-selask", function(ws, repo)
       local keys = require("pide.keys")
@@ -247,7 +292,6 @@ test(
       local code_win = vim.api.nvim_get_current_win()
       local code_buf = vim.api.nvim_get_current_buf()
 
-      -- Verify Base: prefix capture on Diff Base side buffers.
       vim.b[code_buf].pide_diff_side = "base"
       assert(
         selection_ask.capture_ref({ buf = code_buf, start_line = 2, end_line = 4 })
@@ -255,27 +299,21 @@ test(
       )
       vim.b[code_buf].pide_diff_side = nil
 
-      -- Armed visual range -> s sends Follow-up without leaving code window or opening Shelf.
       local th = assert(thread.create({ ws_id = ws.id, title = "Target" }))
       keys.arm_leader_seq({ start_line = 2, end_line = 4, visual = true })
-      keys.dispatch_key("s")
-      local active_floats = require("pide.floats").active_floats()
-      assert(#active_floats == 1)
-      local ask_handle = active_floats[1]
-      vim.api.nvim_buf_set_lines(ask_handle.buf, 0, -1, false, { "explain these lines" })
-      ask_handle.submit()
+      local cr = vim.api.nvim_replace_termcodes("<CR>", true, false, true)
+      vim.api.nvim_feedkeys("squick question" .. cr, "tx", false)
+      assert(#require("pide.floats").active_floats() == 0)
+      assert(vim.api.nvim_buf_get_lines(code_buf, 0, 1, false)[1] == "local a = 1")
 
-      assert(
-        vim.api.nvim_get_current_win() == code_win,
-        "focus must remain strictly on code window"
-      )
-      assert(nav.current_queue_shelf() == nil, "selection ask must never pop open Queue Shelf")
+      assert(vim.api.nvim_get_current_win() == code_win)
+      assert(nav.current_queue_shelf() == nil)
       assert(vim.wait(3000, function()
         return th.status == "unread" and #th.messages >= 2
       end))
       assert(th.messages[1].text:find("app.lua:2-4", 1, true))
+      assert(th.messages[1].text:find("quick question", 1, true))
 
-      -- While Thread is running, S sends explicit Steer and still keeps focus on code window.
       assert(thread.send(th.id, "HOLD:2"))
       keys.arm_leader_seq({ start_line = 1, end_line = 2, visual = true })
       keys.dispatch_key("S")
@@ -291,42 +329,56 @@ test(
 )
 
 test(
-  "model picker mutates only active Thread and winbar trims cleanly with clickable more menu",
+  "model picker isolates Thread config and winbar supports menu key, Comments slot, narrow trim",
   function()
     with_workspace("knf-model-menu", function(ws)
       local floats = require("pide.floats")
+      local menus = require("pide.menus")
+      local nav = require("pide.nav")
       local tabline = require("pide.tabline")
       local thread = require("pide.thread")
       local views = require("pide.views")
 
-      local th1 = assert(thread.create({ ws_id = ws.id, title = "First" }))
-      local th2 = assert(thread.create({ ws_id = ws.id, title = "Second" }))
+      local th1 = assert(thread.create({ ws_id = ws.id, title = "FirstLongTitle" }))
+      local th2 = assert(thread.create({ ws_id = ws.id, title = "SecondLongTitle" }))
       th2.model = "keep-other-model"
+      views.set_comments_winbar_provider(function()
+        return "Comments(2)"
+      end)
       assert(tabline.open_thread(th1.id))
 
       local layout = assert(views.current_thread_windows())
       assert(vim.wo[layout.twin].winbar:find("_open_more_menu", 1, true))
+      assert(vim.wo[layout.twin].winbar:find("Comments(2)", 1, true))
       assert(vim.wo[layout.cwin].winbar:find("_open_model_picker", 1, true))
 
-      -- Open centered model picker, select first model via Enter, verify th2 is untouched.
-      local picker = assert(floats.open_model_picker(th1.id))
-      assert(vim.w[picker.win].pide_overlay == true)
-      assert(vim.wo[picker.win].winfixbuf == true)
-      picker.confirm()
-      assert(th1.model == "claude-sonnet-4-5")
-      assert(th2.model == "keep-other-model", "model picker must not affect other Threads")
-      assert(vim.wo[layout.cwin].winbar:find("claude-sonnet-4-5", 1, true))
-
-      -- Open more menu and trigger New Thread purely by keyboard.
-      local menu = assert(floats.open_more_menu(th1.id))
-      local menu_text = table.concat(vim.api.nvim_buf_get_lines(menu.buf, 0, -1, false), "\n")
+      vim.api.nvim_set_current_win(layout.twin)
+      vim.api.nvim_feedkeys(".", "x", false)
+      local kb_menu = assert(floats.active_floats()[1])
+      local menu_text = table.concat(vim.api.nvim_buf_get_lines(kb_menu.buf, 0, -1, false), "\n")
       assert(
         menu_text:find("Fork", 1, true)
           and menu_text:find("Merge", 1, true)
           and menu_text:find("Compact", 1, true)
       )
-      menu.confirm()
-      assert(#thread.list(ws.id) == 3, "New Thread from more menu must create a new Thread")
+      kb_menu.confirm()
+      assert(#thread.list(ws.id) == 3)
+
+      assert(tabline.open_thread(th1.id))
+      local picker = assert(menus.open_model_picker(th1.id))
+      assert(vim.w[picker.win].pide_overlay == true and vim.wo[picker.win].winfixbuf == true)
+      picker.confirm()
+      assert(th1.model == "claude-sonnet-4-5")
+      assert(th2.model == "keep-other-model")
+      assert(vim.wo[layout.cwin].winbar:find("claude-sonnet-4-5", 1, true))
+
+      nav.toggle_nav()
+      layout = assert(views.current_thread_windows())
+      vim.api.nvim_win_set_width(layout.twin, 45)
+      views.refresh_winbars()
+      assert(not vim.wo[layout.twin].winbar:find("pide://thread/", 1, true))
+      assert(vim.wo[layout.twin].winbar:find("_open_more_menu", 1, true))
+      nav.close_nav()
     end)
   end
 )

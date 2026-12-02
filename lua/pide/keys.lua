@@ -1,23 +1,67 @@
 --- Strict `<leader>a` 9-entry key boundary and no-timeout which-key guide state machine.
 local floats = require("pide.floats")
+local menus = require("pide.menus")
 local nav = require("pide.nav")
 local selection_ask = require("pide.selection_ask")
+local send_keys = require("pide.send_keys")
 local tabline = require("pide.tabline")
 local util = require("pide.util")
 
 local M = {}
 
+local function open_selection(steer)
+  return function(ctx)
+    selection_ask.open({
+      steer = steer,
+      origin_win = ctx.origin_win,
+      buf = ctx.buf,
+      start_line = ctx.start_line,
+      end_line = ctx.end_line,
+    })
+  end
+end
+
+local function unimplemented(key, label)
+  return function()
+    util.notify(string.format("<leader>a%s not wired yet (%s)", key, label), vim.log.levels.INFO)
+  end
+end
+
 M.LEADER_ITEMS = {
-  { key = "a", label = "Open / switch active Thread" },
-  { key = "c", label = "Add / inspect Comment" },
-  { key = "s", label = "Selection quick-ask (Follow-up)" },
-  { key = "S", label = "Selection quick-ask (Steer)" },
-  { key = "r", label = "Toggle Comment Dock" },
-  { key = "l", label = "Toggle Left Thread Nav" },
-  { key = "q", label = "Toggle Queue Shelf" },
-  { key = "t", label = "Toggle Thread Tree" },
-  { key = "m", label = "Handoff Merge" },
-  { key = "M", label = "Model & Thinking picker" },
+  {
+    key = "a",
+    label = "Open / switch active Thread",
+    run = function()
+      tabline.open_thread()
+    end,
+  },
+  { key = "c", label = "Add / inspect Comment", run = unimplemented("c", "Comment") },
+  { key = "s", label = "Selection quick-ask (Follow-up)", run = open_selection(false) },
+  { key = "S", label = "Selection quick-ask (Steer)", run = open_selection(true) },
+  { key = "r", label = "Toggle Comment Dock", run = unimplemented("r", "Comment Dock") },
+  {
+    key = "l",
+    label = "Toggle Left Thread Nav",
+    run = function()
+      nav.toggle_nav()
+    end,
+  },
+  {
+    key = "q",
+    label = "Toggle Queue Shelf",
+    run = function()
+      nav.toggle_queue_shelf()
+    end,
+  },
+  { key = "t", label = "Toggle Thread Tree", run = unimplemented("t", "Thread Tree") },
+  { key = "m", label = "Handoff Merge", run = unimplemented("m", "Handoff Merge") },
+  {
+    key = "M",
+    label = "Model & Thinking picker",
+    run = function()
+      menus.open_model_picker()
+    end,
+  },
 }
 
 local VALID_KEYS = {}
@@ -25,10 +69,11 @@ for _, item in ipairs(M.LEADER_ITEMS) do
   VALID_KEYS[item.key] = item
 end
 
+local GUIDE_KEY_NS = vim.api.nvim_create_namespace("pide_leader_guide")
+
 local armed_state = nil
 local custom_actions = {}
 local bound_prefix = nil
-local tab_switch_unsub = nil
 
 local function capture_visual_range()
   local mode = vim.fn.mode()
@@ -54,12 +99,8 @@ local function build_guide_lines()
   return lines
 end
 
-local function ensure_tab_hook()
-  if not tab_switch_unsub then
-    tab_switch_unsub = tabline.on_before_switch(function()
-      M.reset_leader_seq({ restore_focus = false })
-    end)
-  end
+local function disarm_key_listener()
+  vim.on_key(nil, GUIDE_KEY_NS)
 end
 
 ---@param key string
@@ -73,14 +114,10 @@ function M.is_armed()
   return armed_state ~= nil and armed_state.handle ~= nil and armed_state.handle.is_open()
 end
 
----@return table|nil
-function M.current_guide()
-  return M.is_armed() and armed_state.handle or nil
-end
-
 ---@param opts? { restore_focus?: boolean }
 function M.reset_leader_seq(opts)
   opts = opts or {}
+  disarm_key_listener()
   local st = armed_state
   armed_state = nil
   if st and st.handle then
@@ -110,45 +147,16 @@ function M.dispatch_key(key)
 
   M.reset_leader_seq({ restore_focus = true })
 
-  if not VALID_KEYS[key] then
+  local entry = VALID_KEYS[key]
+  if not entry then
     return false
   end
 
   local custom = custom_actions[key]
   if type(custom) == "function" then
     custom(ctx)
-    return true
-  end
-
-  if key == "a" then
-    tabline.open_thread()
-  elseif key == "s" then
-    selection_ask.open({
-      steer = false,
-      origin_win = ctx.origin_win,
-      buf = ctx.buf,
-      start_line = ctx.start_line,
-      end_line = ctx.end_line,
-    })
-  elseif key == "S" then
-    selection_ask.open({
-      steer = true,
-      origin_win = ctx.origin_win,
-      buf = ctx.buf,
-      start_line = ctx.start_line,
-      end_line = ctx.end_line,
-    })
-  elseif key == "l" then
-    nav.toggle_nav()
-  elseif key == "q" then
-    nav.toggle_queue_shelf()
-  elseif key == "M" then
-    floats.open_model_picker()
   else
-    util.notify(
-      "pide: <leader>a" .. key .. " not wired yet (" .. VALID_KEYS[key].label .. ")",
-      vim.log.levels.INFO
-    )
+    entry.run(ctx)
   end
   return true
 end
@@ -157,7 +165,6 @@ end
 ---@return table handle
 function M.arm_leader_seq(opts)
   opts = opts or {}
-  ensure_tab_hook()
   M.reset_leader_seq({ restore_focus = true })
 
   local origin_win = vim.api.nvim_get_current_win()
@@ -177,7 +184,7 @@ function M.arm_leader_seq(opts)
   local row = math.max(1, vim.o.lines - height - 4)
   local col = math.max(0, vim.o.columns - width - 3)
 
-  -- Never attach an auto-dismiss timer; closes only on key, Esc, or tab switch.
+  -- Never attach an auto-dismiss timer; closes only on key, Esc, WinLeave, or tab switch.
   local handle
   handle = floats.open({
     relative = "editor",
@@ -191,6 +198,7 @@ function M.arm_leader_seq(opts)
     focus = true,
     modifiable = false,
     on_close = function()
+      disarm_key_listener()
       if armed_state and armed_state.handle == handle then
         armed_state = nil
       end
@@ -213,20 +221,41 @@ function M.arm_leader_seq(opts)
       M.dispatch_key(k)
     end, map_opts)
   end
-
   local function dismiss()
     M.reset_leader_seq({ restore_focus = true })
   end
-  for _, special in ipairs({ "<Esc>", "<C-c>", "<CR>", "<Tab>", "<BS>", "<Space>" }) do
-    vim.keymap.set("n", special, dismiss, map_opts)
-  end
-  for code = 33, 126 do
-    local ch = string.char(code)
-    if not VALID_KEYS[ch] then
-      local lhs = ch == "<" and "<lt>" or ch
-      pcall(vim.keymap.set, "n", lhs, dismiss, map_opts)
+  vim.keymap.set("n", "<Esc>", dismiss, map_opts)
+  vim.keymap.set("n", "<C-c>", dismiss, map_opts)
+
+  vim.api.nvim_create_autocmd("WinLeave", {
+    buffer = handle.buf,
+    once = true,
+    callback = function()
+      if armed_state and armed_state.handle == handle then
+        M.reset_leader_seq({ restore_focus = false })
+      end
+    end,
+  })
+
+  -- Dismiss on any unmatched key (including <Down>, <C-d>, etc.) after it hits readonly guide_buf.
+  vim.on_key(function(key)
+    if not armed_state or armed_state.handle ~= handle then
+      return
     end
-  end
+    if vim.api.nvim_get_current_win() ~= handle.win then
+      return
+    end
+    local trans = vim.fn.keytrans(key)
+    if trans == "" or vim.startswith(trans, "<t_") or trans == "<Ignore>" or VALID_KEYS[trans] then
+      return
+    end
+    disarm_key_listener()
+    vim.schedule(function()
+      if armed_state and armed_state.handle == handle then
+        M.reset_leader_seq({ restore_focus = true })
+      end
+    end)
+  end, GUIDE_KEY_NS)
 
   return handle
 end
@@ -235,6 +264,14 @@ end
 function M.setup(opts)
   opts = opts or {}
   local prefix = opts.prefix or "<leader>a"
+  local banned, err = send_keys.is_banned(prefix)
+  if banned or type(prefix) ~= "string" or prefix == "" then
+    util.notify(
+      "Invalid leader prefix (" .. tostring(err or prefix) .. "), falling back to <leader>a",
+      vim.log.levels.WARN
+    )
+    prefix = "<leader>a"
+  end
   if bound_prefix and bound_prefix ~= prefix then
     pcall(vim.keymap.del, { "n", "x" }, bound_prefix)
   end
@@ -247,10 +284,6 @@ end
 
 function M.reset()
   M.reset_leader_seq({ restore_focus = false })
-  if tab_switch_unsub then
-    tab_switch_unsub()
-    tab_switch_unsub = nil
-  end
   if bound_prefix then
     pcall(vim.keymap.del, { "n", "x" }, bound_prefix)
     bound_prefix = nil

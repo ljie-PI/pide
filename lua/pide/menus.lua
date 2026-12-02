@@ -1,0 +1,157 @@
+--- Thread-scoped Model/Thinking picker (`<leader>aM`) and winbar `⋯` actions menu.
+local buffers = require("pide.buffers")
+local floats = require("pide.floats")
+local tabline = require("pide.tabline")
+local thread = require("pide.thread")
+local util = require("pide.util")
+local views = require("pide.views")
+
+local M = {}
+
+local THINKING_LEVELS = { "off", "minimal", "low", "medium", "high", "xhigh" }
+local custom_actions = {}
+
+---@param name string
+---@param fn fun(ctx?: table)
+function M.register_action(name, fn)
+  custom_actions[name] = fn
+end
+
+---@param thread_id? string
+---@return table|nil, string|nil
+function M.open_model_picker(thread_id)
+  local th = tabline.resolve_active_thread({ thread_id = thread_id })
+  if not th then
+    util.notify("No active Thread for model picker", vim.log.levels.WARN)
+    return nil, "no active thread"
+  end
+
+  local items = { { header = true, label = "Model (" .. th.title .. ")" } }
+  for _, m in ipairs(thread.available_models(th.id)) do
+    local active = (m.id == th.model) and " *" or ""
+    local prov = m.provider ~= "" and (m.provider .. "/") or ""
+    table.insert(items, {
+      kind = "model",
+      provider = m.provider,
+      model = m.id,
+      label = prov .. m.id .. active,
+    })
+  end
+
+  table.insert(items, { header = true, label = "Thinking Level" })
+  for _, level in ipairs(THINKING_LEVELS) do
+    local active = (level == th.thinking) and " *" or ""
+    table.insert(items, {
+      kind = "thinking",
+      level = level,
+      label = "thinking: " .. level .. active,
+    })
+  end
+
+  return floats.open_picker({
+    title = "Model & Thinking · " .. th.title,
+    footer = "j/k move · Enter apply to current Thread · Esc close",
+    items = items,
+    on_select = function(item)
+      local ok, err
+      if item.kind == "model" then
+        ok, err = thread.set_model(th.id, item.provider, item.model)
+      elseif item.kind == "thinking" then
+        ok, err = thread.set_thinking(th.id, item.level)
+      end
+      if not ok then
+        util.notify("Model update failed: " .. tostring(err), vim.log.levels.WARN)
+        return
+      end
+      views.refresh_winbars()
+    end,
+  }),
+    nil
+end
+
+---@param thread_id? string
+---@return table|nil, string|nil
+function M.open_more_menu(thread_id)
+  local th = tabline.resolve_active_thread({ thread_id = thread_id })
+  local tid = th and th.id or nil
+  local items = {
+    { id = "new_thread", label = "New Thread" },
+    { id = "fork", label = "Fork from current node" },
+    { id = "merge", label = "Merge handoff" },
+    { id = "steer", label = "Steer active run" },
+    { id = "interrupt", label = "Interrupt & re-prompt" },
+    { id = "compact", label = "Compact context" },
+    { id = "thread_tree", label = "Thread Tree" },
+    { id = "model", label = "Switch Model / Thinking" },
+  }
+
+  return floats.open_picker({
+    title = "Thread Actions (⋯)",
+    footer = "j/k move · Enter run · Esc close",
+    items = items,
+    on_select = function(item)
+      local custom = custom_actions[item.id]
+      if type(custom) == "function" then
+        custom({ thread_id = tid })
+        return
+      end
+      if item.id == "new_thread" then
+        tabline.open_thread(nil, { create_new = true })
+      elseif item.id == "model" then
+        M.open_model_picker(tid)
+      elseif item.id == "compact" then
+        if not tid then
+          util.notify("No active Thread", vim.log.levels.WARN)
+          return
+        end
+        local res, err = thread.compact(tid)
+        if not res then
+          util.notify("Compact failed: " .. tostring(err), vim.log.levels.WARN)
+          return
+        end
+        buffers.sync_composer_from_thread(tid)
+        views.refresh_winbars()
+      elseif item.id == "steer" or item.id == "interrupt" then
+        if not tid then
+          util.notify("No active Thread", vim.log.levels.WARN)
+          return
+        end
+        floats.open_input({
+          relative = "editor",
+          title = item.id == "steer" and "Steer prompt" or "Interrupt prompt",
+          on_submit = function(text)
+            local res, err
+            if item.id == "steer" then
+              res, err = thread.send(tid, text, { steer = true })
+            else
+              res, err = thread.interrupt(tid, text)
+            end
+            if not res then
+              util.notify(item.id .. " failed: " .. tostring(err), vim.log.levels.WARN)
+              return
+            end
+            buffers.sync_composer_from_thread(tid)
+            views.refresh_winbars()
+          end,
+        })
+      else
+        util.notify("Action not registered yet: " .. item.label, vim.log.levels.INFO)
+      end
+    end,
+  }),
+    nil
+end
+
+function M._open_model_picker()
+  M.open_model_picker()
+end
+
+function M._open_more_menu()
+  M.open_more_menu()
+end
+
+function M.reset()
+  custom_actions = {}
+end
+
+return M
