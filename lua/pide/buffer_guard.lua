@@ -75,7 +75,7 @@ local function build_target_matcher(target)
     local root = util.normalize_path(target)
     return function(real_path)
       return util.is_path_within(real_path, root)
-    end
+    end, false
   end
   if type(target) == "table" then
     local path_set = {}
@@ -84,21 +84,33 @@ local function build_target_matcher(target)
     end
     return function(real_path)
       return path_set[real_path] == true
-    end
+    end, true
   end
   return function()
     return false
-  end
+  end, false
 end
 
 local function refresh_clean_buffer(buf, real_path, curr_snapshot)
   local before_lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
   local before_tick = vim.api.nvim_buf_get_changedtick(buf)
+
+  -- Scoped FileChangedShell forces non-interactive reload even when 'autoread' is disabled.
+  local grp = vim.api.nvim_create_augroup("PideBufferGuardReload", { clear = true })
+  vim.api.nvim_create_autocmd("FileChangedShell", {
+    group = grp,
+    buffer = buf,
+    callback = function()
+      vim.v.fcs_choice = "reload"
+    end,
+  })
   vim.cmd("silent! checktime " .. buf)
+  vim.api.nvim_del_augroup_by_id(grp)
+
   local after_lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
   local after_tick = vim.api.nvim_buf_get_changedtick(buf)
 
-  -- Fallback when autoread is off or an edit lands inside the same mtime tick.
+  -- Fallback when an external write lands inside the same filesystem mtime tick.
   if after_tick == before_tick then
     local ok_disk, disk_lines = pcall(vim.fn.readfile, real_path)
     if ok_disk and not lines_equal(before_lines, disk_lines) then
@@ -111,27 +123,6 @@ local function refresh_clean_buffer(buf, real_path, curr_snapshot)
 
   disk_snapshots[buf] = curr_snapshot
   return not lines_equal(before_lines, after_lines)
-end
-
-local function probe_native_disk_change(buf)
-  local changed = false
-  local grp = vim.api.nvim_create_augroup("PideBufferGuardProbe", { clear = true })
-  vim.api.nvim_create_autocmd("FileChangedShell", {
-    group = grp,
-    buffer = buf,
-    callback = function()
-      changed = true
-      -- Empty fcs_choice suppresses interactive W12 prompts and keeps the dirty buffer intact.
-      vim.v.fcs_choice = ""
-    end,
-  })
-  -- Capture output so W13 (BufNewFile created externally) is also detected without stray stderr.
-  local ok_exec, exec_res = pcall(vim.api.nvim_exec2, "checktime " .. buf, { output = true })
-  vim.api.nvim_del_augroup_by_id(grp)
-  if ok_exec and type(exec_res) == "table" and (exec_res.output or ""):find("W13:", 1, true) then
-    changed = true
-  end
-  return changed
 end
 
 local function ensure_autocmds()
@@ -153,18 +144,13 @@ local function ensure_autocmds()
   })
 end
 
-local function snapshot_untracked_clean_buffers()
+function M.attach()
+  ensure_autocmds()
   for _, buf in ipairs(vim.api.nvim_list_bufs()) do
-    -- Skip dirty buffers so pre-attach external edits still trigger FileChangedShell.
-    if not disk_snapshots[buf] and vim.api.nvim_buf_is_valid(buf) and not vim.bo[buf].modified then
+    if not disk_snapshots[buf] then
       record_buf_snapshot(buf)
     end
   end
-end
-
-function M.attach()
-  ensure_autocmds()
-  snapshot_untracked_clean_buffers()
 end
 
 ---@param target string|string[]
@@ -172,7 +158,7 @@ end
 ---@return { refreshed: table[], conflicts: table[] }
 function M.refresh_external_changes(target, opts)
   opts = opts or {}
-  local matches_target = build_target_matcher(target)
+  local matches_target, is_explicit_paths = build_target_matcher(target)
   local refreshed = {}
   local conflicts = {}
 
@@ -183,16 +169,12 @@ function M.refresh_external_changes(target, opts)
       local prev = disk_snapshots[buf]
 
       if vim.bo[buf].modified then
-        local changed
-        if prev ~= nil then
-          changed = snapshot_changed(prev, curr)
-        else
-          changed = probe_native_disk_change(buf)
-        end
+        -- Never invoke checktime on dirty buffers so interactive W12/W13 prompts cannot stall TUI.
+        local changed = (prev ~= nil and snapshot_changed(prev, curr))
+          or (prev == nil and is_explicit_paths)
         if changed then
           table.insert(conflicts, { buf = buf, path = real_path })
         end
-        -- Record observed disk state so unchanged files do not repeat stale warnings.
         disk_snapshots[buf] = curr
       elseif curr.exists and refresh_clean_buffer(buf, real_path, curr) then
         table.insert(refreshed, { buf = buf, path = real_path })

@@ -513,6 +513,12 @@ test(
       local main_as_managed, main_err = workspace.open_managed(repo_a, { silent = true })
       assert(main_as_managed == nil and type(main_err) == "string")
 
+      local ext_wt = track(make_temp_dir("ws-ext-wt") .. "/ext")
+      git(repo_a, "worktree", "add", "-b", "feat/external", ext_wt, "HEAD")
+      local ext_ws, ext_err = workspace.open_managed(ext_wt, { silent = true })
+      assert(ext_ws == nil and type(ext_err) == "string", "must not adopt external worktree")
+      assert(vim.fn.isdirectory(ext_wt .. "/.pide") == 0)
+
       run_child_nvim(string.format(
         [[
         local workspace = require("pide.workspace")
@@ -664,22 +670,25 @@ test(
 )
 
 test(
-  "buffer_guard accurately detects pre-attach dirty conflicts without false positives",
+  "buffer_guard refreshes clean buffers under noautoread and detects pre-opened dirty conflicts",
   function()
     with_repo("ws-dirty-unattached", function(repo)
-      run_child_nvim(string.format(
-        [[
-        local buffer_guard = require("pide.buffer_guard")
-        buffer_guard.reset()
+      local buffer_guard = require("pide.buffer_guard")
+      local orig_autoread = vim.o.autoread
+      vim.o.autoread = false
 
-        local repo = %q
+      local ok_inner, err_inner = pcall(function()
+        local clean_file = repo .. "/clean_noautoread.lua"
         local dirty_file = repo .. "/preopened.lua"
         local untouched_file = repo .. "/untouched_preopened.lua"
         local new_file = repo .. "/preopened_new.lua"
+        vim.fn.writefile({ "clean-v1" }, clean_file)
         vim.fn.writefile({ "initial" }, dirty_file)
         vim.fn.writefile({ "same" }, untouched_file)
 
-        vim.cmd("edit " .. vim.fn.fnameescape(dirty_file))
+        vim.cmd("edit " .. vim.fn.fnameescape(clean_file))
+        local clean_buf = vim.api.nvim_get_current_buf()
+        vim.cmd("split " .. vim.fn.fnameescape(dirty_file))
         local buf = vim.api.nvim_get_current_buf()
         vim.cmd("split " .. vim.fn.fnameescape(untouched_file))
         local untouched_buf = vim.api.nvim_get_current_buf()
@@ -689,10 +698,12 @@ test(
         vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "unsaved before attach" })
         vim.api.nvim_buf_set_lines(untouched_buf, 0, -1, false, { "unsaved local only" })
         vim.api.nvim_buf_set_lines(new_buf, 0, -1, false, { "unsaved new before attach" })
-        vim.fn.writefile({ "external write before attach" }, dirty_file)
-        vim.fn.writefile({ "external create before attach" }, new_file)
 
         buffer_guard.attach()
+
+        vim.fn.writefile({ "clean-v2" }, clean_file)
+        vim.fn.writefile({ "external write" }, dirty_file)
+        vim.fn.writefile({ "external create" }, new_file)
 
         local notices = {}
         vim.notify = function(msg, level)
@@ -700,6 +711,8 @@ test(
         end
 
         local root_res = buffer_guard.refresh_external_changes(repo)
+        assert(#root_res.refreshed == 1 and root_res.refreshed[1].buf == clean_buf)
+        assert(vim.api.nvim_buf_get_lines(clean_buf, 0, -1, false)[1] == "clean-v2")
         assert(#root_res.conflicts == 2, "expected 2 conflicts, got " .. #root_res.conflicts)
         assert(vim.api.nvim_buf_get_lines(buf, 0, -1, false)[1] == "unsaved before attach")
         assert(vim.api.nvim_buf_get_lines(untouched_buf, 0, -1, false)[1] == "unsaved local only")
@@ -711,9 +724,18 @@ test(
 
         local repeat_res = buffer_guard.refresh_external_changes(repo, { silent = true })
         assert(#repeat_res.conflicts == 0)
-        ]],
-        repo
-      ))
+
+        buffer_guard.reset()
+        local explicit_res = buffer_guard.refresh_external_changes(
+          { dirty_file },
+          { silent = true }
+        )
+        assert(#explicit_res.conflicts == 1 and explicit_res.conflicts[1].buf == buf)
+      end)
+      vim.o.autoread = orig_autoread
+      if not ok_inner then
+        error(err_inner)
+      end
     end)
   end
 )

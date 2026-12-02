@@ -3,8 +3,6 @@ if vim.g.loaded_pide == 1 then
 end
 vim.g.loaded_pide = 1
 
-require("pide.buffer_guard").attach()
-
 vim.api.nvim_create_user_command("Pide", function()
   require("pide").toggle()
 end, { desc = "Toggle the Pide agent" })

@@ -104,22 +104,21 @@ local function read_git_identity(path)
     nil
 end
 
-local function register_workspace(kind, id_info, store, extra)
-  extra = extra or {}
-  local name = extra.name or vim.fn.fnamemodify(id_info.root, ":t")
+local function register_workspace(spec)
+  local name = spec.name or vim.fn.fnamemodify(spec.root, ":t")
   local record = {
-    id = next_workspace_id(kind, name),
-    project_id = id_info.project_id,
-    kind = kind,
+    id = next_workspace_id(spec.kind, name),
+    project_id = spec.project_id,
+    kind = spec.kind,
     name = name,
-    root = id_info.root,
-    branch = extra.branch or id_info.branch,
-    base_ref = extra.base_ref or id_info.head_sha,
-    initial_prompt = extra.initial_prompt,
+    root = spec.root,
+    branch = spec.branch,
+    base_ref = spec.base_ref,
+    initial_prompt = spec.initial_prompt,
     tabpage = nil,
     active = false,
-    read_only = store.read_only,
-    store = store,
+    read_only = spec.store.read_only,
+    store = spec.store,
   }
   workspaces[record.id] = record
   table.insert(workspace_order, record.id)
@@ -219,6 +218,9 @@ local function open_existing_workspace(root, expected_kind, opts)
   if expected_kind == "managed" and not id_info.is_linked_worktree then
     return nil, "main repository root cannot be opened as managed workspace"
   end
+  if expected_kind == "managed" and vim.fn.isdirectory(id_info.root .. "/.pide") == 0 then
+    return nil, "external worktree without .pide/ is not a managed workspace"
+  end
 
   activate_hooks()
 
@@ -227,7 +229,7 @@ local function open_existing_workspace(root, expected_kind, opts)
     return M.switch(existing.id)
   end
 
-  local resolved_base = nil
+  local resolved_base = id_info.head_sha
   if opts.base_ref then
     local sha, sha_err = resolve_commit_sha(id_info.root, opts.base_ref)
     if not sha then
@@ -237,9 +239,14 @@ local function open_existing_workspace(root, expected_kind, opts)
   end
 
   local store = storage.open(id_info.root, { silent = opts.silent })
-  local ws = register_workspace(expected_kind, id_info, store, {
+  local ws = register_workspace({
+    kind = expected_kind,
+    project_id = id_info.project_id,
+    root = id_info.root,
     name = opts.name,
+    branch = id_info.branch,
     base_ref = resolved_base,
+    store = store,
   })
   return M.switch(ws.id)
 end
@@ -304,22 +311,16 @@ function M.create_managed(opts)
   local real_root = util.normalize_path(target_path)
   local store = storage.open(real_root, { silent = opts.silent })
 
-  return register_workspace(
-    "managed",
-    {
-      root = real_root,
-      project_id = source_info.project_id,
-      branch = branch,
-      head_sha = resolved_base,
-    },
-    store,
-    {
-      name = display_name,
-      branch = branch,
-      base_ref = resolved_base,
-      initial_prompt = opts.initial_prompt,
-    }
-  ),
+  return register_workspace({
+    kind = "managed",
+    project_id = source_info.project_id,
+    root = real_root,
+    name = display_name,
+    branch = branch,
+    base_ref = resolved_base,
+    initial_prompt = opts.initial_prompt,
+    store = store,
+  }),
     nil
 end
 

@@ -35,10 +35,15 @@ local function find_mount_type(real_path, text, parse_line)
   local best_type = nil
   for line in text:gmatch("[^\r\n]+") do
     local mp, fstype = parse_line(line)
-    -- >= ensures later overmounts (e.g. nfs mounted over autofs at the same path) win.
-    if mp and fstype and util.is_path_within(real_path, mp) and #mp >= best_len then
-      best_len = #mp
-      best_type = fstype
+    if mp and fstype then
+      -- Compare normalized mount path length so symlinked mounts (e.g. macOS /var -> /private/var)
+      -- rank accurately against canonical parent mounts.
+      local norm_mp = util.normalize_path(mp)
+      -- >= ensures later overmounts (e.g. nfs mounted over autofs at the same path) win.
+      if util.is_path_within(real_path, norm_mp) and #norm_mp >= best_len then
+        best_len = #norm_mp
+        best_type = fstype
+      end
     end
   end
   return best_type

@@ -180,38 +180,6 @@ local function claim_reclaim_slot(pide_dir, stale_nonce, payload)
   return nil
 end
 
-local function reclaim_stale_lock(pide_dir, expected_nonce, payload)
-  local lock_path = lock_path_for(pide_dir)
-  local slot_path = claim_reclaim_slot(pide_dir, expected_nonce, payload)
-  if not slot_path then
-    return false, read_lock_file(lock_path), "workspace lock is being reclaimed by another instance"
-  end
-
-  local ok_lock, lock_err = false, "replaced"
-  local ok_step, step_err = pcall(function()
-    local current = read_lock_file(lock_path)
-    if
-      current
-      and current.nonce == expected_nonce
-      and classify_lock(current, payload.host) == "stale"
-    then
-      -- Single winner for expected_nonce: unlink only the proven-stale lock, then atomic link.
-      uv.fs_unlink(lock_path)
-      ok_lock, lock_err = try_create_lock_file(lock_path, payload)
-    end
-  end)
-
-  if ok_step and ok_lock then
-    uv.fs_unlink(slot_path)
-    return true, payload, nil
-  end
-  -- Leave the write-once slot file in place on failure so no contender can reuse this generation;
-  -- sweep_stale_artifacts cleans it once its owner exits.
-  local owner = read_lock_file(lock_path)
-  local reason = ok_step and tostring(lock_err) or tostring(step_err)
-  return false, owner, string.format("lock contention (%s)", reason)
-end
-
 local LockHandle = {}
 LockHandle.__index = LockHandle
 
@@ -228,6 +196,42 @@ end
 
 local function new_handle(lock_path, payload)
   return setmetatable({ path = lock_path, payload = payload, released = false }, LockHandle)
+end
+
+local function reclaim_stale_lock(pide_dir, expected_nonce, payload)
+  local lock_path = lock_path_for(pide_dir)
+  local slot_path = claim_reclaim_slot(pide_dir, expected_nonce, payload)
+  if not slot_path then
+    return make_result(
+      nil,
+      read_lock_file(lock_path),
+      "workspace lock is being reclaimed by another instance"
+    )
+  end
+
+  local ok_lock, lock_err = false, "replaced"
+  local ok_step, step_err = pcall(function()
+    local current = read_lock_file(lock_path)
+    if
+      current
+      and current.nonce == expected_nonce
+      and classify_lock(current, payload.host) == "stale"
+    then
+      -- Exclusively own this stale nonce via slot_path, so unlinking lock_path cannot race.
+      uv.fs_unlink(lock_path)
+      ok_lock, lock_err = try_create_lock_file(lock_path, payload)
+    end
+  end)
+
+  if ok_step and ok_lock then
+    uv.fs_unlink(slot_path)
+    return make_result(new_handle(lock_path, payload), nil, nil)
+  end
+  -- Leave the write-once slot file in place on failure so no contender can reuse this generation;
+  -- sweep_stale_artifacts cleans it once its owner exits.
+  local owner = read_lock_file(lock_path)
+  local reason = ok_step and tostring(lock_err) or tostring(step_err)
+  return make_result(nil, owner, string.format("lock contention (%s)", reason))
 end
 
 local function is_transient_artifact_name(name)
@@ -266,12 +270,7 @@ function M.acquire(pide_dir)
   vim.fn.mkdir(pide_dir, "p")
 
   if probe_state == "stale" then
-    local reclaimed, reclaimed_or_owner, reclaim_err =
-      reclaim_stale_lock(pide_dir, existing_owner.nonce, payload)
-    if reclaimed then
-      return make_result(new_handle(lock_path, reclaimed_or_owner), nil, nil)
-    end
-    return make_result(nil, reclaimed_or_owner, reclaim_err)
+    return reclaim_stale_lock(pide_dir, existing_owner.nonce, payload)
   end
 
   local ok, err = try_create_lock_file(lock_path, payload)
@@ -287,12 +286,7 @@ function M.acquire(pide_dir)
     return make_result(nil, existing, reason)
   end
 
-  local reclaimed, reclaimed_or_owner, reclaim_err =
-    reclaim_stale_lock(pide_dir, existing.nonce, payload)
-  if reclaimed then
-    return make_result(new_handle(lock_path, reclaimed_or_owner), nil, nil)
-  end
-  return make_result(nil, reclaimed_or_owner, reclaim_err)
+  return reclaim_stale_lock(pide_dir, existing.nonce, payload)
 end
 
 ---@param pide_dir string
