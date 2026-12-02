@@ -1,18 +1,39 @@
---- Atomic `.pide/` workspace persistence and single-writer lockfile management (ADR-0002).
+--- Atomic `.pide/` workspace persistence and single-writer lockfile management (ADR-0002/0005).
+local util = require("pide.util")
+
 local M = {}
 
 local uv = vim.uv
 
+local FILE_MODE_PRIVATE = tonumber("600", 8)
 local SUBDIRS = { "artifacts", "plans", "sessions" }
 local EXCLUDE_ENTRY = ".pide/"
+local NETWORK_FS_TYPES = {
+  nfs = true,
+  nfs4 = true,
+  cifs = true,
+  smb = true,
+  smb2 = true,
+  smb3 = true,
+  smbfs = true,
+  sshfs = true,
+  ["fuse.sshfs"] = true,
+  afpfs = true,
+  webdav = true,
+  davfs = true,
+  ["9p"] = true,
+  ceph = true,
+  lustre = true,
+  glusterfs = true,
+  gpfs = true,
+  ncpfs = true,
+  ocfs2 = true,
+  gfs2 = true,
+}
 
 local active_stores = {}
 local tmp_seq = 0
 local leave_autocmd_id = nil
-
-local function notify_warn(msg)
-  vim.notify(msg, vim.log.levels.WARN, { title = "pide.nvim" })
-end
 
 local function next_nonce()
   tmp_seq = tmp_seq + 1
@@ -32,7 +53,7 @@ local function write_file_atomic(target_path, content, sync)
   local dir = vim.fn.fnamemodify(target_path, ":h")
   local tmp_path = string.format("%s.tmp.%s", target_path, next_nonce())
 
-  local fd, open_err = uv.fs_open(tmp_path, "w", 384)
+  local fd, open_err = uv.fs_open(tmp_path, "w", FILE_MODE_PRIVATE)
   if not fd then
     return false, open_err
   end
@@ -86,6 +107,61 @@ local function read_file(path)
   return data, nil
 end
 
+local function match_mount_prefix(path, mount_point)
+  if mount_point == "/" then
+    return true
+  end
+  return path == mount_point or vim.startswith(path, mount_point .. "/")
+end
+
+local function detect_fs_from_proc_mounts(real_path)
+  local raw = read_file("/proc/self/mounts")
+  if not raw then
+    return nil
+  end
+  local best_len = -1
+  local best_type = nil
+  for line in raw:gmatch("[^\r\n]+") do
+    local _, mp, fstype = line:match("^(%S+)%s+(%S+)%s+(%S+)")
+    if mp and fstype then
+      mp = mp:gsub("\\040", " ")
+      if match_mount_prefix(real_path, mp) and #mp > best_len then
+        best_len = #mp
+        best_type = fstype:lower()
+      end
+    end
+  end
+  return best_type
+end
+
+local function detect_fs_from_mount_cmd(real_path)
+  local res = vim.system({ "mount" }, { text = true, env = { LC_ALL = "C" } }):wait()
+  if res.code ~= 0 then
+    return nil
+  end
+  local best_len = -1
+  local best_type = nil
+  for line in (res.stdout or ""):gmatch("[^\r\n]+") do
+    local mp, opts = line:match("^.+ on (.+) %(([^)]+)%)$")
+    if mp and opts then
+      local fstype = vim.trim(opts:match("^([^,%s]+)") or ""):lower()
+      if fstype ~= "" and match_mount_prefix(real_path, mp) and #mp > best_len then
+        best_len = #mp
+        best_type = fstype
+      end
+    end
+  end
+  return best_type
+end
+
+--- Detect the filesystem type backing `path` (used to enforce ADR-0005 network-FS read-only mode).
+---@param path string
+---@return string|nil
+function M.detect_fs_type(path)
+  local real_path = util.normalize_path(path)
+  return detect_fs_from_proc_mounts(real_path) or detect_fs_from_mount_cmd(real_path)
+end
+
 local function read_process_info(pid)
   local res = vim
     .system({ "ps", "-o", "pgid=,stat=,lstart=", "-p", tostring(pid) }, {
@@ -117,7 +193,7 @@ local function current_lock_payload()
   return {
     pid = pid,
     pgid = info.pgid or pid,
-    start_time = info.start_time or "",
+    start_time = info.start_time or "unknown",
     host = uv.os_gethostname() or "unknown",
     nonce = next_nonce(),
   }
@@ -131,14 +207,24 @@ local function is_process_alive(pid)
   return err_name == "EPERM"
 end
 
+local function is_positive_int(n)
+  return type(n) == "number" and n > 0 and math.floor(n) == n
+end
+
 ---@param lock_data table|nil
+---@param current_host string
 ---@return "stale"|"alive"|"foreign"|"corrupt"
 local function classify_lock(lock_data, current_host)
   if
     type(lock_data) ~= "table"
-    or type(lock_data.pid) ~= "number"
+    or not is_positive_int(lock_data.pid)
+    or not is_positive_int(lock_data.pgid)
+    or type(lock_data.start_time) ~= "string"
+    or lock_data.start_time == ""
     or type(lock_data.host) ~= "string"
+    or lock_data.host == ""
     or type(lock_data.nonce) ~= "string"
+    or lock_data.nonce == ""
   then
     return "corrupt"
   end
@@ -162,25 +248,27 @@ local function classify_lock(lock_data, current_host)
     return "stale"
   end
 
-  if type(lock_data.pgid) == "number" and proc.pgid ~= lock_data.pgid then
-    return "stale"
-  end
-
-  if
-    type(lock_data.start_time) == "string"
-    and lock_data.start_time ~= ""
-    and proc.start_time ~= lock_data.start_time
-  then
+  if proc.pgid ~= lock_data.pgid or proc.start_time ~= lock_data.start_time then
     return "stale"
   end
 
   return "alive"
 end
 
+local function format_lock_reason(state, lock_data)
+  if state == "alive" then
+    return string.format("workspace locked by active pid %d", lock_data.pid)
+  end
+  if state == "foreign" then
+    return string.format("workspace locked by host %s", lock_data.host)
+  end
+  return "workspace lockfile is corrupt or unreadable"
+end
+
 local function try_create_lock_file(lock_path, payload)
   local encoded = vim.json.encode(payload)
   local staging = string.format("%s.stage.%s", lock_path, payload.nonce)
-  local fd, open_err = uv.fs_open(staging, "w", 384)
+  local fd, open_err = uv.fs_open(staging, "w", FILE_MODE_PRIVATE)
   if not fd then
     return false, open_err
   end
@@ -216,8 +304,39 @@ local function read_lock_file(lock_path)
   return decoded
 end
 
-local function acquire_lock(lock_path)
-  local payload = current_lock_payload()
+local function reclaim_stale_lock(lock_path, expected_nonce, payload)
+  local reclaim_guard = lock_path .. ".reclaim"
+  local guard_fd = uv.fs_open(reclaim_guard, "wx", FILE_MODE_PRIVATE)
+  if not guard_fd then
+    return false, read_lock_file(lock_path), "workspace lock is being reclaimed by another instance"
+  end
+  uv.fs_close(guard_fd)
+
+  local ok_lock, lock_err
+  local ok_step = pcall(function()
+    local current = read_lock_file(lock_path)
+    if
+      current
+      and current.nonce == expected_nonce
+      and classify_lock(current, payload.host) == "stale"
+    then
+      uv.fs_unlink(lock_path)
+      ok_lock, lock_err = try_create_lock_file(lock_path, payload)
+    else
+      ok_lock = false
+      lock_err = "replaced"
+    end
+  end)
+  uv.fs_unlink(reclaim_guard)
+
+  if ok_step and ok_lock then
+    return true, payload, nil
+  end
+  local owner = read_lock_file(lock_path)
+  return false, owner, string.format("lock contention (%s)", tostring(lock_err))
+end
+
+local function acquire_lock(lock_path, payload)
   local ok, err = try_create_lock_file(lock_path, payload)
   if ok then
     return true, payload, nil
@@ -230,38 +349,22 @@ local function acquire_lock(lock_path)
   local existing = read_lock_file(lock_path)
   local state = classify_lock(existing, payload.host)
   if state ~= "stale" then
-    local reason = state == "alive"
-        and string.format("workspace locked by active pid %d", existing.pid)
-      or state == "foreign" and string.format("workspace locked by host %s", existing.host)
-      or "workspace lockfile is corrupt or unreadable"
-    return false, existing, reason
+    return false, existing, format_lock_reason(state, existing)
   end
 
-  -- Re-check nonce before removing stale lock to avoid racing another instance's new lock.
-  local stale_tmp = string.format("%s.reclaim.%s", lock_path, payload.nonce)
-  local moved = uv.fs_rename(lock_path, stale_tmp)
-  if moved then
-    local moved_data = read_lock_file(stale_tmp)
-    if moved_data and existing and moved_data.nonce ~= existing.nonce then
-      -- Another instance replaced the lock right before rename; restore best-effort and back off.
-      uv.fs_rename(stale_tmp, lock_path)
-      return false, moved_data, "workspace lock reclaimed by another instance"
-    end
-    uv.fs_unlink(stale_tmp)
-  end
-
-  local retry_ok, retry_err = try_create_lock_file(lock_path, payload)
-  if retry_ok then
-    return true, payload, nil
-  end
-
-  return false,
-    read_lock_file(lock_path),
-    string.format("lock contention (%s)", tostring(retry_err))
+  return reclaim_stale_lock(lock_path, existing.nonce, payload)
 end
 
-local function sweep_tmp_files(pide_dir)
-  local handle = uv.fs_scandir(pide_dir)
+local function is_temp_artifact(name)
+  return vim.endswith(name, ".tmp")
+    or name:find("%.tmp%.") ~= nil
+    or vim.startswith(name, "lock.stage.")
+    or name == "lock.reclaim"
+    or vim.startswith(name, "lock.reclaim.")
+end
+
+local function sweep_tmp_files(dir)
+  local handle = uv.fs_scandir(dir)
   if not handle then
     return
   end
@@ -270,8 +373,11 @@ local function sweep_tmp_files(pide_dir)
     if not name then
       break
     end
-    if kind == "file" and name:find("%.tmp%.") then
-      uv.fs_unlink(pide_dir .. "/" .. name)
+    local full = dir .. "/" .. name
+    if kind == "directory" then
+      sweep_tmp_files(full)
+    elseif kind == "file" and is_temp_artifact(name) then
+      uv.fs_unlink(full)
     end
   end
 end
@@ -298,21 +404,15 @@ end
 ---@param root string
 ---@return boolean, string|nil
 function M.ensure_git_exclude(root)
-  local res = vim
-    .system({ "git", "-C", root, "rev-parse", "--git-path", "info/exclude" }, { text = true })
-    :wait()
-  if res.code ~= 0 then
-    return false, vim.trim(res.stderr or "not a git repository")
+  local stdout, err = util.run_git(root, { "rev-parse", "--git-path", "info/exclude" })
+  if not stdout then
+    return false, err
   end
 
-  local exclude_rel = vim.trim(res.stdout or "")
-  if exclude_rel == "" then
+  local exclude_path = util.resolve_path(root, stdout)
+  if not exclude_path then
     return false, "empty info/exclude path"
   end
-
-  -- `git rev-parse --git-path` returns a relative path at repo root and absolute in worktrees.
-  local exclude_path = vim.startswith(exclude_rel, "/") and exclude_rel
-    or (root .. "/" .. exclude_rel)
 
   vim.fn.mkdir(vim.fn.fnamemodify(exclude_path, ":h"), "p")
 
@@ -390,55 +490,111 @@ function Store:close()
   end
 end
 
+local function make_read_only_store(real_root, pide_dir, lock_path, owner, reason, silent)
+  local store = setmetatable({
+    root = real_root,
+    pide_dir = pide_dir,
+    lock_path = lock_path,
+    read_only = true,
+    lock_payload = nil,
+    lock_owner = owner,
+    lock_reason = reason,
+    closed = false,
+  }, Store)
+  if not silent then
+    util.notify(
+      string.format("pide.nvim opened %s in read-only mode: %s", real_root, tostring(reason)),
+      vim.log.levels.WARN
+    )
+  end
+  active_stores[pide_dir] = store
+  return store
+end
+
 --- Open or initialize a workspace's `.pide/` store with single-writer locking.
 ---@param root string
 ---@param opts? { silent?: boolean }
 ---@return table|nil, string|nil
 function M.open(root, opts)
   opts = opts or {}
-  local real_root = uv.fs_realpath(root) or root
+  local real_root = util.normalize_path(root)
   local pide_dir = real_root .. "/.pide"
+  local lock_path = pide_dir .. "/lock"
 
   if active_stores[pide_dir] and not active_stores[pide_dir].closed then
     return active_stores[pide_dir], nil
   end
 
+  local fs_type = M.detect_fs_type(real_root)
+  if fs_type and NETWORK_FS_TYPES[fs_type] then
+    return make_read_only_store(
+      real_root,
+      pide_dir,
+      lock_path,
+      nil,
+      string.format("network filesystem (%s) is unsupported for writes", fs_type),
+      opts.silent
+    ),
+      nil
+  end
+
+  local payload = current_lock_payload()
+
+  -- Probe any existing lock before mutating directories or Git exclude files.
+  if uv.fs_stat(lock_path) then
+    local existing = read_lock_file(lock_path)
+    local existing_state = classify_lock(existing, payload.host)
+    if existing_state ~= "stale" then
+      return make_read_only_store(
+        real_root,
+        pide_dir,
+        lock_path,
+        existing,
+        format_lock_reason(existing_state, existing),
+        opts.silent
+      ),
+        nil
+    end
+  end
+
   vim.fn.mkdir(pide_dir, "p")
+
+  local locked, payload_or_owner, lock_reason = acquire_lock(lock_path, payload)
+  if not locked then
+    return make_read_only_store(
+      real_root,
+      pide_dir,
+      lock_path,
+      payload_or_owner,
+      lock_reason,
+      opts.silent
+    ),
+      nil
+  end
+
   for _, sub in ipairs(SUBDIRS) do
     vim.fn.mkdir(pide_dir .. "/" .. sub, "p")
   end
-
   M.ensure_git_exclude(real_root)
-
-  local lock_path = pide_dir .. "/lock"
-  local locked, payload_or_owner, lock_reason = acquire_lock(lock_path)
+  sweep_tmp_files(pide_dir)
+  ensure_leave_autocmd()
 
   local store = setmetatable({
     root = real_root,
     pide_dir = pide_dir,
     lock_path = lock_path,
-    read_only = not locked,
-    lock_payload = locked and payload_or_owner or nil,
-    lock_owner = (not locked) and payload_or_owner or nil,
-    lock_reason = lock_reason,
+    read_only = false,
+    lock_payload = payload_or_owner,
+    lock_owner = nil,
+    lock_reason = nil,
     closed = false,
   }, Store)
-
-  if locked then
-    sweep_tmp_files(pide_dir)
-    ensure_leave_autocmd()
-  elseif not opts.silent then
-    notify_warn(
-      string.format("pide.nvim opened %s in read-only mode: %s", real_root, tostring(lock_reason))
-    )
-  end
-
   active_stores[pide_dir] = store
   return store, nil
 end
 
---- Test helper for inspecting process classification or clearing in-process handles.
-function M._close_all()
+--- Close and release all stores currently held by this Neovim process.
+function M.close_all()
   for _, store in pairs(active_stores) do
     store:close()
   end

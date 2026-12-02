@@ -1,0 +1,58 @@
+--- Shared path normalization, Git command execution, and notification helpers.
+local M = {}
+
+local uv = vim.uv
+
+---@param path string
+---@return string
+function M.normalize_path(path)
+  local expanded = vim.fn.fnamemodify(path, ":p")
+  if #expanded > 1 and vim.endswith(expanded, "/") then
+    expanded = expanded:sub(1, -2)
+  end
+  return uv.fs_realpath(expanded) or expanded
+end
+
+---@param base string
+---@param raw_path string
+---@return string|nil
+function M.resolve_path(base, raw_path)
+  local trimmed = vim.trim(raw_path or "")
+  if trimmed == "" then
+    return nil
+  end
+  local joined = vim.startswith(trimmed, "/") and trimmed or (base .. "/" .. trimmed)
+  return M.normalize_path(joined)
+end
+
+---@param path string
+---@param root string
+---@return boolean
+function M.is_path_within(path, root)
+  local real_path = M.normalize_path(path)
+  local real_root = M.normalize_path(root)
+  return real_path == real_root or vim.startswith(real_path, real_root .. "/")
+end
+
+---@param cwd string
+---@param args string[]
+---@return string|nil, string|nil
+function M.run_git(cwd, args)
+  local cmd = { "git", "-C", cwd }
+  for _, arg in ipairs(args) do
+    table.insert(cmd, arg)
+  end
+  local res = vim.system(cmd, { text = true }):wait()
+  if res.code ~= 0 then
+    return nil, vim.trim(res.stderr or res.stdout or "git command failed")
+  end
+  return res.stdout or "", nil
+end
+
+---@param msg string
+---@param level integer
+function M.notify(msg, level)
+  vim.notify(msg, level, { title = "pide.nvim" })
+end
+
+return M
