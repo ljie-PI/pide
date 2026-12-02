@@ -49,7 +49,7 @@ local function mark_active(active_id)
   end
 end
 
-local function read_git_dirs(path)
+local function read_git_repo_info(path)
   local base_dir = util.normalize_path(path)
   local out, err =
     util.run_git(base_dir, { "rev-parse", "--show-toplevel", "--git-common-dir", "--git-dir" })
@@ -81,7 +81,7 @@ local function resolve_commit_sha(root, ref)
 end
 
 local function read_git_identity(path)
-  local dirs, err = read_git_dirs(path)
+  local dirs, err = read_git_repo_info(path)
   if not dirs then
     return nil, err
   end
@@ -199,7 +199,7 @@ end
 ---@param path string
 ---@return string|nil, string|nil
 function M.project_id(path)
-  local dirs, err = read_git_dirs(path)
+  local dirs, err = read_git_repo_info(path)
   if not dirs then
     return nil, err
   end
@@ -231,9 +231,15 @@ local function open_existing_workspace(root, expected_kind, opts)
 
   local store = storage.open(id_info.root, { silent = opts.silent })
   local meta = store:read_json("workspace.json", nil)
-  local resolved_base = (type(meta) == "table" and meta.base_ref) or id_info.head_sha
-  if opts.base_ref then
-    local sha, sha_err = resolve_commit_sha(id_info.root, opts.base_ref)
+  if expected_kind == "managed" and (type(meta) ~= "table" or meta.kind ~= "managed") then
+    store:close()
+    return nil, "worktree is not owned as a pide managed workspace"
+  end
+
+  local base_candidate = opts.base_ref or (type(meta) == "table" and meta.base_ref) or nil
+  local resolved_base = id_info.head_sha
+  if base_candidate then
+    local sha, sha_err = resolve_commit_sha(id_info.root, base_candidate)
     if not sha then
       store:close()
       return nil, sha_err
@@ -313,13 +319,19 @@ function M.create_managed(opts)
 
   local real_root = util.normalize_path(target_path)
   local store = storage.open(real_root, { silent = opts.silent })
-  store:write_json("workspace.json", {
+  local wrote_meta, meta_err = store:write_json("workspace.json", {
     kind = "managed",
     name = display_name,
     branch = branch,
     base_ref = resolved_base,
     initial_prompt = opts.initial_prompt,
   })
+  if not wrote_meta and not opts.silent then
+    util.notify(
+      string.format("failed to persist workspace metadata: %s", tostring(meta_err)),
+      vim.log.levels.WARN
+    )
+  end
 
   return register_workspace({
     kind = "managed",

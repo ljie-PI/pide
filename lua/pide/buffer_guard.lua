@@ -75,7 +75,7 @@ local function build_target_matcher(target)
   if type(target) == "string" then
     local root = util.normalize_path(target)
     return function(real_path)
-      return util.is_path_within(real_path, root)
+      return util.is_normalized_path_within(real_path, root)
     end
   end
   if type(target) == "table" then
@@ -108,24 +108,34 @@ local function refresh_clean_buffer(buf, real_path, prev_snapshot, curr_snapshot
     return false
   end
   local before_lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
-  local before_tick = vim.api.nvim_buf_get_changedtick(buf)
+  local after_lines
 
-  -- Scoped FileChangedShell forces non-interactive reload even when 'autoread' is disabled.
-  run_scoped_checktime(buf, function()
-    vim.v.fcs_choice = "reload"
-  end)
+  -- BufNewFile triggers a blocking W13 prompt on :checktime; reload directly with :edit! instead.
+  if vim.b[buf].pide_unwritten_new then
+    vim.api.nvim_buf_call(buf, function()
+      vim.cmd("silent! edit!")
+    end)
+    after_lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+  else
+    local before_tick = vim.api.nvim_buf_get_changedtick(buf)
 
-  local after_lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
-  local after_tick = vim.api.nvim_buf_get_changedtick(buf)
+    -- Scoped FileChangedShell forces non-interactive reload even when 'autoread' is disabled.
+    run_scoped_checktime(buf, function()
+      vim.v.fcs_choice = "reload"
+    end)
 
-  -- Fallback when an external write lands inside the same filesystem mtime tick.
-  if after_tick == before_tick then
-    local ok_disk, disk_lines = pcall(vim.fn.readfile, real_path)
-    if ok_disk and not lines_equal(before_lines, disk_lines) then
-      vim.api.nvim_buf_call(buf, function()
-        vim.cmd("silent! edit!")
-      end)
-      after_lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+    after_lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+    local after_tick = vim.api.nvim_buf_get_changedtick(buf)
+
+    -- Fallback when an external write lands inside the same filesystem mtime tick.
+    if after_tick == before_tick then
+      local ok_disk, disk_lines = pcall(vim.fn.readfile, real_path)
+      if ok_disk and not lines_equal(before_lines, disk_lines) then
+        vim.api.nvim_buf_call(buf, function()
+          vim.cmd("silent! edit!")
+        end)
+        after_lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+      end
     end
   end
 
@@ -165,7 +175,7 @@ function M.track_new_files()
   })
 end
 
-local function ensure_autocmds()
+function M.attach()
   M.track_new_files()
   if augroup_id then
     return
@@ -183,10 +193,6 @@ local function ensure_autocmds()
       disk_snapshots[ev.buf] = nil
     end,
   })
-end
-
-function M.attach()
-  ensure_autocmds()
 end
 
 ---@param target string|string[]

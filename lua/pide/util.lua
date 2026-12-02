@@ -13,11 +13,17 @@ end
 
 ---@param path string
 ---@return string
-function M.normalize_path(path)
-  local expanded = vim.fn.fnamemodify(path, ":p")
-  if #expanded > 1 and vim.endswith(expanded, "/") then
-    expanded = expanded:sub(1, -2)
+function M.strip_trailing_slash(path)
+  if #path > 1 and vim.endswith(path, "/") then
+    return path:sub(1, -2)
   end
+  return path
+end
+
+---@param path string
+---@return string
+function M.normalize_path(path)
+  local expanded = M.strip_trailing_slash(vim.fn.fnamemodify(path, ":p"))
   return uv.fs_realpath(expanded) or expanded
 end
 
@@ -33,16 +39,21 @@ function M.resolve_path(base, raw_path)
   return M.normalize_path(joined)
 end
 
----@param path string
----@param root string
+---@param real_path string
+---@param real_root string
 ---@return boolean
-function M.is_path_within(path, root)
-  local real_path = M.normalize_path(path)
-  local real_root = M.normalize_path(root)
+function M.is_normalized_path_within(real_path, real_root)
   if real_root == "/" then
     return vim.startswith(real_path, "/")
   end
   return real_path == real_root or vim.startswith(real_path, real_root .. "/")
+end
+
+---@param path string
+---@param root string
+---@return boolean
+function M.is_path_within(path, root)
+  return M.is_normalized_path_within(M.normalize_path(path), M.normalize_path(root))
 end
 
 ---@param cwd string

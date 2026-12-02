@@ -144,6 +144,7 @@ test(
         host = uv.os_gethostname() or "unknown",
         nonce = "stale-reclaim-stage",
       })
+      vim.fn.writefile({ '{"pid":99999999' }, pide_dir .. "/lock.stage.99999999-1-1")
       vim.fn.writefile({ "nested" }, pide_dir .. "/artifacts/note.json.tmp.1")
 
       local store, open_err = storage.open(repo)
@@ -157,6 +158,7 @@ test(
       assert(vim.fn.filereadable(pide_dir .. "/comments.json.tmp") == 0)
       assert(vim.fn.filereadable(pide_dir .. "/lock.stage.old") == 0)
       assert(vim.fn.filereadable(pide_dir .. "/lock.reclaim.stage.old") == 0)
+      assert(vim.fn.filereadable(pide_dir .. "/lock.stage.99999999-1-1") == 0)
       assert(vim.fn.filereadable(pide_dir .. "/artifacts/note.json.tmp.1") == 0)
 
       assert(store:write_json("threads.json", { threads = { { id = "t1" } } }))

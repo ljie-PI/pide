@@ -289,6 +289,18 @@ function M.acquire(pide_dir)
   return reclaim_stale_lock(pide_dir, existing.nonce, payload)
 end
 
+local function is_truncated_dead_stage(name)
+  local stage_pid = tonumber(name:match("^" .. LOCK_FILENAME .. "%.stage%.(%d+)%-"))
+  if not stage_pid then
+    return false
+  end
+  if not is_process_alive(stage_pid) then
+    return true
+  end
+  local proc = read_process_info(stage_pid)
+  return proc ~= nil and proc.stat:find("Z", 1, true) ~= nil
+end
+
 ---@param pide_dir string
 function M.sweep_stale_artifacts(pide_dir)
   local host = hostname()
@@ -305,7 +317,10 @@ function M.sweep_stale_artifacts(pide_dir)
       local full = pide_dir .. "/" .. name
       local data = read_lock_file(full)
       -- Never remove a contender's in-flight lock artifact; only sweep provably stale ones.
-      if data and classify_lock(data, host) == "stale" then
+      if
+        (data and classify_lock(data, host) == "stale")
+        or (not data and is_truncated_dead_stage(name))
+      then
         uv.fs_unlink(full)
       end
     end
