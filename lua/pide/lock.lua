@@ -74,6 +74,21 @@ local function is_positive_int(n)
   return type(n) == "number" and n > 0 and math.floor(n) == n
 end
 
+local function inspect_live_process(pid)
+  if not is_process_alive(pid) then
+    return nil, true
+  end
+  local proc = read_process_info(pid)
+  if not proc then
+    return nil, not is_process_alive(pid)
+  end
+  -- Zombies respond to kill(0) as alive on POSIX (ADR-0002).
+  if proc.stat:find("Z", 1, true) then
+    return nil, true
+  end
+  return proc, false
+end
+
 ---@param lock_data table|nil
 ---@param current_host string
 ---@return "stale"|"alive"|"foreign"|"corrupt"
@@ -96,18 +111,12 @@ local function classify_lock(lock_data, current_host)
     return "foreign"
   end
 
-  if not is_process_alive(lock_data.pid) then
+  local proc, dead_or_zombie = inspect_live_process(lock_data.pid)
+  if dead_or_zombie then
     return "stale"
   end
-
-  local proc = read_process_info(lock_data.pid)
   if not proc then
-    return is_process_alive(lock_data.pid) and "alive" or "stale"
-  end
-
-  -- Zombies respond to kill(0) as alive on POSIX (ADR-0002).
-  if proc.stat:find("Z", 1, true) then
-    return "stale"
+    return "alive"
   end
 
   if proc.pgid ~= lock_data.pgid or proc.start_time ~= lock_data.start_time then
@@ -141,7 +150,7 @@ end
 
 local function try_create_lock_file(target_path, payload)
   local encoded = vim.json.encode(payload)
-  local staging = string.format("%s.stage.%s", target_path, payload.nonce)
+  local staging = string.format("%s.stage.%d.%s", target_path, payload.pid, payload.nonce)
   local ok_w, w_err = fs.write_staged_file(staging, encoded, true)
   if not ok_w then
     return false, w_err
@@ -290,15 +299,12 @@ function M.acquire(pide_dir)
 end
 
 local function is_truncated_dead_stage(name)
-  local stage_pid = tonumber(name:match("^" .. LOCK_FILENAME .. "%.stage%.(%d+)%-"))
+  local stage_pid = tonumber(name:match("%.stage%.(%d+)%."))
   if not stage_pid then
     return false
   end
-  if not is_process_alive(stage_pid) then
-    return true
-  end
-  local proc = read_process_info(stage_pid)
-  return proc ~= nil and proc.stat:find("Z", 1, true) ~= nil
+  local _, dead_or_zombie = inspect_live_process(stage_pid)
+  return dead_or_zombie
 end
 
 ---@param pide_dir string

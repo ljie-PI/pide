@@ -59,18 +59,6 @@ local function record_buf_snapshot(buf)
   end
 end
 
-local function lines_equal(a, b)
-  if #a ~= #b then
-    return false
-  end
-  for i = 1, #a do
-    if a[i] ~= b[i] then
-      return false
-    end
-  end
-  return true
-end
-
 local function build_target_matcher(target)
   if type(target) == "string" then
     local root = util.normalize_path(target)
@@ -103,6 +91,13 @@ local function run_scoped_checktime(buf, on_changed)
   pcall(vim.api.nvim_del_augroup_by_id, grp)
 end
 
+local function reload_buffer_via_edit(buf)
+  vim.api.nvim_buf_call(buf, function()
+    vim.cmd("silent! edit!")
+  end)
+  return vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+end
+
 local function refresh_clean_buffer(buf, real_path, prev_snapshot, curr_snapshot)
   if prev_snapshot and not snapshot_changed(prev_snapshot, curr_snapshot) then
     return false
@@ -112,10 +107,7 @@ local function refresh_clean_buffer(buf, real_path, prev_snapshot, curr_snapshot
 
   -- BufNewFile triggers a blocking W13 prompt on :checktime; reload directly with :edit! instead.
   if vim.b[buf].pide_unwritten_new then
-    vim.api.nvim_buf_call(buf, function()
-      vim.cmd("silent! edit!")
-    end)
-    after_lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+    after_lines = reload_buffer_via_edit(buf)
   else
     local before_tick = vim.api.nvim_buf_get_changedtick(buf)
 
@@ -130,17 +122,14 @@ local function refresh_clean_buffer(buf, real_path, prev_snapshot, curr_snapshot
     -- Fallback when an external write lands inside the same filesystem mtime tick.
     if after_tick == before_tick then
       local ok_disk, disk_lines = pcall(vim.fn.readfile, real_path)
-      if ok_disk and not lines_equal(before_lines, disk_lines) then
-        vim.api.nvim_buf_call(buf, function()
-          vim.cmd("silent! edit!")
-        end)
-        after_lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+      if ok_disk and not vim.deep_equal(before_lines, disk_lines) then
+        after_lines = reload_buffer_via_edit(buf)
       end
     end
   end
 
   disk_snapshots[buf] = curr_snapshot
-  return not lines_equal(before_lines, after_lines)
+  return not vim.deep_equal(before_lines, after_lines)
 end
 
 local function detect_unattached_dirty_conflict(buf, curr)

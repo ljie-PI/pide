@@ -144,7 +144,11 @@ test(
         host = uv.os_gethostname() or "unknown",
         nonce = "stale-reclaim-stage",
       })
-      vim.fn.writefile({ '{"pid":99999999' }, pide_dir .. "/lock.stage.99999999-1-1")
+      vim.fn.writefile({ '{"pid":99999999' }, pide_dir .. "/lock.stage.99999999.tok1")
+      vim.fn.writefile(
+        { '{"pid":99999999' },
+        pide_dir .. "/lock.reclaim.dead-1.1.stage.99999999.tok2"
+      )
       vim.fn.writefile({ "nested" }, pide_dir .. "/artifacts/note.json.tmp.1")
 
       local store, open_err = storage.open(repo)
@@ -158,7 +162,8 @@ test(
       assert(vim.fn.filereadable(pide_dir .. "/comments.json.tmp") == 0)
       assert(vim.fn.filereadable(pide_dir .. "/lock.stage.old") == 0)
       assert(vim.fn.filereadable(pide_dir .. "/lock.reclaim.stage.old") == 0)
-      assert(vim.fn.filereadable(pide_dir .. "/lock.stage.99999999-1-1") == 0)
+      assert(vim.fn.filereadable(pide_dir .. "/lock.stage.99999999.tok1") == 0)
+      assert(vim.fn.filereadable(pide_dir .. "/lock.reclaim.dead-1.1.stage.99999999.tok2") == 0)
       assert(vim.fn.filereadable(pide_dir .. "/artifacts/note.json.tmp.1") == 0)
 
       assert(store:write_json("threads.json", { threads = { { id = "t1" } } }))
@@ -517,9 +522,22 @@ test(
 
       local ext_wt = track(make_temp_dir("ws-ext-wt") .. "/ext")
       git(repo_a, "worktree", "add", "-b", "feat/external", ext_wt, "HEAD")
+      mkdir_p(ext_wt .. "/.pide")
       local ext_ws, ext_err = workspace.open_managed(ext_wt, { silent = true })
       assert(ext_ws == nil and type(ext_err) == "string", "must not adopt external worktree")
-      assert(vim.fn.isdirectory(ext_wt .. "/.pide") == 0)
+      assert(vim.fn.isdirectory(ext_wt .. "/.pide/sessions") == 0, "must not mutate external .pide")
+
+      local from_managed = assert(workspace.create_managed({
+        source_root = managed.root,
+        name = "nested check",
+        branch = "feat/from-managed",
+        silent = true,
+      }))
+      assert(
+        not from_managed.root:find("%.pide%-worktrees/.*%.pide%-worktrees"),
+        "default worktree path must not nest .pide-worktrees: " .. from_managed.root
+      )
+      track(vim.fn.fnamemodify(from_managed.root, ":h"))
 
       run_child_nvim(string.format(
         [[

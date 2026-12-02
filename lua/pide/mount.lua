@@ -95,7 +95,7 @@ end
 ---@param path string
 ---@return string|nil
 function M.detect_type(path)
-  local orig_path = util.strip_trailing_slash(vim.fn.fnamemodify(path, ":p"))
+  local orig_path = util.expand_path(path)
   local real_path = util.normalize_path(path)
   local from_proc =
     find_mount_type(real_path, orig_path, fs.read_file("/proc/self/mounts"), parse_proc_mount_line)

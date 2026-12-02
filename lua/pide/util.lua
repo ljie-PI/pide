@@ -22,8 +22,14 @@ end
 
 ---@param path string
 ---@return string
+function M.expand_path(path)
+  return M.strip_trailing_slash(vim.fn.fnamemodify(path, ":p"))
+end
+
+---@param path string
+---@return string
 function M.normalize_path(path)
-  local expanded = M.strip_trailing_slash(vim.fn.fnamemodify(path, ":p"))
+  local expanded = M.expand_path(path)
   return uv.fs_realpath(expanded) or expanded
 end
 

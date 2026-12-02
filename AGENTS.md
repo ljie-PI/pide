@@ -70,7 +70,7 @@ Numbered `ADR-NNNN: title` with Status / Context / Decision / Consequences. Meas
 - Lockfile = pid, pgid, start time, host, nonce. Second instance → read-only + visible warning, never silent overwrite. Stale-lock recovery: `uv.kill(pid, 0)` + `ps -o stat=` (zombies probe as alive), cross-checked with pgid and start time.
 - Children: `detach = true` (own process group); stop = group SIGTERM → SIGKILL escalation → `wait()` last (`wait()` alone hangs on inherited pipes; 0.12.6 has no `SystemObj:pkill`).
 - `VimLeavePre`: reliable for `:qa!` / `:cquit` / SIGTERM / SIGINT / SIGHUP / tmux-close; wrap the whole handler in `pcall` — one throw cancels every later handler and `VimLeave`.
-- `.pide/` = `threads.json`, `comments.json`, `workspace.json`, `lock`, `artifacts/`, `plans/`, `sessions/`; tmp+rename atomic; fsync structural changes only, debounce streaming (APFS fsync ≈ 10 ms/write); hidden from `git status` via `info/exclude` (works in worktrees).
+- `.pide/` = `threads.json`, `comments.json`, `lock`, `artifacts/`, `plans/`, `sessions/`; tmp+rename atomic; fsync structural changes only, debounce streaming (APFS fsync ≈ 10 ms/write); hidden from `git status` via `info/exclude` (works in worktrees).
 - SIGKILL / `os.exit` get no cleanup by design → startup reconciliation: sweep `.tmp`, reclaim stale lock, verify then group-kill orphans, mark running → interrupted, keep queues.
 - Hiding windows / reloading UI never kills handles (streaming continues with no window).
 

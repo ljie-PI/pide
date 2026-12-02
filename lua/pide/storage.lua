@@ -118,11 +118,7 @@ local function cancel_pending(store, rel_path)
   return entry
 end
 
----@param rel_path string
----@param default any
----@return any, string|nil
-function Store:read_json(rel_path, default)
-  local full_path = self.pide_dir .. "/" .. rel_path
+local function read_json_at(full_path, rel_path, default)
   if vim.fn.filereadable(full_path) == 0 then
     return default, nil
   end
@@ -135,6 +131,13 @@ function Store:read_json(rel_path, default)
     return nil, string.format("corrupt json in %s: %s", rel_path, tostring(decoded))
   end
   return decoded, nil
+end
+
+---@param rel_path string
+---@param default any
+---@return any, string|nil
+function Store:read_json(rel_path, default)
+  return read_json_at(self.pide_dir .. "/" .. rel_path, rel_path, default)
 end
 
 ---@param rel_path string
@@ -322,6 +325,15 @@ function M.open(root, opts)
     read_only = false,
     lock_handle = acquired.handle,
   })
+end
+
+---@param root string
+---@param rel_path string
+---@param default any
+---@return any, string|nil
+function M.peek_json(root, rel_path, default)
+  local full_path = util.normalize_path(root) .. "/.pide/" .. rel_path
+  return read_json_at(full_path, rel_path, default)
 end
 
 ---@param root string

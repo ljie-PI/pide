@@ -206,6 +206,8 @@ function M.project_id(path)
   return dirs.project_id, nil
 end
 
+local WORKSPACE_META_PATH = "artifacts/workspace.json"
+
 local function open_existing_workspace(root, expected_kind, opts)
   opts = opts or {}
   local id_info, err = read_git_identity(root)
@@ -215,11 +217,27 @@ local function open_existing_workspace(root, expected_kind, opts)
   if expected_kind == "default" and id_info.is_linked_worktree then
     return nil, "linked git worktree cannot be opened as default workspace"
   end
-  if expected_kind == "managed" and not id_info.is_linked_worktree then
-    return nil, "main repository root cannot be opened as managed workspace"
+
+  local meta = {}
+  if expected_kind == "managed" then
+    if not id_info.is_linked_worktree then
+      return nil, "main repository root cannot be opened as managed workspace"
+    end
+    local raw_meta = storage.peek_json(id_info.root, WORKSPACE_META_PATH, nil)
+    if type(raw_meta) ~= "table" or raw_meta.kind ~= "managed" then
+      return nil, "worktree is not owned as a pide managed workspace"
+    end
+    meta = raw_meta
   end
-  if expected_kind == "managed" and not storage.exists(id_info.root) then
-    return nil, "external worktree without .pide/ is not a managed workspace"
+
+  local base_candidate = opts.base_ref or meta.base_ref
+  local resolved_base = id_info.head_sha
+  if base_candidate then
+    local sha, sha_err = resolve_commit_sha(id_info.root, base_candidate)
+    if not sha then
+      return nil, sha_err
+    end
+    resolved_base = sha
   end
 
   activate_hooks()
@@ -230,31 +248,14 @@ local function open_existing_workspace(root, expected_kind, opts)
   end
 
   local store = storage.open(id_info.root, { silent = opts.silent })
-  local meta = store:read_json("workspace.json", nil)
-  if expected_kind == "managed" and (type(meta) ~= "table" or meta.kind ~= "managed") then
-    store:close()
-    return nil, "worktree is not owned as a pide managed workspace"
-  end
-
-  local base_candidate = opts.base_ref or (type(meta) == "table" and meta.base_ref) or nil
-  local resolved_base = id_info.head_sha
-  if base_candidate then
-    local sha, sha_err = resolve_commit_sha(id_info.root, base_candidate)
-    if not sha then
-      store:close()
-      return nil, sha_err
-    end
-    resolved_base = sha
-  end
-
   local ws = register_workspace({
     kind = expected_kind,
     project_id = id_info.project_id,
     root = id_info.root,
-    name = opts.name or (type(meta) == "table" and meta.name) or nil,
+    name = opts.name or meta.name,
     branch = id_info.branch,
     base_ref = resolved_base,
-    initial_prompt = type(meta) == "table" and meta.initial_prompt or nil,
+    initial_prompt = meta.initial_prompt,
     store = store,
   })
   return M.switch(ws.id)
@@ -284,31 +285,33 @@ function M.create_managed(opts)
     return nil, err
   end
 
-  activate_hooks()
-
   local resolved_base, sha_err = resolve_commit_sha(source_info.root, opts.base_ref or "HEAD")
   if not resolved_base then
     return nil, sha_err
   end
 
-  local fallback_slug = "task-" .. tostring(ws_seq + 1)
-  local display_name = opts.name or opts.branch or fallback_slug
+  local display_name = opts.name or opts.branch or ("task-" .. tostring(ws_seq + 1))
+  -- Hash fallback guarantees non-ASCII display names stay unique across Neovim restarts.
+  local fallback_slug = "task-" .. vim.fn.sha256(display_name):sub(1, 8)
   local branch = opts.branch or ("pide/" .. (slugify(display_name) or fallback_slug))
 
   local target_path
   if opts.path then
     target_path = util.resolve_path(source_info.root, opts.path)
   else
-    local repo_name = vim.fn.fnamemodify(source_info.root, ":t")
+    -- Anchor default worktree placement to the main repository root so invoking create_managed
+    -- from an existing Managed worktree does not nest `.pide-worktrees/`.
+    local main_repo_root = vim.fn.fnamemodify(source_info.project_id, ":h")
+    local repo_name = vim.fn.fnamemodify(main_repo_root, ":t")
     local base_dir = opts.worktree_base
-      or (vim.fn.fnamemodify(source_info.root, ":h") .. "/.pide-worktrees")
-    vim.fn.mkdir(base_dir, "p")
+      or (vim.fn.fnamemodify(main_repo_root, ":h") .. "/.pide-worktrees")
     target_path = string.format(
       "%s/%s-%s",
       util.normalize_path(base_dir),
       repo_name,
       slugify(branch) or fallback_slug
     )
+    vim.fn.mkdir(vim.fn.fnamemodify(target_path, ":h"), "p")
   end
 
   local _, wt_err =
@@ -317,9 +320,11 @@ function M.create_managed(opts)
     return nil, wt_err
   end
 
+  activate_hooks()
+
   local real_root = util.normalize_path(target_path)
   local store = storage.open(real_root, { silent = opts.silent })
-  local wrote_meta, meta_err = store:write_json("workspace.json", {
+  local wrote_meta, meta_err = store:write_json(WORKSPACE_META_PATH, {
     kind = "managed",
     name = display_name,
     branch = branch,
@@ -421,14 +426,18 @@ function M.switch(ws_id)
   return ws, nil
 end
 
+---@param fn fun(ws_id: string): table[]
 function M.set_thread_status_provider(fn)
   thread_status_provider = fn
 end
 
+---@param ws_id string
+---@return table|nil
 function M.get(ws_id)
   return workspaces[ws_id]
 end
 
+---@return table[]
 function M.list()
   local out = {}
   for _, id in ipairs(workspace_order) do
@@ -439,6 +448,7 @@ function M.list()
   return out
 end
 
+---@return table|nil
 function M.current()
   sync_tabpage_state()
   local cur_tab = vim.api.nvim_get_current_tabpage()
