@@ -1,12 +1,11 @@
 local pide = require("pide")
 
-assert(vim.fn.exists(":Pide") == 0, "legacy :Pide command must be removed")
-assert(vim.fn.exists(":PideAsk") == 0, "legacy :PideAsk command must be removed")
-assert(
-  vim.fn.exists(":PideSendSelection") == 0,
-  "legacy :PideSendSelection command must be removed"
-)
-assert(vim.fn.exists(":PideClose") == 0, "legacy :PideClose command must be removed")
+local cmds = vim.api.nvim_get_commands({})
+assert(cmds.Pide == nil, "legacy :Pide command must be removed")
+assert(cmds.PideAsk == nil, "legacy :PideAsk command must be removed")
+assert(cmds.PideSendSelection == nil, "legacy :PideSendSelection command must be removed")
+assert(cmds.PideClose == nil, "legacy :PideClose command must be removed")
+assert(cmds.PideSend ~= nil, ":PideSend command must be registered")
 
 pide.setup({
   agent = {

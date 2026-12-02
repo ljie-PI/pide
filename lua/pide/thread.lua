@@ -415,6 +415,37 @@ function M.restore_workspace(ws)
 end
 
 ---@param thread_id string
+---@param draft string
+function M.update_draft(thread_id, draft)
+  local th = threads[thread_id]
+  if not th or thread_store.is_workspace_read_only(th.ws_id) then
+    return
+  end
+  th.composer_draft = draft
+  thread_store.save_workspace_debounced(th.ws_id, threads_in_workspace(th.ws_id), function(item)
+    local rt = thread_runtime.get(item.id)
+    if rt and rt.client and rt.client:is_alive() then
+      return rt.client:process_meta()
+    end
+    return nil
+  end)
+end
+
+---@param thread_id string
+---@param viewed boolean
+function M.set_viewed(thread_id, viewed)
+  local th = threads[thread_id]
+  if not th then
+    return
+  end
+  local rt = runtime_for(th)
+  rt.viewed = viewed == true
+  if viewed and th.status == "unread" and not thread_store.is_workspace_read_only(th.ws_id) then
+    rt:set_status("idle")
+  end
+end
+
+---@param thread_id string
 function M.detach_ui(thread_id)
   local th = threads[thread_id]
   if not th then

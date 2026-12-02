@@ -92,6 +92,14 @@ function M.wire_close_hook(ws, on_before_close)
   end
 end
 
+local function build_workspace_payload(thread_list, get_proc_meta)
+  local payload = { threads = {} }
+  for _, th in ipairs(thread_list) do
+    table.insert(payload.threads, M.serialize(th, get_proc_meta(th)))
+  end
+  return payload
+end
+
 ---@param ws_id string
 ---@param thread_list table[]
 ---@param get_proc_meta fun(th: table): table|nil
@@ -100,11 +108,24 @@ function M.save_workspace(ws_id, thread_list, get_proc_meta)
     return
   end
   local ws = workspace.get(ws_id)
-  local payload = { threads = {} }
-  for _, th in ipairs(thread_list) do
-    table.insert(payload.threads, M.serialize(th, get_proc_meta(th)))
+  ws.store:write_json(THREADS_FILE, build_workspace_payload(thread_list, get_proc_meta), {
+    sync = true,
+  })
+end
+
+---@param ws_id string
+---@param thread_list table[]
+---@param get_proc_meta fun(th: table): table|nil
+function M.save_workspace_debounced(ws_id, thread_list, get_proc_meta)
+  if M.is_workspace_read_only(ws_id) then
+    return
   end
-  ws.store:write_json(THREADS_FILE, payload, { sync = true })
+  local ws = workspace.get(ws_id)
+  ws.store:write_json_debounced(
+    THREADS_FILE,
+    build_workspace_payload(thread_list, get_proc_meta),
+    60
+  )
 end
 
 ---@param ws table
