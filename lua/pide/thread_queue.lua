@@ -188,6 +188,10 @@ function M.resync_client(th, client)
     return
   end
   client:call_sync("clear_queue", 1000)
+  -- Re-check running state after clear_queue yields; idle steer/follow_up never execute (ADR-0001).
+  if th.status ~= "running" or not client:is_alive() then
+    return
+  end
   for _, item in ipairs(th.queue.steering) do
     client:steer(item.text)
   end

@@ -6,23 +6,94 @@ local function entry_key(session_file, entry_id)
 end
 
 ---@param content any
----@return string
-function M.extract_text(content)
+---@return string, string|nil, table[]
+function M.parse_content(content)
   if type(content) == "string" then
-    return content
+    return content, nil, {}
   end
   if type(content) ~= "table" then
-    return ""
+    return "", nil, {}
   end
-  local parts = {}
+  local text_parts = {}
+  local thinking_parts = {}
+  local tool_calls = {}
   for _, block in ipairs(content) do
-    if type(block) == "table" and type(block.text) == "string" then
-      table.insert(parts, block.text)
+    if type(block) == "table" then
+      if block.type == "thinking" and type(block.thinking) == "string" then
+        table.insert(thinking_parts, block.thinking)
+      elseif block.type == "toolCall" then
+        table.insert(tool_calls, {
+          id = block.id,
+          name = block.name,
+          arguments = block.arguments,
+        })
+      elseif type(block.text) == "string" then
+        table.insert(text_parts, block.text)
+      end
     elseif type(block) == "string" then
-      table.insert(parts, block)
+      table.insert(text_parts, block)
     end
   end
-  return table.concat(parts, "\n")
+  local thinking = #thinking_parts > 0 and table.concat(thinking_parts, "\n") or nil
+  return table.concat(text_parts, "\n"), thinking, tool_calls
+end
+
+---@param content any
+---@return string
+function M.extract_text(content)
+  local text = M.parse_content(content)
+  return text
+end
+
+local function normalize_entry_message(entry, session_file)
+  if type(entry) ~= "table" or entry.type ~= "message" or type(entry.message) ~= "table" then
+    return nil
+  end
+  local raw = entry.message
+  local role = raw.role
+  if role == "bashExecution" then
+    -- Pi bashExecution entries carry command/output/exitCode rather than content blocks (ADR-0001).
+    local cmd = type(raw.command) == "string" and raw.command or ""
+    local output = type(raw.output) == "string" and raw.output or M.extract_text(raw.content)
+    local text = cmd ~= "" and string.format("$ %s\n%s", cmd, output) or output
+    return {
+      role = "bashExecution",
+      command = cmd,
+      output = output,
+      exit_code = raw.exitCode,
+      text = text,
+      ts = entry.timestamp,
+      entry_id = entry.id,
+      session_file = session_file,
+    }
+  end
+  if role == "toolResult" then
+    return {
+      role = "toolResult",
+      tool_call_id = raw.toolCallId,
+      tool_name = raw.toolName,
+      is_error = raw.isError == true,
+      text = M.extract_text(raw.content),
+      ts = entry.timestamp,
+      entry_id = entry.id,
+      session_file = session_file,
+    }
+  end
+  if role == "user" or role == "assistant" then
+    local text, thinking, tool_calls = M.parse_content(raw.content)
+    return {
+      role = role,
+      text = text,
+      thinking = thinking,
+      tool_calls = #tool_calls > 0 and tool_calls or nil,
+      stop_reason = raw.stopReason,
+      ts = entry.timestamp,
+      usage = raw.usage,
+      entry_id = entry.id,
+      session_file = session_file,
+    }
+  end
+  return nil
 end
 
 ---@param seen table<string, boolean>
@@ -38,30 +109,29 @@ end
 
 ---@param th table
 ---@param seen table<string, boolean>
+---@param messages table[]
+function M.load_fallback_messages(th, seen, messages)
+  th.messages = messages and vim.deepcopy(messages) or {}
+  M.seed_seen(seen, th.messages, th.session_file)
+end
+
+---@param th table
+---@param seen table<string, boolean>
 ---@param entries table[]
 ---@param leaf_id string|nil
 ---@return integer added
 function M.apply_entries(th, seen, entries, leaf_id)
   local added = 0
   for _, entry in ipairs(entries or {}) do
-    if type(entry) == "table" and entry.type == "message" and type(entry.message) == "table" then
-      local role = entry.message.role
-      if role == "user" or role == "assistant" or role == "bashExecution" then
-        local key = entry.id and entry_key(th.session_file, entry.id) or nil
-        if not key or not seen[key] then
-          if key then
-            seen[key] = true
-          end
-          table.insert(th.messages, {
-            role = role,
-            text = M.extract_text(entry.message.content),
-            ts = entry.timestamp,
-            usage = entry.message.usage,
-            entry_id = entry.id,
-            session_file = th.session_file,
-          })
-          added = added + 1
+    local msg = normalize_entry_message(entry, th.session_file)
+    if msg then
+      local key = msg.entry_id and entry_key(th.session_file, msg.entry_id) or nil
+      if not key or not seen[key] then
+        if key then
+          seen[key] = true
         end
+        table.insert(th.messages, msg)
+        added = added + 1
       end
     end
   end

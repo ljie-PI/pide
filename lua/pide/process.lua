@@ -14,17 +14,21 @@ function M.is_positive_int(n)
   return type(n) == "number" and n > 0 and math.floor(n) == n
 end
 
+local function probe_signal_target(target_id)
+  local ok, _, err_name = uv.kill(target_id, 0)
+  if ok then
+    return true
+  end
+  return err_name == "EPERM"
+end
+
 ---@param pid integer
 ---@return boolean
 function M.is_alive(pid)
   if not M.is_positive_int(pid) then
     return false
   end
-  local ok, _, err_name = uv.kill(pid, 0)
-  if ok then
-    return true
-  end
-  return err_name == "EPERM"
+  return probe_signal_target(pid)
 end
 
 ---@param pid integer
@@ -76,18 +80,14 @@ function M.inspect_live(pid)
 end
 
 local function is_group_alive(pgid)
-  if type(pgid) ~= "number" or pgid <= 0 then
+  if not M.is_positive_int(pgid) then
     return false
   end
-  local ok, _, err_name = uv.kill(-pgid, 0)
-  if ok then
-    return true
-  end
-  return err_name == "EPERM"
+  return probe_signal_target(-pgid)
 end
 
 local function signal_group(pgid, sig)
-  if type(pgid) == "number" and pgid > 0 then
+  if M.is_positive_int(pgid) then
     pcall(uv.kill, -pgid, sig)
   end
 end

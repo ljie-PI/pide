@@ -73,6 +73,33 @@ local function with_workspace(prefix, fn)
   end
 end
 
+local function run_child_nvim(lua_code)
+  local wrapped = string.format(
+    [[
+    local ok_run, run_err = pcall(function()
+      %s
+    end)
+    if not ok_run then
+      io.stderr:write(tostring(run_err) .. "\n")
+      vim.cmd("cquit 1")
+    end
+    vim.cmd("qall!")
+    ]],
+    lua_code
+  )
+  local res = vim
+    .system({
+      "nvim",
+      "--headless",
+      "-u",
+      TEST_REPO_ROOT .. "/tests/minimal_init.lua",
+      "-c",
+      "lua " .. wrapped,
+    }, { cwd = TEST_REPO_ROOT, text = true })
+    :wait()
+  assert(res.code == 0, "child nvim failed: " .. (res.stderr or ""))
+end
+
 local tests = {}
 local function test(name, fn)
   table.insert(tests, { name = name, fn = fn })
@@ -383,43 +410,88 @@ test("read-only second instance never kills primary Pi process or writes session
 
     local script = string.format(
       [[
-      local ok_run, run_err = pcall(function()
-        local pide = require("pide")
-        local workspace = require("pide.workspace")
-        local thread = require("pide.thread")
-        pide.setup({ agent = { command = { "python3", "-u", %q } } })
-        local ro_ws = assert(workspace.open_default(%q, { silent = true }))
-        assert(ro_ws.read_only == true)
-        local restored = assert(thread.restore_workspace(ro_ws))
-        assert(#restored == 1)
-        assert(thread.get_client(restored[1].id) == nil)
-        local s_ok, s_err = thread.send(restored[1].id, "should fail")
-        assert(s_ok == nil and s_err == "read_only")
-        local c_ok, c_err = thread.compact(restored[1].id)
-        assert(c_ok == nil and c_err == "read_only")
-      end)
-      if not ok_run then
-        io.stderr:write(tostring(run_err) .. "\n")
-        vim.cmd("cquit 1")
-      end
-      vim.cmd("qall!")
+      local pide = require("pide")
+      local workspace = require("pide.workspace")
+      local thread = require("pide.thread")
+      pide.setup({ agent = { command = { "python3", "-u", %q } } })
+      local ro_ws = assert(workspace.open_default(%q, { silent = true }))
+      assert(ro_ws.read_only == true)
+      local restored = assert(thread.restore_workspace(ro_ws))
+      assert(#restored == 1)
+      local rid = restored[1].id
+      assert(thread.get_client(rid) == nil)
+      local cr_ok, cr_err = thread.create({ ws_id = ro_ws.id, title = "Blocked" })
+      assert(cr_ok == nil and cr_err == "read_only")
+      local s_ok, s_err = thread.send(rid, "should fail")
+      assert(s_ok == nil and s_err == "read_only")
+      local st_ok, st_err = thread.stop(rid)
+      assert(st_ok == nil and st_err == "read_only")
+      local c_ok, c_err = thread.compact(rid)
+      assert(c_ok == nil and c_err == "read_only")
+      local m_ok, m_err = thread.set_model(rid, "p", "m")
+      assert(m_ok == false and m_err == "read_only")
       ]],
       MOCK_PI,
       repo
     )
-    local res = vim
-      .system({
-        "nvim",
-        "--headless",
-        "-u",
-        TEST_REPO_ROOT .. "/tests/minimal_init.lua",
-        "-c",
-        "lua " .. script,
-      }, { cwd = TEST_REPO_ROOT, text = true })
-      :wait()
-    assert(res.code == 0, "second nvim failed: " .. (res.stderr or ""))
+    run_child_nvim(script)
     assert(uv.kill(primary_pid, 0), "read-only instance must not kill primary Pi process")
     assert(thread.stop(th.id))
+  end)
+end)
+
+test(
+  "transcript preserves bashExecution, toolCall/thinking/toolResult, and stopReason error",
+  function()
+    with_workspace("th-entries", function(ws)
+      local thread = require("pide.thread")
+      local th = assert(thread.create({ ws_id = ws.id, title = "Entries" }))
+
+      assert(thread.send(th.id, "BASH:uname -a"))
+      assert(vim.wait(3000, function()
+        return th.status == "idle"
+      end))
+      local found_bash = false
+      for _, m in ipairs(th.messages) do
+        if m.role == "bashExecution" and m.command == "uname -a" and m.output == "ran:uname -a" then
+          found_bash = true
+        end
+      end
+      assert(found_bash, "bashExecution command/output must be preserved from get_entries")
+
+      assert(thread.send(th.id, "TOOL:read"))
+      assert(vim.wait(3000, function()
+        return th.status == "idle"
+      end))
+      local found_thinking_tool = false
+      local found_tool_result = false
+      for _, m in ipairs(th.messages) do
+        if m.role == "assistant" and m.thinking == "checking file" and m.tool_calls then
+          found_thinking_tool = true
+        elseif m.role == "toolResult" and m.tool_name == "read" and m.text == "file body" then
+          found_tool_result = true
+        end
+      end
+      assert(found_thinking_tool, "thinking and toolCall blocks must be preserved")
+      assert(found_tool_result, "toolResult entries must be preserved")
+
+      assert(thread.send(th.id, "ERROR:rate_limited"))
+      assert(vim.wait(3000, function()
+        return th.status == "failed"
+      end))
+    end)
+  end
+)
+
+test("initial prompt matching a queued text does not pop the queued item prematurely", function()
+  with_workspace("th-same-text", function(ws)
+    local thread = require("pide.thread")
+    local th = assert(thread.create({ ws_id = ws.id, title = "SameText" }))
+    assert(thread.send(th.id, "HOLD:same"))
+    assert(thread.send(th.id, "HOLD:same"))
+    assert(#th.queue.follow_up == 1)
+    local rolled = assert(thread.stop(th.id))
+    assert(rolled.count == 1 and th.composer_draft == "HOLD:same")
   end)
 end)
 
@@ -462,46 +534,27 @@ test("VimLeavePre cleanly terminates spawned Pi child process group on Neovim ex
   local repo = make_git_repo("th-vimleave")
   local pid_file = repo .. "/pi_pid.txt"
   local ok, err = pcall(function()
-    local script = string.format(
+    run_child_nvim(string.format(
       [[
-      local ok_run, run_err = pcall(function()
-        local pide = require("pide")
-        local workspace = require("pide.workspace")
-        local thread = require("pide.thread")
-        pide.setup({ agent = { command = { "python3", "-u", %q } } })
-        local ws = assert(workspace.open_default(%q, { silent = true }))
-        local th = assert(thread.create({ ws_id = ws.id, title = "Leave" }))
-        assert(thread.send(th.id, "HOLD:exit"))
-        local meta = assert(thread.get_client(th.id):process_meta())
-        vim.fn.writefile({ tostring(meta.pid) }, %q)
-      end)
-      if not ok_run then
-        io.stderr:write(tostring(run_err) .. "\n")
-        vim.cmd("cquit 1")
-      end
-      vim.cmd("qall!")
+      local pide = require("pide")
+      local workspace = require("pide.workspace")
+      local thread = require("pide.thread")
+      pide.setup({ agent = { command = { "python3", "-u", %q } } })
+      local ws = assert(workspace.open_default(%q, { silent = true }))
+      local th = assert(thread.create({ ws_id = ws.id, title = "Leave" }))
+      assert(thread.send(th.id, "HOLD:exit"))
+      local meta = assert(thread.get_client(th.id):process_meta())
+      vim.fn.writefile({ tostring(meta.pid) }, %q)
       ]],
       MOCK_PI,
       repo,
       pid_file
-    )
-    local res = vim
-      .system({
-        "nvim",
-        "--headless",
-        "-u",
-        TEST_REPO_ROOT .. "/tests/minimal_init.lua",
-        "-c",
-        "lua " .. script,
-      }, { cwd = TEST_REPO_ROOT, text = true })
-      :wait()
-    assert(res.code == 0, "child nvim failed: " .. (res.stderr or ""))
+    ))
     local child_pid = tonumber(vim.trim(vim.fn.readfile(pid_file)[1] or ""))
     assert(child_pid and child_pid > 0, "missing recorded pi pid")
-    local dead = vim.wait(1500, function()
+    assert(vim.wait(1500, function()
       return not uv.kill(child_pid, 0)
-    end)
-    assert(dead, "VimLeavePre must kill spawned Pi process group on exit")
+    end))
   end)
   rm_rf(repo)
   if not ok then

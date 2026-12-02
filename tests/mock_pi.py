@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic mock Pi JSONL RPC server matching pi 1.4/1.7 wire protocol (ADR-0001)."""
+"""Deterministic mock Pi JSONL RPC server matching ADR-0001 (pi 1.4.0 wire contract)."""
 
 import json
 import os
@@ -228,7 +228,81 @@ class MockPi:
                 self.is_streaming = False
             return
 
-        if message.startswith("EDIT:"):
+        if message.startswith("ERROR:"):
+            err_msg = message.split(":", 1)[1] or "provider error"
+            with self.lock:
+                self.is_streaming = False
+            self.emit(
+                {
+                    "type": "message_end",
+                    "message": {
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": ""}],
+                        "stopReason": "error",
+                        "errorMessage": err_msg,
+                    },
+                }
+            )
+            self.emit({"type": "turn_end"})
+            self.emit({"type": "agent_end"})
+            return
+
+        if message.startswith("BASH:"):
+            cmd_str = message.split(":", 1)[1] or "echo ok"
+            self.entry_seq += 1
+            parent_id = self.entries[-1]["id"] if self.entries else None
+            bash_entry = {
+                "type": "message",
+                "id": f"e{self.entry_seq}",
+                "parentId": parent_id,
+                "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "message": {
+                    "role": "bashExecution",
+                    "command": cmd_str,
+                    "output": "ran:" + cmd_str,
+                    "exitCode": 0,
+                },
+            }
+            with self.lock:
+                self.entries.append(bash_entry)
+            reply_text = "bash done"
+        elif message.startswith("TOOL:"):
+            self.entry_seq += 1
+            parent_id = self.entries[-1]["id"] if self.entries else None
+            tc_entry = {
+                "type": "message",
+                "id": f"e{self.entry_seq}",
+                "parentId": parent_id,
+                "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "thinking", "thinking": "checking file"},
+                        {"type": "toolCall", "id": "tc1", "name": "read", "arguments": {"path": "app.lua"}},
+                    ],
+                },
+            }
+            self.entry_seq += 1
+            tr_entry = {
+                "type": "message",
+                "id": f"e{self.entry_seq}",
+                "parentId": tc_entry["id"],
+                "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "message": {
+                    "role": "toolResult",
+                    "toolCallId": "tc1",
+                    "toolName": "read",
+                    "isError": False,
+                    "content": [{"type": "text", "text": "file body"}],
+                },
+            }
+            with self.lock:
+                self.entries.append(tc_entry)
+                self._persist_entry(tc_entry)
+                self.entries.append(tr_entry)
+                self._persist_entry(tr_entry)
+            reply_text = "tool done"
+        elif message.startswith("EDIT:"):
             _, rel, content = message.split(":", 2)
             self.emit({"type": "tool_execution_start", "toolName": "write", "args": {"path": rel}})
             full = os.path.join(os.getcwd(), rel)
@@ -386,14 +460,6 @@ class MockPi:
             with self.lock:
                 self.thinking = level if level in self.VALID_THINKING else "minimal"
             self.respond(req_id, cmd, True)
-        elif cmd == "get_fork_messages":
-            with self.lock:
-                msgs = [
-                    {"entryId": e["id"], "text": e["message"]["content"][0]["text"]}
-                    for e in self.entries
-                    if e.get("message", {}).get("role") == "user"
-                ]
-            self.respond(req_id, cmd, True, {"messages": msgs})
         elif cmd == "fork":
             entry_id = req.get("entryId")
             with self.lock:
@@ -420,10 +486,6 @@ class MockPi:
                 self.entries = kept
             # Matches ADR-0001: fork response omits new sessionId/sessionFile.
             self.respond(req_id, cmd, True, {"text": kept[-1]["message"]["content"][0]["text"]})
-        elif cmd == "get_tree":
-            with self.lock:
-                nodes = [{"id": e["id"], "parentId": e.get("parentId")} for e in self.entries]
-            self.respond(req_id, cmd, True, {"nodes": nodes})
         else:
             self.respond(req_id, cmd, False, error=f"Unknown command: {cmd}")
 
