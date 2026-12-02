@@ -11,6 +11,9 @@ vim.api.nvim_create_user_command(
     if require("pide.comment_float").save_active() then
       return
     end
+    if require("pide.merge_wizard").save_active_editor() then
+      return
+    end
     local res, err = require("pide.thread_actions").send_command({
       args = command.args,
       bang = command.bang,

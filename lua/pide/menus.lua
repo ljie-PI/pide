@@ -97,6 +97,9 @@ local BUILTIN_MORE_HANDLERS = {
   fork = function(tid)
     thread_actions.fork_and_open(tid)
   end,
+  merge = function()
+    require("pide.merge_wizard").open()
+  end,
   thread_tree = function(tid)
     require("pide.thread_tree").open({ thread_id = tid })
   end,

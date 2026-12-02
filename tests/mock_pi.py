@@ -15,6 +15,7 @@ def parse_args(argv):
         "session_dir": None,
         "session": None,
         "fork": None,
+        "no_session": False,
         "model": "mock-sonnet",
         "provider": "mock-provider",
         "thinking": "high",
@@ -31,6 +32,9 @@ def parse_args(argv):
         elif arg == "--fork" and i + 1 < len(argv):
             opts["fork"] = argv[i + 1]
             i += 2
+        elif arg == "--no-session":
+            opts["no_session"] = True
+            i += 1
         elif arg == "--model" and i + 1 < len(argv):
             val = argv[i + 1]
             if "/" in val:
@@ -52,8 +56,10 @@ class MockPi:
     def __init__(self, opts):
         self.lock = threading.Lock()
         self.write_lock = threading.Lock()
-        self.session_dir = opts["session_dir"] or os.getcwd()
-        os.makedirs(self.session_dir, exist_ok=True)
+        self.no_session = opts["no_session"]
+        self.session_dir = None if self.no_session else (opts["session_dir"] or os.getcwd())
+        if self.session_dir:
+            os.makedirs(self.session_dir, exist_ok=True)
         self.provider = opts["provider"]
         self.model_id = opts["model"]
         self.thinking = (
@@ -70,7 +76,10 @@ class MockPi:
 
         fork_arg = opts["fork"]
         session_arg = opts["session"]
-        if fork_arg:
+        if self.no_session:
+            self.session_id = str(uuid.uuid4())
+            self.session_file = None
+        elif fork_arg:
             parent_file = self._resolve_session_ref(fork_arg)
             if not parent_file:
                 sys.stderr.write(f"Session not found: {fork_arg}\n")
@@ -152,6 +161,8 @@ class MockPi:
                         self.entry_seq = max(self.entry_seq, int(eid[1:]))
 
     def _persist_entry(self, entry):
+        if self.no_session or not self.session_file:
+            return
         with open(self.session_file, "a", encoding="utf-8") as f:
             f.write(json.dumps(entry) + "\n")
 
@@ -186,18 +197,20 @@ class MockPi:
             sys.stdout.flush()
 
     def state_data(self):
-        return {
+        data = {
             "model": {"id": self.model_id, "provider": self.provider},
             "thinkingLevel": self.thinking,
             "isStreaming": self.is_streaming,
             "isCompacting": self.is_compacting,
             "steeringMode": "one-at-a-time",
             "followUpMode": "one-at-a-time",
-            "sessionFile": self.session_file,
             "sessionId": self.session_id,
             "messageCount": len(self.entries),
             "pendingMessageCount": len(self.queue_steering) + len(self.queue_follow_up),
         }
+        if self.session_file is not None:
+            data["sessionFile"] = self.session_file
+        return data
 
     def respond(self, req_id, cmd, success=True, data=None, error=None):
         payload = {
@@ -389,6 +402,44 @@ class MockPi:
             time.sleep(0.01)
             self.emit_raw(part1[half:] + "\n" + part2 + "\n")
             reply_text = "part-A part-B"
+        elif message.startswith("Synthesize a Handoff Merge summary"):
+            source_lines = [
+                ln.strip()
+                for ln in message.splitlines()
+                if ln.strip().startswith("- Source:") or ln.strip().startswith("- Source Thread:")
+            ]
+            source_block = "\n".join(source_lines) if source_lines else "- Combined source threads"
+            reply_text = "\n".join(
+                [
+                    "## Shared Goal",
+                    f"- Synthesized by Pi ({self.provider}/{self.model_id}, thinking={self.thinking}).",
+                    "",
+                    "## Source Conclusions",
+                    source_block,
+                    "",
+                    "## Key Decisions",
+                    "- Proceed with unified handoff context without fabricating shared history.",
+                    "",
+                    "## Verification Evidence",
+                    "- See collected tool and command evidence from source Threads.",
+                    "",
+                    "## Open Items",
+                    "- Review unresolved comments and remaining open items in target Workspace.",
+                    "",
+                    "## Conflicts & Assumptions",
+                    "- Context-only Handoff Merge: no source code or git history was merged or moved.",
+                    "",
+                    "## Artifacts & Source Links",
+                    source_block,
+                ]
+            )
+            self.emit({"type": "message_start", "message": {"role": "assistant", "content": []}})
+            self.emit(
+                {
+                    "type": "message_update",
+                    "assistantMessageEvent": {"type": "text_delta", "delta": reply_text},
+                }
+            )
         else:
             reply_text = f"echo:{message}"
             self.emit({"type": "message_start", "message": {"role": "assistant", "content": []}})

@@ -106,6 +106,8 @@ local function build_child_spec(source, opts, fork_entry_id, overrides)
     composer_draft = source.composer_draft or "",
     composer_refs = source.composer_refs or {},
     plan = source.plan,
+    handoff_context = source.handoff_context,
+    handoff_injected = source.handoff_context ~= nil and (source.handoff_injected == true) or nil,
     backend_session_id = nil,
     session_file = nil,
     leaf_entry_id = nil,

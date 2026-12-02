@@ -66,7 +66,13 @@ M.LEADER_ITEMS = {
       require("pide.thread_tree").toggle()
     end,
   },
-  { key = "m", label = "Handoff Merge", run = unimplemented("m", "Handoff Merge") },
+  {
+    key = "m",
+    label = "Handoff Merge",
+    run = function()
+      require("pide.merge_wizard").open()
+    end,
+  },
   {
     key = "M",
     label = "Model & Thinking picker",
