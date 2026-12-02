@@ -278,10 +278,9 @@ end
 ---@return table handle
 function M.open_input(opts)
   local initial = opts.initial and vim.split(opts.initial, "\n", { plain = true }) or { "" }
+  -- Unconditional stopinsert clears both active Insert mode and pending startinsert! / niI state.
   local function leave_insert()
-    if vim.fn.mode():sub(1, 1) == "i" then
-      vim.cmd("stopinsert")
-    end
+    vim.cmd("stopinsert")
   end
 
   local open_fn = (opts.relative == nil or opts.relative == "cursor" or opts.relative == "win")

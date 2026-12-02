@@ -71,6 +71,42 @@ end
 
 local GUIDE_KEY_NS = vim.api.nvim_create_namespace("pide_leader_guide")
 
+local GUIDE_DISMISS_KEYS = {
+  "<Esc>",
+  "<CR>",
+  "<Tab>",
+  "<S-Tab>",
+  "<BS>",
+  "<Space>",
+  "<Del>",
+  "<Insert>",
+  "<Help>",
+  "<Down>",
+  "<Up>",
+  "<Left>",
+  "<Right>",
+  "<PageUp>",
+  "<PageDown>",
+  "<Home>",
+  "<End>",
+  "<C-^>",
+  "<C-]>",
+  "<C-\\>",
+}
+for code = string.byte("a"), string.byte("z") do
+  table.insert(GUIDE_DISMISS_KEYS, "<C-" .. string.char(code) .. ">")
+end
+for fn_idx = 1, 12 do
+  table.insert(GUIDE_DISMISS_KEYS, "<F" .. tostring(fn_idx) .. ">")
+end
+for code = 33, 126 do
+  local ch = string.char(code)
+  if not VALID_KEYS[ch] then
+    local lhs = ch == "<" and "<lt>" or (ch == "|" and "<Bar>" or ch)
+    table.insert(GUIDE_DISMISS_KEYS, lhs)
+  end
+end
+
 local armed_state = nil
 local custom_actions = {}
 local bound_prefix = nil
@@ -224,38 +260,10 @@ function M.arm_leader_seq(opts)
   local function dismiss()
     M.reset_leader_seq({ restore_focus = true })
   end
-  -- Consume all unmatched printable/control/nav keys on guide_buf so operators (d/y),
-  -- cmdline (:/?), edit keys (x/i/o), and <C-w> never leak into the code buffer.
-  for _, special in ipairs({
-    "<Esc>",
-    "<C-c>",
-    "<CR>",
-    "<Tab>",
-    "<S-Tab>",
-    "<BS>",
-    "<Space>",
-    "<Down>",
-    "<Up>",
-    "<Left>",
-    "<Right>",
-    "<PageUp>",
-    "<PageDown>",
-    "<Home>",
-    "<End>",
-    "<C-d>",
-    "<C-u>",
-    "<C-f>",
-    "<C-b>",
-    "<C-w>",
-  }) do
-    vim.keymap.set("n", special, dismiss, map_opts)
-  end
-  for code = 33, 126 do
-    local ch = string.char(code)
-    if not VALID_KEYS[ch] then
-      local lhs = ch == "<" and "<lt>" or (ch == "|" and "<Bar>" or ch)
-      vim.keymap.set("n", lhs, dismiss, map_opts)
-    end
+  -- Consume all unmatched printable/control/nav/F-keys on guide_buf so operators, cmdline,
+  -- jumps (<C-o>/<C-]>), <F1> help, or edit keys never leak or raise E21/E1513.
+  for _, lhs in ipairs(GUIDE_DISMISS_KEYS) do
+    vim.keymap.set("n", lhs, dismiss, map_opts)
   end
 
   vim.api.nvim_create_autocmd("WinLeave", {

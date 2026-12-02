@@ -162,6 +162,13 @@ test("leader guide never auto-times out and dismisses cleanly on all unmatched e
     vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<C-d>", true, false, true), "x", false)
     assert(not keys.is_armed())
 
+    for _, lhs in ipairs({ "<C-a>", "<C-o>", "<C-v>", "<F1>", "<Del>" }) do
+      keys.arm_leader_seq()
+      vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes(lhs, true, false, true), "x", false)
+      assert(not keys.is_armed() and vim.api.nvim_get_current_win() == code_win)
+    end
+    assert(vim.api.nvim_buf_get_lines(code_buf, 0, 1, false)[1] == "local a = 1")
+
     keys.arm_leader_seq()
     vim.api.nvim_set_current_win(code_win)
     assert(not keys.is_armed(), "leaving guide window must dismiss armed guide")
@@ -322,17 +329,22 @@ test(
       assert(vim.api.nvim_get_current_win() == code_win)
       assert(#th.queue.steering == 1 and th.queue.steering[1].refs[1] == "app.lua:1-2")
 
-      -- Closing an open Insert-mode input float via activate_tab must exit Insert mode cleanly.
+      -- Closing an open Insert-mode input float via activate_tab must clear pending startinsert!.
       local tabline = require("pide.tabline")
-      local th_tab = tabline.open_thread(th.id)
-      assert(th_tab)
+      assert(tabline.open_thread(th.id))
       assert(tabline.activate_tab(1))
+      local code_before = vim.api.nvim_buf_get_lines(code_buf, 0, 1, false)[1]
       keys.arm_leader_seq({ start_line = 1, end_line = 1 })
       keys.dispatch_key("s")
       assert(#require("pide.floats").active_floats() == 1)
-      assert(tabline.activate_tab(2))
+      assert(tabline.activate_tab(1))
       assert(#require("pide.floats").active_floats() == 0)
+      vim.api.nvim_feedkeys("l", "tx", false)
       assert(vim.fn.mode() == "n", "tab switch closing input float must leave Normal mode")
+      assert(
+        vim.api.nvim_buf_get_lines(code_buf, 0, 1, false)[1] == code_before,
+        "post-switch keystroke must not insert into target buffer"
+      )
       assert(thread.stop(th.id))
     end)
   end
