@@ -94,7 +94,6 @@ end
 local function refresh_clean_buffer(buf, real_path, curr_snapshot)
   local before_lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
   local before_tick = vim.api.nvim_buf_get_changedtick(buf)
-  -- Only run checktime on unmodified buffers to avoid interactive W12 prompts.
   vim.cmd("silent! checktime " .. buf)
   local after_lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
   local after_tick = vim.api.nvim_buf_get_changedtick(buf)
@@ -126,8 +125,12 @@ local function probe_native_disk_change(buf)
       vim.v.fcs_choice = ""
     end,
   })
-  vim.cmd("silent! checktime " .. buf)
+  -- Capture output so W13 (BufNewFile created externally) is also detected without stray stderr.
+  local ok_exec, exec_res = pcall(vim.api.nvim_exec2, "checktime " .. buf, { output = true })
   vim.api.nvim_del_augroup_by_id(grp)
+  if ok_exec and type(exec_res) == "table" and (exec_res.output or ""):find("W13:", 1, true) then
+    changed = true
+  end
   return changed
 end
 

@@ -525,9 +525,17 @@ test(
 
       managed.store:close()
       workspace.reset()
-      local reattached = assert(workspace.open_managed(managed.root, { silent = true }))
+      local reattached =
+        assert(workspace.open_managed(managed.root, { base_ref = "main", silent = true }))
       assert(reattached.kind == "managed" and not reattached.read_only)
       assert(reattached.project_id == def_ws.project_id)
+      assert(reattached.base_ref == head_a, "open_managed must resolve base_ref to commit SHA")
+
+      local subdir = repo_a .. "/nested/sub"
+      mkdir_p(subdir)
+      assert(assert(workspace.project_id(subdir)) == def_ws.project_id)
+      local from_sub = assert(workspace.open_default(subdir, { silent = true }))
+      assert(from_sub.kind == "default" and from_sub.project_id == def_ws.project_id)
 
       local zh_one = assert(workspace.create_managed({
         source_root = repo_a,
@@ -659,39 +667,53 @@ test(
   "buffer_guard accurately detects pre-attach dirty conflicts without false positives",
   function()
     with_repo("ws-dirty-unattached", function(repo)
-      local buffer_guard = require("pide.buffer_guard")
-      local dirty_file = repo .. "/preopened.lua"
-      local untouched_file = repo .. "/untouched_preopened.lua"
-      vim.fn.writefile({ "initial" }, dirty_file)
-      vim.fn.writefile({ "same" }, untouched_file)
+      run_child_nvim(string.format(
+        [[
+        local buffer_guard = require("pide.buffer_guard")
+        buffer_guard.reset()
 
-      vim.cmd("edit " .. vim.fn.fnameescape(dirty_file))
-      local buf = vim.api.nvim_get_current_buf()
-      vim.cmd("split " .. vim.fn.fnameescape(untouched_file))
-      local untouched_buf = vim.api.nvim_get_current_buf()
+        local repo = %q
+        local dirty_file = repo .. "/preopened.lua"
+        local untouched_file = repo .. "/untouched_preopened.lua"
+        local new_file = repo .. "/preopened_new.lua"
+        vim.fn.writefile({ "initial" }, dirty_file)
+        vim.fn.writefile({ "same" }, untouched_file)
 
-      vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "unsaved before attach" })
-      vim.api.nvim_buf_set_lines(untouched_buf, 0, -1, false, { "unsaved local only" })
-      vim.fn.writefile({ "external write before attach" }, dirty_file)
+        vim.cmd("edit " .. vim.fn.fnameescape(dirty_file))
+        local buf = vim.api.nvim_get_current_buf()
+        vim.cmd("split " .. vim.fn.fnameescape(untouched_file))
+        local untouched_buf = vim.api.nvim_get_current_buf()
+        vim.cmd("split " .. vim.fn.fnameescape(new_file))
+        local new_buf = vim.api.nvim_get_current_buf()
 
-      -- Calling attach() after the external edit must not mask the pending dirty conflict.
-      buffer_guard.attach()
+        vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "unsaved before attach" })
+        vim.api.nvim_buf_set_lines(untouched_buf, 0, -1, false, { "unsaved local only" })
+        vim.api.nvim_buf_set_lines(new_buf, 0, -1, false, { "unsaved new before attach" })
+        vim.fn.writefile({ "external write before attach" }, dirty_file)
+        vim.fn.writefile({ "external create before attach" }, new_file)
 
-      local notices = {}
-      vim.notify = function(msg, level)
-        table.insert(notices, { msg = msg, level = level })
-      end
+        buffer_guard.attach()
 
-      local root_res = buffer_guard.refresh_external_changes(repo)
-      assert(#root_res.conflicts == 1 and root_res.conflicts[1].buf == buf)
-      assert(vim.api.nvim_buf_get_lines(buf, 0, -1, false)[1] == "unsaved before attach")
-      assert(vim.api.nvim_buf_get_lines(untouched_buf, 0, -1, false)[1] == "unsaved local only")
-      assert(#notices == 1 and notices[1].level == vim.log.levels.WARN)
-      assert(notices[1].msg:find("preopened.lua", 1, true))
-      assert(not notices[1].msg:find("untouched_preopened.lua", 1, true))
+        local notices = {}
+        vim.notify = function(msg, level)
+          table.insert(notices, { msg = msg, level = level })
+        end
 
-      local repeat_res = buffer_guard.refresh_external_changes(repo, { silent = true })
-      assert(#repeat_res.conflicts == 0)
+        local root_res = buffer_guard.refresh_external_changes(repo)
+        assert(#root_res.conflicts == 2, "expected 2 conflicts, got " .. #root_res.conflicts)
+        assert(vim.api.nvim_buf_get_lines(buf, 0, -1, false)[1] == "unsaved before attach")
+        assert(vim.api.nvim_buf_get_lines(untouched_buf, 0, -1, false)[1] == "unsaved local only")
+        assert(vim.api.nvim_buf_get_lines(new_buf, 0, -1, false)[1] == "unsaved new before attach")
+        assert(#notices == 1 and notices[1].level == vim.log.levels.WARN)
+        assert(notices[1].msg:find("preopened.lua", 1, true))
+        assert(notices[1].msg:find("preopened_new.lua", 1, true))
+        assert(not notices[1].msg:find("untouched_preopened.lua", 1, true))
+
+        local repeat_res = buffer_guard.refresh_external_changes(repo, { silent = true })
+        assert(#repeat_res.conflicts == 0)
+        ]],
+        repo
+      ))
     end)
   end
 )

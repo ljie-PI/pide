@@ -50,8 +50,9 @@ local function mark_active(active_id)
 end
 
 local function read_git_dirs(path)
+  local base_dir = util.normalize_path(path)
   local out, err =
-    util.run_git(path, { "rev-parse", "--show-toplevel", "--git-common-dir", "--git-dir" })
+    util.run_git(base_dir, { "rev-parse", "--show-toplevel", "--git-common-dir", "--git-dir" })
   if not out then
     return nil, err
   end
@@ -60,14 +61,23 @@ local function read_git_dirs(path)
     return nil, "unexpected git rev-parse output"
   end
   local root = util.normalize_path(lines[1])
-  local project_id = util.resolve_path(root, lines[2])
-  local git_dir = util.resolve_path(root, lines[3]) or project_id
+  -- Git reports relative --git-common-dir and --git-dir paths relative to the invoked cwd.
+  local project_id = util.resolve_path(base_dir, lines[2])
+  local git_dir = util.resolve_path(base_dir, lines[3]) or project_id
   return {
     root = root,
     project_id = project_id,
     is_linked_worktree = git_dir ~= project_id,
   },
     nil
+end
+
+local function resolve_commit_sha(root, ref)
+  local sha_out, sha_err = util.run_git(root, { "rev-parse", "--verify", ref .. "^{commit}" })
+  if not sha_out then
+    return nil, string.format("invalid base_ref %q: %s", ref, tostring(sha_err))
+  end
+  return vim.trim(sha_out), nil
 end
 
 local function read_git_identity(path)
@@ -217,10 +227,19 @@ local function open_existing_workspace(root, expected_kind, opts)
     return M.switch(existing.id)
   end
 
+  local resolved_base = nil
+  if opts.base_ref then
+    local sha, sha_err = resolve_commit_sha(id_info.root, opts.base_ref)
+    if not sha then
+      return nil, sha_err
+    end
+    resolved_base = sha
+  end
+
   local store = storage.open(id_info.root, { silent = opts.silent })
   local ws = register_workspace(expected_kind, id_info, store, {
     name = opts.name,
-    base_ref = opts.base_ref,
+    base_ref = resolved_base,
   })
   return M.switch(ws.id)
 end
@@ -251,16 +270,14 @@ function M.create_managed(opts)
 
   activate_hooks()
 
-  local base_input = opts.base_ref or "HEAD"
-  local sha_out, sha_err =
-    util.run_git(source_info.root, { "rev-parse", "--verify", base_input .. "^{commit}" })
-  if not sha_out then
-    return nil, string.format("invalid base_ref %q: %s", base_input, tostring(sha_err))
+  local resolved_base, sha_err = resolve_commit_sha(source_info.root, opts.base_ref or "HEAD")
+  if not resolved_base then
+    return nil, sha_err
   end
-  local resolved_base = vim.trim(sha_out)
 
-  local display_name = opts.name or opts.branch or ("task-" .. tostring(ws_seq + 1))
-  local branch = opts.branch or ("pide/" .. (slugify(display_name) or ("task-" .. (ws_seq + 1))))
+  local fallback_slug = "task-" .. tostring(ws_seq + 1)
+  local display_name = opts.name or opts.branch or fallback_slug
+  local branch = opts.branch or ("pide/" .. (slugify(display_name) or fallback_slug))
 
   local target_path
   if opts.path then
@@ -274,7 +291,7 @@ function M.create_managed(opts)
       "%s/%s-%s",
       util.normalize_path(base_dir),
       repo_name,
-      slugify(branch) or ("task-" .. (ws_seq + 1))
+      slugify(branch) or fallback_slug
     )
   end
 

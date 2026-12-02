@@ -38,6 +38,14 @@ local function read_process_info(pid)
   }
 end
 
+local function hostname()
+  return uv.os_gethostname() or "unknown"
+end
+
+local function make_result(handle, owner, reason)
+  return { handle = handle, owner = owner, reason = reason }
+end
+
 local function current_payload()
   local pid = vim.fn.getpid()
   local info = read_process_info(pid)
@@ -48,7 +56,7 @@ local function current_payload()
     pid = pid,
     pgid = info.pgid,
     start_time = info.start_time,
-    host = uv.os_gethostname() or "unknown",
+    host = hostname(),
     nonce = util.unique_token(),
   },
     nil
@@ -158,18 +166,18 @@ local function claim_reclaim_slot(pide_dir, stale_nonce, payload)
     local slot_payload = vim.tbl_extend("force", payload, { nonce = util.unique_token() })
     local ok, err = try_create_lock_file(slot_path, slot_payload)
     if ok then
-      return slot_path, slot_payload
+      return slot_path
     end
     if err ~= "EEXIST" then
-      return nil, nil
+      return nil
     end
 
     local existing = read_lock_file(slot_path)
     if classify_lock(existing, payload.host) ~= "stale" then
-      return nil, nil
+      return nil
     end
   end
-  return nil, nil
+  return nil
 end
 
 local function reclaim_stale_lock(pide_dir, expected_nonce, payload)
@@ -180,7 +188,7 @@ local function reclaim_stale_lock(pide_dir, expected_nonce, payload)
   end
 
   local ok_lock, lock_err = false, "replaced"
-  local ok_step = pcall(function()
+  local ok_step, step_err = pcall(function()
     local current = read_lock_file(lock_path)
     if
       current
@@ -197,8 +205,11 @@ local function reclaim_stale_lock(pide_dir, expected_nonce, payload)
     uv.fs_unlink(slot_path)
     return true, payload, nil
   end
+  -- Leave the write-once slot file in place on failure so no contender can reuse this generation;
+  -- sweep_stale_artifacts cleans it once its owner exits.
   local owner = read_lock_file(lock_path)
-  return false, owner, string.format("lock contention (%s)", tostring(lock_err))
+  local reason = ok_step and tostring(lock_err) or tostring(step_err)
+  return false, owner, string.format("lock contention (%s)", reason)
 end
 
 local LockHandle = {}
@@ -215,21 +226,21 @@ function LockHandle:release()
   end
 end
 
+local function new_handle(lock_path, payload)
+  return setmetatable({ path = lock_path, payload = payload, released = false }, LockHandle)
+end
+
 local function is_transient_artifact_name(name)
   return name:match("^" .. LOCK_FILENAME .. "%.stage%.") ~= nil
     or name:match("^" .. LOCK_FILENAME .. "%.reclaim%.") ~= nil
 end
 
----@param pide_dir string
----@return "absent"|"stale"|"alive"|"foreign"|"corrupt", table|nil, string|nil
-function M.probe(pide_dir)
-  local lock_path = lock_path_for(pide_dir)
+local function probe_lock(lock_path)
   if not uv.fs_stat(lock_path) then
     return "absent", nil, nil
   end
   local existing = read_lock_file(lock_path)
-  local host = uv.os_gethostname() or "unknown"
-  local state = classify_lock(existing, host)
+  local state = classify_lock(existing, hostname())
   if state == "stale" then
     return "stale", existing, nil
   end
@@ -240,51 +251,53 @@ end
 ---@return { handle: table|nil, owner: table|nil, reason: string|nil }
 function M.acquire(pide_dir)
   local lock_path = lock_path_for(pide_dir)
+
+  -- Probe before mkdir or staging so a second instance never mutates disk when locked.
+  local probe_state, existing_owner, probe_reason = probe_lock(lock_path)
+  if probe_state ~= "absent" and probe_state ~= "stale" then
+    return make_result(nil, existing_owner, probe_reason)
+  end
+
   local payload, payload_err = current_payload()
   if not payload then
-    return { handle = nil, owner = nil, reason = payload_err }
+    return make_result(nil, nil, payload_err)
+  end
+
+  vim.fn.mkdir(pide_dir, "p")
+
+  if probe_state == "stale" then
+    local reclaimed, reclaimed_or_owner, reclaim_err =
+      reclaim_stale_lock(pide_dir, existing_owner.nonce, payload)
+    if reclaimed then
+      return make_result(new_handle(lock_path, reclaimed_or_owner), nil, nil)
+    end
+    return make_result(nil, reclaimed_or_owner, reclaim_err)
   end
 
   local ok, err = try_create_lock_file(lock_path, payload)
   if ok then
-    return {
-      handle = setmetatable({ path = lock_path, payload = payload, released = false }, LockHandle),
-      owner = nil,
-      reason = nil,
-    }
+    return make_result(new_handle(lock_path, payload), nil, nil)
   end
-
   if err ~= "EEXIST" then
-    return {
-      handle = nil,
-      owner = nil,
-      reason = string.format("failed to create lockfile: %s", tostring(err)),
-    }
+    return make_result(nil, nil, string.format("failed to create lockfile: %s", tostring(err)))
   end
 
-  local state, existing, reason = M.probe(pide_dir)
+  local state, existing, reason = probe_lock(lock_path)
   if state ~= "stale" then
-    return { handle = nil, owner = existing, reason = reason }
+    return make_result(nil, existing, reason)
   end
 
   local reclaimed, reclaimed_or_owner, reclaim_err =
     reclaim_stale_lock(pide_dir, existing.nonce, payload)
   if reclaimed then
-    return {
-      handle = setmetatable(
-        { path = lock_path, payload = reclaimed_or_owner, released = false },
-        LockHandle
-      ),
-      owner = nil,
-      reason = nil,
-    }
+    return make_result(new_handle(lock_path, reclaimed_or_owner), nil, nil)
   end
-  return { handle = nil, owner = reclaimed_or_owner, reason = reclaim_err }
+  return make_result(nil, reclaimed_or_owner, reclaim_err)
 end
 
 ---@param pide_dir string
 function M.sweep_stale_artifacts(pide_dir)
-  local host = uv.os_gethostname() or "unknown"
+  local host = hostname()
   local handle = uv.fs_scandir(pide_dir)
   if not handle then
     return

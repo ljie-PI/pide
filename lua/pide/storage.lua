@@ -299,14 +299,6 @@ function M.open(root, opts)
     )
   end
 
-  -- Avoid mutating directories or Git exclude files when a second instance hits an active lock.
-  local probe_state, existing_owner, probe_reason = lock.probe(pide_dir)
-  if probe_state ~= "absent" and probe_state ~= "stale" then
-    return open_read_only(real_root, existing_owner, probe_reason, opts.silent)
-  end
-
-  vim.fn.mkdir(pide_dir, "p")
-
   local acquired = lock.acquire(pide_dir)
   if not acquired.handle then
     return open_read_only(real_root, acquired.owner, acquired.reason, opts.silent)
