@@ -245,17 +245,30 @@ local function jump_to_line(win, buf, line)
   end
 end
 
+local function is_panel_win(win)
+  return vim.w[win].pide_panel == true or vim.wo[win].winfixbuf
+end
+
 local function is_clean_edit_win(win)
   if vim.api.nvim_win_get_config(win).relative ~= "" then
     return false
   end
   local buf = vim.api.nvim_win_get_buf(win)
-  return not vim.wo[win].winfixbuf and vim.bo[buf].buftype == "" and not vim.bo[buf].modified
+  return not is_panel_win(win) and vim.bo[buf].buftype == "" and not vim.bo[buf].modified
 end
 
 local function find_clean_edit_win(tabpage)
   for _, win in ipairs(vim.api.nvim_tabpage_list_wins(tabpage)) do
     if is_clean_edit_win(win) then
+      return win
+    end
+  end
+  return nil
+end
+
+local function find_non_panel_win(tabpage)
+  for _, win in ipairs(vim.api.nvim_tabpage_list_wins(tabpage)) do
+    if vim.api.nvim_win_get_config(win).relative == "" and not is_panel_win(win) then
       return win
     end
   end
@@ -274,12 +287,14 @@ function M.open_file_safely(path, line)
 
   -- Reuse an existing window displaying the target file without reloading unsaved edits.
   for _, win in ipairs(vim.api.nvim_tabpage_list_wins(cur_tab)) do
-    local buf = vim.api.nvim_win_get_buf(win)
-    local name = vim.api.nvim_buf_get_name(buf)
-    if name ~= "" and util.normalize_path(name) == real_path then
-      vim.api.nvim_set_current_win(win)
-      jump_to_line(win, buf, line)
-      return { win = win, buf = buf }, nil
+    if vim.api.nvim_win_get_config(win).relative == "" and not is_panel_win(win) then
+      local buf = vim.api.nvim_win_get_buf(win)
+      local name = vim.api.nvim_buf_get_name(buf)
+      if name ~= "" and util.normalize_path(name) == real_path then
+        vim.api.nvim_set_current_win(win)
+        jump_to_line(win, buf, line)
+        return { win = win, buf = buf }, nil
+      end
     end
   end
 
@@ -290,8 +305,19 @@ function M.open_file_safely(path, line)
     if clean_win then
       vim.api.nvim_set_current_win(clean_win)
     else
-      -- Split avoids ever replacing a [+] dirty buffer or winfixbuf plugin panel.
-      vim.cmd("topleft split")
+      -- Split inside the main editing area when possible so side docks stay intact
+      -- while never overwriting a [+] dirty buffer or winfixbuf plugin panel.
+      local anchor_win = (
+        not is_panel_win(cur_win) and vim.api.nvim_win_get_config(cur_win).relative == ""
+      )
+          and cur_win
+        or find_non_panel_win(cur_tab)
+      if anchor_win then
+        vim.api.nvim_set_current_win(anchor_win)
+        vim.cmd("aboveleft split")
+      else
+        vim.cmd("topleft split")
+      end
       created_split = true
     end
   end

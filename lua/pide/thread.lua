@@ -629,28 +629,45 @@ function M.list(ws_id)
   return out
 end
 
----@param fn fun(ev: table)
----@return fun() unsubscribe
-function M.on_event(fn)
-  table.insert(event_listeners, fn)
+---@param thread_id string
+---@param key string|nil
+---@return boolean
+function M.has_dedupe_key(thread_id, key)
+  local th = threads[thread_id]
+  if not th then
+    return false
+  end
+  return thread_queue.has_dedupe_key(th, key)
+end
+
+local function register_listener(list, fn)
+  table.insert(list, fn)
   return function()
-    for i, item in ipairs(event_listeners) do
-      if item == fn then
-        table.remove(event_listeners, i)
+    for i = #list, 1, -1 do
+      if list[i] == fn then
+        table.remove(list, i)
         break
       end
     end
   end
 end
 
+---@param fn fun(ev: table)
+---@return fun() unsubscribe
+function M.on_event(fn)
+  return register_listener(event_listeners, fn)
+end
+
 ---@param fn fun(th: table, turn_info: table)
+---@return fun() unsubscribe
 function M.on_turn_complete(fn)
-  table.insert(turn_complete_listeners, fn)
+  return register_listener(turn_complete_listeners, fn)
 end
 
 ---@param fn fun(th: table, comment_dispatches: table[])
+---@return fun() unsubscribe
 function M.on_comment_rollback(fn)
-  table.insert(comment_rollback_listeners, fn)
+  return register_listener(comment_rollback_listeners, fn)
 end
 
 function M.reset()

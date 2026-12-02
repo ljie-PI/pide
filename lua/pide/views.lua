@@ -521,6 +521,20 @@ function M.active_thread_id()
   return tab_state().active_thread_id
 end
 
+---@param thread_id string|nil
+---@param tabpage? integer
+---@return boolean
+function M.is_thread_visible(thread_id, tabpage)
+  if not thread_id then
+    return false
+  end
+  local st, tab = tab_state(tabpage)
+  if st.active_thread_id ~= thread_id then
+    return false
+  end
+  return is_valid_win_in_tab(st.twin, tab) or is_valid_win_in_tab(st.cwin, tab)
+end
+
 ---@param fn (fun(th: table): string)|nil
 function M.set_comments_winbar_provider(fn)
   comments_winbar_provider = fn

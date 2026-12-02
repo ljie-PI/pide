@@ -102,6 +102,34 @@ function M.clear_panel_window_opts(win, saved_fold)
   end
 end
 
+---@param text string|nil
+---@param max_width integer
+---@return string
+function M.truncate_display_width(text, max_width)
+  local collapsed = vim.trim((text or ""):gsub("[\r\n\t]+", " "):gsub("%s+", " "))
+  if collapsed == "" or not max_width or max_width <= 0 then
+    return ""
+  end
+  if vim.fn.strdisplaywidth(collapsed) <= max_width then
+    return collapsed
+  end
+  if max_width <= 3 then
+    return string.rep(".", max_width)
+  end
+  local budget = max_width - 3
+  local total_chars = vim.fn.strchars(collapsed)
+  local lo, hi = 0, total_chars
+  while lo < hi do
+    local mid = math.ceil((lo + hi) / 2)
+    if vim.fn.strdisplaywidth(vim.fn.strcharpart(collapsed, 0, mid)) <= budget then
+      lo = mid
+    else
+      hi = mid - 1
+    end
+  end
+  return vim.trim(vim.fn.strcharpart(collapsed, 0, lo)) .. "..."
+end
+
 ---@param msg string
 ---@param level integer
 function M.notify(msg, level)
