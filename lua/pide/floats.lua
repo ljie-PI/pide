@@ -274,14 +274,15 @@ end
 ---@field on_submit fun(text: string)
 ---@field on_cancel? fun()
 
+-- Unconditional stopinsert clears both active Insert mode and pending startinsert! / niI state.
+function M.leave_insert()
+  vim.cmd("stopinsert")
+end
+
 ---@param opts PideInputOpts
 ---@return table handle
 function M.open_input(opts)
   local initial = opts.initial and vim.split(opts.initial, "\n", { plain = true }) or { "" }
-  -- Unconditional stopinsert clears both active Insert mode and pending startinsert! / niI state.
-  local function leave_insert()
-    vim.cmd("stopinsert")
-  end
 
   local open_fn = (opts.relative == nil or opts.relative == "cursor" or opts.relative == "win")
       and M.open_anchored
@@ -295,7 +296,7 @@ function M.open_input(opts)
     footer = opts.footer or "Enter send · Esc cancel",
     focus = true,
     modifiable = true,
-    on_close = leave_insert,
+    on_close = M.leave_insert,
   })
 
   local function submit()
@@ -304,7 +305,7 @@ function M.open_input(opts)
     end
     local lines = vim.api.nvim_buf_get_lines(handle.buf, 0, -1, false)
     local text = vim.trim(table.concat(lines, "\n"))
-    leave_insert()
+    M.leave_insert()
     handle.close({ restore_focus = true })
     if text ~= "" and type(opts.on_submit) == "function" then
       opts.on_submit(text)
@@ -312,7 +313,7 @@ function M.open_input(opts)
   end
 
   local function cancel()
-    leave_insert()
+    M.leave_insert()
     handle.close({ restore_focus = true })
     if type(opts.on_cancel) == "function" then
       opts.on_cancel()

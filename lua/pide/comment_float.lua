@@ -1,4 +1,6 @@
 --- Unified anchored minimal floats for viewing, creating, editing, and following up on comments.
+local comment_format = require("pide.comment_format")
+local comment_store = require("pide.comment_store")
 local comments = require("pide.comments")
 local floats = require("pide.floats")
 local pide = require("pide")
@@ -9,138 +11,7 @@ local workspace = require("pide.workspace")
 
 local M = {}
 
-local RESOLVED_NOTICE = "Resolved — press R to Reopen before adding a follow-up"
-local VIEW_FOOTER = "e edit/follow-up · r resolve · R reopen · t thread · Esc close"
-
 local active_session = nil
-
-local function leave_insert()
-  -- Unconditional stopinsert clears both active Insert mode and pending startinsert! state.
-  vim.cmd("stopinsert")
-end
-
-local function format_range(range)
-  if range.start_line == range.end_line then
-    return tostring(range.start_line)
-  end
-  return string.format("%d-%d", range.start_line, range.end_line)
-end
-
-local function format_location(file, side, range)
-  local prefix = side == "base" and "Base:" or ""
-  return string.format("%s%s:%s", prefix, file, format_range(range))
-end
-
-local function format_status(c)
-  local status
-  if c.confirmation == "resolved" then
-    status = "Resolved"
-  elseif c.persisted == "draft" then
-    status = "Draft"
-  elseif c.persisted == "dismissed" then
-    status = "Dismissed"
-  else
-    status = "Pending"
-  end
-  if c.anchor ~= "anchored" then
-    status = status .. " · " .. c.anchor
-  end
-  return status
-end
-
-local function append_indented_lines(out, text, prefix)
-  for _, line in ipairs(vim.split(text or "", "\n", { plain = true })) do
-    table.insert(out, prefix .. line)
-  end
-end
-
-local function append_messages(out, messages)
-  for idx, msg in ipairs(messages or {}) do
-    local role_label = msg.role == "agent" and "Agent" or "User"
-    if msg.turn_ref and msg.turn_ref ~= "" then
-      table.insert(out, string.format("%s (%s):", role_label, msg.turn_ref))
-    else
-      table.insert(out, role_label .. ":")
-    end
-    append_indented_lines(out, msg.text, "  ")
-    if idx < #messages then
-      table.insert(out, "")
-    end
-  end
-end
-
-local function build_view_lines(c)
-  local lines = {}
-  local loc = format_location(c.file, c.side, c.range)
-  local header = string.format("[%s] %s (%s) · %s", c.id, loc, c.side, format_status(c))
-  if c.target_label and c.target_label ~= "" then
-    header = header .. " · " .. c.target_label
-  elseif c.target_thread_id and c.target_thread_id ~= "" then
-    header = header .. " · " .. c.target_thread_id
-  end
-  table.insert(lines, header)
-
-  local snap = c.snapshot or { quote = c.quote, range = c.orig_range }
-  table.insert(lines, string.format("Snapshot (L%s):", format_range(snap.range or c.range)))
-  append_indented_lines(lines, snap.quote or "", "> ")
-  table.insert(lines, "")
-
-  append_messages(lines, c.messages)
-
-  if type(c.draft_follow_up) == "string" and vim.trim(c.draft_follow_up) ~= "" then
-    table.insert(lines, "")
-    local sel_tag = c.selected and "selected" or "unselected"
-    table.insert(lines, string.format("Draft follow-up (unsent, %s):", sel_tag))
-    append_indented_lines(lines, c.draft_follow_up, "  ")
-  end
-
-  if c.confirmation == "resolved" then
-    table.insert(lines, "")
-    table.insert(lines, RESOLVED_NOTICE)
-  end
-
-  return lines
-end
-
-local function build_history_lines(c)
-  local lines = {}
-  local snap = c.snapshot or { quote = c.quote, range = c.orig_range }
-  table.insert(lines, string.format("Snapshot (L%s):", format_range(snap.range or c.range)))
-  append_indented_lines(lines, snap.quote or "", "> ")
-  table.insert(lines, "")
-  append_messages(lines, c.messages)
-  return lines
-end
-
-local function float_width(origin_win)
-  local win_w = vim.api.nvim_win_get_width(origin_win)
-  local max_w = math.max(20, math.floor(win_w * 0.7))
-  return math.min(max_w, math.max(20, vim.o.columns - 4))
-end
-
-local function wrapped_height(lines, width)
-  local w = math.max(1, width)
-  local total = 0
-  for _, line in ipairs(lines) do
-    local dw = vim.fn.strdisplaywidth(line)
-    total = total + math.max(1, math.ceil(dw / w))
-  end
-  return total
-end
-
-local function compute_anchor_row(origin_win, total_height)
-  local win_h = vim.api.nvim_win_get_height(origin_win)
-  local cursor_winline = vim.api.nvim_win_call(origin_win, function()
-    return vim.fn.winline()
-  end)
-  if win_h - cursor_winline >= total_height then
-    return cursor_winline
-  end
-  if cursor_winline - 1 >= total_height then
-    return math.max(0, cursor_winline - 1 - total_height)
-  end
-  return math.max(0, math.min(cursor_winline, math.max(0, win_h - total_height)))
-end
 
 local function apply_wrap_opts(win)
   if win and vim.api.nvim_win_is_valid(win) then
@@ -149,36 +20,24 @@ local function apply_wrap_opts(win)
   end
 end
 
-local function resolve_workspace_for_buffer(buf)
-  if vim.b[buf].pide_ws_id then
-    local explicit = workspace.get(vim.b[buf].pide_ws_id)
-    if explicit then
-      return explicit
-    end
-  end
-  local name = vim.api.nvim_buf_get_name(buf)
-  if name ~= "" then
-    local best = nil
-    local best_len = -1
-    for _, ws in ipairs(workspace.list()) do
-      if util.is_path_within(name, ws.root) and #ws.root > best_len then
-        best = ws
-        best_len = #ws.root
-      end
-    end
-    if best then
-      return best
-    end
-  end
-  local active_id = tabline.active_ws_id()
-  return (active_id and workspace.get(active_id)) or workspace.current()
-end
-
 local function resolve_origin_win(explicit_win)
   if explicit_win and vim.api.nvim_win_is_valid(explicit_win) then
     return explicit_win
   end
   return vim.api.nvim_get_current_win()
+end
+
+local function compute_geometry(origin_win, extra)
+  local cursor_winline = vim.api.nvim_win_call(origin_win, function()
+    return vim.fn.winline()
+  end)
+  return comment_format.clamp_float_geometry(vim.tbl_extend("force", {
+    win_width = vim.api.nvim_win_get_width(origin_win),
+    win_height = vim.api.nvim_win_get_height(origin_win),
+    screen_cols = vim.o.columns,
+    screen_lines = vim.o.lines,
+    cursor_winline = cursor_winline,
+  }, extra))
 end
 
 ---@param opts? { restore_focus?: boolean }
@@ -197,15 +56,34 @@ function M.current()
   return nil
 end
 
+---@return boolean
+function M.save_active()
+  local session = M.current()
+  if not session or type(session.save) ~= "function" then
+    return false
+  end
+  local cur_win = vim.api.nvim_get_current_win()
+  local cur_buf = vim.api.nvim_get_current_buf()
+  local in_editor = cur_win == session.win
+    or cur_buf == session.buf
+    or (session.history_win ~= nil and cur_win == session.history_win)
+  if not in_editor then
+    return false
+  end
+  session.save()
+  return true
+end
+
 ---@param comment_id string
----@param opts? { origin_win?: integer }
+---@param opts? { origin_win?: integer, ws_id?: string }
 ---@return table|nil, string|nil
 function M.open_view(comment_id, opts)
   opts = opts or {}
-  local c = comments.get(comment_id)
+  local c = comments.get(comment_id, opts.ws_id)
   if not c then
     return nil, "unknown comment: " .. tostring(comment_id)
   end
+  local ws_id = c.workspace_id
 
   M.close({ restore_focus = false })
   local origin_win = resolve_origin_win(opts.origin_win)
@@ -213,26 +91,22 @@ function M.open_view(comment_id, opts)
     pcall(vim.api.nvim_set_current_win, origin_win)
   end
 
-  local width = float_width(origin_win)
-  local lines = build_view_lines(c)
-  local max_h = math.max(5, math.min(20, vim.o.lines - 6))
-  local height = math.min(max_h, math.max(3, wrapped_height(lines, width)))
-  local row = compute_anchor_row(origin_win, height + 2)
-
-  local loc = format_location(c.file, c.side, c.range)
-  local title = string.format("[%s] %s · %s", c.id, loc, format_status(c))
+  local lines = comment_format.format_view_lines(c)
+  local geom = compute_geometry(origin_win, { lines = lines, is_editor = false })
+  local loc = comment_format.format_location(c.file, c.side, c.range)
+  local title = string.format("[%s] %s · %s", c.id, loc, comment_format.format_status(c))
 
   local session
   local handle = floats.open_anchored({
     relative = "win",
     win = origin_win,
-    row = row,
+    row = geom.row,
     col = 0,
     lines = lines,
-    width = width,
-    height = height,
+    width = geom.width,
+    height = geom.height,
     title = title,
-    footer = VIEW_FOOTER,
+    footer = comment_format.format_view_footer(c),
     focus = true,
     modifiable = false,
     on_close = function()
@@ -246,6 +120,7 @@ function M.open_view(comment_id, opts)
   session = {
     mode = "view",
     comment_id = c.id,
+    ws_id = ws_id,
     win = handle.win,
     buf = handle.buf,
     origin_win = origin_win,
@@ -265,13 +140,13 @@ function M.open_view(comment_id, opts)
   vim.keymap.set("n", "q", close_view, map_opts)
 
   vim.keymap.set("n", "e", function()
-    local cur = comments.get(comment_id)
+    local cur = comments.get(comment_id, ws_id)
     if not cur then
       close_view()
       return
     end
     if cur.confirmation == "resolved" then
-      util.notify(RESOLVED_NOTICE, vim.log.levels.INFO)
+      util.notify(comment_format.RESOLVED_NOTICE, vim.log.levels.INFO)
       return
     end
     if cur.persisted == "dismissed" then
@@ -279,31 +154,31 @@ function M.open_view(comment_id, opts)
       return
     end
     session.close({ restore_focus = true })
-    M.open_editor({ comment_id = cur.id, origin_win = origin_win })
+    M.open_editor({ comment_id = cur.id, ws_id = ws_id, origin_win = origin_win })
   end, map_opts)
 
   vim.keymap.set("n", "r", function()
-    local updated, err = comments.set_resolved(comment_id)
+    local updated, err = comments.set_resolved(comment_id, ws_id)
     if not updated then
       util.notify("Resolve failed: " .. tostring(err), vim.log.levels.WARN)
       return
     end
-    M.open_view(comment_id, { origin_win = origin_win })
+    M.open_view(comment_id, { ws_id = ws_id, origin_win = origin_win })
   end, map_opts)
 
   vim.keymap.set("n", "R", function()
-    local updated, err = comments.reopen(comment_id)
+    local updated, err = comments.reopen(comment_id, ws_id)
     if not updated then
       util.notify("Reopen failed: " .. tostring(err), vim.log.levels.WARN)
       return
     end
-    M.open_view(comment_id, { origin_win = origin_win })
+    M.open_view(comment_id, { ws_id = ws_id, origin_win = origin_win })
   end, map_opts)
 
   vim.keymap.set("n", "t", function()
-    local cur = comments.get(comment_id)
+    local cur = comments.get(comment_id, ws_id)
     local target_tid = cur and cur.target_thread_id or nil
-    session.close({ restore_focus = false })
+    session.close({ restore_focus = true })
     local _, err = tabline.open_thread(target_tid)
     if err then
       util.notify("Failed to open thread: " .. tostring(err), vim.log.levels.WARN)
@@ -315,22 +190,23 @@ end
 
 local function prepare_editor_spec(opts)
   if opts.comment_id then
-    local c = comments.get(opts.comment_id)
+    local c = comments.get(opts.comment_id, opts.ws_id)
     if not c then
       return nil, "unknown comment: " .. tostring(opts.comment_id)
     end
     if c.confirmation == "resolved" then
-      return { redirect_resolved = c.id }, nil
+      return { redirect_resolved = c.id, ws_id = c.workspace_id }, nil
     end
     if c.persisted == "dismissed" then
       return nil, "cannot edit dismissed comment"
     end
-    local loc = format_location(c.file, c.side, c.range)
+    local loc = comment_format.format_location(c.file, c.side, c.range)
     if c.persisted == "draft" then
       local first_text = c.messages[1] and c.messages[1].text or ""
       return {
         mode = "edit_draft",
         comment = c,
+        ws_id = c.workspace_id,
         title = string.format("Edit [%s] · %s", c.id, loc),
         initial_lines = vim.split(first_text, "\n", { plain = true }),
       },
@@ -340,9 +216,10 @@ local function prepare_editor_spec(opts)
     return {
       mode = "follow_up",
       comment = c,
+      ws_id = c.workspace_id,
       title = string.format("[%s] Follow-up draft", c.id),
       history_title = string.format("[%s] History (read-only) · %s", c.id, loc),
-      history_lines = build_history_lines(c),
+      history_lines = comment_format.format_history_lines(c),
       initial_lines = vim.split(initial, "\n", { plain = true }),
     },
       nil
@@ -350,23 +227,34 @@ local function prepare_editor_spec(opts)
 
   local buf = (opts.buf and vim.api.nvim_buf_is_valid(opts.buf)) and opts.buf
     or vim.api.nvim_get_current_buf()
-  local ws = opts.ws_id and workspace.get(opts.ws_id) or resolve_workspace_for_buffer(buf)
+  local buf_ctx, ctx_err = comment_store.resolve_buffer_context(buf)
+
+  local ws = (opts.ws_id and workspace.get(opts.ws_id))
+    or (buf_ctx and buf_ctx.ws)
+    or workspace.current()
   if not ws then
-    return nil, "no active workspace"
+    return nil, ctx_err or "no active workspace"
   end
-  local raw_file = opts.file or vim.b[buf].pide_diff_file or vim.api.nvim_buf_get_name(buf)
-  local rel_file = comments.relative_path(ws.root, raw_file)
+
+  local rel_file
+  if opts.file then
+    rel_file = comment_store.relative_path(ws.root, opts.file)
+  elseif buf_ctx then
+    rel_file = buf_ctx.file
+  end
   if not rel_file then
-    return nil, "buffer is not a workspace file"
+    return nil, ctx_err or "buffer is not a workspace file"
   end
-  local side = opts.side or vim.b[buf].pide_diff_side or "modified"
-  local source_type = opts.source_type or (vim.b[buf].pide_diff_side and "diff" or "file")
+
+  local side = opts.side or (buf_ctx and buf_ctx.side) or "modified"
+  local source_type = opts.source_type or (buf_ctx and buf_ctx.source_type) or "file"
   local start_line = opts.start_line or vim.api.nvim_win_get_cursor(0)[1]
   local end_line = opts.end_line or start_line
   if start_line > end_line then
     start_line, end_line = end_line, start_line
   end
-  local loc = format_location(rel_file, side, { start_line = start_line, end_line = end_line })
+  local loc =
+    comment_format.format_location(rel_file, side, { start_line = start_line, end_line = end_line })
   return {
     mode = "new",
     ws_id = ws.id,
@@ -394,8 +282,8 @@ function M.open_editor(opts)
     return nil, spec_err
   end
   if spec.redirect_resolved then
-    util.notify(RESOLVED_NOTICE, vim.log.levels.INFO)
-    return M.open_view(spec.redirect_resolved, { origin_win = origin_win })
+    util.notify(comment_format.RESOLVED_NOTICE, vim.log.levels.INFO)
+    return M.open_view(spec.redirect_resolved, { ws_id = spec.ws_id, origin_win = origin_win })
   end
 
   M.close({ restore_focus = false })
@@ -405,8 +293,11 @@ function M.open_editor(opts)
 
   local resolved_keys = send_keys.resolve_or_default(pide.config.keys)
   local footer = string.format("%s save · Esc cancel", send_keys.format_hint(resolved_keys))
-  local width = float_width(origin_win)
-  local edit_h = math.max(3, math.min(8, math.max(3, #spec.initial_lines + 1)))
+  local geom = compute_geometry(origin_win, {
+    lines = spec.initial_lines,
+    history_lines = spec.mode == "follow_up" and spec.history_lines or nil,
+    is_editor = true,
+  })
 
   local history_handle = nil
   local editor_handle = nil
@@ -419,7 +310,7 @@ function M.open_editor(opts)
     end
     closing = true
     close_opts = close_opts or {}
-    leave_insert()
+    floats.leave_insert()
     if active_session == session then
       active_session = nil
     end
@@ -431,24 +322,17 @@ function M.open_editor(opts)
     end
   end
 
-  local editor_row
   if spec.mode == "follow_up" then
     -- Keep read-only history in a separate minimal float above the editable scratch pane so
     -- historical messages[] cannot be mutated or corrupted while editing multi-line follow-ups.
-    local avail_h = math.max(8, vim.o.lines - 6)
-    local max_hist_h = math.max(3, math.min(10, avail_h - edit_h - 4))
-    local hist_h = math.min(max_hist_h, math.max(2, wrapped_height(spec.history_lines, width)))
-    local top_row = compute_anchor_row(origin_win, (hist_h + 2) + (edit_h + 2))
-    editor_row = top_row + hist_h + 2
-
     history_handle = floats.open_anchored({
       relative = "win",
       win = origin_win,
-      row = top_row,
+      row = geom.history_row,
       col = 0,
       lines = spec.history_lines,
-      width = width,
-      height = hist_h,
+      width = geom.width,
+      height = geom.history_height,
       title = spec.history_title,
       focus = false,
       modifiable = false,
@@ -457,18 +341,16 @@ function M.open_editor(opts)
       end,
     })
     apply_wrap_opts(history_handle.win)
-  else
-    editor_row = compute_anchor_row(origin_win, edit_h + 2)
   end
 
   editor_handle = floats.open_anchored({
     relative = "win",
     win = origin_win,
-    row = editor_row,
+    row = spec.mode == "follow_up" and geom.editor_row or geom.row,
     col = 0,
     lines = spec.initial_lines,
-    width = width,
-    height = edit_h,
+    width = geom.width,
+    height = spec.mode == "follow_up" and geom.editor_height or geom.height,
     title = spec.title,
     footer = footer,
     focus = true,
@@ -508,9 +390,9 @@ function M.open_editor(opts)
         base_ref = spec.base_ref,
       })
     elseif spec.mode == "edit_draft" then
-      saved, err = comments.edit_draft(spec.comment.id, text)
+      saved, err = comments.edit_draft(spec.comment.id, text, spec.ws_id)
     else
-      saved, err = comments.set_follow_up(spec.comment.id, text)
+      saved, err = comments.set_follow_up(spec.comment.id, text, spec.ws_id)
     end
 
     if not saved then
@@ -519,7 +401,7 @@ function M.open_editor(opts)
     end
 
     close_pair({ restore_focus = true })
-    return M.open_view(saved.id, { origin_win = origin_win })
+    return M.open_view(saved.id, { ws_id = saved.workspace_id, origin_win = origin_win })
   end
 
   local function cancel()
@@ -527,7 +409,10 @@ function M.open_editor(opts)
   end
 
   -- ADR-0004: bind default send key + unconditional fallback; insert <CR> stays a native newline.
-  send_keys.bind_composer(editor_handle.buf, pide.config.keys, save)
+  local _, key_err = send_keys.bind_composer(editor_handle.buf, pide.config.keys, save)
+  if key_err then
+    util.notify(key_err .. " (using safe defaults)", vim.log.levels.WARN)
+  end
   vim.keymap.set(
     { "n", "i" },
     "<Esc>",
@@ -543,6 +428,7 @@ function M.open_editor(opts)
   session = {
     mode = spec.mode,
     comment_id = spec.comment and spec.comment.id or nil,
+    ws_id = spec.ws_id,
     win = editor_handle.win,
     buf = editor_handle.buf,
     history_win = history_handle and history_handle.win or nil,
@@ -579,17 +465,10 @@ function M.open_at_cursor(ctx)
 
   local buf = (ctx.buf and vim.api.nvim_buf_is_valid(ctx.buf)) and ctx.buf
     or vim.api.nvim_win_get_buf(origin_win)
-  local ws = resolve_workspace_for_buffer(buf)
-  if not ws then
-    util.notify("No active Pide workspace for comment", vim.log.levels.WARN)
-    return nil, "no active workspace"
-  end
-
-  local raw_file = vim.b[buf].pide_diff_file or vim.api.nvim_buf_get_name(buf)
-  local rel_file = comments.relative_path(ws.root, raw_file)
-  if not rel_file then
-    util.notify("Current buffer is not a workspace file", vim.log.levels.WARN)
-    return nil, "buffer is not a workspace file"
+  local buf_ctx, ctx_err = comment_store.resolve_buffer_context(buf)
+  if not buf_ctx then
+    util.notify("Comment unavailable: " .. tostring(ctx_err), vim.log.levels.WARN)
+    return nil, ctx_err
   end
 
   local start_line = ctx.start_line or vim.api.nvim_win_get_cursor(origin_win)[1]
@@ -597,29 +476,49 @@ function M.open_at_cursor(ctx)
   if start_line > end_line then
     start_line, end_line = end_line, start_line
   end
-  local side = vim.b[buf].pide_diff_side or "modified"
-  local source_type = vim.b[buf].pide_diff_side and "diff" or "file"
 
-  local existing = comments.find_at_line(ws.id, rel_file, start_line, { side = side })
+  local existing
+  if ctx.visual == true and start_line ~= end_line then
+    local _, matches =
+      comments.find_at_line(buf_ctx.ws.id, buf_ctx.file, start_line, { side = buf_ctx.side })
+    for _, c in ipairs(matches) do
+      if c.range.start_line == start_line and c.range.end_line == end_line then
+        if
+          not existing or (existing.confirmation == "resolved" and c.confirmation ~= "resolved")
+        then
+          existing = c
+        end
+      end
+    end
+  else
+    existing =
+      comments.find_at_line(buf_ctx.ws.id, buf_ctx.file, start_line, { side = buf_ctx.side })
+  end
+
   if not existing then
     return M.open_editor({
-      ws_id = ws.id,
+      ws_id = buf_ctx.ws.id,
       buf = buf,
-      file = rel_file,
+      file = buf_ctx.file,
       start_line = start_line,
       end_line = end_line,
-      side = side,
-      source_type = source_type,
+      side = buf_ctx.side,
+      source_type = buf_ctx.source_type,
       origin_win = origin_win,
     })
   end
 
   if existing.confirmation == "resolved" then
-    return M.open_view(existing.id, { origin_win = origin_win })
+    util.notify(comment_format.RESOLVED_NOTICE, vim.log.levels.INFO)
+    return M.open_view(existing.id, { ws_id = buf_ctx.ws.id, origin_win = origin_win })
   end
 
   if existing.persisted == "draft" then
-    return M.open_editor({ comment_id = existing.id, origin_win = origin_win })
+    return M.open_editor({
+      comment_id = existing.id,
+      ws_id = buf_ctx.ws.id,
+      origin_win = origin_win,
+    })
   end
 
   if
@@ -627,10 +526,14 @@ function M.open_at_cursor(ctx)
     and type(existing.draft_follow_up) == "string"
     and vim.trim(existing.draft_follow_up) ~= ""
   then
-    return M.open_editor({ comment_id = existing.id, origin_win = origin_win })
+    return M.open_editor({
+      comment_id = existing.id,
+      ws_id = buf_ctx.ws.id,
+      origin_win = origin_win,
+    })
   end
 
-  return M.open_view(existing.id, { origin_win = origin_win })
+  return M.open_view(existing.id, { ws_id = buf_ctx.ws.id, origin_win = origin_win })
 end
 
 function M.reset()

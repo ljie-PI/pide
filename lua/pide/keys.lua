@@ -35,7 +35,13 @@ M.LEADER_ITEMS = {
       tabline.open_thread()
     end,
   },
-  { key = "c", label = "Add / inspect Comment", run = unimplemented("c", "Comment") },
+  {
+    key = "c",
+    label = "Add / inspect Comment",
+    run = function(ctx)
+      require("pide.comment_float").open_at_cursor(ctx)
+    end,
+  },
   { key = "s", label = "Selection quick-ask (Follow-up)", run = open_selection(false) },
   { key = "S", label = "Selection quick-ask (Steer)", run = open_selection(true) },
   { key = "r", label = "Toggle Comment Dock", run = unimplemented("r", "Comment Dock") },

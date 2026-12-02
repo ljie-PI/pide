@@ -1,7 +1,6 @@
 --- Inline extmark anchor renderer for `[C-<id>]` comments (sign + underline only, no virt_lines).
+local comment_store = require("pide.comment_store")
 local comments = require("pide.comments")
-local util = require("pide.util")
-local workspace = require("pide.workspace")
 
 local M = {}
 
@@ -10,55 +9,6 @@ M.NS = NS
 
 local augroup_id = nil
 local change_unsub = nil
-
-local function find_workspace_for_path(path)
-  local best = nil
-  local best_len = -1
-  for _, ws in ipairs(workspace.list()) do
-    if util.is_path_within(path, ws.root) and #ws.root > best_len then
-      best = ws
-      best_len = #ws.root
-    end
-  end
-  return best
-end
-
-local function resolve_buffer_target(bufnr)
-  local diff_file = vim.b[bufnr].pide_diff_file
-  if type(diff_file) == "string" and diff_file ~= "" then
-    local ws = vim.b[bufnr].pide_ws_id and workspace.get(vim.b[bufnr].pide_ws_id)
-      or workspace.current()
-    if not ws then
-      return nil
-    end
-    return {
-      ws_id = ws.id,
-      file = comments.relative_path(ws.root, diff_file) or diff_file,
-      side = vim.b[bufnr].pide_diff_side or "modified",
-    }
-  end
-
-  if vim.bo[bufnr].buftype ~= "" then
-    return nil
-  end
-  local name = vim.api.nvim_buf_get_name(bufnr)
-  if name == "" then
-    return nil
-  end
-  local ws = find_workspace_for_path(name)
-  if not ws then
-    return nil
-  end
-  local rel = comments.relative_path(ws.root, name)
-  if not rel then
-    return nil
-  end
-  return {
-    ws_id = ws.id,
-    file = rel,
-    side = vim.b[bufnr].pide_diff_side or "modified",
-  }
-end
 
 local function style_for_comment(c)
   if c.anchor == "outdated" then
@@ -85,16 +35,9 @@ local function style_for_comment(c)
   }
 end
 
----@param bufnr integer
-function M.refresh_buffer(bufnr)
-  if not bufnr or not vim.api.nvim_buf_is_valid(bufnr) or not vim.api.nvim_buf_is_loaded(bufnr) then
-    return
-  end
-
+local function render_buffer(bufnr, ctx)
   vim.api.nvim_buf_clear_namespace(bufnr, NS, 0, -1)
-
-  local target = resolve_buffer_target(bufnr)
-  if not target then
+  if not ctx then
     return
   end
 
@@ -103,9 +46,9 @@ function M.refresh_buffer(bufnr)
     return
   end
 
-  local list = comments.list(target.ws_id, {
-    file = target.file,
-    side = target.side,
+  local list = comments.list(ctx.ws.id, {
+    file = ctx.file,
+    side = ctx.side,
     include_dismissed = false,
   })
   if #list == 0 then
@@ -130,6 +73,25 @@ function M.refresh_buffer(bufnr)
   end
 end
 
+local function refresh_file(ws_id, file)
+  for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+    if vim.api.nvim_buf_is_valid(buf) and vim.api.nvim_buf_is_loaded(buf) then
+      local ctx = comment_store.resolve_buffer_context(buf)
+      if ctx and ctx.ws.id == ws_id and ctx.file == file then
+        render_buffer(buf, ctx)
+      end
+    end
+  end
+end
+
+---@param bufnr integer
+function M.refresh_buffer(bufnr)
+  if not bufnr or not vim.api.nvim_buf_is_valid(bufnr) or not vim.api.nvim_buf_is_loaded(bufnr) then
+    return
+  end
+  render_buffer(bufnr, comment_store.resolve_buffer_context(bufnr))
+end
+
 function M.refresh_all()
   for _, buf in ipairs(vim.api.nvim_list_bufs()) do
     if vim.api.nvim_buf_is_valid(buf) and vim.api.nvim_buf_is_loaded(buf) then
@@ -151,8 +113,12 @@ function M.enable()
   if change_unsub then
     change_unsub()
   end
-  change_unsub = comments.on_change(function()
-    M.refresh_all()
+  change_unsub = comments.on_change(function(ev)
+    if ev and ev.comment and ev.ws_id and ev.comment.file then
+      refresh_file(ev.ws_id, ev.comment.file)
+    else
+      M.refresh_all()
+    end
   end)
 
   augroup_id = vim.api.nvim_create_augroup("PideCommentAnchors", { clear = true })
