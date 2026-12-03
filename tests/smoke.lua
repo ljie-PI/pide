@@ -98,6 +98,44 @@ end
 
 assert_docs_match_phase1_commands()
 
+local lifecycle = require("pide.lifecycle")
+local runner = lifecycle.new()
+local order = {}
+runner.register({
+  name = "a",
+  enable = function()
+    table.insert(order, "en:a")
+  end,
+  reset = function()
+    table.insert(order, "rs:a")
+  end,
+})
+runner.register({
+  name = "b",
+  enable = function()
+    error("boom-enable")
+  end,
+  reset = function()
+    table.insert(order, "rs:b")
+    error("boom-reset")
+  end,
+})
+runner.register({
+  name = "a",
+  enable = function()
+    table.insert(order, "en:a2")
+  end,
+  reset = function()
+    table.insert(order, "rs:a2")
+  end,
+})
+assert(#runner.list() == 2 and runner.list()[1] == "a" and runner.list()[2] == "b")
+local ok_en, en_errs = runner.enable_all({})
+assert(not ok_en and #en_errs == 1 and en_errs[1]:find("boom-enable", 1, true))
+local ok_rs, rs_errs = runner.reset_all()
+assert(not ok_rs and #rs_errs == 1 and rs_errs[1]:find("boom-reset", 1, true))
+assert(order[1] == "en:a2" and order[2] == "rs:b" and order[3] == "rs:a2")
+
 local arch_guard = dofile(repo_root .. "/tests/arch_guard.lua")
 arch_guard.run_self_tests()
 arch_guard.run_guard(repo_root, {

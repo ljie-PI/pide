@@ -1,4 +1,5 @@
 --- Thread lifecycle, run control, unified queue rollback, and workspace recovery (ADR-0001/0002).
+local agent = require("pide.agent")
 local buffer_guard = require("pide.buffer_guard")
 local config = require("pide.config")
 local process = require("pide.process")
@@ -690,6 +691,7 @@ end
 
 function M.reset()
   thread_runtime.reset()
+  agent.stop_all({ grace_ms = 50, term_ms = 100 })
   thread_store.reset()
   thread_queue.reset()
   threads = {}
