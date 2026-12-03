@@ -116,6 +116,10 @@ function M.enable()
   change_unsub = comments.on_change(function(ev)
     if ev and ev.comment and ev.ws_id and ev.comment.file then
       refresh_file(ev.ws_id, ev.comment.file)
+    elseif ev and type(ev.files) == "table" and ev.ws_id then
+      for _, file in ipairs(ev.files) do
+        refresh_file(ev.ws_id, file)
+      end
     else
       M.refresh_all()
     end

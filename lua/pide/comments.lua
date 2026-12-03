@@ -67,6 +67,7 @@ M.relative_path = comment_store.relative_path
 
 local VALID_SOURCE_TYPES = { file = true, diff = true, plan = true }
 local VALID_SIDES = { modified = true, base = true }
+local VALID_ANCHORS = { anchored = true, moved = true, outdated = true }
 local VALID_ROLES = { user = true, agent = true }
 
 local store_by_ws = {}
@@ -108,7 +109,7 @@ end
 local function ensure_ws_store(ws_id)
   local ws_store = store_by_ws[ws_id]
   if not ws_store then
-    ws_store = { by_id = {}, order = {}, next_seq = 1 }
+    ws_store = { by_id = {}, order = {}, next_seq = 1, unflushed = false }
     store_by_ws[ws_id] = ws_store
     table.insert(ws_store_order, ws_id)
   end
@@ -123,7 +124,7 @@ local function parse_comment_seq(id)
   return num and tonumber(num) or nil
 end
 
-local function persist_workspace(ws_id, overrides, next_seq_override, append_comment)
+local function persist_workspace(ws_id, overrides, next_seq_override, append_comment, opts)
   local ws = workspace.get(ws_id)
   if comment_store.is_workspace_read_only(ws) then
     return false, "read_only"
@@ -142,7 +143,11 @@ local function persist_workspace(ws_id, overrides, next_seq_override, append_com
     table.insert(items, append_comment)
   end
   local seq = next_seq_override or (ws_store and ws_store.next_seq) or 1
-  return comment_store.save_workspace(ws, seq, items)
+  local ok_write, write_err = comment_store.save_workspace(ws, seq, items, opts)
+  if ok_write and ws_store then
+    ws_store.unflushed = false
+  end
+  return ok_write, write_err
 end
 
 local function resolve_writable_comment(id, ws_id)
@@ -247,7 +252,8 @@ function M.create_comment(opts)
     return nil, "invalid source_type: " .. tostring(source_type)
   end
 
-  local base_ref = comment_store.resolve_base_ref(ws.root, opts.base_ref)
+  local base_ref =
+    comment_store.resolve_base_ref(ws.root, opts.base_ref or (buf_ctx and buf_ctx.base_ref))
   if side == "base" and not base_ref then
     return nil, "failed to resolve base_ref"
   end
@@ -548,6 +554,183 @@ function M.dismiss(id, ws_id)
     c.draft_follow_up = nil
     return true
   end)
+end
+
+---@class PideCommentRelocationPatch
+---@field id? string
+---@field range? PideCommentRange
+---@field anchor? "anchored"|"moved"|"outdated"
+---@field basis? string
+
+---@class PideBatchRelocationOpts
+---@field sync? boolean
+
+local function validate_relocation_patch(cur, patch)
+  if cur.persisted == "dismissed" then
+    return nil, "cannot relocate dismissed comment"
+  end
+
+  local next_start = cur.range.start_line
+  local next_end = cur.range.end_line
+  if patch.range ~= nil then
+    if type(patch.range) ~= "table" then
+      return nil, "invalid range"
+    end
+    local s = math.floor(tonumber(patch.range.start_line) or 0)
+    local e = math.floor(tonumber(patch.range.end_line) or 0)
+    if s < 1 or e < s then
+      return nil, "invalid range bounds"
+    end
+    next_start, next_end = s, e
+  end
+
+  local next_anchor = cur.anchor
+  if patch.anchor ~= nil then
+    if not VALID_ANCHORS[patch.anchor] then
+      return nil, "invalid anchor: " .. tostring(patch.anchor)
+    end
+    next_anchor = patch.anchor
+  end
+
+  local next_basis = cur.basis
+  if patch.basis ~= nil then
+    if type(patch.basis) ~= "string" then
+      return nil, "invalid basis"
+    end
+    next_basis = patch.basis
+  end
+
+  return {
+    range = { start_line = next_start, end_line = next_end },
+    anchor = next_anchor,
+    basis = next_basis,
+    range_changed = next_start ~= cur.range.start_line or next_end ~= cur.range.end_line,
+    anchor_changed = next_anchor ~= cur.anchor,
+    basis_changed = next_basis ~= cur.basis,
+  },
+    nil
+end
+
+---@param ws_id string
+---@param patches PideCommentRelocationPatch[]
+---@param opts? PideBatchRelocationOpts
+---@return PideComment[]|nil, string|nil
+function M.batch_update_relocations(ws_id, patches, opts)
+  if type(patches) ~= "table" then
+    return nil, "invalid relocation patches"
+  end
+  local ws = workspace.get(ws_id)
+  if comment_store.is_workspace_read_only(ws) then
+    return nil, "read_only"
+  end
+
+  opts = opts or {}
+  local sync = opts.sync == true
+  local ws_store = ensure_ws_store(ws.id)
+  local overrides = {}
+  local updated_ids = {}
+  local seen_updated = {}
+  local changed_files = {}
+  local seen_files = {}
+  local has_structural_change = false
+
+  for _, patch in ipairs(patches) do
+    if type(patch) ~= "table" or type(patch.id) ~= "string" then
+      return nil, "invalid relocation patch"
+    end
+    local cur = M.get(patch.id, ws.id)
+    if not cur then
+      return nil, "unknown comment: " .. tostring(patch.id)
+    end
+    local base = overrides[cur.id] or cur
+    local checked, err = validate_relocation_patch(base, patch)
+    if not checked then
+      return nil, err
+    end
+    if checked.range_changed or checked.anchor_changed or checked.basis_changed then
+      -- ADR-0003: identity (`id`, `snapshot`) is immutable; update only `range`, `anchor`, `basis`.
+      local draft = overrides[cur.id] or vim.deepcopy(cur)
+      draft.range = checked.range
+      draft.anchor = checked.anchor
+      draft.basis = checked.basis
+      overrides[cur.id] = draft
+      if not seen_updated[cur.id] then
+        seen_updated[cur.id] = true
+        table.insert(updated_ids, cur.id)
+      end
+      if checked.range_changed or checked.anchor_changed then
+        has_structural_change = true
+        if cur.file ~= "" and not seen_files[cur.file] then
+          seen_files[cur.file] = true
+          table.insert(changed_files, cur.file)
+        end
+      end
+    end
+  end
+
+  local has_changes = #updated_ids > 0
+  -- Skip disk I/O during non-sync typing ticks when only `basis` changed (ADR-0002);
+  -- flush deferred `basis` updates on the next structural/pre-send `sync = true` save.
+  local should_persist = has_structural_change or (sync and (has_changes or ws_store.unflushed))
+  if should_persist then
+    local ok_write, write_err = persist_workspace(ws.id, overrides, nil, nil, { sync = sync })
+    if not ok_write then
+      return nil, write_err
+    end
+  elseif has_changes then
+    ws_store.unflushed = true
+  end
+
+  local updated = {}
+  for _, cid in ipairs(updated_ids) do
+    local cur = ws_store.by_id[cid]
+    local draft = overrides[cid]
+    if cur and draft then
+      cur.range = draft.range
+      cur.anchor = draft.anchor
+      cur.basis = draft.basis
+      table.insert(updated, cur)
+    end
+  end
+
+  if has_structural_change then
+    emit_change({
+      type = "relocated",
+      ws_id = ws.id,
+      files = changed_files,
+      comments = updated,
+      comment = #updated == 1 and updated[1] or nil,
+    })
+  end
+  return updated, nil
+end
+
+---@param id string
+---@param patch PideCommentRelocationPatch
+---@param ws_id? string
+---@param opts? PideBatchRelocationOpts
+---@return PideComment|nil, string|nil
+function M.update_relocation(id, patch, ws_id, opts)
+  if type(patch) ~= "table" then
+    return nil, "invalid relocation patch"
+  end
+  local cur = M.get(id, ws_id)
+  if not cur then
+    return nil, "unknown comment: " .. tostring(id)
+  end
+  local sync = not opts or opts.sync ~= false
+  local updated, err = M.batch_update_relocations(cur.workspace_id, {
+    {
+      id = id,
+      range = patch.range,
+      anchor = patch.anchor,
+      basis = patch.basis,
+    },
+  }, { sync = sync })
+  if not updated then
+    return nil, err
+  end
+  return cur, nil
 end
 
 ---@param id string

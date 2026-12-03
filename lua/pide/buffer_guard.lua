@@ -9,6 +9,20 @@ local uv = vim.uv
 local disk_snapshots = {}
 local augroup_id = nil
 local new_file_augroup_id = nil
+local refresh_listeners = {}
+
+---@param fn fun(target: string|string[], result: { refreshed: table[], conflicts: table[] })
+---@return fun() unsubscribe
+function M.on_refresh(fn)
+  table.insert(refresh_listeners, fn)
+  return function()
+    for i = #refresh_listeners, 1, -1 do
+      if refresh_listeners[i] == fn then
+        table.remove(refresh_listeners, i)
+      end
+    end
+  end
+end
 
 local function read_disk_snapshot(path)
   local st = uv.fs_stat(path)
@@ -232,10 +246,14 @@ function M.refresh_external_changes(target, opts)
     )
   end
 
-  return {
+  local result = {
     refreshed = refreshed,
     conflicts = conflicts,
   }
+  for _, fn in ipairs(vim.list_slice(refresh_listeners)) do
+    pcall(fn, target, result)
+  end
+  return result
 end
 
 local function jump_to_line(win, buf, line)
@@ -344,6 +362,7 @@ function M.reset()
     new_file_augroup_id = nil
   end
   disk_snapshots = {}
+  refresh_listeners = {}
 end
 
 return M

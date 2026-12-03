@@ -269,6 +269,10 @@ local function ensure_enabled()
         return
       end
       if vim.bo[ev.buf].buftype == "" and util.is_path_within(name, ws.root) then
+        -- Keep the active Review diff tab selected when entering a Modified buffer inside review.
+        if vim.b[ev.buf].pide_diff_source == "diff" then
+          return
+        end
         local idx = upsert_file_tab(ws.id, ev.buf, nil)
         if idx then
           active_idx_by_ws[ws.id] = idx
@@ -333,6 +337,34 @@ function M.register_diff_tab(opts)
     open = opts.open,
   })
   return #list, nil
+end
+
+---@param ws_id string|nil
+---@param idx integer|nil
+function M.set_active_index(ws_id, idx)
+  local target_ws = ws_id or current_ws_id()
+  if not target_ws or not idx then
+    return
+  end
+  local list = tabs_by_ws[target_ws]
+  if list and list[idx] then
+    active_idx_by_ws[target_ws] = idx
+    pcall(vim.cmd, "redrawtabline")
+  end
+end
+
+---@param ws_id string|nil
+---@param id string
+function M.set_active_diff_tab(ws_id, id)
+  local target_ws = ws_id or current_ws_id()
+  local list = target_ws and tabs_by_ws[target_ws] or nil
+  if not list then
+    return
+  end
+  local idx = find_tab(list, function(t)
+    return t.kind == "diff" and t.id == id
+  end)
+  M.set_active_index(target_ws, idx)
 end
 
 ---@param idx integer
