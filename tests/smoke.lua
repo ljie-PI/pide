@@ -1,5 +1,33 @@
 local pide = require("pide")
 
+local source = debug.getinfo(1, "S").source:gsub("^@", "")
+local repo_root = vim.fn.fnamemodify(source, ":p:h:h")
+
+local ASSERT_ALL_6_DOMAINS_CLOSED = false
+
+-- Baseline L0-L3 -> L4 edges; emptied in #61 (T02a).
+local LEGACY_LAYER_ALLOWLIST = {
+  ["lua_require:pide.agent->pide"] = true,
+  ["lua_require:pide.thread->pide"] = true,
+  ["lua_require:pide.thread_runtime->pide"] = true,
+  ["lua_require:pide.thread_fork->pide"] = true,
+  ["lua_require:pide.views->pide"] = true,
+  ["vlua_callback:pide.views->pide.menus"] = true,
+  ["lua_require:pide.thread_actions->pide"] = true,
+  ["lua_require:pide.thread_actions->pide.menus"] = true,
+  ["lua_require:pide.thread_tree->pide.keys"] = true,
+  ["lua_require:pide.comment_float->pide"] = true,
+  ["lua_require:pide.merge->pide"] = true,
+  ["lua_require:pide.merge_summary->pide"] = true,
+  ["lua_require:pide.merge_wizard->pide"] = true,
+  ["lua_require:pide.merge_wizard->pide.menus"] = true,
+}
+
+-- Baseline intra-domain cycle back-edge; emptied in #46 (T08).
+local LEGACY_INTRA_CYCLE_ALLOWLIST = {
+  ["pide.thread_actions->pide.tabline"] = true,
+}
+
 local cmds = vim.api.nvim_get_commands({})
 assert(cmds.Pide == nil, "legacy :Pide command must be removed")
 assert(cmds.PideAsk == nil, "legacy :PideAsk command must be removed")
@@ -60,8 +88,6 @@ assert(has_git, "health check must verify git")
 assert(has_pi, "health check must verify pi")
 
 local function assert_docs_match_phase1_commands()
-  local source = debug.getinfo(1, "S").source:gsub("^@", "")
-  local repo_root = vim.fn.fnamemodify(source, ":p:h:h")
   local forbidden = { ":PideAsk", ":PideSendSelection", ":PideClose" }
 
   for _, rel in ipairs({ "README.md", "doc/pide.txt" }) do
@@ -87,11 +113,13 @@ end
 
 assert_docs_match_phase1_commands()
 
-local source = debug.getinfo(1, "S").source:gsub("^@", "")
-local repo_root = vim.fn.fnamemodify(source, ":p:h:h")
 local arch_guard = dofile(repo_root .. "/tests/arch_guard.lua")
 arch_guard.run_self_tests()
-arch_guard.run_guard(repo_root)
+arch_guard.run_guard(repo_root, {
+  assert_all_closed = ASSERT_ALL_6_DOMAINS_CLOSED,
+  layer_allowlist = LEGACY_LAYER_ALLOWLIST,
+  intra_cycle_allowlist = LEGACY_INTRA_CYCLE_ALLOWLIST,
+})
 
 print("pide.nvim smoke tests passed")
 vim.cmd("qall!")
