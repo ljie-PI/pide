@@ -375,13 +375,14 @@ test(
       }))
       assert(comments.dismiss(c_dismissed.id, ws.id))
 
-      local bundle = merge.collect_bundle({ s1, s2 })
-
       -- Case A: Pi spawn/exit failure falls back cleanly.
-      local res_fail = merge.generate_summary(bundle, {
-        command = { "false" },
-        timeout_ms = 2000,
-      })
+      local fail_preview = assert(merge.prepare_preview({
+        source_ids = { s1.id, s2.id },
+        summary_command = { "false" },
+        summary_timeout_ms = 2000,
+        silent = true,
+      }))
+      local res_fail = fail_preview.summary
       assert(res_fail.source == "template" and res_fail.fallback == true)
       assert(type(res_fail.fallback_reason) == "string" and res_fail.fallback_reason ~= "")
       assert_all_sections(res_fail.text)
@@ -393,10 +394,13 @@ test(
 
       -- Case B: Pi timeout kills hanging process cleanly and falls back promptly.
       local started = uv.now()
-      local res_timeout = merge.generate_summary(bundle, {
-        command = { "python3", "-u", "-c", "import time; time.sleep(5)" },
-        timeout_ms = 120,
-      })
+      local timeout_preview = assert(merge.prepare_preview({
+        source_ids = { s1.id, s2.id },
+        summary_command = { "python3", "-u", "-c", "import time; time.sleep(5)" },
+        summary_timeout_ms = 120,
+        silent = true,
+      }))
+      local res_timeout = timeout_preview.summary
       local elapsed = uv.now() - started
       assert(elapsed < 2500, "timeout fallback took too long: " .. tostring(elapsed) .. "ms")
       assert(res_timeout.source == "template" and res_timeout.fallback == true)
@@ -946,8 +950,13 @@ test(
         target_thread_id = other.id,
       }))
 
-      local bundle = merge.collect_bundle({ s1, s2 })
-      local template = merge.build_template_summary(bundle)
+      local preview = assert(merge.prepare_preview({
+        source_ids = { s1.id, s2.id },
+        skip_pi_summary = true,
+        silent = true,
+      }))
+      local bundle = preview.bundle
+      local template = preview.summary.metadata
       local links = table.concat(bundle.evidence_links, "\n")
 
       local collected_ids = {}
@@ -1061,7 +1070,6 @@ test("incomplete Pi output and user cancellation fall back cleanly with notifica
           },
         }),
       }, slow_rules)
-      local bundle = merge.collect_bundle({ s1, s2 })
       local orig_wait = vim.wait
       vim.wait = function(ms, cond, interval)
         if interval == 15 then
@@ -1069,12 +1077,15 @@ test("incomplete Pi output and user cancellation fall back cleanly with notifica
         end
         return orig_wait(ms, cond, interval)
       end
-      local ok_cancel, cancel_res = pcall(merge.generate_summary, bundle, {
-        command = { "python3", "-u", MOCK_PI, "--reply-rules", slow_rules },
-        timeout_ms = 5000,
+      local ok_cancel, cancel_preview = pcall(merge.prepare_preview, {
+        source_ids = { s1.id, s2.id },
+        summary_command = { "python3", "-u", MOCK_PI, "--reply-rules", slow_rules },
+        summary_timeout_ms = 5000,
+        silent = true,
       })
       vim.wait = orig_wait
-      assert(ok_cancel, tostring(cancel_res))
+      assert(ok_cancel and cancel_preview ~= nil, tostring(cancel_preview))
+      local cancel_res = cancel_preview.summary
       assert(cancel_res.fallback == true and cancel_res.source == "template")
       assert(
         cancel_res.fallback_reason == "summary synthesis cancelled",
