@@ -425,7 +425,6 @@ test("Handoff metadata persists to .pide/threads.json and survives full restart"
   with_workspace("persist", function(ws, repo)
     local merge = require("pide.merge")
     local thread = require("pide.thread")
-    local transcript_format = require("pide.transcript_format")
     local workspace = require("pide.workspace")
 
     local s1 = assert(thread.create({
@@ -499,7 +498,7 @@ test("Handoff metadata persists to .pide/threads.json and survives full restart"
     assert(vim.deep_equal(m.assumptions, expected.assumptions))
     assert(vim.deep_equal(m.evidence_links, expected.evidence_links))
 
-    local rendered = table.concat(transcript_format.render_thread_lines(m), "\n")
+    local rendered = table.concat(thread.transcript_format.render_thread_lines(m), "\n")
     assert(rendered:find("## Handoff Context", 1, true))
     assert(rendered:find("## Artifacts & Source Links", 1, true))
   end)
@@ -1102,7 +1101,6 @@ test(
     with_workspace("no-dup-render", function(ws)
       local merge = require("pide.merge")
       local thread = require("pide.thread")
-      local transcript_format = require("pide.transcript_format")
 
       local s1 = assert(thread.create({ ws_id = ws.id, title = "PlainA" }))
       local s2 = assert(thread.create({ ws_id = ws.id, title = "PlainB" }))
@@ -1117,7 +1115,7 @@ test(
       }))
       assert(merged.handoff_injected == false)
 
-      local before_render = table.concat(transcript_format.render_thread_lines(merged), "\n")
+      local before_render = table.concat(thread.transcript_format.render_thread_lines(merged), "\n")
       assert(before_render:find("## Handoff Context", 1, true))
       assert(before_render:find(marker, 1, true))
 
@@ -1125,7 +1123,7 @@ test(
       wait_idle(merged, 2)
       assert(merged.handoff_injected == true)
 
-      local after_render = table.concat(transcript_format.render_thread_lines(merged), "\n")
+      local after_render = table.concat(thread.transcript_format.render_thread_lines(merged), "\n")
       assert(
         not after_render:find("## Handoff Context", 1, true),
         "must not render duplicate ## Handoff Context header after first prompt injection"

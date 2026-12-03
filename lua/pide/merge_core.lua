@@ -5,7 +5,6 @@ local merge_format = require("pide.merge_format")
 local merge_summary = require("pide.merge_summary")
 local tabline = require("pide.tabline")
 local thread = require("pide.thread")
-local thread_store = require("pide.thread_store")
 local util = require("pide.util")
 local workspace = require("pide.workspace")
 
@@ -64,7 +63,7 @@ local function validate_existing_target(target_ws_id, project_id)
   if target_ws.project_id ~= project_id then
     return nil, M.CROSS_PROJECT_ERR
   end
-  if thread_store.is_workspace_read_only(target_ws.id) then
+  if workspace.is_read_only(target_ws) then
     return nil, M.READ_ONLY_ERR
   end
   return target_ws, nil
@@ -257,7 +256,7 @@ local function materialize_target(plan)
   if created.project_id ~= plan.project_id then
     return nil, M.CROSS_PROJECT_ERR
   end
-  if thread_store.is_workspace_read_only(created.id) then
+  if workspace.is_read_only(created) then
     return nil, M.READ_ONLY_ERR
   end
   return created, nil
