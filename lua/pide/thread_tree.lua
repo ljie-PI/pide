@@ -1,7 +1,6 @@
 --- Minimal read-only Thread Tree view (`<leader>at`, `pide://tree/<id>`) over `view_stack`.
 local tabline = require("pide.tabline")
 local thread = require("pide.thread")
-local thread_actions = require("pide.thread_actions")
 local thread_fork = require("pide.thread_fork")
 local ui_actions = require("pide.ui_actions")
 local util = require("pide.util")
@@ -444,7 +443,7 @@ local function bind_tree_keys(st, tab)
       util.notify(thread_fork.PHASE1_HISTORY_FORK_ERR, vim.log.levels.WARN)
       return
     end
-    thread_actions.fork_and_open(node.thread_id)
+    tabline.fork_and_open(node.thread_id)
   end, vim.tbl_extend("force", map_opts, { desc = "Fork from current node" }))
 
   vim.keymap.set("n", "m", function()

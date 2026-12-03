@@ -2,6 +2,7 @@
 local buffers = require("pide.buffers")
 local config = require("pide.config")
 local send_keys = require("pide.send_keys")
+local tab_session = require("pide.tab_session")
 local thread = require("pide.thread")
 local ui_actions = require("pide.ui_actions")
 local util = require("pide.util")
@@ -12,6 +13,7 @@ local COMPOSER_HEIGHT = 5
 
 local state_by_tab = {}
 local views_augroup = nil
+local tab_closed_unsub = nil
 local ts_unsub = nil
 local thread_event_unsub = nil
 local comments_winbar_provider = nil
@@ -55,11 +57,7 @@ local function apply_fold_state(st, win, degraded)
 end
 
 local function prune_closed_tabs()
-  for tab in pairs(state_by_tab) do
-    if not vim.api.nvim_tabpage_is_valid(tab) then
-      state_by_tab[tab] = nil
-    end
-  end
+  tab_session.prune_invalid_tabs(state_by_tab)
 end
 
 local function handle_ts_degraded(thread_id, degraded)
@@ -76,16 +74,15 @@ end
 local function ensure_hooks()
   if not views_augroup then
     views_augroup = vim.api.nvim_create_augroup("PideViews", { clear = true })
-    vim.api.nvim_create_autocmd("TabClosed", {
-      group = views_augroup,
-      callback = prune_closed_tabs,
-    })
     vim.api.nvim_create_autocmd({ "WinResized", "VimResized" }, {
       group = views_augroup,
       callback = function()
         M.refresh_winbars()
       end,
     })
+  end
+  if not tab_closed_unsub then
+    tab_closed_unsub = tab_session.on_tab_closed(prune_closed_tabs)
   end
   ts_unsub = buffers.on_ts_degraded(handle_ts_degraded)
   if not thread_event_unsub then
@@ -137,7 +134,7 @@ local function format_thread_winbar(th, width)
     return string.format(" %s%s%%=%s", active_chip, ts_note, right_tail)
   end
 
-  local prefix = w >= WINBAR_WIDE and ("pide://thread/" .. th.id .. " | ") or ""
+  local prefix = w >= WINBAR_WIDE and (tab_session.thread_uri(th.id) .. " | ") or ""
   local budget = math.max(12, w - reserved - vim.fn.strdisplaywidth(prefix))
   local fitted = {}
   local used = vim.fn.strdisplaywidth(active_plain)
@@ -193,8 +190,8 @@ local function format_composer_winbar(th, width)
     return string.format(" %s%s · %s%%=%s", model_seg, q_short, hint, more)
   end
   return string.format(
-    " pide://composer/%s · %s%s · %s%%=%s",
-    util.escape_statusline(th.id),
+    " %s · %s%s · %s%%=%s",
+    util.escape_statusline(tab_session.composer_uri(th.id)),
     model_seg,
     q_full,
     hint,
@@ -543,6 +540,10 @@ end
 
 function M.reset()
   comments_winbar_provider = nil
+  if tab_closed_unsub then
+    tab_closed_unsub()
+    tab_closed_unsub = nil
+  end
   if thread_event_unsub then
     thread_event_unsub()
     thread_event_unsub = nil

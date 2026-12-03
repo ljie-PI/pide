@@ -36,27 +36,13 @@ local function cycle_workspace_thread(thread_id, delta)
   nav.open_thread(list[next_idx].id)
 end
 
----@param thread_id string|nil
----@param opts? table
----@return table|nil, string|nil
-function M.fork_and_open(thread_id, opts)
-  if not thread_id then
-    util.notify("No active Thread to fork", vim.log.levels.WARN)
-    return nil, "no active thread"
-  end
-  local child, err = thread.fork(thread_id, opts)
-  if not child then
-    local msg = err == "read_only" and "Workspace is read-only"
-      or ("Fork failed: " .. tostring(err))
-    util.notify(msg, vim.log.levels.WARN)
-    return nil, err
-  end
-  require("pide.tabline").open_thread(child.id)
-  return child, nil
-end
+---@class PideThreadNavigator
+---@field open_thread fun(id?: string, opts?: table)
+---@field fork_and_open? fun(id?: string, opts?: table)
+---@field before_jump? fun()
 
 ---@param thread_id string
----@param nav { open_thread: fun(id?: string, opts?: table), before_jump?: fun() }
+---@param nav PideThreadNavigator
 function M.attach(thread_id, nav)
   local bufs = buffers.get_buffers(thread_id)
   if not bufs then
@@ -102,7 +88,10 @@ function M.attach(thread_id, nav)
     end, vim.tbl_extend("force", t_opts, { desc = "New Pide Thread" }))
 
     vim.keymap.set("n", "f", function()
-      M.fork_and_open(thread_id)
+      local current_nav = nav_by_thread[thread_id]
+      if current_nav and current_nav.fork_and_open then
+        current_nav.fork_and_open(thread_id)
+      end
     end, vim.tbl_extend("force", t_opts, { desc = "Fork Pide Thread from current node" }))
 
     vim.keymap.set("n", "r", function()

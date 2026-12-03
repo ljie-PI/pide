@@ -8,10 +8,8 @@ local ASSERT_ALL_6_DOMAINS_CLOSED = false
 -- Cleared in #61 (T02a): zero L0-L3 -> L4 edges remain.
 local LEGACY_LAYER_ALLOWLIST = {}
 
--- Baseline intra-domain cycle back-edge; emptied in #46 (T08).
-local LEGACY_INTRA_CYCLE_ALLOWLIST = {
-  ["pide.thread_actions->pide.tabline"] = true,
-}
+-- Cleared in #46 (T08): zero intra-domain cycle back-edges remain.
+local LEGACY_INTRA_CYCLE_ALLOWLIST = {}
 
 local cmds = vim.api.nvim_get_commands({})
 assert(cmds.Pide == nil, "legacy :Pide command must be removed")

@@ -1,4 +1,5 @@
 --- Per-Workspace flat buffer tabs, single two-layer tabline, and `active_ws_id` context.
+local tab_session = require("pide.tab_session")
 local thread = require("pide.thread")
 local thread_actions = require("pide.thread_actions")
 local util = require("pide.util")
@@ -13,6 +14,7 @@ local last_file_ws_by_tab = {}
 local before_switch_hooks = {}
 local after_switch_hooks = {}
 local tabline_augroup = nil
+local tab_closed_unsub = nil
 local thread_event_unsub = nil
 local in_switch = false
 
@@ -56,6 +58,9 @@ local function make_thread_navigator(ws_id)
   return {
     open_thread = function(next_id, opts)
       return M.open_thread(next_id, opts)
+    end,
+    fork_and_open = function(tid, opts)
+      return M.fork_and_open(tid, opts)
     end,
     before_jump = function()
       capture_tab_view(ws_id)
@@ -173,7 +178,7 @@ local function upsert_thread_tab(ws_id, thread_id)
   table.insert(list, {
     kind = "thread",
     thread_id = thread_id,
-    label = "pide://thread/" .. thread_id,
+    label = tab_session.thread_uri(thread_id),
     ws_id = ws_id,
   })
   return #list
@@ -207,11 +212,7 @@ local function prune_wiped_buffer(bufnr)
 end
 
 local function prune_closed_tabs()
-  for tab in pairs(last_file_ws_by_tab) do
-    if not vim.api.nvim_tabpage_is_valid(tab) then
-      last_file_ws_by_tab[tab] = nil
-    end
-  end
+  tab_session.prune_invalid_tabs(last_file_ws_by_tab)
 end
 
 local function capture_current_file_tab(ws_id)
@@ -256,7 +257,9 @@ local function ensure_enabled()
       if name == "" then
         return
       end
-      local tid = name:match("^pide://thread/(.+)$") or name:match("^pide://composer/(.+)$")
+      local parsed = tab_session.parse_uri(name)
+      local tid = parsed and (parsed.kind == "thread" or parsed.kind == "composer") and parsed.id
+        or nil
       if tid then
         local th = thread.get(tid)
         if th and th.ws_id == ws.id then
@@ -288,10 +291,7 @@ local function ensure_enabled()
       prune_wiped_buffer(ev.buf)
     end,
   })
-  vim.api.nvim_create_autocmd("TabClosed", {
-    group = tabline_augroup,
-    callback = prune_closed_tabs,
-  })
+  tab_closed_unsub = tab_session.on_tab_closed(prune_closed_tabs)
   thread_event_unsub = thread.on_event(function(ev)
     if ev and ev.type == "status_changed" then
       vim.schedule(function()
@@ -478,6 +478,25 @@ function M.open_thread(thread_id, opts)
   return th, nil
 end
 
+---@param thread_id string|nil
+---@param opts? table
+---@return table|nil, string|nil
+function M.fork_and_open(thread_id, opts)
+  if not thread_id then
+    util.notify("No active Thread to fork", vim.log.levels.WARN)
+    return nil, "no active thread"
+  end
+  local child, err = thread.fork(thread_id, opts)
+  if not child then
+    local msg = err == "read_only" and "Workspace is read-only"
+      or ("Fork failed: " .. tostring(err))
+    util.notify(msg, vim.log.levels.WARN)
+    return nil, err
+  end
+  M.open_thread(child.id)
+  return child, nil
+end
+
 ---@param opts? { thread_id?: string, create?: boolean }
 ---@return table|nil, string|nil
 function M.resolve_active_thread(opts)
@@ -650,6 +669,10 @@ function M.on_after_switch(fn)
 end
 
 function M.reset()
+  if tab_closed_unsub then
+    tab_closed_unsub()
+    tab_closed_unsub = nil
+  end
   if thread_event_unsub then
     thread_event_unsub()
     thread_event_unsub = nil

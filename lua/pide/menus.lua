@@ -3,7 +3,6 @@ local buffers = require("pide.buffers")
 local floats = require("pide.floats")
 local tabline = require("pide.tabline")
 local thread = require("pide.thread")
-local thread_actions = require("pide.thread_actions")
 local util = require("pide.util")
 local views = require("pide.views")
 
@@ -95,7 +94,7 @@ local BUILTIN_MORE_HANDLERS = {
     tabline.open_thread(nil, { create_new = true })
   end,
   fork = function(tid)
-    thread_actions.fork_and_open(tid)
+    tabline.fork_and_open(tid)
   end,
   merge = function()
     require("pide.merge_wizard").open()
