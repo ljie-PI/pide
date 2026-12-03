@@ -1,16 +1,29 @@
---- Top-level configuration and entrypoint for pide.nvim.
+--- Top-level configuration and L4 composition root for pide.nvim.
 local config = require("pide.config")
+local lifecycle = require("pide.lifecycle")
 
 local M = {}
 
 M.config = config.get()
 M.normalize_command = config.normalize_command
 
----@param opts? table
----@return table
-function M.setup(opts)
-  local merged = config.apply(opts)
-  M.config = merged
+local runner = lifecycle.new()
+local registered = false
+
+local function register_module(name, mod_name, opts)
+  opts = opts or {}
+  runner.register({
+    name = name,
+    enable = opts.enable and function(cfg)
+      return opts.enable(require(mod_name), cfg)
+    end or nil,
+    reset = function()
+      require(mod_name).reset()
+    end,
+  })
+end
+
+local function configure_ui_actions()
   require("pide.ui").configure_actions({
     open_more_menu = function(thread_id)
       return require("pide.menus").open_more_menu(thread_id)
@@ -28,14 +41,85 @@ function M.setup(opts)
       return require("pide.comment_dock").winbar_segment(th)
     end,
   })
-  require("pide.tabline").enable()
-  require("pide.keys").setup(merged.keys)
-  require("pide.comment_anchors").enable()
-  require("pide.comment_dispatch").enable()
-  require("pide.comment_relocate").enable()
-  require("pide.comment_dock").enable()
-  require("pide.review").enable()
+end
+
+-- Register domains bottom-up so enable runs bottom-up and reset_all runs top-down in exact reverse.
+local function ensure_registered()
+  if registered then
+    return
+  end
+  registered = true
+
+  register_module("workspace", "pide.workspace")
+  register_module("thread", "pide.thread")
+  register_module("buffers", "pide.buffers")
+  register_module("thread_actions", "pide.thread_actions")
+  register_module("tabline", "pide.tabline", {
+    enable = function(m)
+      m.enable()
+    end,
+  })
+  register_module("views", "pide.views")
+  register_module("floats", "pide.floats")
+  register_module("nav", "pide.nav")
+  register_module("view_stack", "pide.view_stack")
+  register_module("thread_tree", "pide.thread_tree")
+  register_module("ui_actions", "pide.ui", { enable = configure_ui_actions })
+  register_module("comments", "pide.comments")
+  register_module("comment_anchors", "pide.comment_anchors", {
+    enable = function(m)
+      m.enable()
+    end,
+  })
+  register_module("comment_relocate", "pide.comment_relocate", {
+    enable = function(m)
+      m.enable()
+    end,
+  })
+  register_module("comment_dispatch", "pide.comment_dispatch", {
+    enable = function(m)
+      m.enable()
+    end,
+  })
+  register_module("comment_dock", "pide.comment_dock", {
+    enable = function(m)
+      m.enable()
+    end,
+  })
+  register_module("comment_float", "pide.comment_float")
+  register_module("review", "pide.review", {
+    enable = function(m)
+      m.enable()
+    end,
+  })
+  register_module("merge_wizard", "pide.merge_wizard")
+  register_module("menus", "pide.menus")
+  register_module("keys", "pide.keys", {
+    enable = function(m, cfg)
+      m.setup(cfg.keys)
+    end,
+  })
+end
+
+---@param opts? table
+---@return table
+function M.setup(opts)
+  local merged = config.apply(opts)
+  M.config = merged
+  ensure_registered()
+  local ok, errs = runner.enable_all(merged)
+  if not ok then
+    error("pide.setup failed:\n  " .. table.concat(errs, "\n  "))
+  end
   return M.config
+end
+
+function M.reset_all()
+  ensure_registered()
+  local ok, errs = runner.reset_all()
+  if not ok then
+    error("pide.reset_all failed:\n  " .. table.concat(errs, "\n  "))
+  end
 end
 
 return M

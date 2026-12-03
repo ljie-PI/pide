@@ -470,6 +470,8 @@ function M.reset()
       ws.store:close()
     end
   end
+  storage.close_all()
+  buffer_guard.reset()
   workspaces = {}
   workspace_order = {}
   ws_seq = 0

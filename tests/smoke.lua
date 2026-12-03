@@ -98,6 +98,69 @@ end
 
 assert_docs_match_phase1_commands()
 
+local lifecycle = require("pide.lifecycle")
+local runner = lifecycle.new()
+local order = {}
+runner.register({
+  name = "a",
+  enable = function()
+    table.insert(order, "en:a")
+  end,
+  reset = function()
+    table.insert(order, "rs:a")
+  end,
+})
+runner.register({
+  name = "b",
+  enable = function()
+    table.insert(order, "en:b")
+    error("boom-enable-b")
+  end,
+  reset = function()
+    table.insert(order, "rs:b")
+    error("boom-reset-b")
+  end,
+})
+runner.register({
+  name = "c",
+  enable = function(cfg)
+    table.insert(order, "en:c:" .. tostring(cfg.tag))
+    error("boom-enable-c")
+  end,
+  reset = function()
+    table.insert(order, "rs:c")
+    error("boom-reset-c")
+  end,
+})
+runner.register({
+  name = "a",
+  enable = function(cfg)
+    table.insert(order, "en:a2:" .. tostring(cfg.tag))
+  end,
+  reset = function()
+    table.insert(order, "rs:a2")
+  end,
+})
+assert(#runner.list() == 3 and runner.list()[1] == "a" and runner.list()[3] == "c")
+local ok_en, en_errs = runner.enable_all({ tag = "ok" })
+assert(
+  not ok_en
+    and #en_errs == 2
+    and en_errs[1]:find("boom-enable-b", 1, true)
+    and en_errs[2]:find("boom-enable-c", 1, true)
+)
+local ok_rs, rs_errs = runner.reset_all()
+assert(
+  not ok_rs
+    and #rs_errs == 2
+    and rs_errs[1]:find("boom-reset-c", 1, true)
+    and rs_errs[2]:find("boom-reset-b", 1, true)
+)
+assert(
+  table.concat(order, ",") == "en:a2:ok,en:b,en:c:ok,rs:c,rs:b,rs:a2",
+  "unexpected lifecycle order: " .. table.concat(order, ",")
+)
+
 local arch_guard = dofile(repo_root .. "/tests/arch_guard.lua")
 arch_guard.run_self_tests()
 arch_guard.run_guard(repo_root, {
