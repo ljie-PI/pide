@@ -1,9 +1,10 @@
 --- Thread/Composer buffer-local keymaps and `:PideSend` dispatch.
 local buffers = require("pide.buffers")
 local citations = require("pide.citations")
-local pide = require("pide")
+local config = require("pide.config")
 local send_keys = require("pide.send_keys")
 local thread = require("pide.thread")
+local ui_actions = require("pide.ui_actions")
 local util = require("pide.util")
 local views = require("pide.views")
 local workspace = require("pide.workspace")
@@ -143,7 +144,7 @@ function M.attach(thread_id, nav)
     )
     -- `.` has no edit to repeat in a read-only transcript, providing a conflict-free `⋯` key.
     vim.keymap.set("n", ".", function()
-      require("pide.menus").open_more_menu(thread_id)
+      ui_actions.invoke("open_more_menu", thread_id)
     end, vim.tbl_extend("force", t_opts, { desc = "Open Pide Thread actions menu (⋯)" }))
   end
 
@@ -157,7 +158,7 @@ function M.attach(thread_id, nav)
       end,
     })
 
-    local _, key_err = send_keys.bind_composer(cbuf, pide.config.keys, function()
+    local _, key_err = send_keys.bind_composer(cbuf, config.get().keys, function()
       M.send_command({ thread_id = thread_id, args = "", bang = false })
     end)
     if key_err then

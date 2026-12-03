@@ -2,8 +2,8 @@
 local comment_format = require("pide.comment_format")
 local comment_store = require("pide.comment_store")
 local comments = require("pide.comments")
+local config = require("pide.config")
 local floats = require("pide.floats")
-local pide = require("pide")
 local send_keys = require("pide.send_keys")
 local tabline = require("pide.tabline")
 local util = require("pide.util")
@@ -302,7 +302,7 @@ function M.open_editor(opts)
     pcall(vim.api.nvim_set_current_win, origin_win)
   end
 
-  local resolved_keys = send_keys.resolve_or_default(pide.config.keys)
+  local resolved_keys = send_keys.resolve_or_default(config.get().keys)
   local footer = string.format("%s save · Esc cancel", send_keys.format_hint(resolved_keys))
   local geom = compute_geometry(origin_win, {
     lines = spec.initial_lines,
@@ -420,7 +420,7 @@ function M.open_editor(opts)
   end
 
   -- ADR-0004: bind default send key + unconditional fallback; insert <CR> stays a native newline.
-  local _, key_err = send_keys.bind_composer(editor_handle.buf, pide.config.keys, save)
+  local _, key_err = send_keys.bind_composer(editor_handle.buf, config.get().keys, save)
   if key_err then
     util.notify(key_err .. " (using safe defaults)", vim.log.levels.WARN)
   end

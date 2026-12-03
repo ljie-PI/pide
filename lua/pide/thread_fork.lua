@@ -1,6 +1,6 @@
 --- Current-node explicit Thread Fork over dedicated Pi sessions (ADR-0001).
 local agent = require("pide.agent")
-local pide = require("pide")
+local config = require("pide.config")
 local thread_store = require("pide.thread_store")
 local transcript = require("pide.transcript")
 local workspace = require("pide.workspace")
@@ -127,7 +127,7 @@ local function fork_via_dedicated_client(ws, source, source_session_file, opts)
   local timeout_ms = opts.timeout_ms or 5000
   -- `--fork` clones the active branch tip into a new immutable-source session in a single spawn.
   local child_client, spawn_err = agent.spawn({
-    command = opts.command or pide.config.agent.command,
+    command = opts.command or config.get().agent.command,
     cwd = ws.root,
     session_dir = ws.root .. "/.pide/sessions",
     fork_session = source_session_file,

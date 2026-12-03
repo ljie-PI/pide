@@ -1,8 +1,9 @@
 --- Per-Tabpage dual-buffer Thread layout, `winfixbuf` management, and winbar formatting.
 local buffers = require("pide.buffers")
-local pide = require("pide")
+local config = require("pide.config")
 local send_keys = require("pide.send_keys")
 local thread = require("pide.thread")
+local ui_actions = require("pide.ui_actions")
 local util = require("pide.util")
 
 local M = {}
@@ -124,10 +125,10 @@ local function format_thread_winbar(th, width)
 
   local stats = buffers.get_stats(th.id)
   local ts_note = (stats and stats.ts_degraded) and " · [TS off >2k]" or ""
-  local comments_seg = type(comments_winbar_provider) == "function" and comments_winbar_provider(th)
-    or ""
+  local badge_provider = comments_winbar_provider or ui_actions.get("format_comments_badge")
+  local comments_seg = type(badge_provider) == "function" and badge_provider(th) or ""
   local right_tail = (comments_seg ~= "" and (comments_seg .. " · ") or "")
-    .. click_seg("pide.menus", "_open_more_menu", 0, " ⋯ ")
+    .. click_seg("pide.ui", "_click_more_menu", 0, " ⋯ ")
   local w = width or 120
   local reserved = vim.fn.strdisplaywidth(ts_note) + (comments_seg ~= "" and 16 or 0) + 8
 
@@ -165,10 +166,10 @@ local function format_thread_winbar(th, width)
 end
 
 local function format_composer_winbar(th, width)
-  local resolved = send_keys.resolve_or_default(pide.config.keys)
+  local resolved = send_keys.resolve_or_default(config.get().keys)
   local thinking = th.thinking and ("(" .. th.thinking .. ")") or ""
   local model_label = util.escape_statusline((th.model or "pi") .. thinking)
-  local model_seg = click_seg("pide.menus", "_open_model_picker", 0, model_label)
+  local model_seg = click_seg("pide.ui", "_click_model_picker", 0, model_label)
   local q_count = thread.user_queue_count(th.id)
   local q_full = q_count > 0
       and (" · " .. click_seg(
@@ -182,7 +183,7 @@ local function format_composer_winbar(th, width)
       and (" · " .. click_seg("pide.nav", "toggle_queue_shelf", 0, string.format("Q:%d", q_count)))
     or ""
   local hint = util.escape_statusline(send_keys.format_hint(resolved))
-  local more = click_seg("pide.menus", "_open_more_menu", 0, " ⋯ ")
+  local more = click_seg("pide.ui", "_click_more_menu", 0, " ⋯ ")
   local w = width or 120
 
   if w < WINBAR_COMPACT then

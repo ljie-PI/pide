@@ -1,8 +1,8 @@
 --- Same-project Handoff Merge validation, target Workspace orchestration, and thread creation.
+local config = require("pide.config")
 local merge_collect = require("pide.merge_collect")
 local merge_format = require("pide.merge_format")
 local merge_summary = require("pide.merge_summary")
-local pide = require("pide")
 local tabline = require("pide.tabline")
 local thread = require("pide.thread")
 local thread_store = require("pide.thread_store")
@@ -299,7 +299,7 @@ end
 function M.default_model_config(sources, opts)
   opts = opts or {}
   local first = (type(sources) == "table" and sources[1]) or {}
-  local cfg = pide.config.agent or {}
+  local cfg = config.get().agent or {}
 
   local opt_model = non_empty(opts.model)
   local opt_provider = non_empty(opts.provider)

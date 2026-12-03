@@ -9,7 +9,7 @@ local views = require("pide.views")
 
 local M = {}
 
-M.THINKING_LEVELS = { "off", "minimal", "low", "medium", "high", "xhigh" }
+M.THINKING_LEVELS = thread.THINKING_LEVELS
 local custom_actions = {}
 
 ---@param name string

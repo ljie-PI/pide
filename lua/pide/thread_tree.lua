@@ -1,9 +1,9 @@
 --- Minimal read-only Thread Tree view (`<leader>at`, `pide://tree/<id>`) over `view_stack`.
-local keys = require("pide.keys")
 local tabline = require("pide.tabline")
 local thread = require("pide.thread")
 local thread_actions = require("pide.thread_actions")
 local thread_fork = require("pide.thread_fork")
+local ui_actions = require("pide.ui_actions")
 local util = require("pide.util")
 local view_stack = require("pide.view_stack")
 local workspace = require("pide.workspace")
@@ -448,7 +448,7 @@ local function bind_tree_keys(st, tab)
   end, vim.tbl_extend("force", map_opts, { desc = "Fork from current node" }))
 
   vim.keymap.set("n", "m", function()
-    keys.dispatch_key("m")
+    ui_actions.invoke("open_merge")
   end, vim.tbl_extend("force", map_opts, { desc = "Open Handoff Merge" }))
 
   local function back()

@@ -1,5 +1,5 @@
 --- Pi JSONL RPC transport over detached `vim.system()` process groups (ADR-0001, ADR-0002).
-local pide = require("pide")
+local config = require("pide.config")
 local process = require("pide.process")
 
 local M = {}
@@ -23,7 +23,7 @@ local function ensure_leave_autocmd()
 end
 
 local function build_command(opts)
-  local cmd = pide.normalize_command(opts.command or pide.config.agent.command or { "pi" })
+  local cmd = config.normalize_command(opts.command or config.get().agent.command or { "pi" })
   table.insert(cmd, "--mode")
   table.insert(cmd, "rpc")
 

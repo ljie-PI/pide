@@ -1,16 +1,10 @@
 --- Markdown transcript and runtime-evidence formatter for Thread buffers.
 local transcript = require("pide.transcript")
+local util = require("pide.util")
 
 local M = {}
 
----@param text string|nil
----@return string[]
-function M.split_lines(text)
-  if not text or text == "" then
-    return {}
-  end
-  return vim.split(tostring(text):gsub("\r\n", "\n"), "\n", { plain = true })
-end
+M.split_lines = util.split_lines
 
 local function append_lines(dst, src)
   for _, line in ipairs(src) do

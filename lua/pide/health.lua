@@ -16,8 +16,8 @@ function M.check()
     vim.health.error("git executable not found in PATH")
   end
 
-  local pide = require("pide")
-  local command = pide.normalize_command(pide.config.agent.command)
+  local config = require("pide.config")
+  local command = config.normalize_command(config.get().agent.command)
   local executable = command[1]
   if executable and vim.fn.executable(executable) == 1 then
     vim.health.ok(string.format("Pi agent executable found: %s", executable))
