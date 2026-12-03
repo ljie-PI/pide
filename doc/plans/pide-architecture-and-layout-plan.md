@@ -1,6 +1,6 @@
 # pide.nvim 目录重构与架构深化方案
 
-> **状态**：工作计划定稿（对应 `main@44da14b`，与 GitHub Epic `#38` 及子 Issues `#39–#65` 完全同步；在 `#60` 终验闭环时按 `AGENTS.md` 约定删除本文档）
+> **状态**：工作计划定稿（基线代码 `main@44da14b`、最新计划版本对齐 GitHub Epic `#38` 及子 Issues `#39–#65`；在 `#60` 终验闭环时按 `AGENTS.md` 约定删除本文档）
 > **阅读方式**：纯 Markdown + ASCII 示意图（宽度 <= 84 列，适合终端直接阅读）
 > **术语约定**：沿用 `/codebase-design` 词表（`module`、`interface`、`implementation`、`depth`/`deep`/`shallow`、`seam`、`adapter`、`leverage`、`locality`）
 
@@ -125,7 +125,8 @@ pide/
 │   │   └── transport_pi.lua    # (internal) Pi RPC adapter（原 agent.lua）
 │   │
 │   ├── ui/                     # [L2 UI 基建] Tab 协调器、Tabline 与 Thread 视图
-│   │   ├── init.lua            # 对外唯一 interface（含 configure_actions）
+│   │   ├── init.lua            # 对外唯一 interface（转发 configure_actions + 回调入口）
+│   │   ├── actions.lua         # [新增] 叶子动作表（仅依赖 L0 util，防 init<->子模块成环）
 │   │   ├── tab_session.lua     # [新增] 薄 TabClosed 清理协调器 + pide:// URI
 │   │   ├── tabline.lua         # (internal) 单 tabline 渲染、ws 页签与 fork_and_open
 │   │   ├── views.lua           # (internal) 双 Buffer 布局与 winbar
@@ -140,8 +141,8 @@ pide/
 │   │   └── citations.lua       # (internal) 光标处引用跳转（复用 workspace 原语）
 │   │
 │   ├── comments/               # [L2 深 module] [C-<id>] 周期、重定位与投递
-│   │   ├── init.lua            # 编排与对外唯一 interface（不直接持状态防环）
-│   │   ├── state.lua           # [新增] 评论内存状态、变更事件与 CRUD 原语
+│   │   ├── init.lua            # 编排与对外唯一 interface（不直接持状态/配置防环）
+│   │   ├── state.lua           # [新增] 内存状态、事件、CRUD 与 open_review_comment 配置
 │   │   ├── store.lua           # (internal) 纯 .pide/comments.json 序列化与快照
 │   │   ├── relocate.lua        # (internal) ADR-0003 两阶段重定位引擎
 │   │   ├── dispatch.lua        # (internal) 批投递、运行态与双路径回滚
@@ -247,11 +248,11 @@ L0 宿主与底座:   +-------------------------------------------------------+
 | `merge.lua` | `merge/init.lua` + `merge/core.lua` | 拆出 `core` 防止 `init <-> wizard` 循环加载 |
 | `merge_{collect,format,wizard,wizard_format}.lua` | `merge/*.lua` | `collect` 改调 `workspace.extract_citations`，`wizard` 读 `thread.THINKING_LEVELS` |
 | `merge_summary.lua` | `merge/synthesizer.lua` | 删 5 处重导出，Pi 侧改调 `pide.thread.run_ephemeral` |
-| `views/view_stack/tabline/buffers/nav/floats/send_keys/selection_ask/thread_actions/thread_tree/citations.lua` | `ui/*.lua` + `ui/init.lua` + `ui/tab_session.lua` | `fork_and_open` 移至 `tabline` 解开 `thread_actions` 回边 |
+| `views/view_stack/tabline/buffers/nav/floats/send_keys/selection_ask/thread_actions/thread_tree/citations.lua` | `ui/*.lua` + `ui/{init,actions,tab_session}.lua` | `actions` 叶子底座防 `init<->internal` 环；`fork_and_open` 移至 `tabline` |
 
 ### 3.4 六大域内部无环依赖图（杜绝域内循环 `require`）
 
-仅规定跨域 DAG 不足以防止域内循环加载（例如现有 `comment_relocate -> comment_dispatch -> comments` 与 `tabline <-> thread_actions`）。各域内部必须严格遵守以下单向拓扑：
+仅规定跨域 DAG 不足以防止域内循环加载（例如现有 `comment_relocate -> comment_dispatch -> comments`、`tabline <-> thread_actions`，或内部子模块为读注入动作而反向 `require` 本域 `init.lua`）。各域内部必须严格遵守以下单向拓扑（**任何内部子模块严禁 `require` 本域 `init`**）：
 
 ```text
 1. workspace/ 内部 DAG（严禁 source 反向调用 workspace/init）:
@@ -267,31 +268,47 @@ L0 宿主与底座:   +-------------------------------------------------------+
    runtime ──> { transport_pi, queue, store, transcript }
    transcript_format ──> transcript
 
-3. comments/ 内部 DAG（拆出 state.lua 解开 init <-> dispatch <-> relocate 环）:
+3. comments/ 内部 DAG（state.lua 同时持评论状态与 open_review_comment 配置）:
    init ──> { dock, float, anchors, dispatch, relocate, state }
    dock ──> { dispatch, float, dock_format, state }  ;  dock_format ──> format
    float ──> { format, state }                       ;  anchors ──> state
    dispatch ──> { relocate, protocol, state }        ;  protocol ──> format
    relocate ──> state                                ;  state ──> store
 
-4. ui/ 内部 DAG（fork_and_open 迁入 tabline，彻底消除 thread_actions -> tabline 回边）:
-   init ──> { thread_tree, selection_ask, nav, tabline, view_stack,
+4. ui/ 内部 DAG（独立叶子 actions.lua 承载动作表，彻底杜绝 init <-> 子模块成环）:
+   init ──> { actions, thread_tree, selection_ask, nav, tabline, view_stack,
               views, buffers, floats, send_keys, citations, tab_session }
-   thread_tree ──> { view_stack, tabline }
+   thread_tree ──> { view_stack, tabline, actions }
    view_stack  ──> { nav, tabline, views, tab_session }
    nav         ──> { tabline, views, buffers, tab_session }
    selection_ask ──> { floats, tabline, views }
-   tabline     ──> { thread_actions, views, tab_session }
-   thread_actions ──> { views, buffers, citations, send_keys }  (经 attach 注入回调切 tab)
-   views       ──> { buffers, send_keys, tab_session }
+   tabline     ──> { thread_actions, views, tab_session, actions }
+   thread_actions ──> { views, buffers, citations, send_keys, actions }
+   views       ──> { buffers, send_keys, tab_session, actions }
+   actions     ──> (仅依赖 L0 pide.util，零域内依赖叶子模块)
 
 5. review/ 内部 DAG:
    init ──> { session, diff }   ;   session ──> diff  (review_format 内联进 session)
 
 6. merge/ 内部 DAG（拆出 core.lua 防止 init <-> wizard 互相顶层 require）:
-   init ──> { wizard, core }    ;   wizard ──> { core, wizard_format }
+   init ──> { wizard, core, format }  ;   wizard ──> { core, wizard_format }
    core ──> { synthesizer, collect, format }   ;   synthesizer ──> format
 ```
+
+### 3.5 `pide.workspace` 全量公开接口契约（29 项）与 ADR 白盒测试边界（供 `#64` / `#45` 执行）
+
+为保证 `#45 (T07b)` 真正做到 **100% 纯 `git mv` + 路径替换**，在 `#64 (T07a)` 一次性补齐 `pide.workspace` 门面并完成全部外部生产调用切换（共 29 项导出）：
+
+| 分组 | `pide.workspace` 公开签名 | 内部归属 | 外部生产/测试消费方 |
+|---|---|---|---|
+| **工作区与 Git 生命周期（既有 12 项）** | `open_default`, `open_managed`, `create_managed`, `switch`, `status`, `get`, `list`, `current`, `project_id`, `resolve_commit_sha`, `set_thread_status_provider`, `reset`（内含 `storage.close_all` + `buffer_guard.reset`） | `init` | 全域与测试套件 |
+| **Buffer 守卫与存储协调（新增 6 项）** | `track_new_files()`, `attach_buffer_guard()`, `open_file_safely(path, line)`, `refresh_external_changes(target, opts?)`, `on_buffer_refresh(fn) -> unsub`, `close_all_stores()` | `buffer_guard` / `storage` | `plugin/pide.lua`, `citations`, `comment_dock`, `comment_relocate`, `review`, `thread`, `thread_runtime`, 集成测试 |
+| **注册表感知上下文查询（新增 3 项）** | `is_read_only(ws_or_id) -> boolean`, `find_workspace_for_path(abs_path) -> ws\|nil`, `resolve_buffer_context(buf?) -> ctx\|nil, err?` | `init`（单向调 `source`） | `comments`, `review`, `merge` |
+| **纯源码 / SHA / 引用原语（新增 8 项）** | `read_file(path)`, `relative_path(ws_root, abs_path)`, `resolve_base_ref(ws_root, rev?)`, `find_loaded_file_buf(abs_path)`, `read_current_lines(abs_path, ws_root?, rev?)`, `lines_from_text(text)`, `build_basis(lines)`, `extract_citations(text, base_dir)` | `source`（零 `workspace` 回引） | `comment_store`, `review_diff`, `citations`, `merge_collect` |
+
+> **ADR 底层协议/文件系统白盒单测边界说明**：
+> - **全部生产代码（`lua/**`、`plugin/**`）与全部跨域/集成测试**一律 100% 走 `<domain>/init.lua` 公开门面（`0` 例外）；
+> - 为避免向生产接口注入仅测试使用的钩子（如 `set_mount_detector_for_test`），`tests/smoke.lua` 明确限定 **仅 2 个域专属底层 ADR 白盒单测文件** 可直连本域底层实现：`tests/test_workspace.lua` 可访问 `pide.workspace.{storage,mount,lock,buffer_guard}`（验证 ADR-0002 单写锁崩溃接管与 ADR-0005 NFS 只读降级）；`tests/test_agent.lua` 可访问 `pide.thread.transport_pi`（验证 ADR-0001 JSONL 分包粘包与 EOF 回收；原 `test_merge.lua:1291` 的 `agent.spawn` 单测同步迁入 `test_agent.lua`）。
 
 ---
 
@@ -367,7 +384,7 @@ AFTER（init.lua 编排门面 + state.lua 纯状态底座，域内 100% 单向�
 - **方案**：
   1. 先将通用路径/Git SHA/buffer/源码读取原语下沉至 `pide.workspace`（`T07a #64`），`comments/store.lua` 只保留纯 `comments.json` 序列化与快照；
   2. 拆出 `comments/state.lua` 持有内存评论表、在途标记与变更广播，`dispatch -> relocate -> state -> store` 单向依赖，`comments/init.lua` 只做顶层编排与对外门面，彻底杜绝循环加载；
-  3. Dock `<CR>` 跳 Diff Base 侧改为由 L4 `init.setup()` 通过一次性配置注入 `comments.configure({ open_review_comment = review.open_for_comment })`（重入幂等覆盖、`reset()` 清空、缺失时安全提示），彻底删除 `set_review_opener` 且不制造新的可变 setter。
+  3. Dock `<CR>` 跳 Diff Base 侧改为由 L4 `init.setup()` 通过一次性配置注入 `comments.configure({ open_review_comment = review.open_for_comment })`：**配置值存入底层 `comments/state.lua`**，由 `dock.lua` 单向向下从 `state.lua` 读取（杜绝 `dock -> comments/init` 回指成环；重入幂等覆盖、`reset()` 清空、缺失时安全提示），彻底删除 `set_review_opener`。
 - **ADR-0003 约束**：保持 `id` + `snapshot` 不可变、持久化 `basis`、两阶段 `vim.text.diff` 重定位、脏 buffer 优先与批量非 `fsync` 打字节流不变。
 
 ---
@@ -448,10 +465,17 @@ AFTER（边界整理：封死底层句柄与内部穿透，保留 23 项 + 新�
      - `THINKING_LEVELS`：`string[]`，自 `menus` 下沉至 L1，供 `menus` 与 `merge` 共享；
      - `transcript_format`：直接导出只读函数子表 `{ render_thread_lines, format_assistant_block, format_live_tools, summarize_tool_result }`，供 `ui/buffers` 按原签名调用（消除 `buffers -> pide.transcript_format`；通用 `split_lines` 迁入 L0 `pide.util`）；
      - `resolve_fork_entry_id(th)` + `PHASE1_HISTORY_FORK_ERR`：供 `ui/thread_tree` 调用（消除 `thread_tree -> pide.thread_fork`）；
-     - `run_ephemeral(opts)` 完整契约：
-       - **入参**：`{ prompt: string, cwd: string, provider?: string, model?: string, thinking?: string, timeout_ms?: integer, command?: string[] }`；
-       - **不持久化保证**：固定追加 `--no-session --no-tools`，零 Thread 记录、零 `.pide/` 写入、零全局事件；
-       - **错误与退出语义**：① `spawn` 失败或可执行文件缺失 → `{ ok = false, error = spawn_err }`；② `set_model`/`set_thinking_level`/`prompt` RPC 失败或进程非零提前退出 → `{ ok = false, error = rpc_or_exit_err }`；③ `vim.wait` 返回 `-2`（用户 `<C-c>` 中断）→ `{ ok = false, cancelled = true, error = "cancelled" }`；④ 超时未完成 → `{ ok = false, error = "timeout" }`；⑤ 正常结束但助手文本为空 → `{ ok = false, error = "empty response" }`；⑥ 所有路径均在 `finally`（`pcall` 保护）经 `pide.process.stop_group` 回收子进程组。
+     - `run_ephemeral(opts)` 唯一权威契约（与 `#62` / `#65` 严格一致）：
+       - **入参**：`{ prompt: string, cwd: string, provider?: string, model?: string, thinking?: string, timeout_ms?: integer, command?: string|string[] }`（`command` 内部经 `pide.config.normalize_command` 归一化，完整兼容既有 `string|string[]` 调用；空字符串 `provider = ""` 视为 `nil` 绝不拼接前导 `/`）；
+       - **不持久化保证**：固定 `--no-session --no-tools`，零 Thread 记录、零 `.pide/` 写入、零全局事件；
+       - **结构化返回 `{ ok: boolean, text?: string, reason?: string, error?: string, cancelled?: boolean }`**：
+         1. 正常完成且助手文本非空 → `{ ok = true, text = reply }`；
+         2. `spawn` 失败或可执行文件缺失 → `{ ok = false, reason = "spawn_error", error = spawn_err or "failed to spawn Pi" }`；
+         3. `get_state`/`set_model`/`set_thinking_level`/`prompt` RPC 失败或进程非零提前退出 → `{ ok = false, reason = "rpc_error"|"exit_error", error = detail }`（若 `call_sync` 返回 `"rpc cancelled"` 则归入第 6 类取消）；
+         4. 回合结束但助手文本为空 → `{ ok = false, reason = "empty_output", error = "empty response" }`；
+         5. 超时未完成 → `{ ok = false, reason = "timeout", error = "timeout" }`；
+         6. `vim.wait` 返回 `-2`（用户 `<C-c>` 中断）或 `"rpc cancelled"` → `{ ok = false, reason = "cancelled", cancelled = true, error = "cancelled" }`；
+       - **进程组回收**：所有路径均在 `finally`（`pcall` 保护）经 `pide.process.stop_group` 强制回收子进程组。
 - **关于 `InMemoryTransport`（移出关键路径）**：明确归类为可选测试替身（test double），不阻塞 `#60`。
 
 ---
@@ -462,9 +486,11 @@ AFTER（边界整理：封死底层句柄与内部穿透，保留 23 项 + 新�
 - **依赖分类**：`ports & adapters` | **推荐强度**：`Worth exploring`
 
 - **问题**：`merge_summary` 透传重导出了 5 个函数，且直连 `agent`/`transcript`；`merge_collect` 直连 `citations`；`merge` 直连 `thread_store`；同时若 `merge/init.lua` 顶层加载 `wizard` 而 `wizard` 又顶层加载 `merge`，会形成域内环。
-- **方案与严格顺序（修复 `#50/#65` 依赖倒置）**：
-  1. **`T09 (#47)` 内部去重导出 + 拆 `merge_core.lua`**：删除 `merge_summary` 5 处透传重导出，显式分离 `Pi` / `Template` 双 adapter，并在此步提前拆出 `merge_core.lua`（`merge -> {wizard, core}`、`wizard -> {core, wizard_format}` 零循环，路径保持平铺）；
-  2. **`T15a (#65)` 跨层接口切换（必须在 `T12b #50` 封闭 `thread/` 目录之前执行！）**：在 `T12a (#62)` 平铺导出 `thread.run_ephemeral` 后，立即将 `merge_summary` 切换为 `pide.thread.run_ephemeral(opts)`、`merge_collect` 切换为 `pide.workspace.extract_citations`、`merge_core` 切换为 `pide.workspace.is_read_only`，从而在 `#50` 移走 `agent.lua`/`transcript.lua` 前清零 `merge` 对它们的依赖；
+- **方案与严格顺序（修复 `#50/#65` 依赖倒置与 `fallback_reason` 兼容映射）**：
+  1. **`T09 (#47)` 内部去重导出 + 拆 `merge_core.lua`**：删除 `merge_summary` 5 处透传重导出，显式分离 `Pi` / `Template` 双 adapter，并在此步提前拆出 `merge_core.lua`（`merge -> {wizard, core, format}`、`wizard -> {core, wizard_format}` 零循环，路径保持平铺）；
+  2. **`T15a (#65)` 跨层接口切换与错误文案精确映射（必须在 `T12b #50` 封闭 `thread/` 目录之前执行！）**：
+     - 将 `merge_summary` 切换为 `pide.thread.run_ephemeral(opts)`，并**显式按结构化 `res.reason` 映射回既有 `fallback_reason` 文案**，100% 兼容 `tests/test_merge.lua:483` 等回归断言：`reason == "timeout"` → `"summary synthesis timeout"`（含 `"timeout"` 子串）、`reason == "cancelled"` → `"summary synthesis cancelled"`、`reason == "empty_output"` → `"empty summary from Pi"`、其余错误 → `res.error or "summary synthesis failed"`、返回文本缺段（`not has_required_sections`）→ `"incomplete Pi summary sections"`；
+     - 同步将 `merge_collect` 切换为 `pide.workspace.extract_citations`、`merge_core` 切换为 `pide.workspace.is_read_only`，在 `#50` 移走 `agent.lua`/`transcript.lua` 前清零 `merge` 对它们的依赖；
   3. **`T15b (#53)` 100% 纯目录收口**：在 `#50` 之后仅执行 `git mv` 7 个文件入 `lua/pide/merge/` 与外部路径替换，零结构或行为变更。
 
 ---
@@ -486,52 +512,62 @@ AFTER（边界整理：封死底层句柄与内部穿透，保留 23 项 + 新�
 | Review Diff 会话 (`active_reviews[tab]`) | **L3 Review** | `review/session.lua`（禁止入 L2 UI） | 经 `ui.on_tab_closed` 注册清理 |
 | 全局 `diffopt` 备份与恢复 | **L3 Review 域级** | `review/init.lua` | **无可见且未 `suspended` 的 Review 时立即恢复** |
 
-- **消除动作注入空档，在 `#61` 提前建立极薄 `lua/pide/ui.lua`（含强类型 `ui.configure_actions`）**：
-  - 不使用任意字符串键的松散全局 `register_action(name, fn)` 注册表；并且为避免 `#61` 先造临时钩子、`#56` 再推翻返工，**在阶段 0 `#61` 直接新建最小 `lua/pide/ui.lua`** 承载 `---@class PideUiActions`（固定字段：`open_more_menu`、`open_model_picker`、`open_merge`、`toggle_comments`、`format_comments_badge`）与 `ui.configure_actions(spec)` / `ui._click(...)`：
-    - **重复 `setup()`**：幂等覆盖整张动作表；
-    - **缺失字段/未初始化调用**：安全空操作并经 `util.notify` 提示，绝不抛错崩溃；
-    - **`ui.reset()`**：清空动作表并恢复初始状态；
-    - **`#56 (T18)`** 仅在此基础上扩充其余 UI Facade，不重复变更动作契约。
+- **用独立叶子模块 `ui_actions.lua`（`→ ui/actions.lua`）承载动作表，彻底杜绝 `ui/init <-> 子模块` 成环**：
+  - 若让 `views`/`thread_actions`/`thread_tree` 通过 `require("pide.ui")` 读取动作，而 `#56` 的 `ui/init.lua` 又顶层加载这些子模块，会产生 `ui/init <-> views/thread_actions/thread_tree` 循环加载。
+  - 因此在阶段 0 `#61` **同时新建纯叶子 `lua/pide/ui_actions.lua`（仅依赖 L0 `pide.util`，`#57` 迁为 `ui/actions.lua`）与极薄门面 `lua/pide/ui.lua`**：
+    - `ui_actions` 持有 `---@class PideUiActions`（固定字段：`open_more_menu`、`open_model_picker`、`open_merge`、`toggle_comments`、`format_comments_badge`），提供 `configure(spec)`、`invoke(name, ...)`、`reset()`；
+    - UI 内部子模块（`views`、`tabline`、`thread_actions`、`thread_tree`）**单向向下依赖 `ui_actions`**，严禁 `require("pide.ui")`；外部 L4 `init.setup()` 则通过公开门面 `ui.configure_actions(spec)` 一次性注入（重复 `setup()` 幂等覆盖、缺失安全空操作并经 `util.notify` 提示、`ui.reset()` 同步重置 `ui_actions`）；
+    - Neovim 状态栏/页签栏 `%!`/`%N@v:lua.fn@` 仅向回调传递整数 `minwid`，因此统一在对应公开门面上提供具名入口（`pide.ui._render_tabline`、`_click_tab`、`_click_thread_chip`、`_click_more_menu`、`_click_comments`；`pide.review._click_prev/_next/_close/_toggle_side`），零跨上层或子模块 `v:lua.require`。
   - 同时在 `#46` 将 `fork_and_open` 迁入 `tabline.lua`（同步更新 `menus.lua:98` 与 `thread_tree.lua:447`），彻底消除 `thread_actions.lua:53 -> tabline` 延迟回边。
 
-#### `pide.ui` 全量公开接口契约与 40 处外部调用迁移表（供 `#56 T18` 执行）
+#### `pide.ui` 全量公开接口契约（共 48 个公开签名，供 `#56 T18` 执行，以 `#39` 审计脚本实时核验）
 
-按 `main@44da14b` 扫描，外部生产文件（`init`、`keys`、`menus`、`plugin`、`comments`、`review`、`merge`）对 11 个 UI 模块共有 **40 个不同 `module.fn` 调用点**。扣除迁入 `workspace.extract_citations`（`#64`）与被 `configure_actions` 替代的 `set_comments_winbar_provider` 后，其余 **38 项** 按内聚能力组织为顶层方法 + 2 个只读子命名空间（`ui.floats`、`ui.send_keys`），**零暴露内部可变窗口/面板状态表**（原 `nav.current_nav(tab)` 收窄为布尔判定 `ui.is_nav_open(tab)`）：
+基线外部生产文件对 11 个 UI 模块共有 40 个不同 `module.fn` 调用点；扣除迁入 `workspace.extract_citations`（`#64`）与被 `configure_actions` 替代的 `set_comments_winbar_provider`（剩 38 处存量能力），并加上生命周期、动作注入与 `%!`/`%N@` 具名回调入口后，完整门面共 **48 个公开签名**（36 个顶层方法 + `ui.floats` 6 项 + `ui.send_keys` 6 项），**零暴露内部可变窗口/面板状态表**（原 `nav.current_nav(tab)` 收窄为布尔 `ui.is_nav_open(tab)`）：
 
-| 分组 | `pide.ui` 公开签名 | 内部归属 | 外部生产消费方 |
+| 分组 | `pide.ui` 公开签名（合计 48 项） | 内部归属 | 外部生产消费方 |
 |---|---|---|---|
-| **生命周期与动作** | `enable()`, `reset()`, `configure_actions(spec: PideUiActions)`, `_click(action, arg?)`, `on_tab_closed(fn) -> unsub` | `init` / `tab_session` | `init`, `review`, winbar `%@` |
-| **页签与工作区上下文** | `open_thread(id?, opts?) -> th\|nil, err?`, `fork_and_open(id?, opts?) -> th\|nil, err?`, `activate_tab(idx, ws_id?, opts?) -> tab\|nil, err?`, `cycle_tab(delta) -> tab\|nil, err?`, `active_ws_id() -> string\|nil`, `resolve_active_thread(opts?) -> th\|nil, err?`, `register_diff_tab(opts) -> idx\|nil, err?`, `set_active_diff_tab(ws_id, id)`, `set_active_tab_index(ws_id, idx)`, `on_after_tab_switch(fn) -> unsub` | `tabline` | `plugin`, `keys`, `menus`, `comments`, `review`, `merge` |
-| **Thread 视图与命令** | `active_thread_id(tab?) -> string\|nil`, `is_thread_visible(id) -> boolean`, `refresh_winbars(tab?)`, `sync_composer(id)`, `send_command(opts?) -> res\|nil, err?`, `open_selection_ask(opts?) -> handle\|nil, err?`, `open_thread_tree()`, `toggle_thread_tree()` | `views` / `buffers` / `thread_actions` / `selection_ask` / `thread_tree` | `plugin`, `keys`, `menus`, `comments` |
-| **侧栏与视图栈** | `toggle_nav()`, `close_nav(tab?)`, `is_nav_open(tab?) -> boolean`, `on_nav_toggle(fn) -> unsub`, `toggle_queue_shelf()`, `push_view(opts) -> frame, err?`, `pop_view(tab?) -> boolean`, `drop_view_frame(tab, frame)`, `top_view(tab?) -> frame\|nil` | `nav` / `view_stack` | `keys`, `review`, `merge` |
-| **子表 `ui.floats`** | `open(opts)`, `open_anchored(opts)`, `open_picker(opts)`, `open_input(opts)`, `close_overlays()`, `leave_insert()` | `floats` / `views` | `keys`, `menus`, `comments`, `review`, `merge` |
-| **子表 `ui.send_keys`** | `resolve(cfg?)`, `resolve_or_default(cfg?)`, `is_banned(lhs)`, `format_hint(res)`, `bind_composer(buf, cfg, fn)`, `parse_command_args(raw, bang)` | `send_keys` | `keys`, `comments`, `merge` |
+| **生命周期与编辑器回调（9 项）** | `enable()`, `reset()`, `configure_actions(spec: PideUiActions)`, `on_tab_closed(fn) -> unsub`, `_render_tabline()`, `_click_tab(minwid)`, `_click_thread_chip(minwid)`, `_click_more_menu(minwid)`, `_click_comments(minwid)` | `init` / `actions` / `tab_session` / `tabline` | `init`, `review`, Neovim `%!`/`%@` |
+| **页签与工作区上下文（10 项）** | `open_thread(id?, opts?) -> th\|nil, err?`, `fork_and_open(id?, opts?) -> th\|nil, err?`, `activate_tab(idx, ws_id?, opts?) -> tab\|nil, err?`, `cycle_tab(delta) -> tab\|nil, err?`, `active_ws_id() -> string\|nil`, `resolve_active_thread(opts?) -> th\|nil, err?`, `register_diff_tab(opts) -> idx\|nil, err?`, `set_active_diff_tab(ws_id, id)`, `set_active_tab_index(ws_id, idx)`, `on_after_tab_switch(fn) -> unsub` | `tabline` | `plugin`, `keys`, `menus`, `comments`, `review`, `merge` |
+| **Thread 视图与命令（8 项）** | `active_thread_id(tab?) -> string\|nil`, `is_thread_visible(id) -> boolean`, `refresh_winbars(tab?)`, `sync_composer(id)`, `send_command(opts?) -> res\|nil, err?`, `open_selection_ask(opts?) -> handle\|nil, err?`, `open_thread_tree()`, `toggle_thread_tree()` | `views` / `buffers` / `thread_actions` / `selection_ask` / `thread_tree` | `plugin`, `keys`, `menus`, `comments` |
+| **侧栏与视图栈（9 项）** | `toggle_nav()`, `close_nav(tab?)`, `is_nav_open(tab?) -> boolean`, `on_nav_toggle(fn) -> unsub`, `toggle_queue_shelf()`, `push_view(opts) -> frame, err?`, `pop_view(tab?) -> boolean`, `drop_view_frame(tab, frame)`, `top_view(tab?) -> frame\|nil` | `nav` / `view_stack` | `keys`, `review`, `merge` |
+| **子表 `ui.floats`（6 项）** | `open(opts)`, `open_anchored(opts)`, `open_picker(opts)`, `open_input(opts)`, `close_overlays()`, `leave_insert()` | `floats` / `views` | `keys`, `menus`, `comments`, `review`, `merge` |
+| **子表 `ui.send_keys`（6 项）** | `resolve(cfg?)`, `resolve_or_default(cfg?)`, `is_banned(lhs)`, `format_hint(res)`, `bind_composer(buf, cfg, fn)`, `parse_command_args(raw, bang)` | `send_keys` | `keys`, `comments`, `merge` |
 
 ---
 
 ## 5. 渐进式（Ratchet）静态守卫与测试策略
 
-### 5.1 用渐进式四规则静态守卫锁死跨域与域内无环 DAG（`tests/smoke.lua`）
+### 5.1 用渐进式静态守卫精确区分模块依赖与编辑器回调、锁死跨域与域内 DAG（`tests/smoke.lua`）
 
-为同时满足“每个 PR `make test` 全绿”、“覆盖域内循环检测”与“并行垂直轨不争抢 `tests/smoke.lua`”，`#39 (T01)` 落地包含 **4 条硬规则 + 自发现收口** 的静态守卫：
+为解决“平铺存量尚未深化时不能直接跑最终允许边表”与“`v:lua.require` 编辑器回调不等于模块加载边”两个关键问题，`#39 (T01)` 落地结构清晰的静态守卫并附正/反向单测夹具：
 
 ```text
-四规则渐进式静态守卫（tests/smoke.lua）：
-  1. 扫描全覆盖（含延迟加载）：
-     - 扫描全部 lua/pide/**/*.lua 与 plugin/pide.lua；
-     - 同时提取文件顶层、函数内延迟 require（双/单引号、无括号）及 v:lua.require。
-  2. 四条架构硬规则：
-     - [规则 1: 禁回指 L4] L0–L3 禁止依赖 pide / pide.keys / pide.menus / pide.health；
-     - [规则 2: 域封装自发现] 凡磁盘已存在 lua/pide/<domain>/init.lua 的域，立即自动强制
-       外部对 pide.<domain>.<sub> 与遗留平铺旧路径引用数为 0（并行搬迁域无需改 smoke.lua）；
-     - [规则 3: 跨域 4 层方向] L0 <- L1(ws<-th) <- L2(ui<-comments) <- L3(review||merge) <- L4；
-     - [规则 4: 域内严格无环] 对每个域内部模块构建局部依赖图（含函数内延迟 require），
-       执行拓扑排序判环并核对 3.4 的域内允许方向，任何域内环立即断言失败！
-  3. 精确棘轮白名单（只减不增）：
-     - LEGACY_LAYER_ALLOWLIST：仅存基线 14 条 L1–L3 -> L4 边，在 #61 (T02a) 一次性清零；
-     - LEGACY_INTRA_CYCLE_ALLOWLIST：仅存基线 ui 的 tabline<->thread_actions 1 条回边，
-       在 #46 (T08) 一次性清零；
-     - 至 #57 (T19) 开启 ASSERT_ALL_6_DOMAINS_CLOSED = true，全仓跨域+域内永久零豁免！
+静态守卫精确规则（tests/smoke.lua）：
+  1. 双类引用提取 + 正/反向扫描器单测夹具：
+     - 扫描 lua/pide/**/*.lua、plugin/pide.lua 与 tests/*.lua；
+     - 显式区分两类引用：
+       (a) lua_require：文件顶层或函数内延迟 require("pide...") / require 'pide...'（真实模块依赖）；
+       (b) vlua_callback：statusline/winbar/tabline 字符串中的 v:lua.require'pide...'（宿主外部回调入口）；
+     - 在 #39 附正/反向字符串 fixture 单测，验证双/单引号、无括号、函数内 require、v:lua.require、
+       环检测与逆向边拦截均无漏检/误判。
+  2. 四条硬规则（4a 与 4b 显式分离）：
+     - [规则 1: 禁回指 L4] L0–L3 的 lua_require 与 vlua_callback 均禁止指向 pide / keys / menus / health；
+     - [规则 2: 域封装自发现]
+       * 凡磁盘已存在 lua/pide/<domain>/init.lua 的域，lua/** 与 plugin/** 外部对该域内部子模块或遗留
+         平铺名的 lua_require / vlua_callback 立即强制为 0（vlua_callback 永远只允许指向顶层公开门面）；
+       * tests/*.lua 跨域/集成套件同样零穿透，仅显式白盒授权 test_workspace.lua 访问
+         pide.workspace.{storage,mount,lock,buffer_guard}、test_agent.lua 访问 pide.thread.transport_pi；
+     - [规则 3: 跨域 4 层方向] lua_require 与 vlua_callback 均须遵守 L0 <- L1 <- L2 <- L3(并列) <- L4；
+     - [规则 4a: 全局域内零循环（#39 立即对全 6 域生效）] 对每域内部 lua_require 图执行拓扑排序判环
+       （注：同域子模块向本域门面注册的 vlua_callback 字符串属宿主点击入口，不计作 sub->init 加载边；
+        但任何真实 lua_require("pide.<own_domain>") 一律计作回指 init 边并立即判环失败！）；
+     - [规则 4b: 3.4 最终域内允许边矩阵（按域深化哨兵自动激活，零 smoke.lua 并发冲突）]
+       当检测到某域已完成深化或收口（存在 workspace_source.lua / merge_core.lua / comment_state.lua /
+       review_session.lua 或对应 lua/pide/<domain>/init.lua）时，立即对该域自动执行 3.4 允许边白名单校验！
+  3. 棘轮白名单（只减不增）：
+     - LEGACY_LAYER_ALLOWLIST：仅基线 14 条 L1–L3 -> L4 边（含 views 的 v:lua.require'pide.menus'），在 #61 清零；
+     - LEGACY_INTRA_CYCLE_ALLOWLIST：仅基线 tabline <-> thread_actions 1 条回边，在 #46 清零；
+     - 至 #57 开启 ASSERT_ALL_6_DOMAINS_CLOSED = true（强制 6 域目录齐全，规则 2/4a/4b 全部永久零豁免）！
 ```
 
 ### 5.2 仓库文档与测试夹具整理
@@ -661,7 +697,7 @@ AFTER（边界整理：封死底层句柄与内部穿透，保留 23 项 + 新�
         │                                     │
 阶段 4 UI 汇合收口与终验:  └────────┬─────────┘ (且等 #51)
                                     v
-                  [T18 #56 扩充完整 ui.lua(38项契约) + 生产切口]
+                  [T18 #56 扩充完整 ui.lua(48项签名) + 生产切口]
                                     │
                   [T19 #57 ui/纯mv + 测试切口 + 6域零豁免封口]
                                     │
@@ -671,12 +707,12 @@ AFTER（边界整理：封死底层句柄与内部穿透，保留 23 项 + 新�
 
 ### 6.3 关键路径子任务明细（24 个核心节点，任意并发对零文件重叠）
 
-#### 阶段 0 — 串行地基（基线守卫 → 配置与薄动作表 → 组合根生命周期）
+#### 阶段 0 — 串行地基（基线守卫 → 配置与叶子动作底座 → 组合根生命周期）
 
 | ID | Issue | 任务 | `blocked-by` | 精确修改文件范围 | 复杂度预警 |
 |---|---|---|---|---|---|
-| **T01** | `#39` | 脚本化全仓审计、串行基线、删 `pide-phase1-final-plan.md`、落地 `smoke.lua` **四规则（含域内判环 + 域自发现）** 棘轮守卫 | 无（唯一初始 `ready-for-agent`） | `tests/smoke.lua`、审计脚本、删 `doc/plans/pide-phase1-final-plan.md` | 中（~160 行） |
-| **T02a** | `#61` | 新增 L0 `config.lua`（消 11 处 `require("pide")`）、确认 L0 `process.lua`、增 `util.split_lines`、下沉 `THINKING_LEVELS`、新建极薄 `ui.lua`（`configure_actions`）清零全部 L1–L3→L4 边并清空 `LEGACY_LAYER_ALLOWLIST` | `#39` | `config.lua`(新)、`ui.lua`(新)、`init.lua`、`util.lua`、`thread.lua`、`menus.lua`、`views.lua`、`thread_actions.lua`、`thread_tree.lua`、`merge_wizard.lua`、其余读配置模块、`tests/smoke.lua` | 中（~180 行） |
+| **T01** | `#39` | 脚本化全仓审计、串行基线、删 `pide-phase1-final-plan.md`、落地 `smoke.lua` **4a/4b 分离静态守卫 + 正反向扫描单测夹具** | 无（唯一初始 `ready-for-agent`） | `tests/smoke.lua`、审计脚本、删 `doc/plans/pide-phase1-final-plan.md` | 中（~180 行） |
+| **T02a** | `#61` | 新增 L0 `config.lua`、确认 L0 `process.lua`、增 `util.split_lines`、下沉 `THINKING_LEVELS`、新建纯叶子 `ui_actions.lua` + 极薄 `ui.lua` 清零全部 L1–L3→L4 边与 `LEGACY_LAYER_ALLOWLIST` | `#39` | `config.lua`(新)、`ui_actions.lua`(新)、`ui.lua`(新)、`init.lua`、`util.lua`、`thread.lua`、`menus.lua`、`views.lua`、`thread_actions.lua`、`thread_tree.lua`、`merge_wizard.lua`、其余读配置模块、`tests/smoke.lua` | 中（~190 行） |
 | **T02b** | `#40` | 新增零上层依赖的 L0 `lifecycle.lua`，由 L4 `init.lua` 作显式组合根编排（`thread.reset` 内含 `agent.stop_all`；严格隔离 `VimLeavePre` 与测试 `reset_all`） | `#61` | `lifecycle.lua`(新)、`init.lua`、`thread.lua`、`workspace.lua`、`tests/helpers.lua` | 中（~150 行） |
 
 #### 阶段 1 — 测试夹具分批收敛（4 组测试文件 100% 互不重叠）
@@ -688,23 +724,23 @@ AFTER（边界整理：封死底层句柄与内部穿透，保留 23 项 + 新�
 | **T05** | `#43` | 测试夹具收敛批 3：Review / Merge | `#40` | `tests/test_review_relocate.lua`、`test_merge.lua` | 低（~160 行） |
 | **T06** | `#44` | 测试夹具收敛批 4：Thread View / Keys-Nav / Tree | `#40` | `tests/test_thread_view.lua`、`tests/test_keys_nav_floats.lua`、`tests/test_thread_tree.lua` | 低（~170 行） |
 
-#### 阶段 2 — 纯源码原语、`workspace/` 收口与薄 `tab_session`（`#64 ∥ #46 ∥ #47` 三路零重叠）
+#### 阶段 2 — 完整 `workspace` 门面、`workspace/` 纯搬迁与薄 `tab_session`（`#64 ∥ #46 ∥ #47` 三路零重叠）
 
 | ID | Issue | 任务 | `blocked-by` | 精确修改文件范围 | 复杂度预警 |
 |---|---|---|---|---|---|
-| **T07a** | `#64` | 新增纯 `workspace_source.lua`（禁回引 `workspace`）并在 `workspace.lua` 暴露 `is_read_only`/`find_workspace_for_path`/`resolve_buffer_context`/`extract_citations`；切 `review*`/`citations`/`comment_store`（不改 `merge.lua`，零冲突） | `#41–#44` | `workspace_source.lua`(新)、`workspace.lua`、`comment_store.lua`、`citations.lua`、`review.lua`、`review_diff.lua` | 中（~180 行） |
+| **T07a** | `#64` | 按 3.5 节补齐 29 项 `pide.workspace` 门面（新建无环纯 `workspace_source.lua` + 导出 `buffer_guard`/`close_all_stores`/`read_file`），一次性切完 10 个外部生产文件（不改 `merge.lua`，零冲突） | `#41–#44` | `workspace_source.lua`(新)、`workspace.lua`、`plugin/pide.lua`、`citations.lua`、`comment_store.lua`、`comment_dock.lua`、`comment_relocate.lua`、`review.lua`、`review_diff.lua`、`thread.lua`、`thread_runtime.lua` | 中（~200 行） |
 | **T08** | `#46` | 新增薄 `tab_session.lua`（~80 行，`TabClosed` 协调 + `pide://` URI）；`fork_and_open` 迁入 `tabline`（同步改 `menus.lua`、`thread_tree.lua`）并清空 `smoke.lua` 域内回边白名单 | `#44,#61` | `tab_session.lua`(新)、`tabline.lua`、`views.lua`、`view_stack.lua`、`thread_actions.lua`、`menus.lua`、`thread_tree.lua`、`tests/smoke.lua`、`tests/test_thread_tree.lua` | 中（~170 行） |
 | **T09** | `#47` | `merge` 内部深化：删 `merge_summary` 5 处重导出、分离 Pi/Template 双 adapter、提前拆出 `merge_core.lua` 防域内环，并将 `test_phase1_e2e` 对 `merge_summary`/`merge_wizard` 的调用一步切至 `merge`（使后续 `#53` 不碰 E2E） | `#43,#61` | `merge_core.lua`(新)、`merge.lua`、`merge_summary.lua`、`merge_wizard.lua`、`tests/test_merge.lua`、`tests/test_phase1_e2e.lua` | 中（~160 行） |
-| **T07b** | `#45` | `workspace/` **100% 纯 `git mv` + 路径替换**（7 文件迁入 `lua/pide/workspace/`，`process.lua` 留 L0，`smoke.lua` 自动接管 `workspace` 封装） | `#64,#46,#47` | `lua/pide/workspace/*`、`citations.lua`、`comment_dock.lua`、`comment_relocate.lua`、`review.lua`、`thread.lua`、`thread_runtime.lua`、`plugin/pide.lua`、`tests/helpers.lua`、`tests/test_{workspace,review_relocate,thread,thread_tree,thread_view,phase1_e2e}.lua` | 低（~120 行） |
+| **T07b** | `#45` | `workspace/` **100% 纯 `git mv` + 测试路径切口**（7 文件迁入 `lua/pide/workspace/`，`process.lua` 留 L0，`smoke.lua` 自动接管 `workspace` 规则 2 & 4b） | `#64,#46,#47` | `lua/pide/workspace/*`、`tests/test_{workspace,review_relocate,thread,thread_view,phase1_e2e}.lua` | 低（~90 行） |
 | **T13** | `#51` | `nav` 与 `floats` 的 `TabClosed` 清理接入 `tab_session`（补充 `is_nav_open` 布尔查询） | `#46` | `nav.lua`、`floats.lua`、`tab_session.lua`、`tests/test_keys_nav_floats.lua` | 低（~110 行） |
 
 #### 阶段 3A — 垂直轨 A：`thread` 与 `merge`（严格按 `#62 → #65 → #50 → #53` 顺序）
 
 | ID | Issue | 任务 | `blocked-by` | 精确修改文件范围 | 复杂度预警 |
 |---|---|---|---|---|---|
-| **T12a** | `#62` | `thread` 边界整理（23 保留 + 5 内聚移除 + `transcript_format` 子表/`resolve_fork_entry_id`）+ `run_ephemeral(opts)` 完整契约（路径不变） | `#45` | `thread.lua`、`thread_runtime.lua`、`buffers.lua`、`thread_tree.lua`、`tests/test_{thread,thread_tree,thread_view}.lua` | 中高（~230 行） |
-| **T15a** | `#65` | `merge` 跨层切口（**在 `#50` 移走 `agent`/`transcript` 前执行**）：`merge_summary` 切 `thread.run_ephemeral`、`merge_collect` 切 `workspace.extract_citations`、`merge_core` 切 `workspace.is_read_only`、`test_merge` 切 `thread.transcript_format` | `#47,#62` | `merge_core.lua`、`merge_summary.lua`、`merge_collect.lua`、`tests/test_merge.lua` | 低（~130 行） |
-| **T12b** | `#50` | `thread/` **100% 纯 `git mv` + 路径替换**（8 文件迁入 `lua/pide/thread/`，`agent.lua`→`transport_pi.lua`；`smoke.lua` 自动接管 `thread` 封装） | `#65` | `lua/pide/thread/*`、`tests/test_{agent,thread,thread_tree,merge}.lua` | 低（~100 行） |
+| **T12a** | `#62` | `thread` 边界整理（23 保留 + 4 新增 = 27 项）+ `run_ephemeral(opts)` 唯一结构化 `reason` 契约与 `command: string\|string[]` 兼容（路径不变） | `#45` | `thread.lua`、`thread_runtime.lua`、`buffers.lua`、`thread_tree.lua`、`tests/test_{thread,thread_tree,thread_view}.lua` | 中高（~230 行） |
+| **T15a** | `#65` | `merge` 跨层切口（**在 `#50` 前执行**）：`merge_summary` 切 `thread.run_ephemeral` 并精确映射 `reason`→既有 `fallback_reason` 文案、`merge_collect` 切 `workspace.extract_citations`、`merge_core` 切 `workspace.is_read_only` | `#47,#62` | `merge_core.lua`、`merge_summary.lua`、`merge_collect.lua`、`tests/test_merge.lua` | 低（~130 行） |
+| **T12b** | `#50` | `thread/` **100% 纯 `git mv` + 测试切口**（8 文件迁入 `lua/pide/thread/`，`agent.lua`→`transport_pi.lua`，将 `test_merge:1291` 的 `agent.spawn` 单测迁入 `test_agent.lua`） | `#65` | `lua/pide/thread/*`、`tests/test_{agent,thread,thread_tree,merge}.lua` | 低（~100 行） |
 | **T15b** | `#53` | `merge/` **100% 纯 `git mv` + 路径替换**（7 文件迁入 `lua/pide/merge/`，切 `keys`/`menus`/`plugin` 与 `test_merge`；`smoke.lua` 自动接管 `merge`） | `#50` | `lua/pide/merge/*`、`keys.lua`、`menus.lua`、`plugin/pide.lua`、`tests/test_merge.lua` | 低（~100 行） |
 
 #### 阶段 3B — 垂直轨 B：`comments` 与 `review`（与轨 A 零共享文件并行！）
@@ -714,7 +750,7 @@ AFTER（边界整理：封死底层句柄与内部穿透，保留 23 项 + 新�
 | **T10** | `#48` | `comments` 内部解环深化：拆出 `comment_state.lua`（`dispatch->relocate->state->store`），删 `set_inflight_checker`/`set_relocate_hook` 与 4 处透传，扩充 `comments` 门面（路径不变） | `#45` | `comment_state.lua`(新)、`comments.lua`、`comment_dispatch.lua`、`comment_relocate.lua`、`comment_{anchors,float,dock}.lua`、`tests/test_{comments,comment_dock}.lua` | 中（~190 行） |
 | **T11** | `#49` | `review` 内部深化与**会话状态完全私有化**：提纯 `plan_layout`、新建 `review_session.lua` 内联 `review_format` 并隐藏内部状态表、接 `tab_session.on_tab_closed`、保留 `not st.suspended` `diffopt` 恢复语义（路径不变） | `#45,#51` | `review_session.lua`(新)、`review.lua`、`review_diff.lua`、删 `review_layout.lua` 与 `review_format.lua`、`tests/test_{review_relocate,phase1_e2e}.lua` | 中高（~250 行） |
 | **T14** | `#52` | `review/` **100% 纯 `git mv` + 路径替换**（3 文件迁入 `lua/pide/review/`；`smoke.lua` 自动接管 `review` 封装） | `#49` | `lua/pide/review/*`、`tests/test_review_relocate.lua` | 低（~80 行） |
-| **T17a** | `#63` | 一次性配置注入 `comments.configure({ open_review_comment = ... })`（由 `init.lua` 注入）替代 `set_review_opener`，并将 `review/diff.lua` 刷锚点切至 `comments.refresh_anchors`（路径不变） | `#48,#52` | `init.lua`、`comments.lua`、`comment_dock.lua`、`lua/pide/review/diff.lua`、`tests/test_{comment_dock,review_relocate}.lua` | 低（~100 行） |
+| **T17a** | `#63` | 一次性 `comments.configure({ open_review_comment = ... })` **存入 `comment_state.lua`**（`dock -> state` 单向读取，防回指 `comments/init`），并将 `review/diff.lua` 切至 `comments.refresh_anchors` | `#48,#52` | `init.lua`、`comments.lua`、`comment_state.lua`、`comment_dock.lua`、`lua/pide/review/diff.lua`、`tests/test_{comment_dock,review_relocate}.lua` | 低（~100 行） |
 | **T17b** | `#55` | `comments/` **100% 纯 `git mv` + 路径替换**（11 文件迁入 `lua/pide/comments/`，切外部入口与测试；`smoke.lua` 自动接管 `comments`） | `#53,#63` | `lua/pide/comments/*`、`init.lua`、`keys.lua`、`plugin/pide.lua`、`tests/helpers.lua`、`tests/test_{comments,comment_dock,review_relocate,phase1_e2e}.lua` | 低（~120 行） |
 
 *(注：`#55` 增加 `#53` 前置以串行修改共享 L4 入口文件 `keys.lua` / `plugin/pide.lua` / `test_phase1_e2e.lua`，彻底杜绝轨 A 与轨 B 尾段冲突。)*
@@ -723,8 +759,8 @@ AFTER（边界整理：封死底层句柄与内部穿透，保留 23 项 + 新�
 
 | ID | Issue | 任务 | `blocked-by` | 精确修改文件范围 | 复杂度预警 |
 |---|---|---|---|---|---|
-| **T18** | `#56` | 按 4.6 契约表扩充完整 `lua/pide/ui.lua`（38 项能力 + 2 子表，零状态表泄漏），消 `set_comments_winbar_provider` 并切换全部外部生产调用 | `#51,#55` | `ui.lua`、`init.lua`、`keys.lua`、`menus.lua`、`plugin/pide.lua`、`comments/*`、`review/*`、`merge/*` | 中（~170 行） |
-| **T19** | `#57` | `ui/` **100% 纯 `git mv` + 测试切口**（迁入 `lua/pide/ui/`，切剩余 ~94 处测试体内引用，在 `smoke.lua` 开启 `ASSERT_ALL_6_DOMAINS_CLOSED = true` 永久零豁免！） | `#56` | `lua/pide/ui/*`、`tests/smoke.lua`、剩余测试文件 | 中（~160 行） |
+| **T18** | `#56` | 按 4.6 契约表扩充完整 `lua/pide/ui.lua`（48 个公开签名，内部动作走叶子 `ui_actions` 零回指），消 `set_comments_winbar_provider`、收敛具名 `%!`/`%@` 入口并切全部外部生产调用 | `#51,#55` | `ui.lua`、`ui_actions.lua`、`views.lua`、`tabline.lua`、`init.lua`、`keys.lua`、`menus.lua`、`plugin/pide.lua`、`comments/*`、`review/*`、`merge/*` | 中（~170 行） |
+| **T19** | `#57` | `ui/` **100% 纯 `git mv` + 测试切口**（含 `ui_actions.lua`→`ui/actions.lua`，切剩余 ~94 处测试体内引用，在 `smoke.lua` 开启 `ASSERT_ALL_6_DOMAINS_CLOSED = true` 永久零豁免！） | `#56` | `lua/pide/ui/*`、`tests/smoke.lua`、剩余测试文件 | 中（~160 行） |
 | **T22** | `#60` | 多次串行全量复测、`PERF_METRICS`/耗时波动对比、ADR-0001..0005 复核、同步 `README.md`/`doc/pide.txt`/`AGENTS.md`（不拆 `docs/`）并删除本临时计划文档 | `#57` | `README.md`、`doc/pide.txt`、`AGENTS.md`、删 `doc/plans/pide-architecture-and-layout-plan.md` | 低（~60 行） |
 
 > **T19 测试引用口径说明（基于 `main@44da14b` 脚本实测）**：
@@ -749,6 +785,6 @@ AFTER（边界整理：封死底层句柄与内部穿透，保留 23 项 + 新�
 
 ## 7. 推荐起步顺序
 
-1. **唯一起点 `#39`（T01）**：先单独执行 `#39`（当前唯一挂载 `ready-for-agent` 的无阻塞入口），固化串行基线、全仓审计清单、删除 `pide-phase1-final-plan.md` 并上线 `smoke.lua` 四规则守卫。
-2. **串行地基 `#61` → `#40`**：`#39` 合入后依次执行 `#61`（L0 `config` + 极薄 `ui.configure_actions` + 清空 L4 白名单）与 `#40`（L0 `lifecycle` + L4 `init.lua` 组合根）。
+1. **唯一起点 `#39`（T01）**：先单独执行 `#39`（当前唯一挂载 `ready-for-agent` 的无阻塞入口），固化串行基线、全仓审计清单、删除 `pide-phase1-final-plan.md` 并上线 `smoke.lua` 4a/4b 分离静态守卫与正反向扫描单测夹具。
+2. **串行地基 `#61` → `#40`**：`#39` 合入后依次执行 `#61`（L0 `config` + 叶子 `ui_actions` + 极薄 `ui.configure_actions` + 清空 L4 白名单）与 `#40`（L0 `lifecycle` + L4 `init.lua` 组合根）。
 3. **正交推进至 `#60`**：展开阶段 1（`#41–#44` 四路正交夹具）→ 阶段 2（`#64 ∥ #46 ∥ #47` → `#45 ∥ #51`）→ 阶段 3 双垂直业务轨（轨 A `#62 → #65 → #50 → #53` ∥ 轨 B `#48 ∥ #49 → #52 → #63` → `#55`）→ 阶段 4 `ui` 收口封口（`#56 → #57`）→ 阶段 5 终验删临时计划（`#60`）。
