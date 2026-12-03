@@ -28,74 +28,21 @@ local function list_dir_sorted(dir)
   return out
 end
 
-local function teardown_env(orig_cwd, orig_cols, orig_diffopt, run_dir)
-  local errs = {}
-  local function step(label, fn)
-    local ok, err = pcall(fn)
-    if not ok then
-      table.insert(errs, string.format("%s: %s", label, tostring(err)))
-    end
-  end
-
-  step("reset_all_modules", helpers.reset_all_modules)
-  step("restore_options", function()
-    vim.o.columns = orig_cols
-    vim.o.diffopt = orig_diffopt
-  end)
-  step("cleanup_nvim", function()
-    -- Clear leftover floats/window locks first so cleanup_nvim can always reset tabpages and cwd.
-    for _, win in ipairs(vim.api.nvim_list_wins()) do
-      if vim.api.nvim_win_is_valid(win) then
-        if vim.api.nvim_win_get_config(win).relative ~= "" then
-          vim.api.nvim_win_close(win, true)
-        else
-          vim.wo[win].winfixbuf = false
-          vim.wo[win].diff = false
-        end
-      end
-    end
-    helpers.cleanup_nvim(orig_cwd)
-  end)
-  if run_dir and vim.fn.isdirectory(run_dir) == 1 then
-    step("delete_temp_dir", function()
-      assert(vim.fn.delete(run_dir, "rf") == 0, "failed to delete temp dir: " .. run_dir)
-    end)
-  end
-  return errs
-end
-
 local function with_env(prefix, fn)
-  local orig_cwd = vim.fn.getcwd()
-  local orig_cols = vim.o.columns
-  local orig_diffopt = vim.o.diffopt
-  local run_dir = nil
-
-  local ok, err = pcall(function()
-    run_dir = helpers.make_temp_dir("merge-" .. (prefix or "case"))
-    vim.g.mapleader = " "
-    pide.setup({
-      agent = { command = { "python3", "-u", MOCK_PI } },
-    })
-    fn(run_dir)
+  helpers.with_workspace({
+    prefix = "merge-" .. (prefix or "case"),
+    create_repo = false,
+    open_default = false,
+  }, function(ctx)
+    fn(ctx.run_dir)
   end)
-
-  local teardown_errs = teardown_env(orig_cwd, orig_cols, orig_diffopt, run_dir)
-  if not ok then
-    if #teardown_errs > 0 then
-      error(tostring(err) .. "\nteardown errors:\n  " .. table.concat(teardown_errs, "\n  "), 0)
-    end
-    error(err, 0)
-  end
-  if #teardown_errs > 0 then
-    error("teardown failed:\n  " .. table.concat(teardown_errs, "\n  "), 0)
-  end
 end
 
 local function with_workspace(prefix, fn)
-  with_env(prefix, function(run_dir)
-    local repo = make_git_repo(run_dir, "repo")
-    local ws = assert(require("pide.workspace").open_default(repo, { silent = true }))
-    fn(ws, repo, run_dir)
+  helpers.with_workspace({
+    prefix = "merge-" .. (prefix or "case"),
+  }, function(ctx)
+    fn(ctx.ws, ctx.repo, ctx.run_dir)
   end)
 end
 

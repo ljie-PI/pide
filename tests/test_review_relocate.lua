@@ -1,4 +1,3 @@
-local pide = require("pide")
 local tests_dir = vim.fn.fnamemodify(debug.getinfo(1, "S").source:gsub("^@", ""), ":p:h")
 local helpers = dofile(tests_dir .. "/helpers.lua")
 
@@ -6,80 +5,20 @@ local uv = vim.uv
 local git = helpers.git
 local wait_for = helpers.wait_for
 
-local function teardown_workspace(orig_cwd, orig_cols, orig_diffopt, run_dir)
-  local errs = {}
-  local function step(label, fn)
-    local ok, err = pcall(fn)
-    if not ok then
-      table.insert(errs, string.format("%s: %s", label, tostring(err)))
-    end
-  end
-
-  step("reset_all_modules", helpers.reset_all_modules)
-  step("restore_options", function()
-    vim.o.columns = orig_cols
-    vim.o.diffopt = orig_diffopt
-  end)
-  step("cleanup_nvim", function()
-    -- Clear leftover floats/window locks first so cleanup_nvim can always reset tabpages and cwd.
-    for _, win in ipairs(vim.api.nvim_list_wins()) do
-      if vim.api.nvim_win_is_valid(win) then
-        if vim.api.nvim_win_get_config(win).relative ~= "" then
-          vim.api.nvim_win_close(win, true)
-        else
-          vim.wo[win].winfixbuf = false
-          vim.wo[win].diff = false
-        end
-      end
-    end
-    helpers.cleanup_nvim(orig_cwd)
-  end)
-  if run_dir and vim.fn.isdirectory(run_dir) == 1 then
-    step("delete_temp_dir", function()
-      assert(vim.fn.delete(run_dir, "rf") == 0, "failed to delete temp dir: " .. run_dir)
-    end)
-  end
-  return errs
-end
-
 local function with_workspace(prefix, rules, fn)
   if type(rules) == "function" then
     fn = rules
     rules = nil
   end
-  local orig_cwd = vim.fn.getcwd()
-  local orig_cols = vim.o.columns
-  local orig_diffopt = vim.o.diffopt
-  local run_dir = nil
-
-  local ok, err = pcall(function()
-    run_dir = helpers.make_temp_dir(prefix or "review")
-    local cmd = { "python3", "-u", helpers.MOCK_PI }
-    if rules then
-      local rules_path = run_dir .. "/.mock-reply-rules.json"
-      vim.fn.writefile({ vim.json.encode(rules) }, rules_path)
-      table.insert(cmd, "--reply-rules")
-      table.insert(cmd, rules_path)
-    end
-
-    vim.g.mapleader = " "
-    pide.setup({ agent = { command = cmd } })
-
-    local repo = helpers.make_git_repo(run_dir, "repo")
-    local ws = assert(require("pide.workspace").open_default(repo, { silent = true }))
-    fn(ws, repo, run_dir)
+  helpers.with_workspace({
+    prefix = prefix or "review",
+    reply_rules = rules,
+  }, function(ctx)
+    ctx.on_cleanup("clear columns override", function()
+      require("pide.review_layout").set_columns_override(nil)
+    end)
+    fn(ctx.ws, ctx.repo, ctx.run_dir)
   end)
-
-  local teardown_errs = teardown_workspace(orig_cwd, orig_cols, orig_diffopt, run_dir)
-  if not ok then
-    if #teardown_errs > 0 then
-      error(tostring(err) .. "\nteardown errors:\n  " .. table.concat(teardown_errs, "\n  "), 0)
-    end
-    error(err, 0)
-  end
-  if #teardown_errs > 0 then
-    error("teardown failed:\n  " .. table.concat(teardown_errs, "\n  "), 0)
-  end
 end
 
 local tests = {}
