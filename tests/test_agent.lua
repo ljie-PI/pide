@@ -5,7 +5,7 @@ local helpers = dofile(tests_dir .. "/helpers.lua")
 local uv = vim.uv
 
 local function with_mock_client(prefix, fn)
-  local agent = require("pide.agent")
+  local agent = require("pide.thread.transport_pi")
   helpers.with_workspace({
     prefix = prefix or "agent",
     create_repo = false,
@@ -144,6 +144,43 @@ test("agent stop terminates grandchild holding inherited stdout without hanging"
     assert(vim.wait(1000, function()
       return not uv.kill(child_pid, 0)
     end))
+  end)
+end)
+
+test("agent spawn with empty provider omits leading slash in --model", function()
+  local agent = require("pide.thread.transport_pi")
+  helpers.with_workspace({
+    prefix = "agent-empty-provider",
+    create_repo = false,
+    setup = false,
+  }, function(ctx)
+    -- Empty string provider must never produce `--model "/gpt-5.2"`.
+    local client, err = agent.spawn({
+      command = ctx.cmd,
+      cwd = ctx.run_dir,
+      no_session = true,
+      provider = "",
+      model = "gpt-5.2",
+    })
+    assert(client ~= nil, tostring(err))
+    local proc_meta = client:process_meta()
+    ctx.on_cleanup("stop mock agent", function()
+      if client:is_alive() then
+        client:stop({ grace_ms = 50, term_ms = 100 })
+      end
+      if proc_meta then
+        process.kill_verified_orphan(proc_meta)
+      end
+    end)
+    local state, st_err = client:call_sync("get_state", 3000)
+    assert(type(state) == "table", tostring(st_err))
+    assert(state.model.id == "gpt-5.2")
+    assert(
+      state.model.provider == "mock-provider",
+      "empty provider must not produce leading slash in --model (got provider="
+        .. tostring(state.model.provider)
+        .. ")"
+    )
   end)
 end)
 

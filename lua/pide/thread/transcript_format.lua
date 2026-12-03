@@ -1,5 +1,5 @@
 --- Markdown transcript and runtime-evidence formatter for Thread buffers.
-local transcript = require("pide.transcript")
+local transcript = require("pide.thread.transcript")
 local util = require("pide.util")
 
 local M = {}

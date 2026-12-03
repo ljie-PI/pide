@@ -1,8 +1,8 @@
 --- Current-node explicit Thread Fork over dedicated Pi sessions (ADR-0001).
-local agent = require("pide.agent")
+local agent = require("pide.thread.transport_pi")
 local config = require("pide.config")
-local thread_store = require("pide.thread_store")
-local transcript = require("pide.transcript")
+local thread_store = require("pide.thread.store")
+local transcript = require("pide.thread.transcript")
 local workspace = require("pide.workspace")
 
 local M = {}
