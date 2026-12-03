@@ -1,12 +1,14 @@
 local util = require("pide.util")
+local tests_dir = vim.fn.fnamemodify(debug.getinfo(1, "S").source:gsub("^@", ""), ":p:h")
+local helpers = dofile(tests_dir .. "/helpers.lua")
 
 local uv = vim.uv
-local TEST_REPO_ROOT = vim.fn.getcwd()
 
 local function mkdir_p(path)
   vim.fn.mkdir(path, "p")
 end
 
+-- Keep temp roots outside REPO_ROOT so git discovery and sibling worktrees never nest in the repo.
 local function make_temp_dir(prefix)
   local base = vim.fn.tempname()
   local dir = string.format("%s-%s", base, prefix or "pide")
@@ -15,40 +17,41 @@ local function make_temp_dir(prefix)
 end
 
 local function rm_rf(path)
-  if path and path ~= "" then
-    vim.fn.delete(path, "rf")
+  if path and path ~= "" and uv.fs_lstat(path) then
+    assert(vim.fn.delete(path, "rf") == 0, "failed to remove temp path: " .. path)
   end
 end
 
-local function git(cwd, ...)
-  local out, err = util.run_git(cwd, { ... })
-  assert(out ~= nil, "git failed: " .. tostring(err))
-  return vim.trim(out)
+local function finalize(ok, err, cleanup_steps)
+  local cleanup_errs = {}
+  for _, step in ipairs(cleanup_steps) do
+    local c_ok, c_err = pcall(step)
+    if not c_ok then
+      table.insert(cleanup_errs, tostring(c_err))
+    end
+  end
+  if #cleanup_errs > 0 then
+    local msg = "cleanup failed:\n  " .. table.concat(cleanup_errs, "\n  ")
+    error(ok and msg or (tostring(err) .. "\n" .. msg), 0)
+  end
+  if not ok then
+    error(err, 0)
+  end
 end
 
 local function make_git_repo(prefix)
   local dir = make_temp_dir(prefix or "repo")
-  git(dir, "init", "-b", "main")
-  git(dir, "config", "user.email", "test@pide.local")
-  git(dir, "config", "user.name", "Pide Test")
-  vim.fn.writefile({ "hello world" }, dir .. "/README.md")
-  git(dir, "add", "README.md")
-  git(dir, "commit", "-m", "init")
-  return dir
-end
-
-local function reset_editor(orig_cwd)
-  vim.cmd("silent! tabonly!")
-  vim.cmd("silent! only!")
-  vim.cmd("silent! enew!")
-  for _, b in ipairs(vim.api.nvim_list_bufs()) do
-    if vim.api.nvim_buf_is_valid(b) and vim.api.nvim_buf_get_name(b) ~= "" then
-      pcall(vim.api.nvim_buf_delete, b, { force = true })
-    end
+  local ok, repo_or_err = pcall(helpers.make_git_repo, dir, {
+    files = { ["README.md"] = { "hello world" } },
+  })
+  if not ok then
+    finalize(false, repo_or_err, {
+      function()
+        rm_rf(dir)
+      end,
+    })
   end
-  if orig_cwd then
-    vim.cmd("silent! cd " .. vim.fn.fnameescape(orig_cwd))
-  end
+  return repo_or_err
 end
 
 local function write_lock_file(path, payload)
@@ -76,10 +79,10 @@ local function run_child_nvim(lua_code)
       "nvim",
       "--headless",
       "-u",
-      TEST_REPO_ROOT .. "/tests/minimal_init.lua",
+      helpers.REPO_ROOT .. "/tests/minimal_init.lua",
       "-c",
       "lua " .. wrapped,
-    }, { cwd = TEST_REPO_ROOT, text = true })
+    }, { cwd = helpers.REPO_ROOT, text = true })
     :wait()
   assert(
     res.code == 0,
@@ -88,31 +91,39 @@ local function run_child_nvim(lua_code)
 end
 
 local function with_repo(prefix, fn)
-  local storage = require("pide.storage")
-  local workspace = require("pide.workspace")
-  local buffer_guard = require("pide.buffer_guard")
   local orig_cwd = vim.fn.getcwd()
   local orig_notify = vim.notify
-  local repo = make_git_repo(prefix)
+  local repo = nil
   local extras = {}
   local function track(path)
     table.insert(extras, path)
     return path
   end
 
-  local ok, err = pcall(fn, repo, track)
-  vim.notify = orig_notify
-  reset_editor(orig_cwd)
-  workspace.reset()
-  storage.close_all()
-  buffer_guard.reset()
-  for _, p in ipairs(extras) do
-    rm_rf(p)
+  local ok, err = pcall(function()
+    repo = make_git_repo(prefix)
+    fn(repo, track)
+  end)
+
+  local cleanup_steps = {
+    function()
+      vim.notify = orig_notify
+    end,
+    helpers.reset_all_modules,
+    function()
+      helpers.cleanup_nvim(orig_cwd)
+    end,
+  }
+  for i = #extras, 1, -1 do
+    local p = extras[i]
+    table.insert(cleanup_steps, function()
+      rm_rf(p)
+    end)
   end
-  rm_rf(repo)
-  if not ok then
-    error(err)
-  end
+  table.insert(cleanup_steps, function()
+    rm_rf(repo)
+  end)
+  finalize(ok, err, cleanup_steps)
 end
 
 local tests = {}
@@ -172,11 +183,11 @@ test(
       local loaded = assert(store:read_json("threads.json"))
       assert(loaded.threads[1].id == "t1")
       assert(store:read_json("missing.json", { empty = true }).empty == true)
-      assert(git(repo, "status", "--short") == "")
+      assert(helpers.git(repo, "status", "--short") == "")
 
       assert(storage.ensure_git_exclude(repo))
       local exclude_path =
-        util.resolve_path(repo, git(repo, "rev-parse", "--git-path", "info/exclude"))
+        util.resolve_path(repo, helpers.git(repo, "rev-parse", "--git-path", "info/exclude"))
       local count = 0
       for _, line in ipairs(vim.fn.readfile(exclude_path)) do
         if vim.trim(line) == ".pide/" then
@@ -214,7 +225,7 @@ test("single-writer lock degrades second live nvim to read-only without mutating
     assert(store:write_json("threads.json", { v = 1 }))
 
     local exclude_path =
-      util.resolve_path(repo, git(repo, "rev-parse", "--git-path", "info/exclude"))
+      util.resolve_path(repo, helpers.git(repo, "rev-parse", "--git-path", "info/exclude"))
     local exclude_before = uv.fs_stat(exclude_path).mtime
 
     run_child_nvim(string.format(
@@ -378,11 +389,12 @@ test("lockfile reclaims zombie process lock", function()
       store:close()
     end)
 
-    pcall(parent.kill, parent, 9)
-    pcall(parent.wait, parent, 1000)
-    if not ok then
-      error(err)
-    end
+    finalize(ok, err, {
+      function()
+        parent:kill(9)
+        parent:wait(1000)
+      end,
+    })
   end)
 end)
 
@@ -456,7 +468,7 @@ test(
       local repo_b = track(make_git_repo("ws-repo-b"))
       local wt_base = track(make_temp_dir("ws-worktrees"))
 
-      local head_a = git(repo_a, "rev-parse", "HEAD")
+      local head_a = helpers.git(repo_a, "rev-parse", "HEAD")
       local def_ws = assert(workspace.open_default(repo_a, { silent = true }))
       assert(def_ws.kind == "default" and def_ws.branch == "main" and def_ws.base_ref == head_a)
       assert(def_ws.active == true and def_ws.tabpage == vim.api.nvim_get_current_tabpage())
@@ -485,8 +497,8 @@ test(
         )
       )
       assert(def_ws.store:write_json("comments.json", { comments = {} }))
-      assert(git(def_ws.root, "status", "--short") == "")
-      assert(git(managed.root, "status", "--short") == "M README.md")
+      assert(helpers.git(def_ws.root, "status", "--short") == "")
+      assert(helpers.git(managed.root, "status", "--short") == "M README.md")
 
       local persisted_st = assert(workspace.status(managed.id))
       assert(
@@ -520,8 +532,8 @@ test(
       local main_as_managed, main_err = workspace.open_managed(repo_a, { silent = true })
       assert(main_as_managed == nil and type(main_err) == "string")
 
-      local ext_wt = track(make_temp_dir("ws-ext-wt") .. "/ext")
-      git(repo_a, "worktree", "add", "-b", "feat/external", ext_wt, "HEAD")
+      local ext_wt = track(make_temp_dir("ws-ext-wt")) .. "/ext"
+      helpers.git(repo_a, "worktree", "add", "-b", "feat/external", ext_wt, "HEAD")
       mkdir_p(ext_wt .. "/.pide")
       local ext_ws, ext_err = workspace.open_managed(ext_wt, { silent = true })
       assert(ext_ws == nil and type(ext_err) == "string", "must not adopt external worktree")
@@ -549,9 +561,9 @@ test(
         managed.root
       ))
 
-      git(managed.root, "add", "README.md")
-      git(managed.root, "commit", "-m", "worktree commit")
-      local wt_tip = git(managed.root, "rev-parse", "HEAD")
+      helpers.git(managed.root, "add", "README.md")
+      helpers.git(managed.root, "commit", "-m", "worktree commit")
+      local wt_tip = helpers.git(managed.root, "rev-parse", "HEAD")
       assert(wt_tip ~= head_a)
 
       managed.store:close()

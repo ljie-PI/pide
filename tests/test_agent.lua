@@ -1,30 +1,63 @@
-local uv = vim.uv
-local TEST_REPO_ROOT = vim.fn.getcwd()
-local MOCK_PI = TEST_REPO_ROOT .. "/tests/mock_pi.py"
+local process = require("pide.process")
+local tests_dir = vim.fn.fnamemodify(debug.getinfo(1, "S").source:gsub("^@", ""), ":p:h")
+local helpers = dofile(tests_dir .. "/helpers.lua")
 
-local function make_temp_dir(prefix)
-  local dir = string.format("%s-%s", vim.fn.tempname(), prefix or "agent")
-  vim.fn.mkdir(dir, "p")
-  return uv.fs_realpath(dir) or dir
+local uv = vim.uv
+
+local function rm_rf(path)
+  if path and path ~= "" and uv.fs_lstat(path) then
+    assert(vim.fn.delete(path, "rf") == 0, "failed to remove temp path: " .. path)
+  end
+end
+
+local function finalize(ok, err, cleanup_steps)
+  local cleanup_errs = {}
+  for _, step in ipairs(cleanup_steps) do
+    local c_ok, c_err = pcall(step)
+    if not c_ok then
+      table.insert(cleanup_errs, tostring(c_err))
+    end
+  end
+  if #cleanup_errs > 0 then
+    local msg = "cleanup failed:\n  " .. table.concat(cleanup_errs, "\n  ")
+    error(ok and msg or (tostring(err) .. "\n" .. msg), 0)
+  end
+  if not ok then
+    error(err, 0)
+  end
 end
 
 local function with_mock_client(prefix, fn)
   local agent = require("pide.agent")
-  local dir = make_temp_dir(prefix)
+  local orig_cwd = vim.fn.getcwd()
+  local dir = nil
+  local proc_meta = nil
   local ok, err = pcall(function()
+    dir = helpers.make_temp_dir(prefix or "agent")
     local client, spawn_err = agent.spawn({
-      command = { "python3", "-u", MOCK_PI },
+      command = { "python3", "-u", helpers.MOCK_PI },
       cwd = dir,
       session_dir = dir .. "/sessions",
     })
     assert(client, "spawn failed: " .. tostring(spawn_err))
+    proc_meta = client:process_meta()
     fn(client, dir)
   end)
-  agent.stop_all({ grace_ms = 50, term_ms = 100 })
-  vim.fn.delete(dir, "rf")
-  if not ok then
-    error(err)
-  end
+
+  finalize(ok, err, {
+    helpers.reset_all_modules,
+    function()
+      if proc_meta then
+        process.kill_verified_orphan(proc_meta)
+      end
+    end,
+    function()
+      helpers.cleanup_nvim(orig_cwd)
+    end,
+    function()
+      rm_rf(dir)
+    end,
+  })
 end
 
 local tests = {}
