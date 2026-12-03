@@ -1,5 +1,5 @@
 --- Pure Comment Dock header, multi-line item rendering, and entry-span computation.
-local comment_format = require("pide.comment_format")
+local comment_format = require("pide.comments.format")
 local util = require("pide.util")
 
 local M = {}

@@ -1,8 +1,8 @@
 --- Right-hand Comment Dock (`pide://comments`) with multi-line highlight and batch dispatch.
-local comment_dispatch = require("pide.comment_dispatch")
-local comment_dock_format = require("pide.comment_dock_format")
-local comment_float = require("pide.comment_float")
-local comment_state = require("pide.comment_state")
+local comment_dispatch = require("pide.comments.dispatch")
+local comment_dock_format = require("pide.comments.dock_format")
+local comment_float = require("pide.comments.float")
+local comment_state = require("pide.comments.state")
 local floats = require("pide.floats")
 local tabline = require("pide.tabline")
 local thread = require("pide.thread")

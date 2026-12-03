@@ -1,12 +1,19 @@
 --- Public facade and lifecycle orchestrator for the `[C-<id>]` comments domain.
-local comment_anchors = require("pide.comment_anchors")
-local comment_dispatch = require("pide.comment_dispatch")
-local comment_dock = require("pide.comment_dock")
-local comment_float = require("pide.comment_float")
-local comment_relocate = require("pide.comment_relocate")
-local comment_state = require("pide.comment_state")
+local comment_anchors = require("pide.comments.anchors")
+local comment_dispatch = require("pide.comments.dispatch")
+local comment_dock = require("pide.comments.dock")
+local comment_float = require("pide.comments.float")
+local comment_relocate = require("pide.comments.relocate")
+local comment_state = require("pide.comments.state")
+local protocol = require("pide.comments.protocol")
 
 local M = {}
+
+M.protocol = {
+  build_dedupe_key = protocol.build_dedupe_key,
+  format_batch_prompt = protocol.format_batch_prompt,
+  parse_comment_replies = protocol.parse_comment_replies,
+}
 
 M.configure = comment_state.configure
 M.relative_path = comment_state.relative_path

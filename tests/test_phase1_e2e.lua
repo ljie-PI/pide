@@ -3,7 +3,7 @@ local tests_dir = vim.fn.fnamemodify(debug.getinfo(1, "S").source:gsub("^@", "")
 local helpers = dofile(tests_dir .. "/helpers.lua")
 
 local function assert_no_virt_lines(buf)
-  local marks = require("pide.comment_anchors").get_extmarks(buf)
+  local marks = require("pide.comments").get_anchor_extmarks(buf)
   assert(#marks > 0, "expected at least one comment extmark on buffer")
   for _, m in ipairs(marks) do
     local details = m[4] or {}
@@ -281,7 +281,6 @@ test(
 )
 
 local function assert_outdated_relocation_variants(ctx)
-  local comment_relocate = require("pide.comment_relocate")
   local comments = require("pide.comments")
 
   local dup_path = ctx.repo .. "/dup.lua"
@@ -294,7 +293,7 @@ local function assert_outdated_relocation_variants(ctx)
     text = "duplicate quote probe",
   }))
   vim.fn.writefile({ "-- shifted", "local dup = 42", "local dup = 42", "return dup" }, dup_path)
-  comment_relocate.relocate_file(ctx.ws.id, "dup.lua", { sync = true })
+  comments.relocate_file(ctx.ws.id, "dup.lua", { sync = true })
   assert(c_dup.anchor == "outdated" and c_dup.snapshot.quote == "local dup = 42")
   assert(comments.is_sendable(c_dup) == true)
   assert(comments.dismiss(c_dup.id, ctx.ws.id))
@@ -309,7 +308,7 @@ local function assert_outdated_relocation_variants(ctx)
     text = "rewritten quote probe",
   }))
   vim.fn.writefile({ "local completely_different = 9", "return completely_different" }, rw_path)
-  comment_relocate.relocate_file(ctx.ws.id, "rewrite.lua", { sync = true })
+  comments.relocate_file(ctx.ws.id, "rewrite.lua", { sync = true })
   assert(c_rw.anchor == "outdated" and c_rw.snapshot.quote == "local original = 1")
   assert(comments.is_sendable(c_rw) == true)
   assert(comments.dismiss(c_rw.id, ctx.ws.id))
@@ -324,7 +323,7 @@ local function assert_outdated_relocation_variants(ctx)
     text = "deleted file probe",
   }))
   vim.fn.delete(del_path)
-  comment_relocate.relocate_file(ctx.ws.id, "ephemeral.lua", { sync = true })
+  comments.relocate_file(ctx.ws.id, "ephemeral.lua", { sync = true })
   assert(c_del.anchor == "outdated" and c_del.snapshot.quote == "local transient = true")
   assert(comments.is_sendable(c_del) == true)
   assert(comments.dismiss(c_del.id, ctx.ws.id))
@@ -416,9 +415,6 @@ local function assert_loop2_diff_and_relocate(ctx)
 end
 
 local function assert_loop2_batch_dedupe_fallback(ctx, st)
-  local comment_dispatch = require("pide.comment_dispatch")
-  local comment_dock = require("pide.comment_dock")
-  local comment_protocol = require("pide.comment_protocol")
   local comments = require("pide.comments")
   local keys = require("pide.keys")
   local thread = require("pide.thread")
@@ -426,7 +422,7 @@ local function assert_loop2_batch_dedupe_fallback(ctx, st)
   vim.api.nvim_win_set_cursor(st.helper_win, { 2, 0 })
   keys.arm_leader_seq()
   assert(keys.dispatch_key("r"))
-  local dock_st = assert(comment_dock.current(), "<leader>ar must open Comment Dock")
+  local dock_st = assert(comments.current_dock(), "<leader>ar must open Comment Dock")
   local dock_text = helpers.buf_text(dock_st.buf)
   assert(not dock_text:find("C-1", 1, true))
   assert(not dock_text:find("C-2", 1, true))
@@ -436,7 +432,7 @@ local function assert_loop2_batch_dedupe_fallback(ctx, st)
   assert(vim.api.nvim_win_get_cursor(st.helper_win)[1] == 2, "Dock j/k must never jump code")
 
   local th = assert(thread.create({ ws_id = ctx.ws.id, title = "ReviewLoopThread" }))
-  local send_res = assert(comment_dispatch.send_comments({
+  local send_res = assert(comments.send_comments({
     ws_id = ctx.ws.id,
     target_thread_id = th.id,
     notify = false,
@@ -459,9 +455,9 @@ local function assert_loop2_batch_dedupe_fallback(ctx, st)
 
   assert(comments.set_follow_up(st.c2.id, "Please verify edge case 0"))
   assert(st.c2.selected == true)
-  local followup_prompt = comment_protocol.format_batch_prompt({ st.c2 }, th)
+  local followup_prompt = comments.protocol.format_batch_prompt({ st.c2 }, th)
   assert(not followup_prompt:find("Prior context:", 1, true))
-  assert(comment_dispatch.send_comments({
+  assert(comments.send_comments({
     ws_id = ctx.ws.id,
     target_thread_id = th.id,
     notify = false,
@@ -479,16 +475,16 @@ local function assert_loop2_batch_dedupe_fallback(ctx, st)
     end_line = 2,
     text = "Dedupe check draft",
   }))
-  local expected_key = comment_protocol.build_dedupe_key(th.id, { c_dedupe })
+  local expected_key = comments.protocol.build_dedupe_key(th.id, { c_dedupe })
   assert(thread.send(th.id, "HOLD:dedupe-check"))
-  local first_q = assert(comment_dispatch.send_comments({
+  local first_q = assert(comments.send_comments({
     ws_id = ctx.ws.id,
     comment_ids = { c_dedupe.id },
     target_thread_id = th.id,
     notify = false,
   }))
   assert(first_q.queued == true and first_q.dedupe_key == expected_key)
-  local dup_q, dup_err = comment_dispatch.send_comments({
+  local dup_q, dup_err = comments.send_comments({
     ws_id = ctx.ws.id,
     comment_ids = { c_dedupe.id },
     target_thread_id = th.id,
@@ -508,7 +504,7 @@ local function assert_loop2_batch_dedupe_fallback(ctx, st)
     end_line = 3,
     text = "UNTAGGED_SUMMARY_CHECK verify fallback",
   }))
-  assert(comment_dispatch.send_comments({
+  assert(comments.send_comments({
     ws_id = ctx.ws.id,
     comment_ids = { c_untagged.id },
     target_thread_id = th.id,
@@ -527,7 +523,6 @@ local function assert_loop2_batch_dedupe_fallback(ctx, st)
 end
 
 local function assert_four_path_rollback(ctx, th)
-  local comment_dispatch = require("pide.comment_dispatch")
   local comments = require("pide.comments")
   local thread = require("pide.thread")
 
@@ -542,7 +537,7 @@ local function assert_four_path_rollback(ctx, th)
 
   local function queue_on_hold(tag)
     assert(thread.send(th.id, "HOLD:" .. tag))
-    local q_res = assert(comment_dispatch.send_comments({
+    local q_res = assert(comments.send_comments({
       ws_id = ctx.ws.id,
       comment_ids = { c_rb.id },
       target_thread_id = th.id,
@@ -597,9 +592,6 @@ local function assert_four_path_rollback(ctx, th)
 end
 
 local function assert_loop2_lifecycle_and_four_path_rollback(ctx, st)
-  local anchors = require("pide.comment_anchors")
-  local comment_dispatch = require("pide.comment_dispatch")
-  local comment_float = require("pide.comment_float")
   local comments = require("pide.comments")
   local review = require("pide.review")
   local tabline = require("pide.tabline")
@@ -610,7 +602,7 @@ local function assert_loop2_lifecycle_and_four_path_rollback(ctx, st)
   assert(st.dock_st.entries[st.dock_st.selected_idx].id == st.c2.id)
   feed("r")
   assert(st.c2.confirmation == "resolved" and comments.is_sendable(st.c2) == false)
-  local blocked_res, blocked_err = comment_dispatch.send_comments({
+  local blocked_res, blocked_err = comments.send_comments({
     ws_id = ctx.ws.id,
     comment_ids = { st.c2.id },
     target_thread_id = st.th.id,
@@ -624,7 +616,7 @@ local function assert_loop2_lifecycle_and_four_path_rollback(ctx, st)
   local thread_msgs_before_dismiss = #st.th.messages
   feed("kd")
   assert(st.c1.persisted == "dismissed")
-  assert(#anchors.get_extmarks(st.helper_buf) == 0, "Dismissed must clear extmarks")
+  assert(#comments.get_anchor_extmarks(st.helper_buf) == 0, "Dismissed must clear extmarks")
   assert(
     #st.th.messages == thread_msgs_before_dismiss,
     "Dismissed must preserve Thread message history"
@@ -635,7 +627,7 @@ local function assert_loop2_lifecycle_and_four_path_rollback(ctx, st)
   assert(st.dock_st.entries[st.dock_st.selected_idx].id == st.c2.id)
   feed("<CR>")
   local rev_auto = assert(review.current(), "Dock <CR> on Base must auto-open :PideReview")
-  local view_float = assert(comment_float.current())
+  local view_float = assert(comments.current_float())
   assert(view_float.mode == "view" and view_float.comment_id == st.c2.id)
   assert(view_float.origin_win == rev_auto.base_win)
   assert(vim.bo[st.helper_buf].modified == true)

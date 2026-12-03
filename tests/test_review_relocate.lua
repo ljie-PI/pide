@@ -30,9 +30,7 @@ test(
   "boundary 1: line offset shifts single/multi-line comments across moves & updates extmarks",
   function()
     with_workspace("reloc-shift", function(ws, repo)
-      local anchors = require("pide.comment_anchors")
       local comments = require("pide.comments")
-      local relocate = require("pide.comment_relocate")
 
       vim.cmd("edit " .. vim.fn.fnameescape(repo .. "/app.lua"))
       local buf = vim.api.nvim_get_current_buf()
@@ -65,7 +63,7 @@ test(
 
       -- Move 1: insert 2 lines at top -> L2 -> L4, L3-L4 -> L5-L6.
       vim.api.nvim_buf_set_lines(buf, 0, 0, false, { "-- header 1", "-- header 2" })
-      relocate.relocate_file(ws.id, "app.lua")
+      comments.relocate_file(ws.id, "app.lua")
 
       assert(c_single.anchor == "moved")
       assert(c_single.range.start_line == 4 and c_single.range.end_line == 4)
@@ -80,7 +78,7 @@ test(
       assert(c_dismissed.range.start_line == 1 and c_dismissed.anchor == "anchored")
 
       -- Verify extmarks moved to rows 3 (L4) and 4..5 (L5..L6).
-      local marks = anchors.get_extmarks(buf)
+      local marks = comments.get_anchor_extmarks(buf)
       assert(#marks == 2, "expected 2 active extmarks")
       assert(marks[1][2] == 3 and marks[1][4].end_row == 3)
       assert(marks[2][2] == 4 and marks[2][4].end_row == 5)
@@ -88,7 +86,7 @@ test(
       -- Move 2 (proves ADR-0003 basis tracks post-move range rather than diverging snapshot.range):
       -- delete 1 line at top -> L4 -> L3, L5-L6 -> L4-L5.
       vim.api.nvim_buf_set_lines(buf, 0, 1, false, {})
-      relocate.relocate_file(ws.id, "app.lua")
+      comments.relocate_file(ws.id, "app.lua")
       assert(c_single.anchor == "moved")
       assert(c_single.range.start_line == 3 and c_single.range.end_line == 3)
       assert(c_multi.anchor == "moved")
@@ -97,13 +95,13 @@ test(
 
       -- Append line below range -> range stays L3 / L4-L5, basis updates, stays moved.
       vim.api.nvim_buf_set_lines(buf, -1, -1, false, { "-- trailing footer" })
-      relocate.relocate_file(ws.id, "app.lua")
+      comments.relocate_file(ws.id, "app.lua")
       assert(c_single.range.start_line == 3 and c_single.anchor == "moved")
       assert(c_single.basis:find("-- trailing footer", 1, true) ~= nil)
 
       -- Insert line INSIDE multi-line range (between L4 and L5) -> Stage 1 overlaps -> outdated.
       vim.api.nvim_buf_set_lines(buf, 4, 4, false, { "-- inserted inside range" })
-      relocate.relocate_file(ws.id, "app.lua")
+      comments.relocate_file(ws.id, "app.lua")
       assert(c_multi.anchor == "outdated", "insertion inside multi-line quote must mark outdated")
       assert(vim.deep_equal(c_multi.snapshot, snap_multi))
     end)
@@ -122,7 +120,6 @@ test(
       },
     }, function(ws, repo)
       local comments = require("pide.comments")
-      local dispatch = require("pide.comment_dispatch")
       local thread = require("pide.thread")
 
       vim.cmd("edit " .. vim.fn.fnameescape(repo .. "/app.lua"))
@@ -144,7 +141,7 @@ test(
 
       -- Dispatch before debounce expires: pre-send hook must relocate from memory.
       local th = assert(thread.create({ ws_id = ws.id, title = "DirtyThread" }))
-      local sent, send_err = dispatch.send_comments({
+      local sent, send_err = comments.send_comments({
         ws_id = ws.id,
         target_thread_id = th.id,
         notify = false,
@@ -170,7 +167,6 @@ test(
   function()
     with_workspace("reloc-sides", function(ws, repo)
       local comments = require("pide.comments")
-      local relocate = require("pide.comment_relocate")
       local head_a = git(repo, "rev-parse", "HEAD")
 
       local c_base = assert(comments.create_comment({
@@ -209,7 +205,7 @@ test(
       local head_b = git(repo, "rev-parse", "HEAD")
       assert(head_b ~= head_a)
 
-      relocate.relocate_workspace(ws.id)
+      comments.relocate_workspace(ws.id)
       assert(c_base.anchor == "anchored", "Base comment must stay anchored")
       assert(c_base.range.start_line == 2 and c_base.range.end_line == 2)
       assert(c_base.base_ref == head_a, "Base comment base_ref SHA must never drift")
@@ -219,12 +215,12 @@ test(
 
       -- Delete worktree file: Base still stays anchored on head_a; Modified turns outdated.
       vim.fn.delete(repo .. "/app.lua")
-      relocate.relocate_workspace(ws.id)
+      comments.relocate_workspace(ws.id)
       assert(c_base.anchor == "anchored" and c_base.range.start_line == 2)
       assert(c_mod.anchor == "outdated")
 
       -- Pure check: Base comment with missing/literal HEAD or unreadable ref marks outdated.
-      local bad_ref_res = relocate.relocate_comment({
+      local bad_ref_res = comments.relocate_comment({
         id = "C-99",
         side = "base",
         base_ref = "HEAD",
@@ -235,7 +231,7 @@ test(
       }, { "a" })
       assert(bad_ref_res.anchor == "outdated")
 
-      local unreadable_res = relocate.relocate_comment(c_base, nil, { base_unreadable = true })
+      local unreadable_res = comments.relocate_comment(c_base, nil, { base_unreadable = true })
       assert(unreadable_res.anchor == "outdated")
     end)
   end
@@ -244,7 +240,6 @@ test(
 test("boundary 4: ADR-0003 duplicate-quote guards & Stage 2 unique-quote fallback", function()
   with_workspace("reloc-dups", function(ws, repo)
     local comments = require("pide.comments")
-    local relocate = require("pide.comment_relocate")
 
     vim.fn.writefile({
       "local header = 1",
@@ -273,7 +268,7 @@ test("boundary 4: ADR-0003 duplicate-quote guards & Stage 2 unique-quote fallbac
     local dup_snap = vim.deepcopy(c_dup.snapshot)
 
     -- 1) Unchanged file with duplicated lines stays anchored (ADR-0003 / PRD §6.5).
-    relocate.relocate_file(ws.id, "dup.lua")
+    comments.relocate_file(ws.id, "dup.lua")
     assert(c_dup.anchor == "anchored" and c_dup.range.start_line == 2)
 
     -- 2) Non-moving edit strictly below keeps anchored and refreshes basis.
@@ -285,7 +280,7 @@ test("boundary 4: ADR-0003 duplicate-quote guards & Stage 2 unique-quote fallbac
       "local dup = 0",
       "local tail = 99",
     }, repo .. "/dup.lua")
-    relocate.relocate_file(ws.id, "dup.lua")
+    comments.relocate_file(ws.id, "dup.lua")
     assert(c_dup.anchor == "anchored" and c_dup.range.start_line == 2)
     assert(c_dup.basis:find("local tail = 99", 1, true) ~= nil)
 
@@ -299,14 +294,14 @@ test("boundary 4: ADR-0003 duplicate-quote guards & Stage 2 unique-quote fallbac
       "local dup = 0",
       "local tail = 99",
     }, repo .. "/dup.lua")
-    relocate.relocate_file(ws.id, "dup.lua")
+    comments.relocate_file(ws.id, "dup.lua")
     assert(c_dup.anchor == "outdated", "moved duplicate block must conservatively mark outdated")
     assert(c_dup.range.start_line == 2, "must not guess a moved duplicate line")
     assert(vim.deep_equal(c_dup.snapshot, dup_snap))
     assert(c_unique.anchor == "moved" and c_unique.range.start_line == 5)
 
     -- Repeated relocation stays outdated idempotently.
-    relocate.relocate_file(ws.id, "dup.lua")
+    comments.relocate_file(ws.id, "dup.lua")
     assert(c_dup.anchor == "outdated" and c_dup.range.start_line == 2)
 
     -- 4) Stage 2 unique-quote fallback when Stage 1 diff overlaps the commented block.
@@ -319,7 +314,7 @@ test("boundary 4: ADR-0003 duplicate-quote guards & Stage 2 unique-quote fallbac
       "local completely_rewritten_6 = 6",
       "local unique_target = 42",
     }, repo .. "/dup.lua")
-    relocate.relocate_file(ws.id, "dup.lua")
+    comments.relocate_file(ws.id, "dup.lua")
     assert(c_unique.anchor == "moved", "Stage 2 unique quote must relocate to L7")
     assert(c_unique.range.start_line == 7 and c_unique.range.end_line == 7)
   end)
@@ -336,11 +331,7 @@ test(
         },
       },
     }, function(ws, repo)
-      local anchors = require("pide.comment_anchors")
       local comments = require("pide.comments")
-      local dispatch = require("pide.comment_dispatch")
-      local protocol = require("pide.comment_protocol")
-      local relocate = require("pide.comment_relocate")
       local thread = require("pide.thread")
 
       vim.cmd("edit " .. vim.fn.fnameescape(repo .. "/app.lua"))
@@ -364,7 +355,7 @@ test(
       -- Rewrite commented line in app.lua & delete helper.lua on disk.
       vim.api.nvim_buf_set_lines(app_buf, 1, 2, false, { "local b = 999 -- rewritten" })
       vim.fn.delete(repo .. "/helper.lua")
-      relocate.relocate_workspace(ws.id)
+      comments.relocate_workspace(ws.id)
 
       assert(c1.anchor == "outdated")
       assert(c1.snapshot.quote == "local b = 2")
@@ -372,18 +363,18 @@ test(
       assert(c2.snapshot.quote == "function M.double(x)\n  return x * 2")
 
       -- Outdated extmark uses warning sign '!'.
-      local marks = anchors.get_extmarks(app_buf)
+      local marks = comments.get_anchor_extmarks(app_buf)
       assert(#marks == 1 and vim.trim(marks[1][4].sign_text or "") == "!")
 
       -- Outdated comments remain sendable and include snapshot + !outdated flag.
       assert(comments.is_sendable(c1) == true and comments.is_sendable(c2) == true)
-      local prompt = protocol.format_batch_prompt({ c1, c2 }, nil)
+      local prompt = comments.protocol.format_batch_prompt({ c1, c2 }, nil)
       assert(prompt:find("outdated (!outdated)", 1, true))
       assert(prompt:find("> local b = 2", 1, true))
       assert(prompt:find("> function M.double(x)", 1, true))
 
       local th = assert(thread.create({ ws_id = ws.id, title = "OutdatedThread" }))
-      assert(dispatch.send_comments({
+      assert(comments.send_comments({
         ws_id = ws.id,
         target_thread_id = th.id,
         notify = false,
@@ -402,7 +393,6 @@ test(
   function()
     with_workspace("reloc-external", function(ws, repo)
       local comments = require("pide.comments")
-      local relocate = require("pide.comment_relocate")
       local workspace = require("pide.workspace")
 
       vim.cmd("edit " .. vim.fn.fnameescape(repo .. "/app.lua"))
@@ -469,7 +459,7 @@ test(
       vim.cmd("silent! edit!")
 
       comments.reset()
-      relocate.enable()
+      comments.enable()
       local restored = assert(comments.restore_workspace(ws))
       assert(#restored == 2)
       local rc1 = assert(comments.get(c1.id, ws.id))
@@ -482,7 +472,7 @@ test(
   ":PideReview wide (>=78) & narrow (<78), diffopt, max 3 cols, dirty [+] protection, restore",
   function()
     with_workspace("review-layout", function(ws, repo)
-      local dock = require("pide.comment_dock")
+      local comments = require("pide.comments")
       local nav = require("pide.nav")
       local review = require("pide.review")
       local tabline = require("pide.tabline")
@@ -549,7 +539,7 @@ test(
       review.set_columns_override(140)
       nav.open_nav()
       vim.api.nvim_set_current_win(pre_win)
-      assert(nav.current_nav() ~= nil and dock.current() == nil)
+      assert(nav.current_nav() ~= nil and comments.current_dock() == nil)
 
       -- Enter :PideReview via user command.
       vim.cmd("PideReview")
@@ -608,7 +598,7 @@ test(
       )
 
       -- Opening Comment Dock at 140 cols -> 140 - 42 - 1 sep = 97 >= 78 -> stays wide (3 cols).
-      dock.open()
+      comments.open_dock()
       st = assert(review.current())
       assert(st.layout == "wide")
       local non_float_wins = 0
@@ -669,7 +659,7 @@ test(
       assert(review.current() == nil, "q must exit PideReview")
       assert(vim.o.diffopt == "internal,filler,closeoff", "diffopt must be restored on exit")
       assert(
-        dock.current() == nil,
+        comments.current_dock() == nil,
         "Dock opened during review must close to restore pre-entry state"
       )
       assert(nav.current_nav() ~= nil, "Left Nav open before review must be restored on exit")
@@ -693,17 +683,12 @@ test(
         },
       },
     }, function(ws, repo)
-      local anchors = require("pide.comment_anchors")
-      local comment_float = require("pide.comment_float")
       local comments = require("pide.comments")
-      local dispatch = require("pide.comment_dispatch")
-      local dock = require("pide.comment_dock")
       local keys = require("pide.keys")
-      local protocol = require("pide.comment_protocol")
       local review = require("pide.review")
       local thread = require("pide.thread")
 
-      assert(dock.set_review_opener == nil)
+      assert(comments.set_review_opener == nil)
       local head_sha = git(repo, "rev-parse", "HEAD")
       vim.fn.writefile(
         { "local a = 1", "local b = 222", "local c = 3", "return a + b + c" },
@@ -720,34 +705,34 @@ test(
       vim.api.nvim_win_set_cursor(st.base_win, { 2, 0 })
       keys.arm_leader_seq()
       keys.dispatch_key("c")
-      local ed_base = assert(comment_float.current())
+      local ed_base = assert(comments.current_float())
       vim.api.nvim_buf_set_lines(ed_base.buf, 0, -1, false, { "Why change old b=2?" })
       ed_base.save()
-      comment_float.close({ restore_focus = true })
+      comments.close_float({ restore_focus = true })
 
       local c_base = assert(comments.get("C-1", ws.id))
       assert(c_base.source_type == "diff" and c_base.side == "base")
       assert(c_base.base_ref == head_sha and c_base.base_ref ~= "HEAD")
       assert(c_base.quote == "local b = 2")
-      assert(#anchors.get_extmarks(st.base_buf) == 1)
-      assert(#anchors.get_extmarks(st.mod_buf) == 0)
+      assert(#comments.get_anchor_extmarks(st.base_buf) == 1)
+      assert(#comments.get_anchor_extmarks(st.mod_buf) == 0)
 
       -- 2) Modified side <leader>ac on line 2 ("local b = 222").
       vim.api.nvim_set_current_win(st.mod_win)
       vim.api.nvim_win_set_cursor(st.mod_win, { 2, 0 })
       keys.arm_leader_seq()
       keys.dispatch_key("c")
-      local ed_mod = assert(comment_float.current())
+      local ed_mod = assert(comments.current_float())
       vim.api.nvim_buf_set_lines(ed_mod.buf, 0, -1, false, { "Avoid magic number 222" })
       ed_mod.save()
-      comment_float.close({ restore_focus = true })
+      comments.close_float({ restore_focus = true })
 
       local c_mod = assert(comments.get("C-2", ws.id))
       assert(c_mod.source_type == "diff" and c_mod.side == "modified")
       assert(c_mod.base_ref == head_sha and c_mod.base_ref ~= "HEAD")
       assert(c_mod.quote == "local b = 222")
-      assert(#anchors.get_extmarks(st.mod_buf) == 1)
-      assert(#anchors.get_extmarks(st.base_buf) == 1)
+      assert(#comments.get_anchor_extmarks(st.mod_buf) == 1)
+      assert(#comments.get_anchor_extmarks(st.base_buf) == 1)
 
       -- Exit Review and open helper.lua in normal code view.
       review.close()
@@ -759,7 +744,7 @@ test(
 
       -- Shrink to narrow effective width (90 - 42 = 48 < 78) and open Comment Dock.
       review.set_columns_override(90)
-      local dock_st = assert(dock.open())
+      local dock_st = assert(comments.open_dock())
       assert(dock_st.selected_idx == 1)
 
       -- j/k in Dock must NEVER trigger jump, review entry, or side switch.
@@ -777,7 +762,7 @@ test(
       assert(rev.layout == "narrow" and rev.narrow_side == "base")
       assert(rev.files[rev.file_idx].path == "app.lua")
       assert(vim.api.nvim_win_get_cursor(rev.base_win)[1] == 2)
-      local vf1 = assert(comment_float.current(), "Dock <CR> must pop comment_view float")
+      local vf1 = assert(comments.current_float(), "Dock <CR> must pop comment_view float")
       assert(vf1.mode == "view" and vf1.comment_id == c_base.id and vf1.origin_win == rev.base_win)
 
       -- Close float, move to Modified comment (entry 2), <CR> -> switches narrow side to Mod.
@@ -788,7 +773,7 @@ test(
       rev = assert(review.current())
       assert(rev.layout == "narrow" and rev.narrow_side == "modified")
       assert(vim.api.nvim_win_get_cursor(rev.mod_win)[1] == 2)
-      local vf2 = assert(comment_float.current())
+      local vf2 = assert(comments.current_float())
       assert(vf2.mode == "view" and vf2.comment_id == c_mod.id and vf2.origin_win == rev.mod_win)
       vf2.close({ restore_focus = true })
 
@@ -796,7 +781,7 @@ test(
       review.close()
       assert(review.current() == nil)
       assert(
-        dock.current() ~= nil and comments.is_dock_open() == true,
+        comments.current_dock() ~= nil and comments.is_dock_open() == true,
         "Dock open before review must remain open after exit"
       )
       assert(vim.api.nvim_get_current_buf() == helper_buf)
@@ -811,13 +796,13 @@ test(
       end
       local ok_cfg, err_cfg = pcall(function()
         comments.configure({})
-        local cur_dock = assert(dock.current())
+        local cur_dock = assert(comments.current_dock())
         vim.api.nvim_set_current_win(cur_dock.win)
         vim.api.nvim_feedkeys("k", "tx", false)
         assert(cur_dock.selected_idx == 1)
         vim.api.nvim_feedkeys(cr, "tx", false)
         assert(review.current() == nil, "missing opener must not open :PideReview")
-        assert(comment_float.current() == nil, "missing opener must not open float")
+        assert(comments.current_float() == nil, "missing opener must not open float")
         assert(vim.api.nvim_win_get_buf(code_win_after) == helper_buf)
         assert(
           #notices == 1
@@ -831,7 +816,7 @@ test(
         vim.api.nvim_feedkeys(cr, "tx", false)
         local rev_re = assert(review.current(), "re-configured opener must jump to :PideReview")
         assert(rev_re.layout == "narrow" and rev_re.narrow_side == "base")
-        local vf3 = assert(comment_float.current())
+        local vf3 = assert(comments.current_float())
         assert(vf3.comment_id == c_base.id and vf3.origin_win == rev_re.base_win)
         vf3.close({ restore_focus = true })
         review.close()
@@ -841,12 +826,12 @@ test(
       assert(ok_cfg, tostring(err_cfg))
 
       -- Batch dispatch includes exact side & fixed base_ref SHA for Base and Modified comments.
-      local prompt = protocol.format_batch_prompt({ c_base, c_mod }, nil)
+      local prompt = comments.protocol.format_batch_prompt({ c_base, c_mod }, nil)
       assert(prompt:find("Side: base (base_ref: " .. head_sha .. ")", 1, true) ~= nil)
       assert(prompt:find("Side: modified (base_ref: " .. head_sha .. ")", 1, true) ~= nil)
 
       local th = assert(thread.create({ ws_id = ws.id, title = "DiffBatchThread" }))
-      assert(dispatch.send_comments({
+      assert(comments.send_comments({
         ws_id = ws.id,
         target_thread_id = th.id,
         notify = false,
@@ -863,7 +848,7 @@ test(
 test(
   "static ADR-0003 guard: comment_relocate uses vim.text.diff and never deprecated vim.diff",
   function()
-    local lines = vim.fn.readfile(helpers.REPO_ROOT .. "/lua/pide/comment_relocate.lua")
+    local lines = vim.fn.readfile(helpers.REPO_ROOT .. "/lua/pide/comments/relocate.lua")
     local src = table.concat(lines, "\n")
     assert(src:find("vim%.text%.diff") ~= nil, "must use vim.text.diff")
     assert(src:find("vim%.diff%s*%(") == nil, "must never call deprecated vim.diff()")
@@ -875,8 +860,6 @@ test(
   function()
     with_workspace("review-edge-cases", function(ws, repo)
       local comments = require("pide.comments")
-      local comment_float = require("pide.comment_float")
-      local dock = require("pide.comment_dock")
       local review = require("pide.review")
       local tabline = require("pide.tabline")
       local thread = require("pide.thread")
@@ -909,11 +892,11 @@ test(
 
       -- Live Dock toggle at native 80 cols: opening Dock shrinks effective width < 78 -> narrow
       -- while preserving focus in Dock; closing Dock expands back to wide!
-      local dock_st = assert(dock.open())
+      local dock_st = assert(comments.open_dock())
       st = assert(review.current())
       assert(st.layout == "narrow", "opening Dock at 80 cols must auto-collapse review to narrow")
       assert(vim.api.nvim_get_current_win() == dock_st.win, "opening Dock must keep Dock focus")
-      dock.close()
+      comments.close_dock()
       st = assert(review.current())
       assert(st.layout == "wide", "closing Dock at 80 cols must auto-expand review back to wide")
 
@@ -963,7 +946,7 @@ test(
       git(repo, "commit", "-m", "advance HEAD")
       assert(git(repo, "status", "--porcelain") == "", "worktree must be completely clean")
 
-      local dock2 = assert(dock.open())
+      local dock2 = assert(comments.open_dock())
       vim.api.nvim_set_current_win(dock2.win)
       local cr = vim.api.nvim_replace_termcodes("<CR>", true, false, true)
       vim.api.nvim_feedkeys(cr, "tx", false)
@@ -976,7 +959,7 @@ test(
         vim.api.nvim_buf_get_lines(rev2.base_buf, 1, 2, false)[1] == "local b = 2",
         "Base buffer must load pinned base_ref SHA rather than newer HEAD"
       )
-      local vf = assert(comment_float.current())
+      local vf = assert(comments.current_float())
       assert(vf.mode == "view" and vf.comment_id == c_old_base.id)
       vf.close({ restore_focus = true })
       review.close()
@@ -1028,7 +1011,6 @@ test(
   function()
     with_workspace("reloc-dup-hijack", function(ws, repo)
       local comments = require("pide.comments")
-      local relocate = require("pide.comment_relocate")
 
       vim.fn.writefile({
         "local dup_val = 7",
@@ -1053,7 +1035,7 @@ test(
         "local middle = 1",
         "local dup_val = 7",
       }, repo .. "/twin.lua")
-      relocate.relocate_file(ws.id, "twin.lua")
+      comments.relocate_file(ws.id, "twin.lua")
 
       assert(c1.anchor == "outdated", "rewriting one duplicate must NOT hijack surviving twin L3")
       assert(c1.range.start_line == 1 and c1.range.end_line == 1)
@@ -1067,7 +1049,6 @@ test(
   function()
     with_workspace("reloc-undo-anchored", function(ws, repo)
       local comments = require("pide.comments")
-      local relocate = require("pide.comment_relocate")
 
       vim.cmd("edit " .. vim.fn.fnameescape(repo .. "/app.lua"))
       local buf = vim.api.nvim_get_current_buf()
@@ -1083,12 +1064,12 @@ test(
 
       -- Shift L2 -> L4 via Stage 1 -> becomes moved.
       vim.api.nvim_buf_set_lines(buf, 0, 0, false, { "-- top 1", "-- top 2" })
-      relocate.relocate_file(ws.id, "app.lua")
+      comments.relocate_file(ws.id, "app.lua")
       assert(c1.anchor == "moved" and c1.range.start_line == 4)
 
       -- Undo shift back to exact snapshot.range L2 -> must return to anchored!
       vim.api.nvim_buf_set_lines(buf, 0, 2, false, {})
-      relocate.relocate_file(ws.id, "app.lua")
+      comments.relocate_file(ws.id, "app.lua")
       assert(c1.range.start_line == 2 and c1.range.end_line == 2)
       assert(c1.anchor == "anchored", "undo back to snapshot.range must not stick on moved")
 
@@ -1100,7 +1081,7 @@ test(
         "local x4 = 40",
         "local b = 2",
       })
-      relocate.relocate_file(ws.id, "app.lua")
+      comments.relocate_file(ws.id, "app.lua")
       assert(c1.anchor == "moved" and c1.range.start_line == 5)
 
       vim.api.nvim_buf_set_lines(buf, 0, -1, false, {
@@ -1109,7 +1090,7 @@ test(
         "local y3 = 30",
         "local y4 = 40",
       })
-      relocate.relocate_file(ws.id, "app.lua")
+      comments.relocate_file(ws.id, "app.lua")
       assert(c1.range.start_line == 2 and c1.anchor == "anchored")
     end)
   end
@@ -1120,7 +1101,6 @@ test(
   function()
     with_workspace("reloc-batch-nosync", function(ws, repo)
       local comments = require("pide.comments")
-      local relocate = require("pide.comment_relocate")
 
       vim.cmd("edit " .. vim.fn.fnameescape(repo .. "/app.lua"))
       local buf = vim.api.nvim_get_current_buf()
@@ -1195,7 +1175,7 @@ test(
       end, 1500, "waiting for second unrelated basis update")
       assert(#writes == 1, "still no disk write for basis-only typing")
 
-      relocate.relocate_workspace(ws.id, nil, { sync = true })
+      comments.relocate_workspace(ws.id, nil, { sync = true })
       assert(#writes == 2, "structural sync=true must flush deferred basis to disk")
       assert(writes[2].sync == true, "structural relocate_workspace must persist with sync=true")
 
@@ -1209,7 +1189,7 @@ test(
   "Round-1 regression: narrow diff extmarks (+/-/~), entry.status, & >=152-col max-3-col budget",
   function()
     with_workspace("review-narrow-markers-cols", function(_, repo)
-      local dock = require("pide.comment_dock")
+      local comments = require("pide.comments")
       local nav = require("pide.nav")
       local review = require("pide.review")
 
@@ -1223,7 +1203,7 @@ test(
 
       -- Open narrow review at 120 cols with 42-col Dock: 120 - 42 - 1 = 77 < 78 -> narrow!
       review.set_columns_override(120)
-      dock.open()
+      comments.open_dock()
       local st = assert(review.open({ file = "app.lua" }))
       assert(review.effective_code_width() == 77)
       assert(st.layout == "narrow", "120 - 42 - 1 = 77 must be narrow")
@@ -1321,7 +1301,6 @@ test(
   "Round-1 regression: manual nvim_win_close (:q) cleans diffopt, diff, tags & file <leader>ac",
   function()
     with_workspace("review-manual-close", function(ws, repo)
-      local comment_float = require("pide.comment_float")
       local comments = require("pide.comments")
       local keys = require("pide.keys")
       local review = require("pide.review")
@@ -1359,10 +1338,10 @@ test(
       vim.api.nvim_win_set_cursor(mod_win, { 2, 0 })
       keys.arm_leader_seq()
       keys.dispatch_key("c")
-      local ed = assert(comment_float.current())
+      local ed = assert(comments.current_float())
       vim.api.nvim_buf_set_lines(ed.buf, 0, -1, false, { "Normal file comment after :q" })
       ed.save()
-      comment_float.close({ restore_focus = true })
+      comments.close_float({ restore_focus = true })
 
       local c1 = assert(comments.get("C-1", ws.id))
       assert(
@@ -1484,7 +1463,6 @@ test(
   "Round-1 regression: buffer_guard refreshes :PideReview safely & toggle closes comment_view",
   function()
     with_workspace("review-refresh-overlays", function(ws, repo)
-      local comment_float = require("pide.comment_float")
       local comments = require("pide.comments")
       local review = require("pide.review")
       local workspace = require("pide.workspace")
@@ -1518,13 +1496,13 @@ test(
         end_line = 2,
         text = "Inspect overlay close on toggle_side",
       }))
-      assert(comment_float.open_view(c1.id, { ws_id = ws.id, origin_win = st.mod_win }))
-      assert(comment_float.current() ~= nil)
+      assert(comments.open_view(c1.id, { ws_id = ws.id, origin_win = st.mod_win }))
+      assert(comments.current_float() ~= nil)
 
       -- Toggling side must close open comment_view float so it is never orphaned.
       review.toggle_side()
       st = assert(review.current())
-      assert(comment_float.current() == nil, "toggle_side must close open comment_view float")
+      assert(comments.current_float() == nil, "toggle_side must close open comment_view float")
       assert(st.narrow_side == "base")
       review.toggle_side()
       st = assert(review.current())
@@ -1591,7 +1569,7 @@ test(
   "Round-2 regression: narrow->wide resize enforces max 3 columns by closing Left Nav",
   function()
     with_workspace("review-narrow-to-wide", function(_, repo)
-      local dock = require("pide.comment_dock")
+      local comments = require("pide.comments")
       local nav = require("pide.nav")
       local review = require("pide.review")
 
@@ -1603,7 +1581,7 @@ test(
       -- Start narrow (110 - 42 dock - 32 nav - 2 seps = 34 < 78) with 3 cols: Nav|Diff|Dock.
       review.set_columns_override(110)
       assert(review.open({ file = "app.lua" }))
-      assert(dock.open() ~= nil)
+      assert(comments.open_dock() ~= nil)
       assert(nav.open_nav() ~= nil)
       review.sync_layout()
       assert(review.current().layout == "narrow")

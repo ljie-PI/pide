@@ -443,7 +443,6 @@ end
 ---@param opts PideTestCommentOpts
 ---@return table
 function M.create_comment_via_leader(opts)
-  local comment_float = require("pide.comment_float")
   local comments = require("pide.comments")
   local keys = require("pide.keys")
 
@@ -457,15 +456,15 @@ function M.create_comment_via_leader(opts)
     visual = opts.visual == true,
   })
   assert(keys.dispatch_key("c"))
-  local editor = assert(comment_float.current(), "expected comment editor float")
+  local editor = assert(comments.current_float(), "expected comment editor float")
   local lines = type(opts.text) == "table" and opts.text
     or vim.split(opts.text, "\n", { plain = true })
   vim.api.nvim_buf_set_lines(editor.buf, 0, -1, false, lines)
   vim.cmd("PideSend")
-  local view = assert(comment_float.current(), "expected saved comment view float")
+  local view = assert(comments.current_float(), "expected saved comment view float")
   local created = assert(comments.get(view.comment_id, opts.ws_id))
   if opts.keep_open ~= true then
-    comment_float.close({ restore_focus = true })
+    comments.close_float({ restore_focus = true })
   end
   return created
 end
