@@ -8,75 +8,9 @@ local function with_workspace(prefix, rules, fn)
     fn = rules
     rules = nil
   end
-
-  local orig_cwd = vim.fn.getcwd()
-  local orig_cols = vim.o.columns
-  local orig_diffopt = vim.o.diffopt
-  local orig_showtabline = vim.o.showtabline
-  local orig_tabline = vim.o.tabline
-  local orig_mapleader = vim.g.mapleader
-  local run_dir = nil
-
-  local ok, err = pcall(function()
-    run_dir = helpers.make_temp_dir(prefix)
-    local repo = helpers.make_git_repo(run_dir, "repo")
-    local cmd = { "python3", "-u", helpers.MOCK_PI }
-    local rules_path = nil
-    if rules then
-      rules_path = run_dir .. "/.mock-reply-rules.json"
-      vim.fn.writefile({ vim.json.encode(rules) }, rules_path)
-      table.insert(cmd, "--reply-rules")
-      table.insert(cmd, rules_path)
-    end
-
-    vim.g.mapleader = " "
-    pide.setup({ agent = { command = cmd } })
-    local ws = assert(require("pide.workspace").open_default(repo, { silent = true }))
-    fn(ws, repo, { run_dir = run_dir, rules_path = rules_path })
+  helpers.with_workspace({ prefix = prefix, reply_rules = rules }, function(ctx)
+    fn(ctx.ws, ctx.repo, ctx)
   end)
-
-  local cleanup_errs = {}
-  local function cleanup_step(label, step_fn)
-    local c_ok, c_err = pcall(step_fn)
-    if not c_ok then
-      table.insert(cleanup_errs, string.format("%s: %s", label, tostring(c_err)))
-    end
-  end
-
-  cleanup_step("reset_all_modules", helpers.reset_all_modules)
-  cleanup_step("restore_options", function()
-    vim.o.columns = orig_cols
-    vim.o.diffopt = orig_diffopt
-    vim.o.showtabline = orig_showtabline
-    vim.o.tabline = orig_tabline
-    vim.g.mapleader = orig_mapleader
-  end)
-  cleanup_step("cleanup_nvim", function()
-    helpers.cleanup_nvim(orig_cwd)
-    assert(vim.fn.getcwd() == orig_cwd, "failed to restore cwd to " .. orig_cwd)
-  end)
-  if run_dir then
-    cleanup_step("delete_temp_dir", function()
-      assert(vim.fn.delete(run_dir, "rf") == 0, "failed to delete temp dir: " .. run_dir)
-    end)
-  end
-
-  if not ok then
-    if #cleanup_errs > 0 then
-      error(
-        string.format(
-          "%s\ncleanup failed:\n  %s",
-          tostring(err),
-          table.concat(cleanup_errs, "\n  ")
-        ),
-        0
-      )
-    end
-    error(err, 0)
-  end
-  if #cleanup_errs > 0 then
-    error("cleanup failed:\n  " .. table.concat(cleanup_errs, "\n  "), 0)
-  end
 end
 
 local tests = {}
