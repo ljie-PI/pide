@@ -370,9 +370,9 @@ test(
       assert(tabline.open_thread(th1.id))
 
       local layout = assert(views.current_thread_windows())
-      assert(vim.wo[layout.twin].winbar:find("_open_more_menu", 1, true))
+      assert(vim.wo[layout.twin].winbar:find("_click_more_menu", 1, true))
       assert(vim.wo[layout.twin].winbar:find("Comments(2)", 1, true))
-      assert(vim.wo[layout.cwin].winbar:find("_open_model_picker", 1, true))
+      assert(vim.wo[layout.cwin].winbar:find("_click_model_picker", 1, true))
 
       vim.api.nvim_set_current_win(layout.twin)
       vim.api.nvim_feedkeys(".", "x", false)
@@ -399,8 +399,24 @@ test(
       vim.api.nvim_win_set_width(layout.twin, 45)
       views.refresh_winbars()
       assert(not vim.wo[layout.twin].winbar:find("pide://thread/", 1, true))
-      assert(vim.wo[layout.twin].winbar:find("_open_more_menu", 1, true))
+      assert(vim.wo[layout.twin].winbar:find("_click_more_menu", 1, true))
       nav.close_nav()
+
+      -- Verify ui.configure_actions idempotent overwrite, safe missing-action fallback, and reset.
+      local ui = require("pide.ui")
+      local calls = 0
+      ui.configure_actions({
+        open_more_menu = function()
+          calls = calls + 1
+        end,
+      })
+      ui._click_more_menu()
+      assert(calls == 1)
+      ui.configure_actions({})
+      ui._click_more_menu()
+      assert(calls == 1, "reconfiguring without action must safely no-op")
+      ui.reset()
+      ui._click_model_picker()
     end)
   end
 )

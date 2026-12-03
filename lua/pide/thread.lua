@@ -1,6 +1,6 @@
 --- Thread lifecycle, run control, unified queue rollback, and workspace recovery (ADR-0001/0002).
 local buffer_guard = require("pide.buffer_guard")
-local pide = require("pide")
+local config = require("pide.config")
 local process = require("pide.process")
 local thread_fork = require("pide.thread_fork")
 local thread_queue = require("pide.thread_queue")
@@ -11,6 +11,8 @@ local util = require("pide.util")
 local workspace = require("pide.workspace")
 
 local M = {}
+
+M.THINKING_LEVELS = { "off", "minimal", "low", "medium", "high", "xhigh" }
 
 local threads = {}
 local thread_order = {}
@@ -157,7 +159,7 @@ function M.create(opts)
   local function non_empty(val)
     return type(val) == "string" and val ~= "" and val or nil
   end
-  local cfg = pide.config.agent or {}
+  local cfg = config.get().agent or {}
   local opt_model = non_empty(opts.model)
   local opt_provider = non_empty(opts.provider)
   local model = opt_model or non_empty(cfg.model)
@@ -434,7 +436,7 @@ function M.available_models(thread_id)
   end
 
   if #choices == 0 then
-    local configured = pide.config.agent and pide.config.agent.models or nil
+    local configured = config.get().agent and config.get().agent.models or nil
     for _, m in ipairs(type(configured) == "table" and configured or DEFAULT_MODELS) do
       if type(m) == "table" then
         add_model(m.provider, m.id)

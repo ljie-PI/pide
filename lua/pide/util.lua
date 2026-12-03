@@ -130,6 +130,15 @@ function M.truncate_display_width(text, max_width)
   return vim.trim(vim.fn.strcharpart(collapsed, 0, lo)) .. "..."
 end
 
+---@param text string|nil
+---@return string[]
+function M.split_lines(text)
+  if not text or text == "" then
+    return {}
+  end
+  return vim.split(tostring(text):gsub("\r\n", "\n"), "\n", { plain = true })
+end
+
 ---@param msg string
 ---@param level integer
 function M.notify(msg, level)

@@ -1,9 +1,8 @@
 --- Three-step keyboard Handoff Merge wizard (`<leader>am`, `pide://merge`) over `view_stack`.
+local config = require("pide.config")
 local floats = require("pide.floats")
-local menus = require("pide.menus")
 local merge = require("pide.merge")
 local merge_wizard_format = require("pide.merge_wizard_format")
-local pide = require("pide")
 local send_keys = require("pide.send_keys")
 local thread = require("pide.thread")
 local util = require("pide.util")
@@ -311,7 +310,7 @@ local function pick_thinking(st)
     return
   end
   local items = { { header = true, label = "Thinking Level" } }
-  for _, level in ipairs(menus.THINKING_LEVELS) do
+  for _, level in ipairs(thread.THINKING_LEVELS) do
     local active = (level == st.thinking) and " *" or ""
     table.insert(items, {
       level = level,
@@ -369,7 +368,7 @@ local function open_summary_editor(st)
     return
   end
 
-  local resolved_keys = send_keys.resolve_or_default(pide.config.keys)
+  local resolved_keys = send_keys.resolve_or_default(config.get().keys)
   local footer = string.format("%s save · Esc cancel", send_keys.format_hint(resolved_keys))
   local lines = vim.split(st.summary_text or "", "\n", { plain = true })
 
@@ -422,7 +421,7 @@ local function open_summary_editor(st)
   end
 
   -- ADR-0004: bind default send key + unconditional fallback; insert <CR> stays a native newline.
-  local _, key_err = send_keys.bind_composer(handle.buf, pide.config.keys, save)
+  local _, key_err = send_keys.bind_composer(handle.buf, config.get().keys, save)
   if key_err then
     util.notify(key_err .. " (using safe defaults)", vim.log.levels.WARN)
   end

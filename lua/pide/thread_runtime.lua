@@ -1,7 +1,7 @@
 --- Per-thread Pi RPC runtime, event state machine, busy/Progress reporting, and abort fencing.
 local agent = require("pide.agent")
 local buffer_guard = require("pide.buffer_guard")
-local pide = require("pide")
+local config = require("pide.config")
 local thread_queue = require("pide.thread_queue")
 local thread_store = require("pide.thread_store")
 local transcript = require("pide.transcript")
@@ -383,7 +383,7 @@ function Runtime:ensure_client(opts)
   end
 
   local client, err = agent.spawn({
-    command = opts.command or pide.config.agent.command,
+    command = opts.command or config.get().agent.command,
     cwd = ws.root,
     session_dir = ws.root .. "/.pide/sessions",
     session_file = th.session_file,

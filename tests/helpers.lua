@@ -99,6 +99,7 @@ end
 function M.reset_all_modules()
   require("pide.keys").reset()
   require("pide.menus").reset()
+  require("pide.ui").reset()
   require("pide.comment_float").reset()
   require("pide.comment_dock").reset()
   require("pide.comment_dispatch").reset()

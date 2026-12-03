@@ -5,23 +5,8 @@ local repo_root = vim.fn.fnamemodify(source, ":p:h:h")
 
 local ASSERT_ALL_6_DOMAINS_CLOSED = false
 
--- Baseline L0-L3 -> L4 edges; emptied in #61 (T02a).
-local LEGACY_LAYER_ALLOWLIST = {
-  ["lua_require:pide.agent->pide"] = true,
-  ["lua_require:pide.thread->pide"] = true,
-  ["lua_require:pide.thread_runtime->pide"] = true,
-  ["lua_require:pide.thread_fork->pide"] = true,
-  ["lua_require:pide.views->pide"] = true,
-  ["vlua_callback:pide.views->pide.menus"] = true,
-  ["lua_require:pide.thread_actions->pide"] = true,
-  ["lua_require:pide.thread_actions->pide.menus"] = true,
-  ["lua_require:pide.thread_tree->pide.keys"] = true,
-  ["lua_require:pide.comment_float->pide"] = true,
-  ["lua_require:pide.merge->pide"] = true,
-  ["lua_require:pide.merge_summary->pide"] = true,
-  ["lua_require:pide.merge_wizard->pide"] = true,
-  ["lua_require:pide.merge_wizard->pide.menus"] = true,
-}
+-- Cleared in #61 (T02a): zero L0-L3 -> L4 edges remain.
+local LEGACY_LAYER_ALLOWLIST = {}
 
 -- Baseline intra-domain cycle back-edge; emptied in #46 (T08).
 local LEGACY_INTRA_CYCLE_ALLOWLIST = {

@@ -1,8 +1,8 @@
 --- Ephemeral Pi handoff synthesis runner with deterministic 7-section fallback.
 local agent = require("pide.agent")
+local config = require("pide.config")
 local merge_collect = require("pide.merge_collect")
 local merge_format = require("pide.merge_format")
-local pide = require("pide")
 local transcript = require("pide.transcript")
 
 local M = {}
@@ -94,7 +94,7 @@ function M.generate_summary(bundle, opts)
   -- Spawn an ephemeral, tool-less Pi process (--no-session --no-tools) so synthesis never
   -- pollutes `.pide/sessions/` or mutates source workspaces.
   local client, spawn_err = agent.spawn({
-    command = opts.command or pide.config.agent.command,
+    command = opts.command or config.get().agent.command,
     cwd = cwd,
     no_session = opts.session_dir == nil,
     no_tools = true,

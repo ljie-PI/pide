@@ -1,41 +1,33 @@
 --- Top-level configuration and entrypoint for pide.nvim.
+local config = require("pide.config")
+
 local M = {}
 
-local defaults = {
-  agent = {
-    command = { "pi" },
-    provider = nil,
-    model = nil,
-    thinking = nil,
-    models = nil,
-  },
-  keys = {
-    prefix = "<leader>a",
-    send_key = "<C-CR>",
-    composer_send_fallback = "<C-x><CR>",
-  },
-}
-
-M.config = vim.deepcopy(defaults)
-
----@param command string|string[]|nil
----@return string[]
-function M.normalize_command(command)
-  if type(command) == "string" then
-    return { command }
-  end
-  if type(command) == "table" then
-    return vim.deepcopy(command)
-  end
-  return {}
-end
+M.config = config.get()
+M.normalize_command = config.normalize_command
 
 ---@param opts? table
 ---@return table
 function M.setup(opts)
-  local merged = vim.tbl_deep_extend("force", vim.deepcopy(defaults), opts or {})
-  merged.agent.command = M.normalize_command(merged.agent.command)
+  local merged = config.apply(opts)
   M.config = merged
+  require("pide.ui").configure_actions({
+    open_more_menu = function(thread_id)
+      return require("pide.menus").open_more_menu(thread_id)
+    end,
+    open_model_picker = function(thread_id)
+      return require("pide.menus").open_model_picker(thread_id)
+    end,
+    open_merge = function()
+      return require("pide.keys").dispatch_key("m")
+    end,
+    toggle_comments = function()
+      return require("pide.comment_dock").toggle()
+    end,
+    format_comments_badge = function(th)
+      return require("pide.comment_dock").winbar_segment(th)
+    end,
+  })
   require("pide.tabline").enable()
   require("pide.keys").setup(merged.keys)
   require("pide.comment_anchors").enable()
