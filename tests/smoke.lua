@@ -87,5 +87,11 @@ end
 
 assert_docs_match_phase1_commands()
 
+local source = debug.getinfo(1, "S").source:gsub("^@", "")
+local repo_root = vim.fn.fnamemodify(source, ":p:h:h")
+local arch_guard = dofile(repo_root .. "/tests/arch_guard.lua")
+arch_guard.run_self_tests()
+arch_guard.run_guard(repo_root)
+
 print("pide.nvim smoke tests passed")
 vim.cmd("qall!")
