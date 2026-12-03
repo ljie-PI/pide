@@ -26,6 +26,17 @@ Plan documents are working notes in `doc/plans/`, git-tracked; delete them when 
 
 Glossary and ADRs live in this file, created lazily when terms or decisions are actually resolved (typically via `/domain-modeling`) — no empty placeholders upfront. Name domain concepts exactly as the glossary defines them; if a term is missing, reconsider the language or note the gap. Output contradicting an ADR must surface it explicitly (e.g. "> _Contradicts ADR-0007 (…), worth reopening because…_"), never override silently.
 
+### Module Architecture
+
+`lua/pide/` follows a strict 4-layer acyclic DAG across 6 closed domain directories, enforced with zero exemptions by `tests/smoke.lua` (`tests/arch_guard.lua`, Rules 1–3, 4a, and 4b):
+
+- **L0 (`config`, `lifecycle`, `process`, `util`)**: zero upward dependencies; `config` stores defaults/live settings written only by `pide.setup()`, `lifecycle` provides ordered enable / reverse reset / error aggregation, `process` owns detached process-group teardown (ADR-0002).
+- **L1 (`workspace/`, `thread/`)**: `workspace/init.lua` (`pide.workspace`) encapsulates `.pide/` storage, single-writer locks, buffer guard, and cycle-free `source.lua` primitives; `thread/init.lua` (`pide.thread`) encapsulates Pi JSONL RPC transport, queue rollback, explicit fork, and `run_ephemeral`.
+- **L2 (`ui/`, `comments/`)**: `ui/init.lua` (`pide.ui`) coordinates tabline, dual-buffer views, docks, floats, and thin `tab_session` with leaf `ui/actions.lua` (submodules never `require("pide.ui")`); `comments/init.lua` (`pide.comments`) owns `[C-<id>]` state (`comments/state.lua`), relocation, dispatch, and dock/float adapters.
+- **L3 (`review/` ∥ `merge/`)**: parallel workflow domains with zero mutual dependency (`review/session.lua` privatizes diff sessions while `review/init.lua` preserves `not suspended` `diffopt` restore; `merge/synthesizer.lua` consumes `pide.thread.run_ephemeral`).
+- **L4 (`plugin/pide.lua`, `init`, `keys`, `menus`, `health`)**: `init.lua` is the sole composition root registering lifecycle hooks and injecting typed UI/comment callbacks.
+- **Testing seam & boundary**: Cross-domain code and tests call `<domain>/init.lua` only (white-box internal access is bounded to `tests/test_workspace.lua` and `tests/test_agent.lua` for ADR-0001/0002/0005 verification). Headless `make test` runs against `tests/mock_pi.py` and never substitutes for manual real-terminal (ADR-0004) or live Pi model/OAuth verification (ADR-0005).
+
 ## Glossary
 
 _(No entries yet. Add domain terms here as they get resolved via `/domain-modeling`.)_

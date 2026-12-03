@@ -208,7 +208,7 @@ Editable `Modified` buffers keep all native Vim keys untouched. Read-only `Base`
 
 ## Configuration
 
-Defaults (verbatim from `lua/pide/init.lua`):
+Defaults (verbatim from `lua/pide/config.lua`):
 
 ```lua
 require("pide").setup({
@@ -233,13 +233,28 @@ require("pide").setup({
 - `keys.prefix`: Global prefix key (default `"<leader>a"`).
 - `keys.send_key` / `keys.composer_send_fallback`: Primary and unconditional fallback send/save keys for Composer and editor floats.
 
+## Architecture
+
+`lua/pide/` is organized into a strict 4-layer acyclic DAG enforced by `tests/smoke.lua` (`tests/arch_guard.lua`, zero exemptions):
+
+- **L0 Host Primitives**: `config`, `lifecycle`, `process`, `util`
+- **L1 Core State Domains**: `workspace/` (`pide.workspace`), `thread/` (`pide.thread`)
+- **L2 UI & Comments Domains**: `ui/` (`pide.ui`), `comments/` (`pide.comments`)
+- **L3 Parallel Workflow Domains**: `review/` (`pide.review`) ∥ `merge/` (`pide.merge`)
+- **L4 Composition Root & Entrypoints**: `plugin/pide.lua`, `init`, `keys`, `menus`, `health`
+
+All cross-domain callers enter strictly through `<domain>/init.lua` facades (`require("pide.<domain>")`). Repository specs and help docs remain at `doc/prd.md`, `doc/ui.html`, and `doc/pide.txt`.
+
 ## Development & Testing
 
 ```sh
-make test    # Run all headless Neovim test suites (including E2E and perf benchmark)
+make test    # Run all headless Neovim test suites (smoke guard, E2E, and perf benchmark)
 make check   # Run luacheck and stylua --check across lua/, plugin/, tests/
 make format  # Format all Lua files with stylua
+nvim --headless -u tests/minimal_init.lua -l tests/audit_arch.lua  # Print architecture audit
 ```
+
+> **Verification boundary**: Automated suites run headless Neovim against the offline `tests/mock_pi.py` RPC stub. Passing `make test` does **not** substitute for manual real-terminal key-protocol verification (ADR-0004) or live Pi model/OAuth end-to-end verification (ADR-0005).
 
 ## License
 
