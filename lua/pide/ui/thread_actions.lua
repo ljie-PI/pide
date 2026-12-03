@@ -1,12 +1,12 @@
 --- Thread/Composer buffer-local keymaps and `:PideSend` dispatch.
-local buffers = require("pide.buffers")
-local citations = require("pide.citations")
+local buffers = require("pide.ui.buffers")
+local citations = require("pide.ui.citations")
 local config = require("pide.config")
-local send_keys = require("pide.send_keys")
+local send_keys = require("pide.ui.send_keys")
 local thread = require("pide.thread")
-local ui_actions = require("pide.ui_actions")
+local ui_actions = require("pide.ui.actions")
 local util = require("pide.util")
-local views = require("pide.views")
+local views = require("pide.ui.views")
 local workspace = require("pide.workspace")
 
 local M = {}

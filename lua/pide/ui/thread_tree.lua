@@ -1,9 +1,9 @@
 --- Minimal read-only Thread Tree view (`<leader>at`, `pide://tree/<id>`) over `view_stack`.
-local tabline = require("pide.tabline")
+local tabline = require("pide.ui.tabline")
 local thread = require("pide.thread")
-local ui_actions = require("pide.ui_actions")
+local ui_actions = require("pide.ui.actions")
 local util = require("pide.util")
-local view_stack = require("pide.view_stack")
+local view_stack = require("pide.ui.view_stack")
 local workspace = require("pide.workspace")
 
 local M = {}

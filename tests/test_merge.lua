@@ -144,11 +144,10 @@ test(
   "same-Workspace Merge auto-reuses workspace, synthesizes via Pi, and opens idle Thread tab",
   function()
     with_workspace("same-ws", function(ws)
-      local buffers = require("pide.buffers")
       local comments = require("pide.comments")
       local merge = require("pide.merge")
       local thread = require("pide.thread")
-      local views = require("pide.views")
+      local ui = require("pide.ui")
 
       local s1 = assert(thread.create({
         ws_id = ws.id,
@@ -233,8 +232,8 @@ test(
       )
 
       -- Opened as active Thread tab showing `## Handoff Context`.
-      assert(views.active_thread_id() == merged.id)
-      local bufs = assert(buffers.get_buffers(merged.id))
+      assert(ui.active_thread_id() == merged.id)
+      local bufs = assert(ui.buffers.get_buffers(merged.id))
       local tlines = table.concat(vim.api.nvim_buf_get_lines(bufs.tbuf, 0, -1, false), "\n")
       assert(tlines:find("## Handoff Context", 1, true))
       assert(tlines:find("## Shared Goal", 1, true))
@@ -248,7 +247,7 @@ test(
     with_workspace("cross-ws", function(ws_def, repo)
       local merge = require("pide.merge")
       local thread = require("pide.thread")
-      local views = require("pide.views")
+      local ui = require("pide.ui")
       local workspace = require("pide.workspace")
 
       local ws_man = assert(workspace.create_managed({
@@ -293,7 +292,7 @@ test(
       assert(m_existing.ws_id == ws_man.id and m_existing.target_workspace_id == ws_man.id)
       assert(m_existing.status == "idle")
       assert(workspace.current().id == ws_man.id)
-      assert(views.active_thread_id() == m_existing.id)
+      assert(ui.active_thread_id() == m_existing.id)
 
       -- Option 2: create a brand-new Managed Workspace on the fly.
       local m_new, err2, info2 = merge.merge_threads({
@@ -314,7 +313,7 @@ test(
       assert(m_new.ws_id == created_ws.id and m_new.target_workspace_id == created_ws.id)
       assert(m_new.status == "idle")
       assert(workspace.current().id == created_ws.id)
-      assert(views.active_thread_id() == m_new.id)
+      assert(ui.active_thread_id() == m_new.id)
       assert_all_sections(m_new.included_summary)
     end)
   end
@@ -676,8 +675,7 @@ test(
       local menus = require("pide.menus")
       local merge = require("pide.merge")
       local thread = require("pide.thread")
-      local view_stack = require("pide.view_stack")
-      local views = require("pide.views")
+      local ui = require("pide.ui")
       local workspace = require("pide.workspace")
 
       local ws_man = assert(workspace.create_managed({
@@ -796,7 +794,7 @@ test(
       -- Cancel with `q`: restores exact pre-entry code file and cursor with zero mutations.
       vim.api.nvim_feedkeys("q", "x", false)
       assert(merge.current_wizard() == nil)
-      assert(view_stack.depth() == 0)
+      assert(ui.view_stack_depth() == 0)
       assert(vim.api.nvim_get_current_buf() == code_buf)
       local cur = vim.api.nvim_win_get_cursor(0)
       assert(cur[1] == 3 and cur[2] == 2)
@@ -835,10 +833,10 @@ test(
       local created = assert(wiz2.created_thread)
       assert(created.origin == "merge" and created.strategy == "handoff")
       assert(created.status == "idle")
-      assert(view_stack.depth(origin_tab) == 0, "origin tabpage stack must be popped cleanly")
+      assert(ui.view_stack_depth(origin_tab) == 0, "origin tabpage stack must be popped cleanly")
       assert(workspace.current().id == created.ws_id)
       assert(workspace.current().kind == "managed")
-      assert(views.active_thread_id() == created.id)
+      assert(ui.active_thread_id() == created.id)
     end)
   end
 )
@@ -849,18 +847,17 @@ test(
     with_workspace("wizard-same", function(ws)
       local merge = require("pide.merge")
       local thread = require("pide.thread")
-      local thread_tree = require("pide.thread_tree")
-      local view_stack = require("pide.view_stack")
+      local ui = require("pide.ui")
 
       assert(thread.create({ ws_id = ws.id, title = "SameA" }))
       assert(thread.create({ ws_id = ws.id, title = "SameB" }))
 
       -- Open Thread Tree first, then press `m` to push pide://merge on top of view_stack.
-      local tree = assert(thread_tree.open())
-      assert(view_stack.depth() == 1)
+      local tree = assert(ui.open_thread_tree())
+      assert(ui.view_stack_depth() == 1)
       vim.api.nvim_feedkeys("m", "x", false)
       local wiz = assert(merge.current_wizard())
-      assert(view_stack.depth() == 2)
+      assert(ui.view_stack_depth() == 2)
 
       -- Select both same-workspace sources -> Step 2 auto-selects workspace without `w`.
       vim.api.nvim_feedkeys(" j \r", "x", false)
@@ -898,7 +895,7 @@ test(
       assert(wiz.step == 1)
       vim.api.nvim_feedkeys("q", "x", false)
       assert(merge.current_wizard() == nil)
-      assert(view_stack.depth() == 1 and view_stack.top() == tree.frame)
+      assert(ui.view_stack_depth() == 1 and ui.top_view() == tree.frame)
     end)
   end
 )

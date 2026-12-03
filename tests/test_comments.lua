@@ -360,10 +360,8 @@ test(
   function()
     with_workspace("cm-floats", function(ws, repo)
       local comments = require("pide.comments")
-      local floats = require("pide.floats")
       local keys = require("pide.keys")
-      local tabline = require("pide.tabline")
-      local views = require("pide.views")
+      local ui = require("pide.ui")
 
       vim.cmd("edit " .. vim.fn.fnameescape(repo .. "/app.lua"))
       local code_win = vim.api.nvim_get_current_win()
@@ -410,7 +408,7 @@ test(
 
       -- Esc closes view and restores exact focus to code_win.
       vim.api.nvim_feedkeys(esc, "tx", false)
-      assert(comments.current_float() == nil and #floats.active_floats() == 0)
+      assert(comments.current_float() == nil and #ui.floats.active_floats() == 0)
       assert(vim.api.nvim_get_current_win() == code_win)
 
       -- 2. Visual multi-line selection cancel (<Esc>) creates nothing and restores focus.
@@ -498,8 +496,8 @@ test(
       assert(fu_prefill == "Please verify edge case\nwith nil")
 
       -- Switching tab auto-closes BOTH stacked floats and cleanly exits Insert mode.
-      assert(tabline.activate_tab(1))
-      assert(comments.current_float() == nil and #floats.active_floats() == 0)
+      assert(ui.activate_tab(1))
+      assert(comments.current_float() == nil and #ui.floats.active_floats() == 0)
       assert(vim.fn.mode() == "n")
 
       -- 7. Pressing `r` resolves comment and blocks `e` until `R` Reopen.
@@ -543,9 +541,9 @@ test(
       assert(comments.current_float().mode == "view")
       vim.api.nvim_feedkeys("t", "tx", false)
       assert(comments.current_float() == nil)
-      local tw = assert(views.current_thread_windows())
+      local tw = assert(ui.current_thread_windows())
       assert(vim.api.nvim_win_is_valid(tw.twin) and vim.api.nvim_win_is_valid(tw.cwin))
-      local tabs = tabline.list_tabs(ws.id)
+      local tabs = ui.list_tabs(ws.id)
       local has_file_tab = false
       for _, tab in ipairs(tabs) do
         if tab.kind == "file" and tab.bufnr == code_buf then

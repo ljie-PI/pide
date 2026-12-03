@@ -317,9 +317,8 @@ test(
       },
     }, function(ws, repo)
       local comments = require("pide.comments")
-      local floats = require("pide.floats")
       local thread = require("pide.thread")
-      local views = require("pide.views")
+      local ui = require("pide.ui")
 
       assert(comments.set_inflight_checker == nil)
       assert(comments.set_inflight_checker == nil)
@@ -372,7 +371,7 @@ test(
       assert(c1.anchor == "outdated", "pre-send relocation must mark rewritten c1 outdated")
       assert(c2.anchor == "anchored", "unchanged c2 must stay anchored")
       assert(vim.api.nvim_get_current_win() == code_win, "dispatch must not steal focus")
-      assert(views.active_thread_id() == nil, "dispatch must not switch active Thread")
+      assert(ui.active_thread_id() == nil, "dispatch must not switch active Thread")
 
       -- Verify prompt included !outdated flag for c1.
       local sent_prompt = th1.messages[1] and th1.messages[1].text or nil
@@ -401,7 +400,7 @@ test(
       assert(comments.toggle_selected(c3.id, ws.id))
       vim.api.nvim_set_current_win(st.win)
       vim.api.nvim_feedkeys("T", "tx", false)
-      local picker = assert(floats.active_floats()[1], "T must open centered target picker")
+      local picker = assert(ui.floats.active_floats()[1], "T must open centered target picker")
       -- Move down to "+ New independent Thread" (Active -> Thread One -> + New independent Thread).
       picker.move(1)
       picker.move(1)
@@ -412,7 +411,7 @@ test(
       vim.api.nvim_feedkeys("s", "tx", false)
       assert(#thread.list(ws.id) == 2, "Subset B must create Thread 2")
       assert(vim.api.nvim_get_current_win() == st.win, "s must not steal focus from Dock")
-      assert(views.active_thread_id() == nil, "s to new Thread must not switch active Thread")
+      assert(ui.active_thread_id() == nil, "s to new Thread must not switch active Thread")
       wait_for(function()
         return c3.confirmation == "pending"
       end, 5000, "waiting for [C-3] reply on Thread 2")
@@ -640,7 +639,7 @@ test(
     }, function(ws, repo)
       local comments = require("pide.comments")
       local thread = require("pide.thread")
-      local views = require("pide.views")
+      local ui = require("pide.ui")
 
       vim.cmd("edit " .. vim.fn.fnameescape(repo .. "/app.lua"))
       local app_buf = vim.api.nvim_get_current_buf()
@@ -687,8 +686,8 @@ test(
 
       -- `t` in Dock opens target Thread tab and Thread winbar shows Comments(1).
       vim.api.nvim_feedkeys("t", "tx", false)
-      assert(views.active_thread_id() == th1.id)
-      local layout = assert(views.current_thread_windows())
+      assert(ui.active_thread_id() == th1.id)
+      local layout = assert(ui.current_thread_windows())
       assert(vim.wo[layout.twin].winbar:find("Comments(1)", 1, true))
       assert(vim.wo[layout.twin].winbar:find("_click_toggle", 1, true))
 
@@ -1146,17 +1145,17 @@ test(
   function()
     with_workspace("dock-xws", function(ws1, _, ctx)
       local comments = require("pide.comments")
-      local tabline = require("pide.tabline")
       local thread = require("pide.thread")
+      local ui = require("pide.ui")
       local workspace = require("pide.workspace")
 
       local repo2 = helpers.make_git_repo(ctx.run_dir, "repo-2")
       local ws2 = assert(workspace.open_default(repo2, { silent = true }))
 
-      -- Make ws1 active and show th1 in views so views.active_thread_id() == th1.id.
+      -- Make ws1 active and show th1 in views so ui.active_thread_id() == th1.id.
       assert(workspace.switch(ws1.id))
       local th1 = assert(thread.create({ ws_id = ws1.id, title = "WS1Thread" }))
-      assert(tabline.open_thread(th1.id))
+      assert(ui.open_thread(th1.id))
 
       local c_ws2 = assert(comments.create_comment({
         ws_id = ws2.id,
@@ -1214,7 +1213,7 @@ test("pressing t in Dock on an unsent draft notifies without auto-creating a Thr
   with_workspace("dock-t-unsent", function(ws)
     local comments = require("pide.comments")
     local thread = require("pide.thread")
-    local views = require("pide.views")
+    local ui = require("pide.ui")
 
     local c1 = assert(comments.create_comment({
       ws_id = ws.id,
@@ -1240,7 +1239,7 @@ test("pressing t in Dock on an unsent draft notifies without auto-creating a Thr
     assert(ok_t, tostring(err_t))
 
     assert(#thread.list(ws.id) == 0, "t on unsent draft must not auto-create a Thread")
-    assert(views.active_thread_id() == nil)
+    assert(ui.active_thread_id() == nil)
     local found_notice = false
     for _, n in ipairs(notices) do
       if n.msg:find("Comment has no target Thread yet", 1, true) then

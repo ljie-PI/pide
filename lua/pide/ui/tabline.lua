@@ -1,9 +1,9 @@
 --- Per-Workspace flat buffer tabs, single two-layer tabline, and `active_ws_id` context.
-local tab_session = require("pide.tab_session")
+local tab_session = require("pide.ui.tab_session")
 local thread = require("pide.thread")
-local thread_actions = require("pide.thread_actions")
+local thread_actions = require("pide.ui.thread_actions")
 local util = require("pide.util")
-local views = require("pide.views")
+local views = require("pide.ui.views")
 local workspace = require("pide.workspace")
 
 local M = {}

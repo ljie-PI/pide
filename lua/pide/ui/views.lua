@@ -1,10 +1,10 @@
 --- Per-Tabpage dual-buffer Thread layout, `winfixbuf` management, and winbar formatting.
-local buffers = require("pide.buffers")
+local buffers = require("pide.ui.buffers")
 local config = require("pide.config")
-local send_keys = require("pide.send_keys")
-local tab_session = require("pide.tab_session")
+local send_keys = require("pide.ui.send_keys")
+local tab_session = require("pide.ui.tab_session")
 local thread = require("pide.thread")
-local ui_actions = require("pide.ui_actions")
+local ui_actions = require("pide.ui.actions")
 local util = require("pide.util")
 
 local M = {}

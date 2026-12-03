@@ -1,16 +1,17 @@
 --- Public UI facade orchestrating tabs, dual-buffer Thread views, docks, view stack, and floats.
-local buffers = require("pide.buffers")
-local floats = require("pide.floats")
-local nav = require("pide.nav")
-local selection_ask = require("pide.selection_ask")
-local send_keys = require("pide.send_keys")
-local tab_session = require("pide.tab_session")
-local tabline = require("pide.tabline")
-local thread_actions = require("pide.thread_actions")
-local thread_tree = require("pide.thread_tree")
-local ui_actions = require("pide.ui_actions")
-local view_stack = require("pide.view_stack")
-local views = require("pide.views")
+local buffers = require("pide.ui.buffers")
+local citations = require("pide.ui.citations")
+local floats = require("pide.ui.floats")
+local nav = require("pide.ui.nav")
+local selection_ask = require("pide.ui.selection_ask")
+local send_keys = require("pide.ui.send_keys")
+local tab_session = require("pide.ui.tab_session")
+local tabline = require("pide.ui.tabline")
+local thread_actions = require("pide.ui.thread_actions")
+local thread_tree = require("pide.ui.thread_tree")
+local ui_actions = require("pide.ui.actions")
+local view_stack = require("pide.ui.view_stack")
+local views = require("pide.ui.views")
 
 local M = {}
 
@@ -34,7 +35,9 @@ end
 M.configure_actions = ui_actions.configure
 M.on_tab_closed = tab_session.on_tab_closed
 M.prune_invalid_tabs = tab_session.prune_invalid_tabs
+M.parse_uri = tab_session.parse_uri
 M._render_tabline = tabline.render
+M.render_tabline = tabline.render
 M._click_tab = tabline._click_tab
 M._click_thread_chip = tabline._click_thread_chip
 
@@ -58,32 +61,55 @@ end
 M.open_thread = tabline.open_thread
 M.fork_and_open = tabline.fork_and_open
 M.activate_tab = tabline.activate_tab
+M.active_tab = tabline.active_tab
+M.list_tabs = tabline.list_tabs
 M.cycle_tab = tabline.cycle_tab
 M.active_ws_id = tabline.active_ws_id
 M.resolve_active_thread = tabline.resolve_active_thread
+M.register_file_tab = tabline.register_file_tab
 M.register_diff_tab = tabline.register_diff_tab
 M.set_active_diff_tab = tabline.set_active_diff_tab
 M.set_active_tab_index = tabline.set_active_index
+M.on_before_tab_switch = tabline.on_before_switch
 M.on_after_tab_switch = tabline.on_after_switch
 
 M.active_thread_id = views.active_thread_id
+M.current_thread_windows = views.current_thread_windows
 M.is_thread_visible = views.is_thread_visible
 M.refresh_winbars = views.refresh_winbars
 M.sync_composer = buffers.sync_composer_from_thread
 M.send_command = thread_actions.send_command
+M.extract_citations = citations.extract
 M.open_selection_ask = selection_ask.open
+M.capture_selection_ref = selection_ask.capture_ref
 M.open_thread_tree = thread_tree.open
 M.toggle_thread_tree = thread_tree.toggle
+M.current_thread_tree = thread_tree.current
 
+M.open_nav = nav.open_nav
 M.toggle_nav = nav.toggle_nav
 M.close_nav = nav.close_nav
+M.current_nav = nav.current_nav
 M.is_nav_open = nav.is_nav_open
 M.on_nav_toggle = nav.on_toggle
+M.open_queue_shelf = nav.open_queue_shelf
+M.close_queue_shelf = nav.close_queue_shelf
 M.toggle_queue_shelf = nav.toggle_queue_shelf
+M.current_queue_shelf = nav.current_queue_shelf
 M.push_view = view_stack.push_view
 M.pop_view = view_stack.pop_view
 M.drop_view_frame = view_stack.drop_frame
 M.top_view = view_stack.top
+M.view_stack_depth = view_stack.depth
+
+M.buffers = {
+  get_buffers = buffers.get_buffers,
+  get_stats = buffers.get_stats,
+  composer_text = buffers.composer_text,
+  set_composer_text = buffers.set_composer_text,
+  prepend_history = buffers.prepend_history,
+  append_stream_delta = buffers.append_stream_delta,
+}
 
 M.floats = {
   open = floats.open,
@@ -92,6 +118,7 @@ M.floats = {
   open_input = floats.open_input,
   close_overlays = views.close_floating_overlays,
   leave_insert = floats.leave_insert,
+  active_floats = floats.active_floats,
 }
 
 M.send_keys = {

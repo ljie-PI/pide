@@ -67,8 +67,8 @@ local function build_long_messages(target_lines)
 end
 
 local function assert_initial_lazy_load(th, tbuf, twin)
-  local buffers = require("pide.buffers")
-  local stats = assert(buffers.get_stats(th.id))
+  local ui = require("pide.ui")
+  local stats = assert(ui.buffers.get_stats(th.id))
   assert(
     stats.total_lines >= 5000,
     "expected >= 5,000 transcript lines, got " .. tostring(stats.total_lines)
@@ -110,14 +110,14 @@ local function assert_cursor_moved_auto_prepend(tbuf, twin)
 end
 
 local function assert_ts_degradation_above_2k(th, tbuf, twin)
-  local buffers = require("pide.buffers")
+  local ui = require("pide.ui")
   while vim.api.nvim_buf_line_count(tbuf) <= 2000 do
-    if buffers.prepend_history(th.id, 500) == 0 then
+    if ui.buffers.prepend_history(th.id, 500) == 0 then
       break
     end
   end
   local degraded_lines = vim.api.nvim_buf_line_count(tbuf)
-  local stats = assert(buffers.get_stats(th.id))
+  local stats = assert(ui.buffers.get_stats(th.id))
   assert(degraded_lines > 2000)
   assert(stats.ts_degraded == true, "TS degradation must trigger above 2,000 lines")
   assert(vim.wo[twin].foldenable == false, "foldenable must turn off above 2,000 lines")
@@ -130,7 +130,7 @@ local function assert_ts_degradation_above_2k(th, tbuf, twin)
 end
 
 local function measure_streaming_burst(th, tbuf, stats_before)
-  local buffers = require("pide.buffers")
+  local ui = require("pide.ui")
   local total_chunks = 200
   local interval_ms = 5
   local emitted = 0
@@ -146,7 +146,7 @@ local function measure_streaming_burst(th, tbuf, stats_before)
         return
       end
       emitted = emitted + 1
-      buffers.append_stream_delta(th.id, "text_delta", string.format("chunk-%03d ", emitted))
+      ui.buffers.append_stream_delta(th.id, "text_delta", string.format("chunk-%03d ", emitted))
       if emitted >= total_chunks then
         stream_done = true
         stop_timer(timer)
@@ -162,7 +162,7 @@ local function measure_streaming_burst(th, tbuf, stats_before)
   assert(ok_stream, "timed out waiting for 200-chunk streaming burst to flush")
   assert(emitted == total_chunks, "timer callback must not overrun total_chunks")
 
-  local stats_after = assert(buffers.get_stats(th.id))
+  local stats_after = assert(ui.buffers.get_stats(th.id))
   local full_delta = stats_after.full_renders - stats_before.full_renders
   local tail_delta = stats_after.tail_updates - stats_before.tail_updates
   assert(
@@ -194,30 +194,28 @@ local function measure_streaming_burst(th, tbuf, stats_before)
 end
 
 local function assert_tab_switch_preserves_state(th, twin, app_buf)
-  local buffers = require("pide.buffers")
-  local tabline = require("pide.tabline")
-  local views = require("pide.views")
+  local ui = require("pide.ui")
 
-  buffers.set_composer_text(th.id, "perf draft line 1\nperf draft line 2")
+  ui.buffers.set_composer_text(th.id, "perf draft line 1\nperf draft line 2")
   vim.api.nvim_set_current_win(twin)
   vim.api.nvim_win_set_cursor(twin, { 1200, 0 })
   local saved_scroll = vim.api.nvim_win_call(twin, vim.fn.winsaveview)
-  local full_before = buffers.get_stats(th.id).full_renders
+  local full_before = ui.buffers.get_stats(th.id).full_renders
 
-  assert(tabline.activate_tab(1))
+  assert(ui.activate_tab(1))
   assert(vim.api.nvim_get_current_buf() == app_buf)
   assert(vim.wo[0].foldenable == true, "code file tab must restore foldenable")
 
-  assert(tabline.activate_tab(2))
-  local restored_layout = assert(views.current_thread_windows())
+  assert(ui.activate_tab(2))
+  local restored_layout = assert(ui.current_thread_windows())
   local restored_scroll = vim.api.nvim_win_call(restored_layout.twin, vim.fn.winsaveview)
-  local full_delta = buffers.get_stats(th.id).full_renders - full_before
+  local full_delta = ui.buffers.get_stats(th.id).full_renders - full_before
 
   assert(
     full_delta == 0,
     "tab switch back to 5k Thread must trigger zero re-renders, got " .. full_delta
   )
-  assert(buffers.composer_text(th.id) == "perf draft line 1\nperf draft line 2")
+  assert(ui.buffers.composer_text(th.id) == "perf draft line 1\nperf draft line 2")
   assert(
     restored_scroll.lnum == saved_scroll.lnum and restored_scroll.topline == saved_scroll.topline,
     "tab switch must preserve transcript cursor and topline scroll position"
@@ -227,10 +225,8 @@ end
 
 local function run_benchmark()
   helpers.with_workspace({ prefix = "perf", repo_name = "perf-repo" }, function(ctx)
-    local buffers = require("pide.buffers")
-    local tabline = require("pide.tabline")
     local thread = require("pide.thread")
-    local views = require("pide.views")
+    local ui = require("pide.ui")
 
     vim.cmd("edit " .. vim.fn.fnameescape(ctx.repo .. "/app.lua"))
     local app_buf = vim.api.nvim_get_current_buf()
@@ -240,10 +236,10 @@ local function run_benchmark()
       title = "Perf5k",
       messages = build_long_messages(5200),
     }))
-    assert(tabline.open_thread(th.id))
+    assert(ui.open_thread(th.id))
 
-    local bufs = assert(buffers.get_buffers(th.id))
-    local layout = assert(views.current_thread_windows())
+    local bufs = assert(ui.buffers.get_buffers(th.id))
+    local layout = assert(ui.current_thread_windows())
 
     local stats_init, init_loaded = assert_initial_lazy_load(th, bufs.tbuf, layout.twin)
     assert_cursor_moved_auto_prepend(bufs.tbuf, layout.twin)
