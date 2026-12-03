@@ -1,5 +1,4 @@
 --- Deterministic source, comment, and verification-evidence collector for Handoff Merge.
-local citations = require("pide.citations")
 local comments = require("pide.comments")
 local workspace = require("pide.workspace")
 
@@ -37,7 +36,7 @@ local function add_unique(list, value)
 end
 
 local function collect_citations(text, base_dir, links)
-  for _, cite in ipairs(citations.extract_all(text, base_dir)) do
+  for _, cite in ipairs(workspace.extract_citations(text, base_dir)) do
     add_unique(links, cite.label)
   end
 end
