@@ -77,9 +77,13 @@ function M.format_batch_prompt(comment_list, target_thread)
     local is_follow_up = c.persisted == "sent"
     local same_thread = is_follow_up and target_thread and c.target_thread_id == target_thread.id
     local kind_tag = is_follow_up and "follow-up" or "comment"
-    local side_desc = c.side == "base"
-        and string.format("base (base_ref: %s)", tostring(c.base_ref or "unknown"))
-      or (c.side or "modified")
+    local side_desc
+    if c.side == "base" or (c.source_type == "diff" and c.base_ref) then
+      side_desc =
+        string.format("%s (base_ref: %s)", c.side or "modified", tostring(c.base_ref or "unknown"))
+    else
+      side_desc = c.side or "modified"
+    end
     local anchor_desc = c.anchor == "outdated" and "outdated (!outdated)"
       or (c.anchor or "anchored")
     local quote = (c.anchor == "outdated" and c.snapshot and c.snapshot.quote) or c.quote or ""

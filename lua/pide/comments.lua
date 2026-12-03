@@ -67,6 +67,7 @@ M.relative_path = comment_store.relative_path
 
 local VALID_SOURCE_TYPES = { file = true, diff = true, plan = true }
 local VALID_SIDES = { modified = true, base = true }
+local VALID_ANCHORS = { anchored = true, moved = true, outdated = true }
 local VALID_ROLES = { user = true, agent = true }
 
 local store_by_ws = {}
@@ -247,7 +248,8 @@ function M.create_comment(opts)
     return nil, "invalid source_type: " .. tostring(source_type)
   end
 
-  local base_ref = comment_store.resolve_base_ref(ws.root, opts.base_ref)
+  local base_ref =
+    comment_store.resolve_base_ref(ws.root, opts.base_ref or (buf_ctx and buf_ctx.base_ref))
   if side == "base" and not base_ref then
     return nil, "failed to resolve base_ref"
   end
@@ -546,6 +548,78 @@ function M.dismiss(id, ws_id)
     c.persisted = "dismissed"
     c.selected = false
     c.draft_follow_up = nil
+    return true
+  end)
+end
+
+---@class PideCommentRelocationPatch
+---@field range? PideCommentRange
+---@field anchor? "anchored"|"moved"|"outdated"
+---@field basis? string
+
+---@param id string
+---@param patch PideCommentRelocationPatch
+---@param ws_id? string
+---@return PideComment|nil, string|nil
+function M.update_relocation(id, patch, ws_id)
+  if type(patch) ~= "table" then
+    return nil, "invalid relocation patch"
+  end
+  local cur = M.get(id, ws_id)
+  if not cur then
+    return nil, "unknown comment: " .. tostring(id)
+  end
+  if cur.persisted == "dismissed" then
+    return nil, "cannot relocate dismissed comment"
+  end
+
+  local next_start = cur.range.start_line
+  local next_end = cur.range.end_line
+  if patch.range ~= nil then
+    if type(patch.range) ~= "table" then
+      return nil, "invalid range"
+    end
+    local s = math.floor(tonumber(patch.range.start_line) or 0)
+    local e = math.floor(tonumber(patch.range.end_line) or 0)
+    if s < 1 or e < s then
+      return nil, "invalid range bounds"
+    end
+    next_start, next_end = s, e
+  end
+
+  local next_anchor = cur.anchor
+  if patch.anchor ~= nil then
+    if not VALID_ANCHORS[patch.anchor] then
+      return nil, "invalid anchor: " .. tostring(patch.anchor)
+    end
+    next_anchor = patch.anchor
+  end
+
+  local next_basis = cur.basis
+  if patch.basis ~= nil then
+    if type(patch.basis) ~= "string" then
+      return nil, "invalid basis"
+    end
+    next_basis = patch.basis
+  end
+
+  if
+    next_start == cur.range.start_line
+    and next_end == cur.range.end_line
+    and next_anchor == cur.anchor
+    and next_basis == cur.basis
+  then
+    return cur, nil
+  end
+
+  -- ADR-0003: identity (`id`, `snapshot`) is immutable; update only `range`, `anchor`, and `basis`.
+  return mutate_comment(id, ws_id, "relocated", function(c)
+    if c.persisted == "dismissed" then
+      return false, "cannot relocate dismissed comment"
+    end
+    c.range = { start_line = next_start, end_line = next_end }
+    c.anchor = next_anchor
+    c.basis = next_basis
     return true
   end)
 end

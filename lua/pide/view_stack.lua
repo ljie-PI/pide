@@ -78,7 +78,7 @@ local function teardown_frame(frame, tab, opts)
     end
   end
   if type(frame.on_pop) == "function" then
-    pcall(frame.on_pop, frame)
+    pcall(frame.on_pop, frame, opts.reason or "pop")
   end
   if opts.delete_buf and frame.buf and vim.api.nvim_buf_is_valid(frame.buf) then
     pcall(vim.api.nvim_buf_delete, frame.buf, { force = true })
@@ -142,7 +142,11 @@ local function discard_tab_stack(tab)
   local base_snap = stack[1].snapshot
   for i = #stack, 1, -1 do
     -- Top frame's buffer clears on tab switch (or after_switch when an external split wins focus).
-    teardown_frame(stack[i], tab, { clear_win_opts = true, delete_buf = i < #stack })
+    teardown_frame(
+      stack[i],
+      tab,
+      { clear_win_opts = true, delete_buf = i < #stack, reason = "discard" }
+    )
   end
   discarded_by_tab[tab] = {
     win = top.win,
@@ -242,7 +246,8 @@ end
 ---@field number? boolean
 ---@field wrap? boolean
 ---@field modifiable? boolean
----@field on_pop? fun(frame: table)
+---@field on_pop? fun(frame: table, reason?: string)
+---@field after_pop? fun(frame: table)
 
 ---@param opts? PideViewPushOpts
 ---@return table frame
@@ -323,6 +328,7 @@ function M.push_view(opts)
     snapshot = snapshot,
     win_opts = frame_win_opts,
     on_pop = opts.on_pop,
+    after_pop = opts.after_pop,
   }
   table.insert(stack, frame)
   return frame
@@ -443,9 +449,12 @@ function M.pop_view(tabpage)
     switched_tab = true
   end
 
-  teardown_frame(frame, tab, { clear_win_opts = true, delete_buf = false })
+  teardown_frame(frame, tab, { clear_win_opts = true, delete_buf = false, reason = "pop" })
   local ok_trans, trans_err = with_transition(function()
     restore_snapshot(frame, tab)
+    if type(frame.after_pop) == "function" then
+      pcall(frame.after_pop, frame)
+    end
     pcall(vim.cmd, "redrawtabline")
   end)
 
@@ -493,7 +502,7 @@ function M.reset()
   end
   for tab, stack in pairs(stacks) do
     for i = #stack, 1, -1 do
-      teardown_frame(stack[i], tab, { clear_win_opts = true, delete_buf = true })
+      teardown_frame(stack[i], tab, { clear_win_opts = true, delete_buf = true, reason = "reset" })
     end
   end
   for _, pending in pairs(discarded_by_tab) do

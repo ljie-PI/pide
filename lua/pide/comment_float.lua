@@ -273,7 +273,7 @@ local function prepare_editor_spec(opts)
     file = rel_file,
     side = side,
     source_type = source_type,
-    base_ref = opts.base_ref,
+    base_ref = opts.base_ref or (buf_ctx and buf_ctx.base_ref),
     start_line = start_line,
     end_line = end_line,
     title = string.format("New Comment · %s", loc),
@@ -515,6 +515,7 @@ function M.open_at_cursor(ctx)
       end_line = end_line,
       side = buf_ctx.side,
       source_type = buf_ctx.source_type,
+      base_ref = buf_ctx.base_ref,
       origin_win = origin_win,
     })
   end

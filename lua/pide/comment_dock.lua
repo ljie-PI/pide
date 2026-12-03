@@ -27,6 +27,32 @@ local comment_unsub = nil
 local dispatch_unsub = nil
 local thread_unsub = nil
 local tab_unsub = nil
+local review_opener = nil
+local toggle_listeners = {}
+
+local function emit_toggle(ev)
+  for _, fn in ipairs(vim.list_slice(toggle_listeners)) do
+    pcall(fn, ev)
+  end
+end
+
+---@param fn (fun(c: PideComment): ({ win: integer, buf: integer }|nil, string|nil))|nil
+function M.set_review_opener(fn)
+  review_opener = fn
+end
+
+---@param fn fun(ev: { open: boolean, tab: integer })
+---@return fun() unsubscribe
+function M.on_toggle(fn)
+  table.insert(toggle_listeners, fn)
+  return function()
+    for i = #toggle_listeners, 1, -1 do
+      if toggle_listeners[i] == fn then
+        table.remove(toggle_listeners, i)
+      end
+    end
+  end
+end
 
 local function ensure_highlight()
   vim.api.nvim_set_hl(0, HL_SELECTED, { default = true, link = "Visual" })
@@ -359,6 +385,17 @@ local function action_open_comment(st)
   if not ws then
     return
   end
+  if type(review_opener) == "function" then
+    local handled, open_err = review_opener(c)
+    if handled and handled.win and vim.api.nvim_win_is_valid(handled.win) then
+      comment_float.open_view(c.id, { ws_id = c.workspace_id, origin_win = handled.win })
+      return
+    end
+    if c.side == "base" then
+      util.notify("Failed to open Base diff: " .. tostring(open_err), vim.log.levels.WARN)
+      return
+    end
+  end
   local opened, err = buffer_guard.open_file_safely(ws.root .. "/" .. c.file, c.range.start_line)
   if not opened then
     util.notify("Failed to open source file: " .. tostring(err), vim.log.levels.WARN)
@@ -556,6 +593,7 @@ function M.open()
   bind_dock_keys(st)
   render_dock(st)
   views.refresh_winbars(tab)
+  emit_toggle({ open = true, tab = tab })
   return st
 end
 
@@ -570,7 +608,8 @@ function M.close(tabpage, opts)
     return false
   end
   local origin = st.origin_win
-  if is_valid_win_in_tab(st.win, tab) and #vim.api.nvim_tabpage_list_wins(tab) > 1 then
+  local was_open = is_valid_win_in_tab(st.win, tab)
+  if was_open and #vim.api.nvim_tabpage_list_wins(tab) > 1 then
     pcall(vim.api.nvim_win_close, st.win, true)
   end
   st.win = nil
@@ -578,6 +617,9 @@ function M.close(tabpage, opts)
     pcall(vim.api.nvim_set_current_win, origin)
   end
   views.refresh_winbars(tab)
+  if was_open then
+    emit_toggle({ open = false, tab = tab })
+  end
   return true
 end
 
@@ -640,6 +682,8 @@ function M.reset()
     pcall(vim.api.nvim_del_augroup_by_id, dock_augroup)
     dock_augroup = nil
   end
+  review_opener = nil
+  toggle_listeners = {}
   for tab, st in pairs(docks) do
     M.close(tab, { restore_focus = false })
     if st.buf and vim.api.nvim_buf_is_valid(st.buf) then

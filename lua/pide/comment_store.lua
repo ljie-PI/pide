@@ -46,6 +46,9 @@ local function build_basis(lines)
   return table.concat(lines, "\n") .. "\n"
 end
 
+M.lines_from_text = lines_from_text
+M.build_basis = build_basis
+
 local function normalize_possibly_new_path(path)
   local expanded = util.expand_path(path)
   local real = vim.uv.fs_realpath(expanded)
@@ -117,6 +120,7 @@ end
 ---@field file string
 ---@field side "modified"|"base"
 ---@field source_type "file"|"diff"|"plan"
+---@field base_ref string|nil
 
 ---@param buf integer
 ---@return PideCommentBufferContext|nil, string|nil
@@ -143,7 +147,8 @@ function M.resolve_buffer_context(buf)
       ws = ws,
       file = rel,
       side = side,
-      source_type = "diff",
+      source_type = vim.b[buf].pide_diff_source or "diff",
+      base_ref = vim.b[buf].pide_diff_base_ref,
     },
       nil
   end
@@ -174,13 +179,16 @@ function M.resolve_buffer_context(buf)
   end
 
   local side = vim.b[buf].pide_diff_side or "modified"
-  local source_type = vim.b[buf].pide_diff_side and "diff" or "file"
+  local source_type = vim.b[buf].pide_diff_source
+    or (vim.b[buf].pide_diff_side and "diff" or "file")
   return {
     ws = ws,
     file = rel,
     side = side,
     source_type = source_type,
-  }, nil
+    base_ref = vim.b[buf].pide_diff_base_ref,
+  },
+    nil
 end
 
 ---@param ws_root string
@@ -253,6 +261,30 @@ local function read_source_lines(ws, rel_path, side, base_ref, explicit_buf)
     return lines_from_text(disk_raw)
   end
   return { "" }
+end
+
+---@param ws table
+---@param rel_path string
+---@return string[]|nil, "buffer"|"disk"|"missing"
+function M.read_current_lines(ws, rel_path)
+  if not ws or type(rel_path) ~= "string" or rel_path == "" then
+    return nil, "missing"
+  end
+  local abs_path = ws.root .. "/" .. rel_path
+  local loaded_buf = find_loaded_buffer(abs_path)
+  -- Dirty buffer lines beat disk content; clean buffers defer to disk so external edits
+  -- and deletions are detected even before :checktime runs (ADR-0003).
+  if loaded_buf and vim.bo[loaded_buf].modified then
+    return read_buffer_lines(loaded_buf), "buffer"
+  end
+  local st = vim.uv.fs_stat(abs_path)
+  if st and st.type == "file" then
+    local disk_raw = fs.read_file(abs_path)
+    if disk_raw ~= nil then
+      return lines_from_text(disk_raw), "disk"
+    end
+  end
+  return nil, "missing"
 end
 
 ---@param ws table
