@@ -1,8 +1,8 @@
 --- Core Handoff Merge validation, target Workspace planning, preview, and thread creation.
 local config = require("pide.config")
-local merge_collect = require("pide.merge_collect")
-local merge_format = require("pide.merge_format")
-local merge_summary = require("pide.merge_summary")
+local merge_collect = require("pide.merge.collect")
+local merge_format = require("pide.merge.format")
+local synthesizer = require("pide.merge.synthesizer")
 local tabline = require("pide.tabline")
 local thread = require("pide.thread")
 local util = require("pide.util")
@@ -376,7 +376,7 @@ function M.prepare_preview(opts)
   local model_cfg = M.default_model_config(validation.sources, opts)
   local bundle = merge_collect.collect_bundle(validation.sources)
   local first_ws = workspace.get(validation.sources[1].ws_id)
-  local summary = merge_summary.generate_summary(bundle, {
+  local summary = synthesizer.generate_summary(bundle, {
     provider = model_cfg.provider,
     model = model_cfg.model,
     thinking = model_cfg.thinking,

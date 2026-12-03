@@ -97,7 +97,7 @@ local BUILTIN_MORE_HANDLERS = {
     tabline.fork_and_open(tid)
   end,
   merge = function()
-    require("pide.merge_wizard").open()
+    require("pide.merge").open_wizard()
   end,
   thread_tree = function(tid)
     require("pide.thread_tree").open({ thread_id = tid })

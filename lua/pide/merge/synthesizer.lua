@@ -1,5 +1,5 @@
 --- Handoff summary synthesizer dispatching between Pi ephemeral and 7-section template adapters.
-local merge_format = require("pide.merge_format")
+local merge_format = require("pide.merge.format")
 local thread = require("pide.thread")
 
 local M = {}

@@ -70,7 +70,7 @@ M.LEADER_ITEMS = {
     key = "m",
     label = "Handoff Merge",
     run = function()
-      require("pide.merge_wizard").open()
+      require("pide.merge").open_wizard()
     end,
   },
   {
