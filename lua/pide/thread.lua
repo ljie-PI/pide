@@ -13,13 +13,10 @@ local workspace = require("pide.workspace")
 
 local M = {}
 
-local uv = vim.uv
-
-local DEFAULT_EPHEMERAL_TIMEOUT_MS = 15000
-
 M.THINKING_LEVELS = { "off", "minimal", "low", "medium", "high", "xhigh" }
 M.PHASE1_HISTORY_FORK_ERR = thread_fork.PHASE1_HISTORY_FORK_ERR
 M.resolve_fork_entry_id = thread_fork.resolve_fork_entry_id
+M.run_ephemeral = thread_runtime.run_ephemeral
 M.transcript_format = {
   render_thread_lines = transcript_format.render_thread_lines,
   format_assistant_block = transcript_format.format_assistant_block,
@@ -586,222 +583,6 @@ function M.user_queue_count(thread_id)
   return #th.queue.steering + #th.queue.follow_up
 end
 
----@class PideEphemeralOpts
----@field prompt string
----@field cwd string
----@field provider? string
----@field model? string
----@field thinking? string
----@field timeout_ms? integer
----@field command? string|string[]
-
----@class PideEphemeralResult
----@field ok boolean
----@field text? string
----@field reason? "spawn_error"|"rpc_error"|"exit_error"|"empty_output"|"timeout"|"cancelled"
----@field error? string
----@field cancelled? boolean
-
-local function ephemeral_cancelled()
-  return { ok = false, reason = "cancelled", cancelled = true, error = "cancelled" }
-end
-
-local function ephemeral_timeout()
-  return { ok = false, reason = "timeout", error = "timeout" }
-end
-
----@param opts PideEphemeralOpts
----@return PideEphemeralResult
-function M.run_ephemeral(opts)
-  opts = opts or {}
-  local prompt = type(opts.prompt) == "string" and opts.prompt or ""
-  local cwd = non_empty(opts.cwd) or vim.fn.getcwd()
-  local provider = non_empty(opts.provider)
-  local model = non_empty(opts.model)
-  local thinking = non_empty(opts.thinking)
-  local raw_timeout = tonumber(opts.timeout_ms)
-  local timeout_ms = raw_timeout ~= nil and math.max(0, raw_timeout) or DEFAULT_EPHEMERAL_TIMEOUT_MS
-  local deadline = uv.now() + timeout_ms
-  local function remaining_ms()
-    return math.max(0, deadline - uv.now())
-  end
-
-  local done = false
-  local stream_text = ""
-  local final_text = ""
-  local event_err = nil
-  local event_reason = nil
-  local exited = false
-  local exit_code = nil
-
-  local cmd = config.normalize_command(opts.command or config.get().agent.command)
-  -- Always run session-less and tool-less so ephemeral calls never persist under `.pide/`.
-  local client, spawn_err = agent.spawn({
-    command = cmd,
-    cwd = cwd,
-    no_session = true,
-    no_tools = true,
-    provider = provider,
-    model = model,
-    thinking = thinking,
-    on_event = function(ev)
-      if type(ev) ~= "table" then
-        return
-      end
-      if ev.type == "message_update" and type(ev.assistantMessageEvent) == "table" then
-        local sub = ev.assistantMessageEvent
-        if sub.type == "text_delta" and type(sub.delta) == "string" then
-          stream_text = stream_text .. sub.delta
-        end
-      elseif ev.type == "message_end" and type(ev.message) == "table" then
-        if ev.message.role == "assistant" then
-          if ev.message.stopReason == "error" then
-            event_err = ev.message.errorMessage or "assistant error"
-            event_reason = "rpc_error"
-            done = true
-          else
-            local text = transcript.extract_text(ev.message.content)
-            if text ~= "" then
-              final_text = text
-            end
-          end
-        end
-      elseif ev.type == "agent_end" then
-        done = true
-      elseif ev.type == "error" then
-        event_err = ev.error or ev.message or "pi error"
-        event_reason = "rpc_error"
-        done = true
-      end
-    end,
-    on_exit = function(res)
-      exited = true
-      exit_code = res and res.code or nil
-      if not done then
-        event_err = event_err or string.format("agent exited (code=%s)", tostring(exit_code))
-        event_reason = event_reason or "exit_error"
-        done = true
-      end
-    end,
-  })
-
-  if not client then
-    return {
-      ok = false,
-      reason = "spawn_error",
-      error = spawn_err or "failed to spawn Pi",
-    }
-  end
-
-  local function map_rpc_failure(rpc_err, fallback_label)
-    if rpc_err == "rpc cancelled" then
-      return ephemeral_cancelled()
-    end
-    if rpc_err == "rpc timeout" then
-      return ephemeral_timeout()
-    end
-    local is_exit = (
-      type(rpc_err) == "string"
-      and (rpc_err == "agent process is not running" or rpc_err:match("^agent exited") ~= nil)
-    ) or (exited and exit_code ~= 0)
-    return {
-      ok = false,
-      reason = is_exit and "exit_error" or "rpc_error",
-      error = (is_exit and event_err) or rpc_err or fallback_label,
-    }
-  end
-
-  local ok_run, result_or_err = pcall(function()
-    local rem = remaining_ms()
-    if rem <= 0 then
-      return ephemeral_timeout()
-    end
-
-    local state, st_err = client:call_sync("get_state", rem)
-    if not state then
-      return map_rpc_failure(st_err, "get_state failed")
-    end
-
-    if type(state) == "table" and provider and model then
-      local cur_model = type(state.model) == "table" and state.model or {}
-      if cur_model.provider ~= provider or cur_model.id ~= model then
-        rem = remaining_ms()
-        if rem <= 0 then
-          return ephemeral_timeout()
-        end
-        local m_ok, m_err = client:call_sync("set_model", rem, provider, model)
-        if not m_ok then
-          return map_rpc_failure(m_err, "set_model failed")
-        end
-      end
-    end
-
-    if type(state) == "table" and thinking and state.thinkingLevel ~= thinking then
-      rem = remaining_ms()
-      if rem <= 0 then
-        return ephemeral_timeout()
-      end
-      local t_ok, t_err = client:call_sync("set_thinking_level", rem, thinking)
-      if not t_ok then
-        return map_rpc_failure(t_err, "set_thinking_level failed")
-      end
-    end
-
-    rem = remaining_ms()
-    if rem <= 0 then
-      return ephemeral_timeout()
-    end
-
-    local ok_p, p_err = client:call_sync("prompt", rem, prompt)
-    if not ok_p then
-      return map_rpc_failure(p_err, "prompt failed")
-    end
-
-    local ok_wait, wait_reason = true, nil
-    if not done then
-      rem = remaining_ms()
-      if rem <= 0 then
-        return ephemeral_timeout()
-      end
-      ok_wait, wait_reason = vim.wait(rem, function()
-        return done
-      end, 15)
-    end
-
-    if wait_reason == -2 then
-      return ephemeral_cancelled()
-    end
-    if not done or not ok_wait then
-      return ephemeral_timeout()
-    end
-    if event_err then
-      return {
-        ok = false,
-        reason = event_reason or (exited and "exit_error" or "rpc_error"),
-        error = event_err,
-      }
-    end
-
-    local reply = vim.trim(final_text ~= "" and final_text or stream_text)
-    if reply == "" then
-      return { ok = false, reason = "empty_output", error = "empty response" }
-    end
-
-    return { ok = true, text = reply }
-  end)
-
-  pcall(client.stop, client, { grace_ms = 50, term_ms = 100 })
-
-  if not ok_run then
-    return {
-      ok = false,
-      reason = exited and "exit_error" or "rpc_error",
-      error = tostring(result_or_err or "ephemeral run failed"),
-    }
-  end
-  return result_or_err
-end
-
 ---@param thread_id string
 ---@param viewed boolean
 ---@return boolean, string|nil
@@ -815,11 +596,11 @@ function M.set_viewed(thread_id, viewed)
     rt.viewed = false
     return true, nil
   end
+  if th.status == "unread" and thread_store.is_workspace_read_only(th.ws_id) then
+    return false, "read_only"
+  end
   rt.viewed = true
   if th.status == "unread" then
-    if thread_store.is_workspace_read_only(th.ws_id) then
-      return false, "read_only"
-    end
     rt:set_status("idle")
   end
   return true, nil

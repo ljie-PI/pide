@@ -1,4 +1,4 @@
---- Per-thread Pi RPC runtime, event state machine, busy/Progress reporting, and abort fencing.
+--- Per-thread Pi RPC runtime, ephemeral runner, event state machine, and abort fencing.
 local agent = require("pide.agent")
 local config = require("pide.config")
 local thread_queue = require("pide.thread_queue")
@@ -8,12 +8,20 @@ local workspace = require("pide.workspace")
 
 local M = {}
 
+local uv = vim.uv
+
+local DEFAULT_EPHEMERAL_TIMEOUT_MS = 15000
+
 local INTERACTIVE_UI_METHODS = {
   confirm = true,
   select = true,
   input = true,
   editor = true,
 }
+
+local function non_empty(val)
+  return type(val) == "string" and val ~= "" and val or nil
+end
 
 local runtimes = {}
 local running_count = 0
@@ -502,6 +510,242 @@ function Runtime:compact()
     return false, c_err
   end
   return true, nil
+end
+
+---@class PideEphemeralOpts
+---@field prompt string
+---@field cwd? string
+---@field provider? string
+---@field model? string
+---@field thinking? string
+---@field timeout_ms? integer
+---@field command? string|string[]
+
+---@class PideEphemeralResult
+---@field ok boolean
+---@field text? string
+---@field reason? "spawn_error"|"rpc_error"|"exit_error"|"empty_output"|"timeout"|"cancelled"
+---@field error? string
+---@field cancelled? boolean
+
+local function ephemeral_cancelled()
+  return { ok = false, reason = "cancelled", cancelled = true, error = "cancelled" }
+end
+
+local function ephemeral_timeout()
+  return { ok = false, reason = "timeout", error = "timeout" }
+end
+
+local function create_ephemeral_collector()
+  local collector = {
+    done = false,
+    stream_text = "",
+    final_text = "",
+    event_err = nil,
+    event_reason = nil,
+    exited = false,
+    exit_code = nil,
+  }
+
+  function collector.on_event(ev)
+    if type(ev) ~= "table" then
+      return
+    end
+    if ev.type == "message_update" and type(ev.assistantMessageEvent) == "table" then
+      local sub = ev.assistantMessageEvent
+      if sub.type == "text_delta" and type(sub.delta) == "string" then
+        collector.stream_text = collector.stream_text .. sub.delta
+      end
+    elseif ev.type == "message_end" and type(ev.message) == "table" then
+      if ev.message.role == "assistant" then
+        if ev.message.stopReason == "error" then
+          collector.event_err = ev.message.errorMessage or "assistant error"
+          collector.event_reason = "rpc_error"
+          collector.done = true
+        else
+          local text = transcript.extract_text(ev.message.content)
+          if text ~= "" then
+            collector.final_text = text
+          end
+        end
+      end
+    elseif ev.type == "agent_end" then
+      collector.done = true
+    elseif ev.type == "error" then
+      collector.event_err = ev.error or ev.message or "pi error"
+      collector.event_reason = "rpc_error"
+      collector.done = true
+    end
+  end
+
+  function collector.on_exit(res)
+    collector.exited = true
+    collector.exit_code = res and res.code or nil
+    if not collector.done then
+      collector.event_err = collector.event_err
+        or string.format("agent exited (code=%s)", tostring(collector.exit_code))
+      collector.event_reason = collector.event_reason or "exit_error"
+      collector.done = true
+    end
+  end
+
+  return collector
+end
+
+local function is_exit_rpc_error(rpc_err, exited)
+  if rpc_err == nil then
+    return exited
+  end
+  if type(rpc_err) ~= "string" then
+    return false
+  end
+  return rpc_err == "agent process is not running"
+    or rpc_err == "client stopped"
+    or rpc_err:match("^agent exited") ~= nil
+end
+
+local function map_rpc_failure(collector, rpc_err, fallback_label)
+  if rpc_err == "rpc cancelled" then
+    return ephemeral_cancelled()
+  end
+  if rpc_err == "rpc timeout" then
+    return ephemeral_timeout()
+  end
+  local is_exit = is_exit_rpc_error(rpc_err, collector.exited)
+  return {
+    ok = false,
+    reason = is_exit and "exit_error" or "rpc_error",
+    error = (is_exit and collector.event_err) or rpc_err or fallback_label,
+  }
+end
+
+local function call_with_budget(client, method, remaining_ms, ...)
+  local rem = remaining_ms()
+  if rem <= 0 then
+    return nil, "rpc timeout"
+  end
+  return client:call_sync(method, rem, ...)
+end
+
+local function run_ephemeral_turn(client, collector, prompt, target, remaining_ms)
+  local state, st_err = call_with_budget(client, "get_state", remaining_ms)
+  if not state then
+    return map_rpc_failure(collector, st_err, "get_state failed")
+  end
+
+  if type(state) == "table" and target.provider and target.model then
+    local cur_model = type(state.model) == "table" and state.model or {}
+    if cur_model.provider ~= target.provider or cur_model.id ~= target.model then
+      local m_ok, m_err =
+        call_with_budget(client, "set_model", remaining_ms, target.provider, target.model)
+      if not m_ok then
+        return map_rpc_failure(collector, m_err, "set_model failed")
+      end
+    end
+  end
+
+  if type(state) == "table" and target.thinking and state.thinkingLevel ~= target.thinking then
+    local t_ok, t_err =
+      call_with_budget(client, "set_thinking_level", remaining_ms, target.thinking)
+    if not t_ok then
+      return map_rpc_failure(collector, t_err, "set_thinking_level failed")
+    end
+  end
+
+  local ok_p, p_err = call_with_budget(client, "prompt", remaining_ms, prompt)
+  if not ok_p then
+    return map_rpc_failure(collector, p_err, "prompt failed")
+  end
+
+  local ok_wait, wait_reason = true, nil
+  if not collector.done then
+    local rem = remaining_ms()
+    if rem <= 0 then
+      return ephemeral_timeout()
+    end
+    ok_wait, wait_reason = vim.wait(rem, function()
+      return collector.done
+    end, 15)
+  end
+
+  if wait_reason == -2 then
+    return ephemeral_cancelled()
+  end
+  if not collector.done or not ok_wait then
+    return ephemeral_timeout()
+  end
+  if collector.event_err then
+    return {
+      ok = false,
+      reason = collector.event_reason or (collector.exited and "exit_error" or "rpc_error"),
+      error = collector.event_err,
+    }
+  end
+
+  local reply =
+    vim.trim(collector.final_text ~= "" and collector.final_text or collector.stream_text)
+  if reply == "" then
+    return { ok = false, reason = "empty_output", error = "empty response" }
+  end
+
+  return { ok = true, text = reply }
+end
+
+---@param opts PideEphemeralOpts
+---@return PideEphemeralResult
+function M.run_ephemeral(opts)
+  opts = opts or {}
+  local prompt = type(opts.prompt) == "string" and opts.prompt or ""
+  local cwd = non_empty(opts.cwd) or vim.fn.getcwd()
+  local provider = non_empty(opts.provider)
+  local model = non_empty(opts.model)
+  local thinking = non_empty(opts.thinking)
+  local raw_timeout = tonumber(opts.timeout_ms)
+  local timeout_ms = raw_timeout ~= nil and math.max(0, raw_timeout) or DEFAULT_EPHEMERAL_TIMEOUT_MS
+  local deadline = uv.now() + timeout_ms
+  local function remaining_ms()
+    return math.max(0, deadline - uv.now())
+  end
+
+  local collector = create_ephemeral_collector()
+  local raw_cmd = opts.command or (config.get().agent and config.get().agent.command) or { "pi" }
+  local cmd = config.normalize_command(raw_cmd)
+  -- Always run session-less and tool-less so ephemeral calls never persist under `.pide/`.
+  local client, spawn_err = agent.spawn({
+    command = cmd,
+    cwd = cwd,
+    no_session = true,
+    no_tools = true,
+    provider = provider,
+    model = model,
+    thinking = thinking,
+    on_event = collector.on_event,
+    on_exit = collector.on_exit,
+  })
+  if not client then
+    return {
+      ok = false,
+      reason = "spawn_error",
+      error = spawn_err or "failed to spawn Pi",
+    }
+  end
+
+  local ok_run, result_or_err = pcall(run_ephemeral_turn, client, collector, prompt, {
+    provider = provider,
+    model = model,
+    thinking = thinking,
+  }, remaining_ms)
+
+  pcall(client.stop, client, { grace_ms = 50, term_ms = 100 })
+
+  if not ok_run then
+    return {
+      ok = false,
+      reason = collector.exited and "exit_error" or "rpc_error",
+      error = tostring(result_or_err or "ephemeral run failed"),
+    }
+  end
+  return result_or_err
 end
 
 function M.reset()
