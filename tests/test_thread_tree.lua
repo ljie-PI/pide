@@ -226,8 +226,8 @@ test(
 
 test("forking a running materialized Thread refuses cleanly and leaves source untouched", function()
   with_workspace("fork-running", function(ws)
+    local tabline = require("pide.tabline")
     local thread = require("pide.thread")
-    local thread_actions = require("pide.thread_actions")
     local thread_fork = require("pide.thread_fork")
     local thread_runtime = require("pide.thread_runtime")
 
@@ -260,13 +260,13 @@ test("forking a running materialized Thread refuses cleanly and leaves source un
     assert(fork_err == thread_fork.RUNNING_FORK_ERR)
     assert(#thread.list(ws.id) == count_before)
 
-    -- `thread_actions.fork_and_open` surfaces the refusal cleanly at WARN level.
+    -- `tabline.fork_and_open` surfaces the refusal cleanly at WARN level.
     local notices = {}
     local orig_notify = vim.notify
     vim.notify = function(msg, level)
       table.insert(notices, { msg = tostring(msg), level = level })
     end
-    local ok_act, act_child, act_err = pcall(thread_actions.fork_and_open, src.id)
+    local ok_act, act_child, act_err = pcall(tabline.fork_and_open, src.id)
     vim.notify = orig_notify
     assert(ok_act, tostring(act_child))
     assert(act_child == nil and act_err == thread_fork.RUNNING_FORK_ERR)

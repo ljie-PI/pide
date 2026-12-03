@@ -1,5 +1,6 @@
 --- Per-Tabpage special view stack (`push_view`/`pop_view`) preserving exact code/Thread state.
 local nav = require("pide.nav")
+local tab_session = require("pide.tab_session")
 local tabline = require("pide.tabline")
 local util = require("pide.util")
 local views = require("pide.views")
@@ -10,7 +11,7 @@ local M = {}
 local stacks = {}
 local discarded_by_tab = {}
 local buf_seq = 0
-local stack_augroup = nil
+local tab_closed_unsub = nil
 local before_switch_unsub = nil
 local after_switch_unsub = nil
 local in_transition = false
@@ -159,23 +160,11 @@ local function discard_tab_stack(tab)
 end
 
 local function ensure_hooks()
-  if not stack_augroup then
-    stack_augroup = vim.api.nvim_create_augroup("PideViewStack", { clear = true })
-    vim.api.nvim_create_autocmd("TabClosed", {
-      group = stack_augroup,
-      callback = function()
-        for tab in pairs(stacks) do
-          if not vim.api.nvim_tabpage_is_valid(tab) then
-            stacks[tab] = nil
-          end
-        end
-        for tab in pairs(discarded_by_tab) do
-          if not vim.api.nvim_tabpage_is_valid(tab) then
-            discarded_by_tab[tab] = nil
-          end
-        end
-      end,
-    })
+  if not tab_closed_unsub then
+    tab_closed_unsub = tab_session.on_tab_closed(function()
+      tab_session.prune_invalid_tabs(stacks)
+      tab_session.prune_invalid_tabs(discarded_by_tab)
+    end)
   end
   if not before_switch_unsub then
     before_switch_unsub = tabline.on_before_switch(function()
@@ -538,9 +527,9 @@ function M.reset()
     after_switch_unsub()
     after_switch_unsub = nil
   end
-  if stack_augroup then
-    pcall(vim.api.nvim_del_augroup_by_id, stack_augroup)
-    stack_augroup = nil
+  if tab_closed_unsub then
+    tab_closed_unsub()
+    tab_closed_unsub = nil
   end
   for tab, stack in pairs(stacks) do
     for i = #stack, 1, -1 do

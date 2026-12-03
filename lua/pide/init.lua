@@ -52,6 +52,7 @@ local function ensure_registered()
 
   register_module("workspace", "pide.workspace")
   register_module("thread", "pide.thread")
+  register_module("tab_session", "pide.tab_session")
   register_module("buffers", "pide.buffers")
   register_module("thread_actions", "pide.thread_actions")
   register_module("tabline", "pide.tabline", {
