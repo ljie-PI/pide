@@ -1,75 +1,10 @@
-local pide = require("pide")
-local util = require("pide.util")
 local tests_dir = vim.fn.fnamemodify(debug.getinfo(1, "S").source:gsub("^@", ""), ":p:h")
 local helpers = dofile(tests_dir .. "/helpers.lua")
 
 local function with_workspace(prefix, fn)
-  local orig_cwd, orig_leader = vim.fn.getcwd(), vim.g.mapleader
-  local orig_showtabline, orig_tabline = vim.o.showtabline, vim.o.tabline
-  local orig_cols, orig_diffopt = vim.o.columns, vim.o.diffopt
-  local orig_num, orig_rnu = vim.wo[0].number, vim.wo[0].relativenumber
-  local orig_cul, orig_wrap = vim.wo[0].cursorline, vim.wo[0].wrap
-  local run_dir = nil
-
-  local ok, err = pcall(function()
-    run_dir = helpers.make_temp_dir(prefix)
-    local repo = helpers.make_git_repo(run_dir, "repo")
-    vim.g.mapleader = " "
-    pide.setup({ agent = { command = { "python3", "-u", helpers.MOCK_PI } } })
-    local ws = assert(require("pide.workspace").open_default(repo, { silent = true }))
-    fn(ws, repo)
+  helpers.with_workspace({ prefix = prefix or "knf" }, function(ctx)
+    fn(ctx.ws, ctx.repo, ctx.run_dir)
   end)
-
-  local errs = {}
-  local function cleanup(label, step)
-    local s_ok, s_err = pcall(step)
-    if not s_ok then
-      table.insert(errs, label .. ": " .. tostring(s_err))
-    end
-  end
-
-  -- Reset modules before restoring mapleader so keys.reset() unbinds the active prefix.
-  cleanup("reset_all_modules", helpers.reset_all_modules)
-  cleanup("restore_options", function()
-    vim.cmd("stopinsert")
-    vim.g.mapleader = orig_leader
-    vim.o.showtabline, vim.o.tabline = orig_showtabline, orig_tabline
-    vim.o.columns, vim.o.diffopt = orig_cols, orig_diffopt
-    for _, win in ipairs(vim.api.nvim_list_wins()) do
-      if vim.api.nvim_win_is_valid(win) then
-        if vim.api.nvim_win_get_config(win).relative ~= "" then
-          vim.api.nvim_win_close(win, true)
-        else
-          vim.wo[win].winfixbuf = false
-        end
-      end
-    end
-  end)
-  cleanup("cleanup_nvim", function()
-    helpers.cleanup_nvim(orig_cwd)
-    local cur_buf = vim.api.nvim_get_current_buf()
-    for _, b in ipairs(vim.api.nvim_list_bufs()) do
-      if b ~= cur_buf and vim.api.nvim_buf_is_valid(b) then
-        vim.api.nvim_buf_delete(b, { force = true })
-      end
-    end
-    util.clear_panel_window_opts(0)
-    vim.wo[0].number, vim.wo[0].relativenumber = orig_num, orig_rnu
-    vim.wo[0].cursorline, vim.wo[0].wrap = orig_cul, orig_wrap
-  end)
-  cleanup("delete_temp_dir", function()
-    if run_dir then
-      assert(vim.fn.delete(run_dir, "rf") == 0, "failed to delete temp dir: " .. run_dir)
-    end
-  end)
-
-  if not ok then
-    if #errs > 0 then
-      error(tostring(err) .. "\ncleanup: " .. table.concat(errs, "; "), 0)
-    end
-    error(err, 0)
-  end
-  assert(#errs == 0, "cleanup failed: " .. table.concat(errs, "; "))
 end
 
 local tests = {}
