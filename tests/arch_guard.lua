@@ -1,4 +1,4 @@
---- Static architecture guard engine (Rules 1-3, 4a, 4b) and audit helpers.
+--- Static architecture guard engine (Rules 1-3, 4a, 4b) and Lua tokenizer.
 local M = {}
 
 local DOMAINS = { "workspace", "thread", "ui", "comments", "review", "merge" }
@@ -206,15 +206,14 @@ local DOMAIN_RULE_4B_SENTINELS = {
   merge = { "lua/pide/merge_core.lua", "lua/pide/merge/init.lua" },
 }
 
--- Domains whose flat layout already forbids sub -> init requires prior to Rule 4b activation.
-local FLAT_NO_SUB_TO_INIT = { workspace = true, thread = true, ui = true, review = true }
-
-local STATE_SCOPE_OWNERSHIP = {
-  "workspace: workspaces registry, tabs_by_ws/active_idx_by_ws (in ui/tabline)",
-  "tabpage: views/view_stack/nav/floats private tables coordinated via ui/tab_session",
-  "review: active_reviews[tab] in review/session + domain diffopt in review/init",
-  "comments: store_by_ws, in_flight, open_review_comment in comments/state",
-  "thread: threads_by_id, queues, transport handles in thread/{init,runtime,queue}",
+-- Exact pre-deepening flat sub -> init edges; auto-revoked once domain Rule 4b activates (#47/#48).
+local PRE_DEEPEN_SUB_TO_INIT = {
+  ["pide.comment_anchors->pide.comments"] = true,
+  ["pide.comment_dispatch->pide.comments"] = true,
+  ["pide.comment_dock->pide.comments"] = true,
+  ["pide.comment_float->pide.comments"] = true,
+  ["pide.comment_relocate->pide.comments"] = true,
+  ["pide.merge_wizard->pide.merge"] = true,
 }
 
 ---@class PideArchModule
@@ -288,7 +287,9 @@ local function unescape_lua_string(raw)
 end
 
 -- Tokenizes Lua while skipping comments so string interiors never false-positive as require().
-local function tokenize_lua(src)
+---@param src string
+---@return table[]
+function M.tokenize_lua(src)
   local tokens = {}
   local len = #src
   local i = 1
@@ -343,6 +344,10 @@ local function tokenize_lua(src)
       local _, e, ident = src:find("^([%a_][%w_]*)", i)
       table.insert(tokens, { kind = "ident", val = ident, line = line })
       i = e + 1
+    elseif ch == "." and src:sub(i, i + 1) == ".." then
+      local op = src:sub(i, i + 2) == "..." and "..." or ".."
+      table.insert(tokens, { kind = "punct", val = op, line = line })
+      i = i + #op
     else
       table.insert(tokens, { kind = "punct", val = ch, line = line })
       i = i + 1
@@ -352,54 +357,66 @@ local function tokenize_lua(src)
   return tokens
 end
 
+---@param tokens table[]
+---@param idx integer
+---@return string|nil target, integer|nil end_idx
+function M.parse_require_at(tokens, idx)
+  local tok = tokens[idx]
+  if not tok or tok.kind ~= "ident" or tok.val ~= "require" then
+    return nil, nil
+  end
+  local prev = tokens[idx - 1]
+  if prev and prev.kind == "punct" and (prev.val == "." or prev.val == ":") then
+    return nil, nil
+  end
+  local nxt = tokens[idx + 1]
+  if nxt and nxt.kind == "str" and is_pide_module(nxt.val) then
+    return nxt.val, idx + 1
+  end
+  if
+    nxt
+    and nxt.kind == "punct"
+    and nxt.val == "("
+    and tokens[idx + 2]
+    and tokens[idx + 2].kind == "str"
+    and tokens[idx + 3]
+    and tokens[idx + 3].kind == "punct"
+    and tokens[idx + 3].val == ")"
+    and is_pide_module(tokens[idx + 2].val)
+  then
+    return tokens[idx + 2].val, idx + 3
+  end
+  return nil, nil
+end
+
 local CALLBACK_HELPER_DELIMS = {
   click_seg = "(",
   module = "=",
 }
 
 ---@param content string
+---@param pretokenized? table[]
 ---@return { lua_require: table[], vlua_callback: table[] }
-function M.extract_refs(content)
-  local tokens = tokenize_lua(content)
+function M.extract_refs(content, pretokenized)
+  local tokens = pretokenized or M.tokenize_lua(content)
   local lua_reqs = {}
   local vlua_cbs = {}
   local has_vlua_template = false
 
   for idx, tok in ipairs(tokens) do
-    if tok.kind == "ident" and tok.val == "require" then
-      local prev = tokens[idx - 1]
-      local is_member = prev and prev.kind == "punct" and (prev.val == "." or prev.val == ":")
-      if not is_member then
-        local nxt = tokens[idx + 1]
-        local target
-        if nxt and nxt.kind == "str" then
-          target = nxt.val
-        elseif
-          nxt
-          and nxt.kind == "punct"
-          and nxt.val == "("
-          and tokens[idx + 2]
-          and tokens[idx + 2].kind == "str"
-          and tokens[idx + 3]
-          and tokens[idx + 3].kind == "punct"
-          and tokens[idx + 3].val == ")"
-        then
-          target = tokens[idx + 2].val
-        end
-        if is_pide_module(target) then
-          table.insert(lua_reqs, { target = target, line = tok.line })
-        end
-      end
+    local target = M.parse_require_at(tokens, idx)
+    if target then
+      table.insert(lua_reqs, { target = target, line = tok.line })
     elseif tok.kind == "str" and tok.val:find("v:lua.require", 1, true) then
       has_vlua_template = true
       local p = 1
       while true do
-        local s, e, target = tok.val:find("v:lua%.require%s*%(?%s*[\"'](pide[.%w_]*)[\"']", p)
+        local s, e, cb = tok.val:find("v:lua%.require%s*%(?%s*[\"'](pide[.%w_]*)[\"']", p)
         if not s then
           break
         end
-        if is_pide_module(target) then
-          table.insert(vlua_cbs, { target = target, line = tok.line })
+        if is_pide_module(cb) then
+          table.insert(vlua_cbs, { target = cb, line = tok.line })
         end
         p = e + 1
       end
@@ -423,14 +440,17 @@ function M.extract_refs(content)
   return { lua_require = lua_reqs, vlua_callback = vlua_cbs }
 end
 
-local function list_repo_files(repo_root)
+---@param repo_root string
+---@return table<string, string>
+function M.list_repo_files(repo_root)
+  local root = repo_root:gsub("/+$", "")
   local files = {}
   local function add_glob(pattern)
-    local found = vim.fn.glob(repo_root .. "/" .. pattern, false, true)
+    local found = vim.fn.glob(root .. "/" .. pattern, true, true)
     table.sort(found)
     for _, abs in ipairs(found) do
       if vim.fn.filereadable(abs) == 1 then
-        local rel = abs:sub(#repo_root + 2)
+        local rel = abs:sub(#root + 2)
         files[rel] = table.concat(vim.fn.readfile(abs), "\n")
       end
     end
@@ -582,22 +602,24 @@ local function check_intra_domain_ref(ctx, rel, src, dst, kind, line)
   if src.module == dst.module then
     return
   end
-  local forbid_sub_to_init = ctx.closed_domains[src.domain]
-    or ctx.rule4b_active[src.domain]
-    or FLAT_NO_SUB_TO_INIT[src.domain]
-  if forbid_sub_to_init and src.is_internal and dst.role == "init" then
-    add_err(
-      ctx,
-      "[rule4a] %s:%d internal %s must not lua_require facade %s",
-      rel,
-      line,
-      src.module,
-      dst.module
-    )
+  local edge_key = src.module .. "->" .. dst.module
+  if src.is_internal and dst.role == "init" then
+    local pre_deepen_ok = not ctx.rule4b_active[src.domain]
+      and not ctx.closed_domains[src.domain]
+      and PRE_DEEPEN_SUB_TO_INIT[edge_key]
+    if not pre_deepen_ok then
+      add_err(
+        ctx,
+        "[rule4a] %s:%d internal %s must not lua_require facade %s",
+        rel,
+        line,
+        src.module,
+        dst.module
+      )
+    end
   end
-  local cycle_key = src.module .. "->" .. dst.module
-  if ctx.cycle_allow[cycle_key] then
-    ctx.seen_cycle_allow[cycle_key] = true
+  if ctx.cycle_allow[edge_key] then
+    ctx.seen_cycle_allow[edge_key] = true
   else
     ctx.intra_edges[src.domain][src.module][dst.module] = true
   end
@@ -618,8 +640,7 @@ local function check_intra_domain_ref(ctx, rel, src, dst, kind, line)
 end
 
 local function check_prod_file(ctx, rel, content)
-  local src_mod = M.path_to_module(rel)
-  local src = M.classify_module(src_mod)
+  local src = M.classify_module(M.path_to_module(rel))
   if not src then
     add_err(ctx, "[classify] unclassified prod file %s", rel)
     return
@@ -713,7 +734,7 @@ function M.check_snapshot(files, opts)
   for _, rel in ipairs(sorted_keys(files)) do
     if vim.startswith(rel, "lua/") or vim.startswith(rel, "plugin/") then
       check_prod_file(ctx, rel, files[rel])
-    elseif vim.startswith(rel, "tests/") then
+    elseif vim.startswith(rel, "tests/") and rel ~= "tests/arch_guard.lua" then
       check_test_file(ctx, rel, files[rel])
     end
   end
@@ -742,7 +763,7 @@ end
 ---@param repo_root string
 ---@param opts? PideArchCheckOpts
 function M.run_guard(repo_root, opts)
-  local errs = M.check_snapshot(list_repo_files(repo_root), opts)
+  local errs = M.check_snapshot(M.list_repo_files(repo_root), opts)
   if #errs > 0 then
     error("Architecture guard failed:\n  " .. table.concat(errs, "\n  "))
   end
@@ -755,6 +776,7 @@ function M.run_self_tests()
     "local text = 'require(\"pide.health\")'",
     'local a = require("pide")',
     "local b = require 'pide.util'",
+    'local cat = "x" .. require("pide.merge").id',
     'local function delayed() return require("pide.tabline") end',
     "local s = \"%!v:lua.require'pide.ui'._render_tabline()\"",
     'local esc = "%0@v:lua.require(\\"pide.menus\\").go@x%X"',
@@ -775,6 +797,7 @@ function M.run_self_tests()
   end
   assert(req_set["pide"], "must detect single-segment require('pide')")
   assert(req_set["pide.util"], "must detect parenless single-quoted require")
+  assert(req_set["pide.merge"], "must detect require immediately after .. concat operator")
   assert(req_set["pide.tabline"], "must detect delayed function-local require")
   assert(not req_set["pide.menus"], "must ignore line-commented require")
   assert(not req_set["pide.keys"], "must ignore block-commented require")
@@ -825,11 +848,12 @@ function M.run_self_tests()
     "rule4a must catch delayed cycle"
   )
 
-  local r4a_init_alias = M.check_snapshot({
+  local r4a_sub_init = M.check_snapshot({
     ["lua/pide/transcript_format.lua"] = 'local t = require("pide.thread.init")\n',
     ["lua/pide/views.lua"] = 'local u = require("pide.ui")\n',
+    ["lua/pide/comment_format.lua"] = 'local c = require("pide.comments")\n',
   }, empty_opts)
-  assert(#r4a_init_alias == 2, "rule4a must block sub -> own facade including .init alias")
+  assert(#r4a_sub_init == 3, "rule4a must block any non-baseline sub -> own facade edge")
 
   local r4a_vlua_ok = M.check_snapshot({
     ["lua/pide/ui/init.lua"] = 'local v = require("pide.ui.views")\n',
@@ -851,187 +875,6 @@ function M.run_self_tests()
     intra_cycle_allowlist = {},
   })
   assert(#closed_errs >= 7, "assert_all_closed must reject missing domains and non-empty allowlist")
-end
-
-local function collect_exports(content)
-  local exports = {}
-  for name in content:gmatch("\nfunction%s+M%.([%w_]+)%s*%(") do
-    exports[name] = true
-  end
-  for name in content:gmatch("\nM%.([%w_]+)%s*=") do
-    exports[name] = true
-  end
-  return sorted_keys(exports)
-end
-
-local function collect_ext_calls(content, target_mods)
-  local tokens = tokenize_lua(content)
-  local alias_to_mod = {}
-  local calls = {}
-  for idx, tok in ipairs(tokens) do
-    if tok.kind == "ident" and tok.val == "require" then
-      local nxt = tokens[idx + 1]
-      local mod = (nxt and nxt.kind == "str" and nxt.val)
-        or (
-          nxt
-          and nxt.kind == "punct"
-          and nxt.val == "("
-          and tokens[idx + 2]
-          and tokens[idx + 2].val
-        )
-      if mod and target_mods[mod] then
-        local eq = tokens[idx - 1]
-        local var = tokens[idx - 2]
-        if eq and eq.kind == "punct" and eq.val == "=" and var and var.kind == "ident" then
-          alias_to_mod[var.val] = mod
-        end
-        local close_idx = (nxt and nxt.kind == "punct") and (idx + 3) or (idx + 1)
-        local dot, fn = tokens[close_idx + 1], tokens[close_idx + 2]
-        if dot and dot.kind == "punct" and dot.val == "." and fn and fn.kind == "ident" then
-          table.insert(calls, string.format("%s.%s:%d", mod, fn.val, tok.line))
-        end
-      end
-    elseif tok.kind == "ident" and alias_to_mod[tok.val] then
-      local dot, fn = tokens[idx + 1], tokens[idx + 2]
-      if dot and dot.kind == "punct" and dot.val == "." and fn and fn.kind == "ident" then
-        table.insert(calls, string.format("%s.%s:%d", alias_to_mod[tok.val], fn.val, tok.line))
-      end
-    end
-  end
-  return calls
-end
-
----@param repo_root string
-function M.print_audit(repo_root)
-  local files = list_repo_files(repo_root)
-  local cross_edges, intra_edges, vlua_edges = {}, {}, {}
-  local target_domains = { workspace = {}, thread = {}, ui = {} }
-  for mod, info in pairs(FLAT_ALIASES) do
-    if target_domains[info.domain] then
-      target_domains[info.domain][mod] = true
-    end
-  end
-  local domain_call_sites = { workspace = {}, thread = {}, ui = {} }
-  local ui_test_total, ui_test_helpers, ui_test_setup, ui_test_body = 0, 0, 0, 0
-  local ui_test_by_file = {}
-
-  for _, rel in ipairs(sorted_keys(files)) do
-    local content = files[rel]
-    local refs = M.extract_refs(content)
-    if vim.startswith(rel, "lua/") or vim.startswith(rel, "plugin/") then
-      local src = M.classify_module(M.path_to_module(rel))
-      if src then
-        for _, r in ipairs(refs.lua_require) do
-          local dst = M.classify_module(r.target)
-          if dst then
-            local edge = string.format("%s->%s", src.module, dst.module)
-            if src.domain == dst.domain then
-              intra_edges[edge] = true
-            else
-              cross_edges[edge] = true
-            end
-          end
-        end
-        for _, d in ipairs({ "workspace", "thread", "ui" }) do
-          if src.domain ~= d then
-            for _, call in ipairs(collect_ext_calls(content, target_domains[d])) do
-              table.insert(domain_call_sites[d], rel .. " => " .. call)
-            end
-          end
-        end
-      end
-      for _, r in ipairs(refs.vlua_callback) do
-        table.insert(vlua_edges, string.format("%s:%d->%s", rel, r.line, r.target))
-      end
-    elseif vim.startswith(rel, "tests/") and rel ~= "tests/arch_guard.lua" then
-      local first_test_line, lnum = math.huge, 0
-      for ln in (content .. "\n"):gmatch("(.-)\n") do
-        lnum = lnum + 1
-        if ln:match("^test%s*%(") then
-          first_test_line = lnum
-          break
-        end
-      end
-      local total_f, setup_f, body_f = 0, 0, 0
-      for _, r in ipairs(refs.lua_require) do
-        local dst = M.classify_module(r.target)
-        if dst and dst.domain == "ui" and dst.is_internal then
-          total_f = total_f + 1
-          if rel == "tests/helpers.lua" then
-            ui_test_helpers = ui_test_helpers + 1
-          elseif r.line < first_test_line then
-            setup_f = setup_f + 1
-            ui_test_setup = ui_test_setup + 1
-          else
-            body_f = body_f + 1
-            ui_test_body = ui_test_body + 1
-          end
-        end
-      end
-      if total_f > 0 then
-        ui_test_total = ui_test_total + total_f
-        ui_test_by_file[rel] = { total = total_f, setup = setup_f, body = body_f }
-      end
-    end
-  end
-
-  local cross_list, intra_list = sorted_keys(cross_edges), sorted_keys(intra_edges)
-  local raw_errs = M.check_snapshot(files, {})
-  local live_layer, live_cycle = 0, 0
-  for _, e in ipairs(raw_errs) do
-    if e:find("[rule1]", 1, true) or e:find("[rule3]", 1, true) then
-      live_layer = live_layer + 1
-    elseif e:find("[rule4a]", 1, true) then
-      live_cycle = live_cycle + 1
-    end
-  end
-  print(
-    string.format(
-      "AUDIT_SUMMARY: cross_edges=%d intra_edges=%d vlua=%d live_layer=%d live_cycle=%d",
-      #cross_list,
-      #intra_list,
-      #vlua_edges,
-      live_layer,
-      live_cycle
-    )
-  )
-  print("AUDIT_CROSS_EDGES: " .. table.concat(cross_list, ", "))
-  print("AUDIT_INTRA_EDGES: " .. table.concat(intra_list, ", "))
-  print("AUDIT_VLUA_CALLBACKS: " .. table.concat(vlua_edges, ", "))
-  print("AUDIT_STATE_SCOPES:")
-  for _, line in ipairs(STATE_SCOPE_OWNERSHIP) do
-    print("  - " .. line)
-  end
-  for _, spec in ipairs({
-    { name = "workspace", path = "lua/pide/workspace.lua", alt = "lua/pide/workspace/init.lua" },
-    { name = "thread", path = "lua/pide/thread.lua", alt = "lua/pide/thread/init.lua" },
-    { name = "ui", path = "lua/pide/ui.lua", alt = "lua/pide/ui/init.lua" },
-  }) do
-    local exp = collect_exports(files[spec.path] or files[spec.alt] or "")
-    print(string.format("AUDIT_EXPORTS[%s](%d): %s", spec.name, #exp, table.concat(exp, ", ")))
-    print(
-      string.format(
-        "AUDIT_EXT_CALLS[%s](%d): %s",
-        spec.name,
-        #domain_call_sites[spec.name],
-        table.concat(domain_call_sites[spec.name], "; ")
-      )
-    )
-  end
-  print(
-    string.format(
-      "AUDIT_UI_TEST_REFS: total=%d helpers=%d setup=%d body=%d files=%d",
-      ui_test_total,
-      ui_test_helpers,
-      ui_test_setup,
-      ui_test_body,
-      #sorted_keys(ui_test_by_file)
-    )
-  )
-  for _, rel in ipairs(sorted_keys(ui_test_by_file)) do
-    local s = ui_test_by_file[rel]
-    print(string.format("  %s: total=%d setup=%d body=%d", rel, s.total, s.setup, s.body))
-  end
 end
 
 return M
