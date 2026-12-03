@@ -47,19 +47,23 @@ local function infer_state_scope(name, is_table, content)
   if name:find("_by_buf", 1, true) then
     return "buffer"
   end
-  if content:match(name .. "%[%s*[%w_]*tab[%w_]*%s*%]") then
+  local pat_name = "%f[%w_]" .. name
+  if
+    content:match(pat_name .. "%[%s*[%w_]*tab[%w_]*%s*%]")
+    or content:match(pat_name .. "%b[]%[%s*[%w_]*tab[%w_]*%s*%]")
+  then
     return "tabpage"
   end
-  if content:match(name .. "%[%s*ws[%w_.]*%s*%]") then
+  if content:match(pat_name .. "%[%s*ws[%w_.]*%s*%]") then
     return "workspace"
   end
   if
-    content:match(name .. "%[%s*thread[%w_.]*%s*%]")
-    or content:match(name .. "%[%s*th%.[%w_]+%s*%]")
+    content:match(pat_name .. "%[%s*thread[%w_.]*%s*%]")
+    or content:match(pat_name .. "%[%s*th%.[%w_]+%s*%]")
   then
     return "thread"
   end
-  if content:match(name .. "%[%s*buf[%w_]*%s*%]") then
+  if content:match(pat_name .. "%[%s*[%w_]*buf[%w_]*%s*%]") then
     return "buffer"
   end
   if name:find("workspace", 1, true) or name:match("^ws_") then
@@ -226,13 +230,17 @@ local function scan_ui_test_refs(files)
   return res
 end
 
+local function emit(line)
+  io.write(line .. "\n")
+end
+
 local function print_report(prod, ui_refs, rule_counts)
   local cross_list = arch_guard.sorted_keys(prod.cross_edges)
   local intra_list = arch_guard.sorted_keys(prod.intra_edges)
   local live_layer = (rule_counts.rule1 or 0) + (rule_counts.rule3 or 0)
   local live_cycle = rule_counts.rule4a or 0
 
-  print(
+  emit(
     string.format(
       "AUDIT_SUMMARY: cross_edges=%d intra_edges=%d vlua=%d live_layer=%d live_cycle=%d",
       #cross_list,
@@ -242,15 +250,15 @@ local function print_report(prod, ui_refs, rule_counts)
       live_cycle
     )
   )
-  print("AUDIT_CROSS_EDGES: " .. table.concat(cross_list, ", "))
-  print("AUDIT_INTRA_EDGES: " .. table.concat(intra_list, ", "))
-  print("AUDIT_VLUA_CALLBACKS: " .. table.concat(prod.vlua_edges, ", "))
-  print(string.format("AUDIT_STATE_SCOPES(%d):", #prod.states))
+  emit("AUDIT_CROSS_EDGES: " .. table.concat(cross_list, ", "))
+  emit("AUDIT_INTRA_EDGES: " .. table.concat(intra_list, ", "))
+  emit("AUDIT_VLUA_CALLBACKS: " .. table.concat(prod.vlua_edges, ", "))
+  emit(string.format("AUDIT_STATE_SCOPES(%d):", #prod.states))
   for _, line in ipairs(prod.states) do
-    print("  " .. line)
+    emit("  " .. line)
   end
   for _, d in ipairs(AUDIT_DOMAINS) do
-    print(
+    emit(
       string.format(
         "AUDIT_EXPORTS[%s](%d): %s",
         d,
@@ -258,7 +266,7 @@ local function print_report(prod, ui_refs, rule_counts)
         table.concat(prod.exports[d], ", ")
       )
     )
-    print(
+    emit(
       string.format(
         "AUDIT_EXT_CALLS[%s](%d): %s",
         d,
@@ -267,7 +275,7 @@ local function print_report(prod, ui_refs, rule_counts)
       )
     )
   end
-  print(
+  emit(
     string.format(
       "AUDIT_UI_TEST_REFS: total=%d helpers=%d setup=%d body=%d files=%d",
       ui_refs.total,
@@ -279,7 +287,7 @@ local function print_report(prod, ui_refs, rule_counts)
   )
   for _, rel in ipairs(arch_guard.sorted_keys(ui_refs.by_file)) do
     local s = ui_refs.by_file[rel]
-    print(string.format("  %s: total=%d setup=%d body=%d", rel, s.total, s.setup, s.body))
+    emit(string.format("  %s: total=%d setup=%d body=%d", rel, s.total, s.setup, s.body))
   end
 end
 
