@@ -51,6 +51,10 @@ function M._click_queue_shelf()
   return nav.toggle_queue_shelf()
 end
 
+function M._click_comments()
+  return ui_actions.invoke("toggle_comments")
+end
+
 M.open_thread = tabline.open_thread
 M.fork_and_open = tabline.fork_and_open
 M.activate_tab = tabline.activate_tab
