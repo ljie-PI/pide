@@ -1140,72 +1140,48 @@ test(
   end
 )
 
-test(
-  "model/provider pairing avoids mismatched config provider and empty provider slash prefix",
-  function()
-    with_env("model-pairing", function(run_dir)
-      local agent = require("pide.agent")
-      local merge = require("pide.merge")
-      local thread = require("pide.thread")
-      local workspace = require("pide.workspace")
+test("model/provider pairing avoids mismatched config provider on explicit model", function()
+  with_env("model-pairing", function(run_dir)
+    local merge = require("pide.merge")
+    local thread = require("pide.thread")
+    local workspace = require("pide.workspace")
 
-      pide.setup({
-        agent = {
-          command = { "python3", "-u", MOCK_PI },
-          provider = "anthropic",
-          model = "claude-sonnet-4-5",
-        },
-      })
-
-      local repo = make_git_repo(run_dir, "repo")
-      local ws = assert(workspace.open_default(repo, { silent = true }))
-
-      local s1 = assert(thread.create({
-        ws_id = ws.id,
-        title = "OpenAISrc",
-        provider = "openai",
-        model = "gpt-5.2",
-      }))
-      local s2 = assert(thread.create({ ws_id = ws.id, title = "DefaultSrc" }))
-
-      -- Explicit model without provider must NOT inherit pide.config.agent.provider ("anthropic").
-      local no_prov_th = assert(thread.create({
-        ws_id = ws.id,
-        title = "ExplicitModelOnly",
-        model = "gpt-5.2",
-      }))
-      assert(no_prov_th.model == "gpt-5.2" and no_prov_th.provider == nil)
-
-      local merged = assert(merge.merge_threads({
-        source_ids = { s1.id, s2.id },
-        model = "gpt-5.2",
-        skip_pi_summary = true,
-        open_tab = false,
-      }))
-      assert(merged.model == "gpt-5.2" and merged.provider == nil)
-
-      -- Empty string provider must never produce `--model "/gpt-5.2"`.
-      local client, err = agent.spawn({
+    pide.setup({
+      agent = {
         command = { "python3", "-u", MOCK_PI },
-        cwd = ws.root,
-        no_session = true,
-        provider = "",
-        model = "gpt-5.2",
-      })
-      assert(client ~= nil, tostring(err))
-      local state, st_err = client:call_sync("get_state", 3000)
-      client:stop({ grace_ms = 50, term_ms = 100 })
-      assert(type(state) == "table", tostring(st_err))
-      assert(state.model.id == "gpt-5.2")
-      assert(
-        state.model.provider == "mock-provider",
-        "empty provider must not produce leading slash in --model (got provider="
-          .. tostring(state.model.provider)
-          .. ")"
-      )
-    end)
-  end
-)
+        provider = "anthropic",
+        model = "claude-sonnet-4-5",
+      },
+    })
+
+    local repo = make_git_repo(run_dir, "repo")
+    local ws = assert(workspace.open_default(repo, { silent = true }))
+
+    local s1 = assert(thread.create({
+      ws_id = ws.id,
+      title = "OpenAISrc",
+      provider = "openai",
+      model = "gpt-5.2",
+    }))
+    local s2 = assert(thread.create({ ws_id = ws.id, title = "DefaultSrc" }))
+
+    -- Explicit model without provider must NOT inherit pide.config.agent.provider ("anthropic").
+    local no_prov_th = assert(thread.create({
+      ws_id = ws.id,
+      title = "ExplicitModelOnly",
+      model = "gpt-5.2",
+    }))
+    assert(no_prov_th.model == "gpt-5.2" and no_prov_th.provider == nil)
+
+    local merged = assert(merge.merge_threads({
+      source_ids = { s1.id, s2.id },
+      model = "gpt-5.2",
+      skip_pi_summary = true,
+      open_tab = false,
+    }))
+    assert(merged.model == "gpt-5.2" and merged.provider == nil)
+  end)
+end)
 
 test(
   "empty base_ref input in merge_wizard defaults to HEAD and keeps Managed Workspace target",

@@ -1,9 +1,9 @@
 --- Per-thread Pi RPC runtime, ephemeral runner, event state machine, and abort fencing.
-local agent = require("pide.agent")
+local agent = require("pide.thread.transport_pi")
 local config = require("pide.config")
-local thread_queue = require("pide.thread_queue")
-local thread_store = require("pide.thread_store")
-local transcript = require("pide.transcript")
+local thread_queue = require("pide.thread.queue")
+local thread_store = require("pide.thread.store")
+local transcript = require("pide.thread.transcript")
 local workspace = require("pide.workspace")
 
 local M = {}

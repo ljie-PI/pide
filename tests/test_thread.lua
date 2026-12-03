@@ -770,14 +770,14 @@ local function assert_cancel_paths(thread, work_dir)
   local res_cancel_rpc = run_ephemeral_with_cancel(thread, work_dir, function(info)
     return info ~= nil
       and type(info.source) == "string"
-      and info.source:find("agent.lua", 1, true) ~= nil
+      and info.source:find("transport_pi.lua", 1, true) ~= nil
   end, "cancel rpc")
   assert_ephemeral_failure(res_cancel_rpc, "cancelled", "cancelled")
 
   local res_cancel_wait = run_ephemeral_with_cancel(thread, work_dir, function(info)
     return info ~= nil
       and type(info.source) == "string"
-      and info.source:find("thread_runtime.lua", 1, true) ~= nil
+      and info.source:find("thread/runtime.lua", 1, true) ~= nil
   end, "HOLD:cancel")
   assert_ephemeral_failure(res_cancel_wait, "cancelled", "cancelled")
 end

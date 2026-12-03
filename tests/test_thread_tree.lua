@@ -18,7 +18,7 @@ local function with_workspace(prefix_or_opts, fn)
   opts.prefix = opts.prefix or "tree"
   opts.files = opts.files or REPO_FILES
   helpers.with_workspace(opts, function(ctx)
-    fn(ctx.ws, ctx.repo, ctx.run_dir)
+    fn(ctx.ws, ctx.repo, ctx.run_dir, ctx.on_cleanup)
   end)
 end
 
@@ -223,10 +223,9 @@ test(
 )
 
 test("forking a running materialized Thread refuses cleanly and leaves source untouched", function()
-  with_workspace("fork-running", function(ws)
+  with_workspace("fork-running", function(ws, _, run_dir, on_cleanup)
     local tabline = require("pide.tabline")
     local thread = require("pide.thread")
-    local thread_runtime = require("pide.thread_runtime")
 
     local src = assert(thread.create({
       ws_id = ws.id,
@@ -286,18 +285,79 @@ test("forking a running materialized Thread refuses cleanly and leaves source un
     src.status = "idle"
     assert(ni_child == nil and type(ni_err) == "string" and ni_err:find("running", 1, true))
 
-    local rt = assert(thread_runtime.get(src.id))
-    rt.reconciling = true
-    local rec_child, rec_err = thread.fork(src.id)
-    rt.reconciling = false
-    assert(rec_child == nil and type(rec_err) == "string" and rec_err:find("running", 1, true))
-
     -- Once stopped and idle, forking creates a dedicated materialized `--fork` child.
     local child = assert(thread.fork(src.id))
     assert(child.id ~= src.id and child.origin == "fork" and child.parent_id == src.id)
     assert(child.session_file ~= nil and child.session_file ~= src_session_file)
     assert(child.backend_session_id ~= nil and child.backend_session_id ~= src.backend_session_id)
     assert(child.fork_entry_id == src.leaf_entry_id)
+
+    -- Active reconciliation (after status leaves running and streaming stops) refuses fork cleanly.
+    local gate = run_dir .. "/reconcile.gate"
+    local wrapper = run_dir .. "/gated_pi.py"
+    on_cleanup("remove reconcile gate", function()
+      pcall(vim.fn.delete, gate)
+    end)
+    vim.fn.writefile({
+      "import json, os, subprocess, sys, time",
+      "gate = sys.argv[1]",
+      string.format(
+        "proc = subprocess.Popen([sys.executable, '-u', %q, *sys.argv[2:]], stdin=subprocess.PIPE)",
+        helpers.MOCK_PI
+      ),
+      "try:",
+      "    while True:",
+      "        line = sys.stdin.readline()",
+      "        if not line:",
+      "            break",
+      "        req = json.loads(line)",
+      "        if req.get('type') == 'get_entries':",
+      "            while os.path.exists(gate):",
+      "                time.sleep(0.01)",
+      "        proc.stdin.write(line.encode('utf-8'))",
+      "        proc.stdin.flush()",
+      "finally:",
+      "    if proc.stdin:",
+      "        proc.stdin.close()",
+      "    proc.wait()",
+    }, wrapper)
+    pide.setup({ agent = { command = { "python3", "-u", wrapper, gate } } })
+
+    local rec_src = assert(thread.create({ ws_id = ws.id, title = "ReconcilingSrc" }))
+    assert(thread.send(rec_src.id, "seed"))
+    wait_idle(rec_src, 2)
+
+    local saw_turn_end = false
+    local saw_agent_end = false
+    thread.on_event(function(ev)
+      if ev.thread_id == rec_src.id and ev.type == "turn_end" then
+        saw_turn_end = true
+      elseif ev.thread_id == rec_src.id and ev.type == "agent_end" then
+        saw_agent_end = true
+      end
+    end)
+
+    vim.fn.writefile({ "hold" }, gate)
+    assert(thread.send(rec_src.id, "ERROR:hold-reconcile"))
+    helpers.wait_for(function()
+      return saw_turn_end and rec_src.status == "failed"
+    end, 3000, "expected error turn to enter reconciliation")
+    -- Allow `agent_end` (which sets pi_streaming=false) to arrive while `get_entries` stays gated.
+    vim.wait(40, function()
+      return false
+    end)
+    assert(not saw_agent_end, "agent_end must wait for in-flight reconciliation")
+
+    local rec_child, rec_err = thread.fork(rec_src.id)
+    assert(rec_child == nil and type(rec_err) == "string" and rec_err:find("running", 1, true))
+
+    vim.fn.delete(gate)
+    helpers.wait_for(function()
+      return saw_agent_end
+    end, 3000, "reconciliation must complete once get_entries unblocks")
+
+    local post_rec_child = assert(thread.fork(rec_src.id))
+    assert(post_rec_child.parent_id == rec_src.id and post_rec_child.origin == "fork")
   end)
 end)
 
