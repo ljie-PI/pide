@@ -1,5 +1,5 @@
 --- POSIX single-writer lockfile protocol with race-free stale-lock recovery (ADR-0002).
-local fs = require("pide.fs")
+local fs = require("pide.workspace.fs")
 local process = require("pide.process")
 local util = require("pide.util")
 

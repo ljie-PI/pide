@@ -1,5 +1,5 @@
 --- Mount-table probing for network-filesystem read-only enforcement (ADR-0005).
-local fs = require("pide.fs")
+local fs = require("pide.workspace.fs")
 local util = require("pide.util")
 
 local M = {}

@@ -1,5 +1,5 @@
 --- Pure workspace source, path, commit SHA, basis, and citation primitives (ADR-0003).
-local fs = require("pide.fs")
+local fs = require("pide.workspace.fs")
 local util = require("pide.util")
 
 local M = {}
