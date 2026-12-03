@@ -90,6 +90,10 @@ local function resolve_source_session_file(ws, source)
 end
 
 local function build_child_spec(source, opts, fork_entry_id, overrides)
+  local handoff_injected = nil
+  if source.handoff_context ~= nil then
+    handoff_injected = source.handoff_injected == true
+  end
   -- `thread_store.build_thread` deep-copies messages, composer_refs, plan, parent_ids, and lineage.
   local spec = vim.tbl_extend("force", {
     id = opts.id,
@@ -106,6 +110,8 @@ local function build_child_spec(source, opts, fork_entry_id, overrides)
     composer_draft = source.composer_draft or "",
     composer_refs = source.composer_refs or {},
     plan = source.plan,
+    handoff_context = source.handoff_context,
+    handoff_injected = handoff_injected,
     backend_session_id = nil,
     session_file = nil,
     leaf_entry_id = nil,

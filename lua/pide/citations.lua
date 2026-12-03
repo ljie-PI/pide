@@ -25,15 +25,7 @@ local function is_file_candidate(raw_path, base_dir)
   return stat ~= nil and stat.type == "file"
 end
 
----@param line string|nil
----@param col? integer 0-based cursor column
----@param base_dir? string
----@return string|nil path, integer|nil lnum, integer|nil target_col
-function M.extract(line, col, base_dir)
-  if type(line) ~= "string" or line == "" then
-    return nil, nil, nil
-  end
-
+local function scan_line(line, base_dir)
   local matches = {}
   local pos = 1
   while pos <= #line do
@@ -46,18 +38,33 @@ function M.extract(line, col, base_dir)
     if next_two ~= "//" and prev_char ~= ":" and is_file_candidate(path, base_dir) then
       local lnum = tonumber(lnum_s)
       if lnum and lnum >= 1 then
+        local target_col = col_s ~= "" and tonumber(col_s) or nil
         table.insert(matches, {
           s = s,
           e = e,
           path = path,
           lnum = lnum,
-          col = col_s ~= "" and tonumber(col_s) or nil,
+          col = target_col,
+          label = target_col and string.format("%s:%d:%d", path, lnum, target_col)
+            or string.format("%s:%d", path, lnum),
         })
       end
     end
     pos = e + 1
   end
+  return matches
+end
 
+---@param line string|nil
+---@param col? integer 0-based cursor column
+---@param base_dir? string
+---@return string|nil path, integer|nil lnum, integer|nil target_col
+function M.extract(line, col, base_dir)
+  if type(line) ~= "string" or line == "" then
+    return nil, nil, nil
+  end
+
+  local matches = scan_line(line, base_dir)
   if #matches == 0 then
     return nil, nil, nil
   end
@@ -70,6 +77,27 @@ function M.extract(line, col, base_dir)
     end
   end
   return matches[1].path, matches[1].lnum, matches[1].col
+end
+
+---@param text string|nil
+---@param base_dir? string
+---@return { path: string, lnum: integer, col: integer|nil, label: string }[]
+function M.extract_all(text, base_dir)
+  if type(text) ~= "string" or text == "" then
+    return {}
+  end
+  local out = {}
+  for _, line in ipairs(vim.split(text:gsub("\r\n", "\n"), "\n", { plain = true })) do
+    for _, m in ipairs(scan_line(line, base_dir)) do
+      table.insert(out, {
+        path = m.path,
+        lnum = m.lnum,
+        col = m.col,
+        label = m.label,
+      })
+    end
+  end
+  return out
 end
 
 ---@param opts? { base_dir?: string, before_jump?: fun() }

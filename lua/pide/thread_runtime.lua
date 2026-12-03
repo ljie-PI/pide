@@ -425,23 +425,36 @@ function Runtime:start_prompt(payload)
     return false, client_err
   end
 
+  local th = self.thread
+  local prompt_text = payload.text
+  local injecting_handoff = type(th.handoff_context) == "string"
+    and vim.trim(th.handoff_context) ~= ""
+    and th.handoff_injected ~= true
+  if injecting_handoff then
+    prompt_text = th.handoff_context .. "\n\n---\n\n" .. payload.text
+  end
+
   self.run_gen = self.run_gen + 1
   self.pi_streaming = true
   self.ignoring_aborted_turn = false
-  self.in_flight_prompt_text = payload.text
+  self.in_flight_prompt_text = prompt_text
   self.active_turn = {
     comment_ids = payload.comment_ids,
     comment_dispatches = payload.comment_dispatches,
   }
   self:set_status("running")
 
-  local ok_p, p_err = client:call_sync("prompt", 5000, payload.text)
+  local ok_p, p_err = client:call_sync("prompt", 5000, prompt_text)
   if not ok_p then
     self.pi_streaming = false
     self.in_flight_prompt_text = nil
     self.active_turn = nil
     self:set_status("failed")
     return false, p_err
+  end
+  if injecting_handoff then
+    th.handoff_injected = true
+    self.hooks.on_persist(th.ws_id)
   end
   return true, nil
 end
