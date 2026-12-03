@@ -1,5 +1,4 @@
 --- Right-hand Comment Dock (`pide://comments`) with multi-line highlight and batch dispatch.
-local buffer_guard = require("pide.buffer_guard")
 local comment_dispatch = require("pide.comment_dispatch")
 local comment_dock_format = require("pide.comment_dock_format")
 local comment_float = require("pide.comment_float")
@@ -396,7 +395,7 @@ local function action_open_comment(st)
       return
     end
   end
-  local opened, err = buffer_guard.open_file_safely(ws.root .. "/" .. c.file, c.range.start_line)
+  local opened, err = workspace.open_file_safely(ws.root .. "/" .. c.file, c.range.start_line)
   if not opened then
     util.notify("Failed to open source file: " .. tostring(err), vim.log.levels.WARN)
     return

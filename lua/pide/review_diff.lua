@@ -1,7 +1,7 @@
 --- Git uncommitted diff discovery, Base/Modified buffer lifecycle, and narrow diff extmarks.
 local comment_anchors = require("pide.comment_anchors")
-local comment_store = require("pide.comment_store")
 local util = require("pide.util")
+local workspace = require("pide.workspace")
 
 local M = {}
 
@@ -82,7 +82,7 @@ function M.discover_changes(ws, opts)
     return nil, "no active workspace"
   end
 
-  local head_sha = comment_store.resolve_base_ref(ws.root, opts.base_ref)
+  local head_sha = workspace.resolve_base_ref(ws.root, opts.base_ref)
   if not head_sha then
     return nil, "failed to resolve HEAD commit"
   end
@@ -112,7 +112,7 @@ function M.discover_changes(ws, opts)
       and vim.bo[buf].modified
       and vim.b[buf].pide_diff_side ~= "base"
     then
-      local rel = comment_store.relative_path(ws.root, vim.api.nvim_buf_get_name(buf))
+      local rel = workspace.relative_path(ws.root, vim.api.nvim_buf_get_name(buf))
       if rel and not by_path[rel] then
         by_path[rel] = { path = rel, status = "M" }
       end
@@ -120,7 +120,7 @@ function M.discover_changes(ws, opts)
   end
 
   if type(opts.file) == "string" and opts.file ~= "" then
-    local req_rel = comment_store.relative_path(ws.root, opts.file)
+    local req_rel = workspace.relative_path(ws.root, opts.file)
     if req_rel and not by_path[req_rel] then
       by_path[req_rel] = { path = req_rel, status = "C" }
     end
@@ -157,7 +157,7 @@ function M.load_base_lines(ws, rel_path, base_ref, cache)
 
   local valid_ref = type(base_ref) == "string" and base_ref ~= "" and base_ref ~= "HEAD"
   local out = valid_ref and util.run_git(ws.root, { "show", base_ref .. ":" .. rel_path }) or nil
-  local entry = out ~= nil and { lines = comment_store.lines_from_text(out), exists = true }
+  local entry = out ~= nil and { lines = workspace.lines_from_text(out), exists = true }
     or { lines = { "" }, exists = false }
   if cache then
     cache[key] = entry
@@ -230,7 +230,7 @@ end
 ---@return integer buf, boolean is_scratch
 function M.acquire_modified_buf(st, ws, entry, base_ref, bind_readonly_keys)
   local abs_path = ws.root .. "/" .. entry.path
-  local buf = comment_store.find_loaded_file_buf(abs_path)
+  local buf = workspace.find_loaded_file_buf(abs_path)
 
   if not buf then
     local stat = vim.uv.fs_stat(abs_path)
@@ -309,7 +309,7 @@ local function read_narrow_side_lines(st, ws, entry, base_ref, target_buf)
       mod_lines = vim.api.nvim_buf_get_lines(target_buf, 0, -1, false)
     end
   else
-    mod_lines = comment_store.read_current_lines(ws, entry.path) or {}
+    mod_lines = workspace.read_current_lines(ws, entry.path) or {}
   end
   return base_lines, mod_lines
 end
@@ -332,8 +332,8 @@ function M.render_narrow_diff_markers(st, ws)
 
   local base_ref = st.file_base_refs[entry.path] or st.base_ref
   local base_lines, mod_lines = read_narrow_side_lines(st, ws, entry, base_ref, target_buf)
-  local base_text = comment_store.build_basis(base_lines)
-  local mod_text = comment_store.build_basis(mod_lines)
+  local base_text = workspace.build_basis(base_lines)
+  local mod_text = workspace.build_basis(mod_lines)
   if base_text == mod_text then
     return
   end

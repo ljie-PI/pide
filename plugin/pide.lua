@@ -3,7 +3,7 @@ if vim.g.loaded_pide == 1 then
 end
 vim.g.loaded_pide = 1
 
-require("pide.buffer_guard").track_new_files()
+require("pide.workspace").track_new_files()
 
 vim.api.nvim_create_user_command("PideSend", function(command)
   if require("pide.comment_float").save_active() then

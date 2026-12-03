@@ -1,9 +1,26 @@
---- Project identity, Default/Managed workspaces, and native Tabpage `:tcd` isolation.
+--- Workspace lifecycle, Tabpage `:tcd` isolation, buffer guard, and source-query facade.
 local buffer_guard = require("pide.buffer_guard")
 local storage = require("pide.storage")
 local util = require("pide.util")
+local workspace_source = require("pide.workspace_source")
 
 local M = {}
+
+M.track_new_files = buffer_guard.track_new_files
+M.attach_buffer_guard = buffer_guard.attach
+M.open_file_safely = buffer_guard.open_file_safely
+M.refresh_external_changes = buffer_guard.refresh_external_changes
+M.on_buffer_refresh = buffer_guard.on_refresh
+M.close_all_stores = storage.close_all
+
+M.read_file = workspace_source.read_file
+M.relative_path = workspace_source.relative_path
+M.resolve_base_ref = workspace_source.resolve_base_ref
+M.find_loaded_file_buf = workspace_source.find_loaded_file_buf
+M.read_current_lines = workspace_source.read_current_lines
+M.lines_from_text = workspace_source.lines_from_text
+M.build_basis = workspace_source.build_basis
+M.extract_citations = workspace_source.extract_citations
 
 local workspaces = {}
 local workspace_order = {}
@@ -458,6 +475,112 @@ function M.current()
   sync_tabpage_state()
   local cur_tab = vim.api.nvim_get_current_tabpage()
   return find_by_tabpage(cur_tab)
+end
+
+---@param ws_or_id table|string|nil
+---@return boolean
+function M.is_read_only(ws_or_id)
+  local ws = type(ws_or_id) == "string" and workspaces[ws_or_id] or ws_or_id
+  return type(ws) ~= "table"
+    or ws.read_only == true
+    or not ws.store
+    or ws.store.read_only == true
+    or ws.store.closed == true
+end
+
+---@param abs_path string|nil
+---@return table|nil
+function M.find_workspace_for_path(abs_path)
+  if type(abs_path) ~= "string" or abs_path == "" then
+    return nil
+  end
+  local best = nil
+  local best_len = -1
+  for _, ws in ipairs(M.list()) do
+    if util.is_path_within(abs_path, ws.root) and #ws.root > best_len then
+      best = ws
+      best_len = #ws.root
+    end
+  end
+  return best
+end
+
+---@class PideBufferContext
+---@field ws table
+---@field file string
+---@field side "modified"|"base"
+---@field source_type "file"|"diff"|"plan"
+---@field base_ref string|nil
+
+---@param buf? integer
+---@return PideBufferContext|nil, string|nil
+function M.resolve_buffer_context(buf)
+  local target_buf = (buf == nil or buf == 0) and vim.api.nvim_get_current_buf() or buf
+  if type(target_buf) ~= "number" or not vim.api.nvim_buf_is_valid(target_buf) then
+    return nil, "invalid buffer"
+  end
+
+  local explicit_ws = vim.b[target_buf].pide_ws_id and workspaces[vim.b[target_buf].pide_ws_id]
+    or nil
+  local diff_file = vim.b[target_buf].pide_diff_file
+  if type(diff_file) == "string" and diff_file ~= "" then
+    local ws = explicit_ws
+      or (vim.startswith(diff_file, "/") and M.find_workspace_for_path(diff_file))
+      or M.current()
+    if not ws then
+      return nil, "no active workspace"
+    end
+    local rel = workspace_source.relative_path(ws.root, diff_file)
+    if not rel then
+      return nil, "buffer is not a workspace file"
+    end
+    local side = vim.b[target_buf].pide_diff_side or "modified"
+    return {
+      ws = ws,
+      file = rel,
+      side = side,
+      source_type = vim.b[target_buf].pide_diff_source or "diff",
+      base_ref = vim.b[target_buf].pide_diff_base_ref,
+    },
+      nil
+  end
+
+  if vim.bo[target_buf].buftype ~= "" then
+    return nil, "buffer is not a workspace file"
+  end
+
+  local name = vim.api.nvim_buf_get_name(target_buf)
+  if name == "" then
+    return nil, "buffer is not a workspace file"
+  end
+
+  local ws = M.find_workspace_for_path(name)
+  if not ws and explicit_ws and workspace_source.relative_path(explicit_ws.root, name) then
+    ws = explicit_ws
+  end
+  if not ws then
+    if #M.list() == 0 then
+      return nil, "no active workspace"
+    end
+    return nil, "buffer is not a workspace file"
+  end
+
+  local rel = workspace_source.relative_path(ws.root, name)
+  if not rel then
+    return nil, "buffer is not a workspace file"
+  end
+
+  local side = vim.b[target_buf].pide_diff_side or "modified"
+  local source_type = vim.b[target_buf].pide_diff_source
+    or (vim.b[target_buf].pide_diff_side and "diff" or "file")
+  return {
+    ws = ws,
+    file = rel,
+    side = side,
+    source_type = source_type,
+    base_ref = vim.b[target_buf].pide_diff_base_ref,
+  },
+    nil
 end
 
 function M.reset()

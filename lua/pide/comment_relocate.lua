@@ -1,7 +1,5 @@
 --- Two-stage conservative comment relocation engine (ADR-0003).
-local buffer_guard = require("pide.buffer_guard")
 local comment_dispatch = require("pide.comment_dispatch")
-local comment_store = require("pide.comment_store")
 local comments = require("pide.comments")
 local util = require("pide.util")
 local workspace = require("pide.workspace")
@@ -113,7 +111,10 @@ local function make_result(c, next_range, next_anchor, next_basis)
     or (c.anchor ~= next_anchor)
     or (c.basis ~= next_basis)
   return {
-    range = comment_store.copy_range(next_range),
+    range = {
+      start_line = next_range.start_line,
+      end_line = next_range.end_line,
+    },
     anchor = next_anchor,
     basis = next_basis,
     changed = changed,
@@ -161,7 +162,7 @@ local function relocate_via_unique_quote(c, current_lines, current_text, snap_qu
   -- Guard against surviving-duplicate hijack: if `snap_quote` already appeared >= 2 times in
   -- `c.basis`, rewriting the commented occurrence must NOT re-anchor onto an unrelated twin.
   if type(c.basis) == "string" and c.basis ~= "" then
-    local basis_lines = comment_store.lines_from_text(c.basis)
+    local basis_lines = workspace.lines_from_text(c.basis)
     if #find_quote_matches(basis_lines, snap_quote) >= 2 then
       return make_result(c, c.range, "outdated", c.basis)
     end
@@ -204,7 +205,7 @@ function M.relocate_comment(c, current_lines_or_nil, opts)
   end
 
   local current_lines = normalize_lines(current_lines_or_nil)
-  local current_text = comment_store.build_basis(current_lines)
+  local current_text = workspace.build_basis(current_lines)
   local snap_quote, snap_hash, snap_range = snapshot_fields(c)
 
   -- Fast path: unchanged file stays `anchored` even on duplicated lines (ADR-0003).
@@ -231,7 +232,7 @@ local function is_base_ref_readable(ws, base_ref, cache)
   if cache and cache[base_ref] ~= nil then
     return cache[base_ref]
   end
-  local ok = comment_store.resolve_base_ref(ws.root, base_ref) ~= nil
+  local ok = workspace.resolve_base_ref(ws.root, base_ref) ~= nil
   if cache then
     cache[base_ref] = ok
   end
@@ -276,7 +277,7 @@ local function collect_file_patches(ws, rel, id_set, base_cache, patches, result
     return false
   end
 
-  local current_lines = need_worktree_lines and comment_store.read_current_lines(ws, rel) or nil
+  local current_lines = need_worktree_lines and workspace.read_current_lines(ws, rel) or nil
   for _, c in ipairs(targets) do
     local res
     if c.side == "base" then
@@ -333,7 +334,7 @@ function M.relocate_file(ws_id, rel_file, opts)
     return {}
   end
 
-  local rel = comment_store.relative_path(ws.root, rel_file) or rel_file
+  local rel = workspace.relative_path(ws.root, rel_file) or rel_file
   local patches = {}
   local results_by_id = {}
   local has_targets = collect_file_patches(
@@ -410,7 +411,7 @@ local function relocate_buf_now(buf, sync)
   if not buf or not vim.api.nvim_buf_is_valid(buf) or not vim.api.nvim_buf_is_loaded(buf) then
     return
   end
-  local ctx = comment_store.resolve_buffer_context(buf)
+  local ctx = workspace.resolve_buffer_context(buf)
   if not ctx or ctx.side == "base" then
     return
   end
@@ -462,8 +463,8 @@ local function handle_external_refresh(target)
     local seen = {}
     for _, path in ipairs(target) do
       if type(path) == "string" then
-        local ws = comment_store.find_workspace_for_path(path)
-        local rel = ws and comment_store.relative_path(ws.root, path) or nil
+        local ws = workspace.find_workspace_for_path(path)
+        local rel = ws and workspace.relative_path(ws.root, path) or nil
         if ws and rel then
           local key = ws.id .. "\0" .. rel
           if not seen[key] then
@@ -508,7 +509,7 @@ function M.enable()
     end
   end)
 
-  refresh_unsub = buffer_guard.on_refresh(function(target)
+  refresh_unsub = workspace.on_buffer_refresh(function(target)
     handle_external_refresh(target)
   end)
 

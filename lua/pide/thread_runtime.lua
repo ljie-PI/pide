@@ -1,6 +1,5 @@
 --- Per-thread Pi RPC runtime, event state machine, busy/Progress reporting, and abort fencing.
 local agent = require("pide.agent")
-local buffer_guard = require("pide.buffer_guard")
 local config = require("pide.config")
 local thread_queue = require("pide.thread_queue")
 local thread_store = require("pide.thread_store")
@@ -136,9 +135,9 @@ function Runtime:refresh_workspace_files(rel_path)
   end
   if type(rel_path) == "string" and rel_path ~= "" then
     local target = vim.startswith(rel_path, "/") and rel_path or (ws.root .. "/" .. rel_path)
-    buffer_guard.refresh_external_changes({ target })
+    workspace.refresh_external_changes({ target })
   else
-    buffer_guard.refresh_external_changes(ws.root)
+    workspace.refresh_external_changes(ws.root)
   end
 end
 
