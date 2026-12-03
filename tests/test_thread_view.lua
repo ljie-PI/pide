@@ -142,7 +142,7 @@ test(
       local th2 = assert(thread.create({ ws_id = ws.id, title = "Second 100%" }))
       vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Tab>", true, false, true), "x", false)
       assert(ui.active_thread_id() == th2.id)
-      assert(ui.render_tabline():find("100%%", 1, true), "tabline must escape % in titles")
+      assert(ui._render_tabline():find("100%%", 1, true), "tabline must escape % in titles")
 
       -- Unrelated floats (LSP hover/etc.) survive activate_tab while pide overlays close.
       local ext_buf = vim.api.nvim_create_buf(false, true)
@@ -187,7 +187,7 @@ test(
       vim.cmd("PideTabNext")
       assert(ui.active_thread_id() == th.id)
 
-      local rendered_tabline = ui.render_tabline()
+      local rendered_tabline = ui._render_tabline()
       assert(rendered_tabline:find("app.lua", 1, true))
       assert(rendered_tabline:find("Diff Review", 1, true))
       assert(rendered_tabline:find(ws.branch, 1, true))
@@ -224,7 +224,7 @@ test("multi-Tabpage Workspaces isolate Thread windows without hijacking Tabpage 
     assert(vim.api.nvim_win_get_buf(layout1.twin) == bufs1.tbuf)
     assert(vim.api.nvim_win_get_buf(layout2.twin) == bufs2.tbuf)
     assert(ui.active_ws_id() == ws2.id)
-    assert(ui.render_tabline():find("[2/2]", 1, true))
+    assert(ui._render_tabline():find("[2/2]", 1, true))
   end)
 end)
 

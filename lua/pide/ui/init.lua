@@ -37,7 +37,6 @@ M.on_tab_closed = tab_session.on_tab_closed
 M.prune_invalid_tabs = tab_session.prune_invalid_tabs
 M.parse_uri = tab_session.parse_uri
 M._render_tabline = tabline.render
-M.render_tabline = tabline.render
 M._click_tab = tabline._click_tab
 M._click_thread_chip = tabline._click_thread_chip
 
@@ -58,11 +57,51 @@ function M._click_comments()
   return ui_actions.invoke("toggle_comments")
 end
 
+local function copy_tab_entry(entry)
+  if type(entry) ~= "table" then
+    return nil
+  end
+  local snap = {}
+  for k, v in pairs(entry) do
+    if type(v) ~= "function" then
+      snap[k] = v
+    end
+  end
+  return snap
+end
+
+local function copy_panel_snapshot(panel)
+  if type(panel) ~= "table" then
+    return nil
+  end
+  return {
+    win = panel.win,
+    buf = panel.buf,
+    tab = panel.tab,
+  }
+end
+
 M.open_thread = tabline.open_thread
 M.fork_and_open = tabline.fork_and_open
 M.activate_tab = tabline.activate_tab
-M.active_tab = tabline.active_tab
-M.list_tabs = tabline.list_tabs
+
+---@param ws_id? string
+---@return integer|nil, table|nil
+function M.active_tab(ws_id)
+  local idx, entry = tabline.active_tab(ws_id)
+  return idx, copy_tab_entry(entry)
+end
+
+---@param ws_id? string
+---@return table[]
+function M.list_tabs(ws_id)
+  local out = {}
+  for _, entry in ipairs(tabline.list_tabs(ws_id)) do
+    table.insert(out, copy_tab_entry(entry))
+  end
+  return out
+end
+
 M.cycle_tab = tabline.cycle_tab
 M.active_ws_id = tabline.active_ws_id
 M.resolve_active_thread = tabline.resolve_active_thread
@@ -84,18 +123,50 @@ M.open_selection_ask = selection_ask.open
 M.capture_selection_ref = selection_ask.capture_ref
 M.open_thread_tree = thread_tree.open
 M.toggle_thread_tree = thread_tree.toggle
-M.current_thread_tree = thread_tree.current
+
+---@param tab? integer
+---@return table|nil
+function M.current_thread_tree(tab)
+  local st = thread_tree.current(tab)
+  if not st then
+    return nil
+  end
+  return {
+    win = st.win,
+    buf = st.buf,
+    frame = st.frame,
+    row_by_key = st.row_by_key and vim.deepcopy(st.row_by_key) or nil,
+    nodes_by_row = st.nodes_by_row and vim.deepcopy(st.nodes_by_row) or nil,
+  }
+end
 
 M.open_nav = nav.open_nav
 M.toggle_nav = nav.toggle_nav
 M.close_nav = nav.close_nav
-M.current_nav = nav.current_nav
+
+---@param tab? integer
+---@return table|nil
+function M.current_nav(tab)
+  return copy_panel_snapshot(nav.current_nav(tab))
+end
+
 M.is_nav_open = nav.is_nav_open
 M.on_nav_toggle = nav.on_toggle
 M.open_queue_shelf = nav.open_queue_shelf
 M.close_queue_shelf = nav.close_queue_shelf
 M.toggle_queue_shelf = nav.toggle_queue_shelf
-M.current_queue_shelf = nav.current_queue_shelf
+
+---@param tab? integer
+---@return table|nil
+function M.current_queue_shelf(tab)
+  return copy_panel_snapshot(nav.current_queue_shelf(tab))
+end
+
+---@param tab? integer
+---@return boolean
+function M.is_queue_shelf_open(tab)
+  return nav.current_queue_shelf(tab) ~= nil
+end
 M.push_view = view_stack.push_view
 M.pop_view = view_stack.pop_view
 M.drop_view_frame = view_stack.drop_frame
