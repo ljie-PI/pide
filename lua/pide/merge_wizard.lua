@@ -1,7 +1,7 @@
 --- Three-step keyboard Handoff Merge wizard (`<leader>am`, `pide://merge`) over `view_stack`.
 local config = require("pide.config")
 local floats = require("pide.floats")
-local merge = require("pide.merge")
+local merge_core = require("pide.merge_core")
 local merge_wizard_format = require("pide.merge_wizard_format")
 local send_keys = require("pide.send_keys")
 local thread = require("pide.thread")
@@ -40,7 +40,7 @@ end
 local function selected_source_ids(st)
   local ids = {}
   local seen = {}
-  for _, th in ipairs(merge.project_threads(st.project_id)) do
+  for _, th in ipairs(merge_core.project_threads(st.project_id)) do
     if st.selected[th.id] and not seen[th.id] then
       seen[th.id] = true
       table.insert(ids, th.id)
@@ -155,7 +155,7 @@ local function toggle_step1_selection(st)
 end
 
 local function advance_from_step1(st)
-  local validation, err = merge.validate_sources(selected_source_ids(st))
+  local validation, err = merge_core.validate_sources(selected_source_ids(st))
   if not validation then
     st.notice = err
     util.notify(tostring(err), vim.log.levels.WARN)
@@ -174,7 +174,7 @@ local function advance_from_step1(st)
     st.managed_spec = nil
   end
 
-  local defaults = merge.default_model_config(validation.sources)
+  local defaults = merge_core.default_model_config(validation.sources)
   if not st.model_overridden then
     st.provider = defaults.provider
     st.model = defaults.model
@@ -236,7 +236,7 @@ local function pick_target_workspace(st)
   end
 
   local items = { { header = true, label = "Same-Project Workspaces" } }
-  for _, ws in ipairs(merge.project_workspaces(st.project_id)) do
+  for _, ws in ipairs(merge_core.project_workspaces(st.project_id)) do
     local active = (st.target_mode == "existing" and st.target_ws_id == ws.id) and " *" or ""
     table.insert(items, {
       kind = "existing",
@@ -336,7 +336,7 @@ end
 
 local function advance_from_step2(st)
   local target_opts = build_target_opts(st)
-  local preview, err = merge.prepare_preview(vim.tbl_extend("force", target_opts, {
+  local preview, err = merge_core.prepare_preview(vim.tbl_extend("force", target_opts, {
     validation = st.validation,
     provider = st.provider,
     model = st.model,
@@ -459,7 +459,7 @@ local function confirm_step3(st)
     end,
   })
 
-  local child, err = merge.merge_threads(merge_opts)
+  local child, err = merge_core.merge_threads(merge_opts)
   if not child then
     st.notice = "Merge failed: " .. tostring(err)
     util.notify(st.notice, vim.log.levels.WARN)
@@ -473,7 +473,7 @@ STEPS = {
   [1] = {
     prev_step = nil,
     prepare_render = function(st)
-      st.sources = merge.project_threads(st.project_id)
+      st.sources = merge_core.project_threads(st.project_id)
     end,
     capture_focus = function(st, prev_row)
       return prev_row and st.row_to_thread[prev_row] or nil

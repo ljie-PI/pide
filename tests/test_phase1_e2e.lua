@@ -790,8 +790,7 @@ end
 
 local function assert_loop3_wizard_keyboard_flow(ctx, code_buf)
   local keys = require("pide.keys")
-  local merge_summary = require("pide.merge_summary")
-  local merge_wizard = require("pide.merge_wizard")
+  local merge = require("pide.merge")
   local tabline = require("pide.tabline")
   local view_stack = require("pide.view_stack")
   local views = require("pide.views")
@@ -804,25 +803,25 @@ local function assert_loop3_wizard_keyboard_flow(ctx, code_buf)
 
   keys.arm_leader_seq()
   assert(keys.dispatch_key("m"))
-  local wiz_cancel = assert(merge_wizard.current(), "<leader>am must open pide://merge")
+  local wiz_cancel = assert(merge.current_wizard(), "<leader>am must open pide://merge")
   assert(wiz_cancel.step == 1)
   assert(vim.api.nvim_buf_get_name(wiz_cancel.frame.buf):find("pide://merge", 1, true) ~= nil)
   assert(vim.wo[wiz_cancel.frame.win].winfixbuf == true)
   feed("q")
-  assert(merge_wizard.current() == nil and view_stack.depth() == 0)
+  assert(merge.current_wizard() == nil and view_stack.depth() == 0)
   assert(vim.api.nvim_get_current_buf() == code_buf and vim.api.nvim_win_get_cursor(0)[1] == 2)
 
   keys.arm_leader_seq()
   assert(keys.dispatch_key("m"))
-  local wiz = assert(merge_wizard.current(), "<leader>am must reopen pide://merge")
+  local wiz = assert(merge.current_wizard(), "<leader>am must reopen pide://merge")
   assert(wiz.step == 1)
   feed("<Space>j<Space><CR>")
   assert(wiz.step == 2 and wiz.target_mode == "auto")
   feed("<CR>")
-  assert(wiz.step == 3 and merge_summary.has_required_sections(wiz.summary_text))
+  assert(wiz.step == 3 and merge.has_required_sections(wiz.summary_text))
   feed("<CR>")
 
-  assert(merge_wizard.current() == nil and view_stack.depth() == 0)
+  assert(merge.current_wizard() == nil and view_stack.depth() == 0)
   local created = assert(wiz.created_thread, "Step 3 <CR> must create merged Thread")
   assert(created.ws_id == ctx.ws.id and created.origin == "merge")
   assert(created.strategy == "handoff" and created.fork_entry_id == nil)
@@ -832,7 +831,6 @@ end
 
 local function assert_loop3_merge_wizard_and_immutability(ctx, state)
   local merge = require("pide.merge")
-  local merge_summary = require("pide.merge_summary")
   local thread = require("pide.thread")
   local workspace = require("pide.workspace")
   local root_th = state.root_th
@@ -880,7 +878,7 @@ local function assert_loop3_merge_wizard_and_immutability(ctx, state)
   })
   assert(fb_child ~= nil and fb_err == nil, tostring(fb_err))
   assert(fb_meta.summary.source == "template" and fb_meta.summary.fallback == true)
-  assert(merge_summary.has_required_sections(fb_meta.summary.text))
+  assert(merge.has_required_sections(fb_meta.summary.text))
 
   local cross_child, cross_err = merge.merge_threads({
     source_ids = { root_th.id, ws2_th.id },

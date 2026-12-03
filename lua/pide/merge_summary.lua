@@ -1,7 +1,6 @@
---- Ephemeral Pi handoff synthesis runner with deterministic 7-section fallback.
+--- Handoff summary synthesizer dispatching between Pi ephemeral and 7-section template adapters.
 local agent = require("pide.agent")
 local config = require("pide.config")
-local merge_collect = require("pide.merge_collect")
 local merge_format = require("pide.merge_format")
 local transcript = require("pide.transcript")
 
@@ -11,24 +10,8 @@ local uv = vim.uv
 
 local DEFAULT_TIMEOUT_MS = 15000
 
-M.SECTIONS = merge_format.SECTIONS
-M.collect_bundle = merge_collect.collect_bundle
-M.build_template_summary = merge_format.build_template_summary
-M.build_synthesis_prompt = merge_format.build_synthesis_prompt
-M.has_required_sections = merge_format.has_required_sections
-
 local function non_empty(val)
   return type(val) == "string" and val ~= "" and val or nil
-end
-
-local function make_fallback_result(template, reason)
-  return {
-    text = template.text,
-    source = "template",
-    fallback = true,
-    fallback_reason = tostring(reason or "summary synthesis failed"),
-    metadata = template,
-  }
 end
 
 local function stop_client_safely(client)
@@ -57,22 +40,35 @@ end
 ---@field command? string|string[]
 ---@field skip_pi? boolean
 
----@param bundle table
----@param opts? PideMergeSummaryOpts
----@return table
-function M.generate_summary(bundle, opts)
-  opts = opts or {}
-  local template = merge_format.build_template_summary(bundle)
-  if opts.skip_pi then
-    return {
-      text = template.text,
-      source = "template",
-      fallback = false,
-      fallback_reason = nil,
-      metadata = template,
-    }
-  end
+---@class PideMergeSummaryResult
+---@field text string
+---@field source "template"|"pi"
+---@field fallback boolean
+---@field fallback_reason string|nil
+---@field metadata table
 
+---@param bundle table
+---@param fallback_reason? string
+---@param template? table
+---@return PideMergeSummaryResult
+function M.synthesize_template(bundle, fallback_reason, template)
+  local baseline = template or merge_format.build_template_summary(bundle)
+  return {
+    text = baseline.text,
+    source = "template",
+    fallback = fallback_reason ~= nil,
+    fallback_reason = fallback_reason ~= nil and tostring(fallback_reason) or nil,
+    metadata = baseline,
+  }
+end
+
+---@param bundle table
+---@param template? table
+---@param opts? PideMergeSummaryOpts
+---@return PideMergeSummaryResult|nil, string|nil
+function M.synthesize_with_pi(bundle, template, opts)
+  opts = opts or {}
+  local baseline = template or merge_format.build_template_summary(bundle)
   local provider = non_empty(opts.provider)
   local model = non_empty(opts.model)
   local thinking = non_empty(opts.thinking)
@@ -139,18 +135,18 @@ function M.generate_summary(bundle, opts)
   })
 
   if not client then
-    return make_fallback_result(template, spawn_err or "failed to spawn Pi")
+    return nil, spawn_err or "failed to spawn Pi"
   end
 
-  local ok_run, result_or_err = pcall(function()
+  local ok_run, result_or_err, fail_reason = pcall(function()
     local rem = remaining_ms()
     if rem <= 0 then
-      return make_fallback_result(template, "summary synthesis timeout")
+      return nil, "summary synthesis timeout"
     end
 
     local state, st_err = client:call_sync("get_state", rem)
     if not state then
-      return make_fallback_result(template, map_rpc_error(st_err, "get_state failed"))
+      return nil, map_rpc_error(st_err, "get_state failed")
     end
 
     if type(state) == "table" and provider and model then
@@ -160,7 +156,7 @@ function M.generate_summary(bundle, opts)
         if rem > 0 then
           local _, m_err = client:call_sync("set_model", rem, provider, model)
           if m_err == "rpc cancelled" then
-            return make_fallback_result(template, "summary synthesis cancelled")
+            return nil, "summary synthesis cancelled"
           end
         end
       end
@@ -170,20 +166,20 @@ function M.generate_summary(bundle, opts)
       if rem > 0 then
         local _, t_err = client:call_sync("set_thinking_level", rem, thinking)
         if t_err == "rpc cancelled" then
-          return make_fallback_result(template, "summary synthesis cancelled")
+          return nil, "summary synthesis cancelled"
         end
       end
     end
 
     rem = remaining_ms()
     if rem <= 0 then
-      return make_fallback_result(template, "summary synthesis timeout")
+      return nil, "summary synthesis timeout"
     end
 
-    local prompt_text = merge_format.build_synthesis_prompt(bundle, template)
+    local prompt_text = merge_format.build_synthesis_prompt(bundle, baseline)
     local ok_p, p_err = client:call_sync("prompt", rem, prompt_text)
     if not ok_p then
-      return make_fallback_result(template, map_rpc_error(p_err, "prompt failed"))
+      return nil, map_rpc_error(p_err, "prompt failed")
     end
 
     rem = remaining_ms()
@@ -195,24 +191,24 @@ function M.generate_summary(bundle, opts)
     end
 
     if wait_reason == -2 then
-      return make_fallback_result(template, "summary synthesis cancelled")
+      return nil, "summary synthesis cancelled"
     end
     if not done or not ok_wait then
-      return make_fallback_result(template, "summary synthesis timeout")
+      return nil, "summary synthesis timeout"
     end
     if err_msg then
-      return make_fallback_result(template, err_msg)
+      return nil, err_msg
     end
 
     local reply = vim.trim(final_text ~= "" and final_text or stream_text)
     if reply == "" then
-      return make_fallback_result(template, "empty summary from Pi")
+      return nil, "empty summary from Pi"
     end
     if not merge_format.has_required_sections(reply) then
-      return make_fallback_result(template, "incomplete Pi summary sections")
+      return nil, "incomplete Pi summary sections"
     end
 
-    local metadata = vim.deepcopy(template)
+    local metadata = vim.deepcopy(baseline)
     metadata.included_summary = reply
     return {
       text = reply,
@@ -220,15 +216,33 @@ function M.generate_summary(bundle, opts)
       fallback = false,
       fallback_reason = nil,
       metadata = metadata,
-    }
+    },
+      nil
   end)
 
   stop_client_safely(client)
 
   if not ok_run then
-    return make_fallback_result(template, result_or_err)
+    return nil, tostring(result_or_err or "summary synthesis failed")
   end
-  return result_or_err
+  return result_or_err, fail_reason
+end
+
+---@param bundle table
+---@param opts? PideMergeSummaryOpts
+---@return PideMergeSummaryResult
+function M.generate_summary(bundle, opts)
+  opts = opts or {}
+  local template = merge_format.build_template_summary(bundle)
+  if opts.skip_pi then
+    return M.synthesize_template(bundle, nil, template)
+  end
+
+  local result, err_reason = M.synthesize_with_pi(bundle, template, opts)
+  if result then
+    return result
+  end
+  return M.synthesize_template(bundle, err_reason or "summary synthesis failed", template)
 end
 
 return M
