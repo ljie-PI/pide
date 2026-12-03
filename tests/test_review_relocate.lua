@@ -15,7 +15,7 @@ local function with_workspace(prefix, rules, fn)
     reply_rules = rules,
   }, function(ctx)
     ctx.on_cleanup("clear columns override", function()
-      require("pide.review_layout").set_columns_override(nil)
+      require("pide.review").set_columns_override(nil)
     end)
     fn(ctx.ws, ctx.repo, ctx.run_dir)
   end)
@@ -485,8 +485,48 @@ test(
       local dock = require("pide.comment_dock")
       local nav = require("pide.nav")
       local review = require("pide.review")
-      local review_layout = require("pide.review_layout")
       local tabline = require("pide.tabline")
+
+      -- Pure plan_layout rules: >=78 wide / <78 narrow and max-3-column budget.
+      local p_wide = review.plan_layout({
+        columns = 121,
+        nav_open = false,
+        nav_width = 32,
+        dock_open = true,
+        dock_width = 42,
+      })
+      assert(p_wide.mode == "wide" and p_wide.available_width == 78)
+      assert(p_wide.close_nav == false and p_wide.close_dock == false)
+
+      local p_narrow = review.plan_layout({
+        columns = 120,
+        nav_open = false,
+        nav_width = 32,
+        dock_open = true,
+        dock_width = 42,
+      })
+      assert(p_narrow.mode == "narrow" and p_narrow.available_width == 77)
+      assert(p_narrow.close_nav == false and p_narrow.close_dock == false)
+
+      local p_budget = review.plan_layout({
+        columns = 160,
+        nav_open = true,
+        nav_width = 32,
+        dock_open = true,
+        dock_width = 42,
+      })
+      assert(p_budget.mode == "wide" and p_budget.available_width == 117)
+      assert(p_budget.close_nav == true and p_budget.close_dock == false)
+
+      local p_narrow3 = review.plan_layout({
+        columns = 110,
+        nav_open = true,
+        nav_width = 32,
+        dock_open = true,
+        dock_width = 42,
+      })
+      assert(p_narrow3.mode == "narrow" and p_narrow3.available_width == 34)
+      assert(p_narrow3.close_nav == false and p_narrow3.close_dock == false)
 
       -- Create disk change on app.lua AND unsaved dirty [+] change on helper.lua.
       vim.fn.writefile(
@@ -502,7 +542,7 @@ test(
 
       -- Pre-entry state: custom diffopt, Left Nav OPEN, Comment Dock CLOSED.
       vim.o.diffopt = "internal,filler,closeoff"
-      review_layout.set_columns_override(140)
+      review.set_columns_override(140)
       nav.open_nav()
       vim.api.nvim_set_current_win(pre_win)
       assert(nav.current_nav() ~= nil and dock.current() == nil)
@@ -511,6 +551,10 @@ test(
       vim.cmd("PideReview")
       local st = assert(review.current(), ":PideReview must open active review session")
       assert(st.layout == "wide", "140 cols must open wide side-by-side layout")
+      -- Mutating the returned snapshot must never corrupt private session state.
+      st.layout = "mutated"
+      st = assert(review.current())
+      assert(st.layout == "wide", "review.current() must return a detached snapshot")
       assert(nav.current_nav() == nil, "Left Nav must close to enforce strict max-3-column budget")
       assert(st.base_win ~= nil and st.mod_win ~= nil and st.base_win ~= st.mod_win)
       assert(vim.wo[st.base_win].diff == true and vim.wo[st.mod_win].diff == true)
@@ -551,6 +595,7 @@ test(
       -- Navigate to second changed file (helper.lua) via ]f on Base window: dirty [+] preserved!
       vim.api.nvim_set_current_win(st.base_win)
       vim.api.nvim_feedkeys("]f", "tx", false)
+      st = assert(review.current())
       assert(st.files[st.file_idx].path == "helper.lua")
       assert(st.mod_buf == helper_buf, "Modified side must reuse existing workspace buffer")
       assert(vim.bo[helper_buf].modified == true, "dirty [+] flag must never be overwritten")
@@ -560,6 +605,7 @@ test(
 
       -- Opening Comment Dock at 140 cols -> 140 - 42 - 1 sep = 97 >= 78 -> stays wide (3 cols).
       dock.open()
+      st = assert(review.current())
       assert(st.layout == "wide")
       local non_float_wins = 0
       for _, w in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
@@ -571,14 +617,16 @@ test(
 
       -- Boundary threshold check with vertical split separator:
       -- 121 - 42 - 1 = 78 stays wide; 120 - 42 - 1 = 77 switches to narrow!
-      review_layout.set_columns_override(121)
-      assert(review_layout.effective_code_width() == 78)
+      review.set_columns_override(121)
+      assert(review.effective_code_width() == 78)
       vim.api.nvim_exec_autocmds("VimResized", {})
+      st = assert(review.current())
       assert(st.layout == "wide", "effective_code_width == 78 must stay wide")
 
-      review_layout.set_columns_override(120)
-      assert(review_layout.effective_code_width() == 77)
+      review.set_columns_override(120)
+      assert(review.effective_code_width() == 77)
       vim.api.nvim_exec_autocmds("VimResized", {})
+      st = assert(review.current())
       assert(st.layout == "narrow", "effective_code_width < 78 must switch to narrow layout")
       assert(vim.wo[st.primary_win].diff == false, "narrow single-column must turn off diff mode")
       assert(nav.current_queue_shelf() == nil, "narrow diff must never create a bottom shelf")
@@ -600,13 +648,16 @@ test(
       -- Toggle Base ⇄ Modified via winbar click handler and user command.
       local before_side = st.narrow_side
       review._toggle_side()
+      st = assert(review.current())
       assert(st.narrow_side ~= before_side)
       vim.cmd("PideReviewToggleSide")
+      st = assert(review.current())
       assert(st.narrow_side == before_side)
 
       -- Switch to Base side in narrow mode and exit via `q` -> restores exact pre-entry state!
       if st.narrow_side ~= "base" then
         review.toggle_side()
+        st = assert(review.current())
       end
       assert(st.narrow_side == "base" and vim.api.nvim_get_current_win() == st.base_win)
       vim.api.nvim_feedkeys("q", "tx", false)
@@ -646,7 +697,6 @@ test(
       local keys = require("pide.keys")
       local protocol = require("pide.comment_protocol")
       local review = require("pide.review")
-      local review_layout = require("pide.review_layout")
       local thread = require("pide.thread")
 
       local head_sha = git(repo, "rev-parse", "HEAD")
@@ -656,7 +706,7 @@ test(
       )
 
       -- Enter wide :PideReview and create comments via <leader>ac on BOTH Base and Modified.
-      review_layout.set_columns_override(140)
+      review.set_columns_override(140)
       local st = assert(review.open({ file = "app.lua" }))
       assert(st.layout == "wide")
 
@@ -703,7 +753,7 @@ test(
       vim.api.nvim_win_set_cursor(code_win, { 1, 0 })
 
       -- Shrink to narrow effective width (90 - 42 = 48 < 78) and open Comment Dock.
-      review_layout.set_columns_override(90)
+      review.set_columns_override(90)
       local dock_st = assert(dock.open())
       assert(dock_st.selected_idx == 1)
 
@@ -730,6 +780,7 @@ test(
       vim.api.nvim_set_current_win(dock_st.win)
       vim.api.nvim_feedkeys("j" .. cr, "tx", false)
 
+      rev = assert(review.current())
       assert(rev.layout == "narrow" and rev.narrow_side == "modified")
       assert(vim.api.nvim_win_get_cursor(rev.mod_win)[1] == 2)
       local vf2 = assert(comment_float.current())
@@ -804,6 +855,7 @@ test(
 
       -- Navigate to deleted file: Base has committed lines, Modified is read-only scratch.
       review.next_file()
+      st = assert(review.current())
       assert(st.files[st.file_idx].path == "helper.lua")
       assert(vim.api.nvim_buf_get_lines(st.base_buf, 0, 1, false)[1] == "local M = {}")
       assert(vim.bo[st.mod_buf].buftype == "nofile" and vim.bo[st.mod_buf].modifiable == false)
@@ -811,9 +863,11 @@ test(
       -- Live Dock toggle at native 80 cols: opening Dock shrinks effective width < 78 -> narrow
       -- while preserving focus in Dock; closing Dock expands back to wide!
       local dock_st = assert(dock.open())
+      st = assert(review.current())
       assert(st.layout == "narrow", "opening Dock at 80 cols must auto-collapse review to narrow")
       assert(vim.api.nvim_get_current_win() == dock_st.win, "opening Dock must keep Dock focus")
       dock.close()
+      st = assert(review.current())
       assert(st.layout == "wide", "closing Dock at 80 cols must auto-expand review back to wide")
 
       -- Switching away via tabline tears down Review cleanly; re-activating diff tab re-opens it.
@@ -1111,8 +1165,6 @@ test(
       local dock = require("pide.comment_dock")
       local nav = require("pide.nav")
       local review = require("pide.review")
-      local review_diff = require("pide.review_diff")
-      local review_layout = require("pide.review_layout")
 
       -- Create a file with a deleted line (L1), modified line (L2), and added line (EOF).
       vim.fn.writefile({
@@ -1123,10 +1175,10 @@ test(
       }, repo .. "/app.lua")
 
       -- Open narrow review at 120 cols with 42-col Dock: 120 - 42 - 1 = 77 < 78 -> narrow!
-      review_layout.set_columns_override(120)
+      review.set_columns_override(120)
       dock.open()
       local st = assert(review.open({ file = "app.lua" }))
-      assert(review_layout.effective_code_width(nil, st) == 77)
+      assert(review.effective_code_width() == 77)
       assert(st.layout == "narrow", "120 - 42 - 1 = 77 must be narrow")
 
       local mod_buf = st.mod_buf
@@ -1136,7 +1188,7 @@ test(
 
       local function collect_signs_and_hls(buf)
         local signs, hls = {}, {}
-        for _, m in ipairs(review_diff.get_narrow_diff_extmarks(buf)) do
+        for _, m in ipairs(review.get_narrow_diff_extmarks(buf)) do
           local d = m[4] or {}
           local s = vim.trim(d.sign_text or "")
           if s ~= "" then
@@ -1159,6 +1211,7 @@ test(
 
       -- Toggle to Base side: Base has ~ (DiffChange), - (DiffDelete), and + (DiffAdd) markers.
       review.toggle_side()
+      st = assert(review.current())
       assert(st.narrow_side == "base")
       local base_signs, base_hls = collect_signs_and_hls(st.base_buf)
       assert(
@@ -1167,7 +1220,7 @@ test(
       )
       assert(base_signs["+"] and base_hls["DiffAdd"], "narrow Base must mark insertion anchor +")
       assert(
-        #review_diff.get_narrow_diff_extmarks(mod_buf) == 0,
+        #review.get_narrow_diff_extmarks(mod_buf) == 0,
         "switching side must clear old buffer markers"
       )
 
@@ -1183,6 +1236,7 @@ test(
         "narrow Modified must mark deleted line with - / DiffDelete"
       )
       review.toggle_side()
+      st = assert(review.current())
       local del_base_signs, del_base_hls = collect_signs_and_hls(st.base_buf)
       assert(
         del_base_signs["-"] and del_base_hls["DiffDelete"],
@@ -1190,8 +1244,9 @@ test(
       )
 
       -- Expand to wide >= 152 cols -> clears narrow extmarks; opening Left Nav enforces <= 3 cols!
-      review_layout.set_columns_override(160)
+      review.set_columns_override(160)
       vim.api.nvim_exec_autocmds("VimResized", {})
+      st = assert(review.current())
       assert(st.layout == "wide", "160 - 42 - 1 = 117 >= 78 must switch to wide")
       assert(
         st.base_buf ~= nil and vim.api.nvim_buf_is_valid(st.base_buf),
@@ -1199,17 +1254,17 @@ test(
       )
       assert(vim.wo[st.base_win].diff == true and vim.wo[st.mod_win].diff == true)
       assert(
-        #review_diff.get_narrow_diff_extmarks(st.mod_buf) == 0,
+        #review.get_narrow_diff_extmarks(st.mod_buf) == 0,
         "switching to wide mode must clear pide_review_diff extmarks"
       )
-      assert(review_layout.column_count() == 3, "Base | Modified | Dock = 3 columns")
+      assert(review.column_count() == 3, "Base | Modified | Dock = 3 columns")
 
       nav.open_nav()
       assert(
         nav.current_nav() == nil,
         "opening Left Nav in wide >=152-col Review + Dock must close Nav to enforce max 3 columns"
       )
-      assert(review_layout.column_count() == 3, "total columns must never exceed 3")
+      assert(review.column_count() == 3, "total columns must never exceed 3")
       review.close()
     end)
   end
@@ -1223,8 +1278,6 @@ test(
       local comments = require("pide.comments")
       local keys = require("pide.keys")
       local review = require("pide.review")
-      local review_diff = require("pide.review_diff")
-      local review_layout = require("pide.review_layout")
       local view_stack = require("pide.view_stack")
 
       vim.fn.writefile(
@@ -1232,7 +1285,7 @@ test(
         repo .. "/app.lua"
       )
       vim.o.diffopt = "internal,filler,closeoff"
-      review_layout.set_columns_override(140)
+      review.set_columns_override(140)
 
       local st = assert(review.open({ file = "app.lua" }))
       assert(st.layout == "wide")
@@ -1251,7 +1304,7 @@ test(
       assert(vim.b[mod_buf].pide_diff_source == nil, "pide_diff_source must be cleared")
       assert(vim.b[mod_buf].pide_diff_side == nil, "pide_diff_side must be cleared")
       assert(vim.b[mod_buf].pide_diff_base_ref == nil, "pide_diff_base_ref must be cleared")
-      assert(#review_diff.get_narrow_diff_extmarks(mod_buf) == 0)
+      assert(#review.get_narrow_diff_extmarks(mod_buf) == 0)
       assert(view_stack.depth() == 0, "view_stack must drop dead review frame")
 
       -- Subsequent <leader>ac in surviving window must create normal `source_type = "file"`.
@@ -1279,7 +1332,6 @@ test(
     with_workspace("review-stack-tree", function(ws, repo)
       local keys = require("pide.keys")
       local review = require("pide.review")
-      local review_layout = require("pide.review_layout")
       local thread = require("pide.thread")
       local thread_tree = require("pide.thread_tree")
       local view_stack = require("pide.view_stack")
@@ -1294,10 +1346,12 @@ test(
       )
       assert(thread.create({ ws_id = ws.id, title = "StackThread" }))
 
-      review_layout.set_columns_override(140)
+      vim.o.diffopt = "internal,filler,closeoff"
+      review.set_columns_override(140)
       local st = assert(review.open({ file = "helper.lua", side = "base", line = 3 }))
       assert(st.layout == "wide" and vim.api.nvim_get_current_win() == st.base_win)
       assert(vim.api.nvim_win_get_cursor(st.base_win)[1] == 3)
+      assert(vim.o.diffopt:find("inline:char", 1, true) ~= nil)
       assert(view_stack.depth() == 1)
 
       -- Stack <leader>at (Thread Tree) over active :PideReview.
@@ -1306,6 +1360,10 @@ test(
 
       assert(thread_tree.current() ~= nil, "Thread Tree must open over Review")
       assert(review.current() == nil, "Review must suspend while Thread Tree is on top")
+      assert(
+        vim.o.diffopt == "internal,filler,closeoff",
+        "suspending Review must immediately restore global diffopt"
+      )
       assert(view_stack.depth() == 2)
 
       -- Verify ZERO dangling base_win while Thread Tree is active.
@@ -1328,6 +1386,10 @@ test(
       assert(resumed.files[resumed.file_idx].path == "helper.lua")
       assert(resumed.base_win ~= nil and resumed.mod_win ~= nil)
       assert(vim.wo[resumed.base_win].diff == true and vim.wo[resumed.mod_win].diff == true)
+      assert(
+        vim.o.diffopt:find("inline:char", 1, true) ~= nil,
+        "resuming Review must re-apply diffopt"
+      )
       assert(vim.api.nvim_get_current_win() == resumed.base_win)
       assert(vim.api.nvim_win_get_cursor(resumed.base_win)[1] == 3)
       assert(
@@ -1337,6 +1399,7 @@ test(
 
       review.close()
       assert(review.current() == nil and view_stack.depth() == 0)
+      assert(vim.o.diffopt == "internal,filler,closeoff", "closing Review must restore diffopt")
     end)
   end
 )
@@ -1348,8 +1411,6 @@ test(
       local comment_float = require("pide.comment_float")
       local comments = require("pide.comments")
       local review = require("pide.review")
-      local review_diff = require("pide.review_diff")
-      local review_layout = require("pide.review_layout")
       local workspace = require("pide.workspace")
 
       vim.fn.writefile(
@@ -1370,7 +1431,7 @@ test(
       assert(vim.bo[helper_buf].modified == true)
 
       -- Narrow mode so toggle_side switches active buffer.
-      review_layout.set_columns_override(70)
+      review.set_columns_override(70)
       local st = assert(review.open({ file = "app.lua", side = "modified" }))
       assert(st.layout == "narrow")
 
@@ -1386,9 +1447,11 @@ test(
 
       -- Toggling side must close open comment_view float so it is never orphaned.
       review.toggle_side()
+      st = assert(review.current())
       assert(comment_float.current() == nil, "toggle_side must close open comment_view float")
       assert(st.narrow_side == "base")
       review.toggle_side()
+      st = assert(review.current())
       assert(st.narrow_side == "modified")
 
       -- Simulate Agent writing a new file, editing app.lua, and conflicting with dirty helper.lua.
@@ -1411,6 +1474,7 @@ test(
       )
 
       -- Open :PideReview file list must include the newly created agent_added.lua!
+      st = assert(review.current())
       local found_agent_file = false
       for _, entry in ipairs(st.files) do
         if entry.path == "agent_added.lua" then
@@ -1422,7 +1486,7 @@ test(
 
       -- Narrow diff markers on app.lua must now include `+` for the newly appended line 5!
       local has_add_on_l5 = false
-      for _, m in ipairs(review_diff.get_narrow_diff_extmarks(st.mod_buf)) do
+      for _, m in ipairs(review.get_narrow_diff_extmarks(st.mod_buf)) do
         if m[2] == 4 and vim.trim((m[4] and m[4].sign_text) or "") == "+" then
           has_add_on_l5 = true
           break
@@ -1454,7 +1518,6 @@ test(
       local dock = require("pide.comment_dock")
       local nav = require("pide.nav")
       local review = require("pide.review")
-      local review_layout = require("pide.review_layout")
 
       vim.fn.writefile(
         { "local a = 1", "local b = 99", "local c = 3", "return a + b + c" },
@@ -1462,22 +1525,22 @@ test(
       )
 
       -- Start narrow (110 - 42 dock - 32 nav - 2 seps = 34 < 78) with 3 cols: Nav|Diff|Dock.
-      review_layout.set_columns_override(110)
-      local st = assert(review.open({ file = "app.lua" }))
+      review.set_columns_override(110)
+      assert(review.open({ file = "app.lua" }))
       assert(dock.open() ~= nil)
       assert(nav.open_nav() ~= nil)
       review.sync_layout()
-      assert(st.layout == "narrow")
-      assert(review_layout.column_count() == 3)
+      assert(review.current().layout == "narrow")
+      assert(review.column_count() == 3)
 
       -- Widen past 160 cols (160 - 42 - 32 - 2 = 84 >= 78): must close Left Nav and stay <= 3 cols.
-      review_layout.set_columns_override(160)
+      review.set_columns_override(160)
       review.sync_layout()
-      assert(st.layout == "wide")
+      assert(review.current().layout == "wide")
       assert(nav.current_nav() == nil, "Left Nav must close on narrow->wide transition")
       assert(
-        review_layout.column_count() <= 3,
-        "wide layout with Dock must never exceed 3 columns, got " .. review_layout.column_count()
+        review.column_count() <= 3,
+        "wide layout with Dock must never exceed 3 columns, got " .. review.column_count()
       )
       review.close()
     end)
@@ -1487,7 +1550,6 @@ test(
 test("Round-2 regression: background-tab buffer_guard refresh never steals Tab 1 focus", function()
   with_workspace("review-bg-refresh", function(ws1, repo1, run_dir)
     local review = require("pide.review")
-    local review_layout = require("pide.review_layout")
     local workspace = require("pide.workspace")
     local wt_base = run_dir .. "/review-bg-wt"
     vim.fn.mkdir(wt_base, "p")
@@ -1511,7 +1573,7 @@ test("Round-2 regression: background-tab buffer_guard refresh never steals Tab 1
       { "local a = 1", "local b = 55", "local c = 3", "return a + b + c" },
       ws2.root .. "/app.lua"
     )
-    review_layout.set_columns_override(140)
+    review.set_columns_override(140)
     local st2 = assert(review.open({ file = "app.lua" }))
     assert(st2.tab == tab2)
 
@@ -1525,10 +1587,11 @@ test("Round-2 regression: background-tab buffer_guard refresh never steals Tab 1
       vim.api.nvim_get_current_tabpage() == tab1 and vim.api.nvim_get_current_win() == win1,
       "background tab review refresh must never yank focus from Tab 1"
     )
-    assert(st2.needs_refresh == true)
+    assert(review.current(tab2).needs_refresh == true)
 
     -- Switching to Tab 2 flushes deferred refresh cleanly.
     vim.api.nvim_set_current_tabpage(tab2)
+    st2 = assert(review.current(tab2))
     assert(st2.needs_refresh == false)
     local found = false
     for _, entry in ipairs(st2.files) do
