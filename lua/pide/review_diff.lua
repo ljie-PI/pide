@@ -147,22 +147,14 @@ end
 ---@param ws table
 ---@param rel_path string
 ---@param base_ref string
----@param cache? table
 ---@return { lines: string[], exists: boolean }
-function M.load_base_lines(ws, rel_path, base_ref, cache)
-  local key = tostring(base_ref or "") .. "\0" .. rel_path
-  if cache and cache[key] then
-    return cache[key]
-  end
-
+function M.load_base_lines(ws, rel_path, base_ref)
   local valid_ref = type(base_ref) == "string" and base_ref ~= "" and base_ref ~= "HEAD"
   local out = valid_ref and util.run_git(ws.root, { "show", base_ref .. ":" .. rel_path }) or nil
-  local entry = out ~= nil and { lines = workspace.lines_from_text(out), exists = true }
-    or { lines = { "" }, exists = false }
-  if cache then
-    cache[key] = entry
+  if out ~= nil then
+    return { lines = workspace.lines_from_text(out), exists = true }
   end
-  return entry
+  return { lines = { "" }, exists = false }
 end
 
 local function create_scratch_diff_buf(name, lines, meta, bind_readonly_keys)
@@ -203,33 +195,32 @@ local function create_scratch_diff_buf(name, lines, meta, bind_readonly_keys)
   return buf
 end
 
----@param st PideReviewState
----@param ws table
----@param entry PideReviewFileEntry
----@param base_ref string
----@param bind_readonly_keys? fun(buf: integer)
----@return integer
-function M.create_base_buf(st, ws, entry, base_ref, bind_readonly_keys)
-  local data = M.load_base_lines(ws, entry.path, base_ref, st.base_cache)
-  local name = string.format("pide://diff/base/%d/%s", st.tab, entry.path)
+---@class PideReviewBufOpts
+---@field tab integer
+---@field ws table
+---@field path string
+---@field base_ref string
+---@field base_data? { lines: string[], exists: boolean }
+---@field bind_readonly_keys? fun(buf: integer)
+
+---@param opts PideReviewBufOpts
+---@return { buf: integer, is_scratch: boolean, base_data: { lines: string[], exists: boolean } }
+function M.open_base_buf(opts)
+  local data = opts.base_data or M.load_base_lines(opts.ws, opts.path, opts.base_ref)
+  local name = string.format("pide://diff/base/%d/%s", opts.tab, opts.path)
   local buf = create_scratch_diff_buf(name, data.lines, {
-    ws_id = ws.id,
-    file = entry.path,
+    ws_id = opts.ws.id,
+    file = opts.path,
     side = "base",
-    base_ref = base_ref,
-  }, bind_readonly_keys)
-  st.scratch_bufs[buf] = true
-  return buf
+    base_ref = opts.base_ref,
+  }, opts.bind_readonly_keys)
+  return { buf = buf, is_scratch = true, base_data = data }
 end
 
----@param st PideReviewState
----@param ws table
----@param entry PideReviewFileEntry
----@param base_ref string
----@param bind_readonly_keys? fun(buf: integer)
----@return integer buf, boolean is_scratch
-function M.acquire_modified_buf(st, ws, entry, base_ref, bind_readonly_keys)
-  local abs_path = ws.root .. "/" .. entry.path
+---@param opts PideReviewBufOpts
+---@return { buf: integer, is_scratch: boolean }
+function M.open_modified_buf(opts)
+  local abs_path = opts.ws.root .. "/" .. opts.path
   local buf = workspace.find_loaded_file_buf(abs_path)
 
   if not buf then
@@ -237,46 +228,42 @@ function M.acquire_modified_buf(st, ws, entry, base_ref, bind_readonly_keys)
     if stat and stat.type == "file" then
       buf = vim.fn.bufadd(abs_path)
       -- Tag before bufload so BufEnter fired during load keeps the active Review diff tab.
-      st.tagged_mod_bufs[buf] = true
       vim.b[buf].pide_diff_side = "modified"
       vim.b[buf].pide_diff_source = "diff"
-      vim.b[buf].pide_diff_base_ref = base_ref
+      vim.b[buf].pide_diff_base_ref = opts.base_ref
       vim.fn.bufload(buf)
     else
-      local name = string.format("pide://diff/deleted/%d/%s", st.tab, entry.path)
+      local name = string.format("pide://diff/deleted/%d/%s", opts.tab, opts.path)
       local deleted_buf = create_scratch_diff_buf(name, { "" }, {
-        ws_id = ws.id,
-        file = entry.path,
+        ws_id = opts.ws.id,
+        file = opts.path,
         side = "modified",
-        base_ref = base_ref,
-      }, bind_readonly_keys)
-      st.scratch_bufs[deleted_buf] = true
-      return deleted_buf, true
+        base_ref = opts.base_ref,
+      }, opts.bind_readonly_keys)
+      return { buf = deleted_buf, is_scratch = true }
     end
   end
 
   -- Tag the live workspace buffer without reloading or disturbing [+] unsaved edits.
-  st.tagged_mod_bufs[buf] = true
   vim.b[buf].pide_diff_side = "modified"
   vim.b[buf].pide_diff_source = "diff"
-  vim.b[buf].pide_diff_base_ref = base_ref
+  vim.b[buf].pide_diff_base_ref = opts.base_ref
   comment_anchors.refresh_buffer(buf)
-  return buf, false
+  return { buf = buf, is_scratch = false }
 end
 
----@param st PideReviewState
-function M.clear_narrow_diff_markers(st)
-  for buf in pairs(st.diff_marked_bufs or {}) do
+---@param bufs integer[]
+function M.clear_narrow_diff_markers(bufs)
+  for _, buf in ipairs(bufs or {}) do
     if vim.api.nvim_buf_is_valid(buf) then
       pcall(vim.api.nvim_buf_clear_namespace, buf, DIFF_NS, 0, -1)
     end
   end
-  st.diff_marked_bufs = {}
 end
 
----@param st PideReviewState
-function M.untag_modified_bufs(st)
-  for buf in pairs(st.tagged_mod_bufs or {}) do
+---@param bufs integer[]
+function M.untag_modified_bufs(bufs)
+  for _, buf in ipairs(bufs or {}) do
     if vim.api.nvim_buf_is_valid(buf) then
       vim.b[buf].pide_diff_side = nil
       vim.b[buf].pide_diff_source = nil
@@ -285,96 +272,119 @@ function M.untag_modified_bufs(st)
       comment_anchors.refresh_buffer(buf)
     end
   end
-  st.tagged_mod_bufs = {}
 end
 
-local function mark_diff_line(buf, row, line_count, sign_text, hl_group)
-  local clamped = math.max(1, math.min(row, line_count))
-  vim.api.nvim_buf_set_extmark(buf, DIFF_NS, clamped - 1, 0, {
-    sign_text = sign_text,
-    sign_hl_group = hl_group,
-    line_hl_group = hl_group,
-    priority = 20,
-  })
-end
+---@class PideNarrowMarker
+---@field row integer
+---@field sign string
+---@field hl_group string
 
-local function read_narrow_side_lines(st, ws, entry, base_ref, target_buf)
-  local base_data = M.load_base_lines(ws, entry.path, base_ref, st.base_cache)
-  local base_lines = base_data.exists and base_data.lines or {}
-  local mod_lines
-  if st.narrow_side == "modified" then
-    if st.scratch_bufs and st.scratch_bufs[target_buf] then
-      mod_lines = {}
-    else
-      mod_lines = vim.api.nvim_buf_get_lines(target_buf, 0, -1, false)
-    end
-  else
-    mod_lines = workspace.read_current_lines(ws, entry.path) or {}
-  end
-  return base_lines, mod_lines
-end
-
----@param st PideReviewState
----@param ws table
-function M.render_narrow_diff_markers(st, ws)
-  M.clear_narrow_diff_markers(st)
-  if st.layout ~= "narrow" then
-    return
-  end
-  local entry = st.files[st.file_idx]
-  if not entry then
-    return
-  end
-  local target_buf = st.narrow_side == "base" and st.base_buf or st.mod_buf
-  if not target_buf or not vim.api.nvim_buf_is_valid(target_buf) then
-    return
-  end
-
-  local base_ref = st.file_base_refs[entry.path] or st.base_ref
-  local base_lines, mod_lines = read_narrow_side_lines(st, ws, entry, base_ref, target_buf)
+---@param base_lines string[]
+---@param mod_lines string[]
+---@param side "base"|"modified"
+---@return PideNarrowMarker[]
+function M.compute_narrow_markers(base_lines, mod_lines, side)
   local base_text = workspace.build_basis(base_lines)
   local mod_text = workspace.build_basis(mod_lines)
   if base_text == mod_text then
-    return
+    return {}
   end
 
   local hunks = vim.text.diff(base_text, mod_text, { result_type = "indices" })
   if type(hunks) ~= "table" or #hunks == 0 then
-    return
+    return {}
   end
 
-  st.diff_marked_bufs = st.diff_marked_bufs or {}
-  st.diff_marked_bufs[target_buf] = true
-  local line_count = math.max(1, vim.api.nvim_buf_line_count(target_buf))
-
+  local markers = {}
   for _, hunk in ipairs(hunks) do
     local start_a, count_a, start_b, count_b = hunk[1], hunk[2], hunk[3], hunk[4]
-    if st.narrow_side == "modified" then
+    if side == "modified" then
       if count_a == 0 and count_b > 0 then
         for row = start_b, start_b + count_b - 1 do
-          mark_diff_line(target_buf, row, line_count, "+", "DiffAdd")
+          table.insert(markers, { row = row, sign = "+", hl_group = "DiffAdd" })
         end
       elseif count_a > 0 and count_b == 0 then
-        mark_diff_line(target_buf, start_b == 0 and 1 or start_b, line_count, "-", "DiffDelete")
+        table.insert(markers, {
+          row = start_b == 0 and 1 or start_b,
+          sign = "-",
+          hl_group = "DiffDelete",
+        })
       elseif count_a > 0 and count_b > 0 then
         for row = start_b, start_b + count_b - 1 do
-          mark_diff_line(target_buf, row, line_count, "~", "DiffChange")
+          table.insert(markers, { row = row, sign = "~", hl_group = "DiffChange" })
         end
       end
     else
       if count_a > 0 and count_b == 0 then
         for row = start_a, start_a + count_a - 1 do
-          mark_diff_line(target_buf, row, line_count, "-", "DiffDelete")
+          table.insert(markers, { row = row, sign = "-", hl_group = "DiffDelete" })
         end
       elseif count_a == 0 and count_b > 0 then
-        mark_diff_line(target_buf, start_a == 0 and 1 or start_a, line_count, "+", "DiffAdd")
+        table.insert(markers, {
+          row = start_a == 0 and 1 or start_a,
+          sign = "+",
+          hl_group = "DiffAdd",
+        })
       elseif count_a > 0 and count_b > 0 then
         for row = start_a, start_a + count_a - 1 do
-          mark_diff_line(target_buf, row, line_count, "~", "DiffChange")
+          table.insert(markers, { row = row, sign = "~", hl_group = "DiffChange" })
         end
       end
     end
   end
+  return markers
+end
+
+---@param buf integer
+---@param base_lines string[]
+---@param mod_lines string[]
+---@param side "base"|"modified"
+---@return boolean marked
+function M.apply_narrow_diff_markers(buf, base_lines, mod_lines, side)
+  if not buf or not vim.api.nvim_buf_is_valid(buf) then
+    return false
+  end
+  pcall(vim.api.nvim_buf_clear_namespace, buf, DIFF_NS, 0, -1)
+  local markers = M.compute_narrow_markers(base_lines, mod_lines, side)
+  if #markers == 0 then
+    return false
+  end
+
+  local line_count = math.max(1, vim.api.nvim_buf_line_count(buf))
+  for _, m in ipairs(markers) do
+    local clamped = math.max(1, math.min(m.row, line_count))
+    vim.api.nvim_buf_set_extmark(buf, DIFF_NS, clamped - 1, 0, {
+      sign_text = m.sign,
+      sign_hl_group = m.hl_group,
+      line_hl_group = m.hl_group,
+      priority = 20,
+    })
+  end
+  return true
+end
+
+---@class PideNarrowMarkersOpts
+---@field ws table
+---@field path string
+---@field side "base"|"modified"
+---@field buf integer
+---@field is_scratch? boolean
+---@field base_data { lines: string[], exists: boolean }
+
+---@param opts PideNarrowMarkersOpts
+---@return boolean marked
+function M.render_narrow_diff_markers(opts)
+  if not opts or not opts.buf or not vim.api.nvim_buf_is_valid(opts.buf) then
+    return false
+  end
+  local base_lines = (opts.base_data and opts.base_data.exists) and opts.base_data.lines or {}
+  local mod_lines
+  if opts.side == "modified" then
+    mod_lines = opts.is_scratch and {} or vim.api.nvim_buf_get_lines(opts.buf, 0, -1, false)
+  else
+    mod_lines = workspace.read_current_lines(opts.ws, opts.path) or {}
+  end
+  return M.apply_narrow_diff_markers(opts.buf, base_lines, mod_lines, opts.side)
 end
 
 ---@param buf integer
