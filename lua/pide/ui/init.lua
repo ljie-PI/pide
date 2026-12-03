@@ -64,7 +64,7 @@ local function copy_tab_entry(entry)
   local snap = {}
   for k, v in pairs(entry) do
     if type(v) ~= "function" then
-      snap[k] = v
+      snap[k] = type(v) == "table" and vim.deepcopy(v) or v
     end
   end
   return snap
@@ -77,7 +77,6 @@ local function copy_panel_snapshot(panel)
   return {
     win = panel.win,
     buf = panel.buf,
-    tab = panel.tab,
   }
 end
 
@@ -132,9 +131,11 @@ function M.current_thread_tree(tab)
     return nil
   end
   return {
-    win = st.win,
-    buf = st.buf,
-    frame = st.frame,
+    frame = st.frame and {
+      win = st.frame.win,
+      buf = st.frame.buf,
+      kind = st.frame.kind,
+    } or nil,
     row_by_key = st.row_by_key and vim.deepcopy(st.row_by_key) or nil,
     nodes_by_row = st.nodes_by_row and vim.deepcopy(st.nodes_by_row) or nil,
   }
@@ -160,12 +161,6 @@ M.toggle_queue_shelf = nav.toggle_queue_shelf
 ---@return table|nil
 function M.current_queue_shelf(tab)
   return copy_panel_snapshot(nav.current_queue_shelf(tab))
-end
-
----@param tab? integer
----@return boolean
-function M.is_queue_shelf_open(tab)
-  return nav.current_queue_shelf(tab) ~= nil
 end
 M.push_view = view_stack.push_view
 M.pop_view = view_stack.pop_view
