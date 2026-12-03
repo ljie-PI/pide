@@ -1,30 +1,33 @@
-local uv = vim.uv
-local TEST_REPO_ROOT = vim.fn.getcwd()
-local MOCK_PI = TEST_REPO_ROOT .. "/tests/mock_pi.py"
+local process = require("pide.process")
+local tests_dir = vim.fn.fnamemodify(debug.getinfo(1, "S").source:gsub("^@", ""), ":p:h")
+local helpers = dofile(tests_dir .. "/helpers.lua")
 
-local function make_temp_dir(prefix)
-  local dir = string.format("%s-%s", vim.fn.tempname(), prefix or "agent")
-  vim.fn.mkdir(dir, "p")
-  return uv.fs_realpath(dir) or dir
-end
+local uv = vim.uv
 
 local function with_mock_client(prefix, fn)
   local agent = require("pide.agent")
-  local dir = make_temp_dir(prefix)
-  local ok, err = pcall(function()
+  helpers.with_workspace({
+    prefix = prefix or "agent",
+    create_repo = false,
+    setup = false,
+  }, function(ctx)
     local client, spawn_err = agent.spawn({
-      command = { "python3", "-u", MOCK_PI },
-      cwd = dir,
-      session_dir = dir .. "/sessions",
+      command = ctx.cmd,
+      cwd = ctx.run_dir,
+      session_dir = ctx.run_dir .. "/sessions",
     })
     assert(client, "spawn failed: " .. tostring(spawn_err))
-    fn(client, dir)
+    local proc_meta = client:process_meta()
+    ctx.on_cleanup("stop mock agent", function()
+      if client:is_alive() then
+        client:stop({ grace_ms = 50, term_ms = 100 })
+      end
+      if proc_meta then
+        process.kill_verified_orphan(proc_meta)
+      end
+    end)
+    fn(client, ctx.run_dir, ctx)
   end)
-  agent.stop_all({ grace_ms = 50, term_ms = 100 })
-  vim.fn.delete(dir, "rf")
-  if not ok then
-    error(err)
-  end
 end
 
 local tests = {}
@@ -105,8 +108,19 @@ test("agent resyncs clamped thinking level and fork session id via get_state", f
 end)
 
 test("agent stop terminates grandchild holding inherited stdout without hanging", function()
-  with_mock_client("agent-stop", function(client)
+  with_mock_client("agent-stop", function(client, _, ctx)
     local child_pid = nil
+    ctx.on_cleanup("kill leaked grandchild", function()
+      if child_pid and uv.kill(child_pid, 0) then
+        pcall(client.stop, client, { grace_ms = 50, term_ms = 100 })
+        if uv.kill(child_pid, 0) then
+          pcall(uv.kill, child_pid, 9)
+          vim.wait(1000, function()
+            return not uv.kill(child_pid, 0)
+          end)
+        end
+      end
+    end)
     client.on_event = function(ev)
       if
         ev.type == "message_update"

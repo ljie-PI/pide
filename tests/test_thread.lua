@@ -1,103 +1,16 @@
-local pide = require("pide")
-local util = require("pide.util")
+local process = require("pide.process")
+local tests_dir = vim.fn.fnamemodify(debug.getinfo(1, "S").source:gsub("^@", ""), ":p:h")
+local helpers = dofile(tests_dir .. "/helpers.lua")
 
 local uv = vim.uv
-local TEST_REPO_ROOT = vim.fn.getcwd()
-local MOCK_PI = TEST_REPO_ROOT .. "/tests/mock_pi.py"
-
-local function make_temp_dir(prefix)
-  local dir = string.format("%s-%s", vim.fn.tempname(), prefix or "thread")
-  vim.fn.mkdir(dir, "p")
-  return uv.fs_realpath(dir) or dir
-end
-
-local function rm_rf(path)
-  if path and path ~= "" then
-    vim.fn.delete(path, "rf")
-  end
-end
-
-local function git(cwd, ...)
-  local out, err = util.run_git(cwd, { ... })
-  assert(out ~= nil, "git failed: " .. tostring(err))
-  return vim.trim(out)
-end
-
-local function make_git_repo(prefix)
-  local dir = make_temp_dir(prefix or "repo")
-  git(dir, "init", "-b", "main")
-  git(dir, "config", "user.email", "test@pide.local")
-  git(dir, "config", "user.name", "Pide Test")
-  vim.fn.writefile({ "initial" }, dir .. "/app.lua")
-  git(dir, "add", "app.lua")
-  git(dir, "commit", "-m", "init")
-  return dir
-end
 
 local function with_workspace(prefix, fn)
-  local workspace = require("pide.workspace")
-  local storage = require("pide.storage")
-  local agent = require("pide.agent")
-  local thread = require("pide.thread")
-  local buffer_guard = require("pide.buffer_guard")
-  local orig_cwd = vim.fn.getcwd()
-  local orig_notify = vim.notify
-  local repo = make_git_repo(prefix)
-
-  pide.setup({
-    agent = { command = { "python3", "-u", MOCK_PI } },
-  })
-  local ok, err = pcall(function()
-    local ws = assert(workspace.open_default(repo, { silent = true }))
-    fn(ws, repo)
+  helpers.with_workspace({
+    prefix = prefix or "thread",
+    files = { ["app.lua"] = { "initial" } },
+  }, function(ctx)
+    fn(ctx.ws, ctx.repo, ctx.run_dir, ctx.on_cleanup)
   end)
-
-  vim.notify = orig_notify
-  thread.reset()
-  agent.stop_all({ grace_ms = 50, term_ms = 100 })
-  workspace.reset()
-  storage.close_all()
-  buffer_guard.reset()
-  vim.cmd("silent! tabonly!")
-  vim.cmd("silent! only!")
-  vim.cmd("silent! enew!")
-  for _, b in ipairs(vim.api.nvim_list_bufs()) do
-    if vim.api.nvim_buf_is_valid(b) and vim.api.nvim_buf_get_name(b) ~= "" then
-      pcall(vim.api.nvim_buf_delete, b, { force = true })
-    end
-  end
-  vim.cmd("silent! cd " .. vim.fn.fnameescape(orig_cwd))
-  rm_rf(repo)
-  if not ok then
-    error(err)
-  end
-end
-
-local function run_child_nvim(lua_code)
-  local wrapped = string.format(
-    [[
-    local ok_run, run_err = pcall(function()
-      %s
-    end)
-    if not ok_run then
-      io.stderr:write(tostring(run_err) .. "\n")
-      vim.cmd("cquit 1")
-    end
-    vim.cmd("qall!")
-    ]],
-    lua_code
-  )
-  local res = vim
-    .system({
-      "nvim",
-      "--headless",
-      "-u",
-      TEST_REPO_ROOT .. "/tests/minimal_init.lua",
-      "-c",
-      "lua " .. wrapped,
-    }, { cwd = TEST_REPO_ROOT, text = true })
-    :wait()
-  assert(res.code == 0, "child nvim failed: " .. (res.stderr or ""))
 end
 
 local tests = {}
@@ -108,10 +21,13 @@ end
 test(
   "thread lazily materializes Pi session, isolates state, and emits busy/Progress events",
   function()
-    with_workspace("th-basic", function(ws)
+    with_workspace("th-basic", function(ws, _, _, on_cleanup)
       local thread = require("pide.thread")
       local progress_events = {}
       local prog_group = vim.api.nvim_create_augroup("TestPideProgress", { clear = true })
+      on_cleanup("delete Progress augroup", function()
+        vim.api.nvim_del_augroup_by_id(prog_group)
+      end)
       vim.api.nvim_create_autocmd("Progress", {
         group = prog_group,
         callback = function(ev)
@@ -121,59 +37,52 @@ test(
         end,
       })
 
-      local ok_inner, err_inner = pcall(function()
-        local t1 = assert(thread.create({
-          ws_id = ws.id,
-          title = "Auth",
-          provider = "mock-provider",
-          model = "model-a",
-          thinking = "low",
-        }))
-        local t2 = assert(thread.create({
-          ws_id = ws.id,
-          title = "Retry",
-          provider = "mock-provider",
-          model = "model-b",
-          thinking = "high",
-        }))
+      local t1 = assert(thread.create({
+        ws_id = ws.id,
+        title = "Auth",
+        provider = "mock-provider",
+        model = "model-a",
+        thinking = "low",
+      }))
+      local t2 = assert(thread.create({
+        ws_id = ws.id,
+        title = "Retry",
+        provider = "mock-provider",
+        model = "model-b",
+        thinking = "high",
+      }))
 
-        assert(t1.backend_session_id == nil and t2.backend_session_id == nil)
-        assert(t1.model == "model-a" and t2.model == "model-b")
-        assert(t1.thinking == "low" and t2.thinking == "high")
-        assert(vim.o.busy == 0)
+      assert(t1.backend_session_id == nil and t2.backend_session_id == nil)
+      assert(t1.model == "model-a" and t2.model == "model-b")
+      assert(t1.thinking == "low" and t2.thinking == "high")
+      assert(vim.o.busy == 0)
 
-        local empty_cmp = assert(thread.compact(t2.id))
-        assert(empty_cmp.compacted == false and t2.backend_session_id == nil)
+      local empty_cmp = assert(thread.compact(t2.id))
+      assert(empty_cmp.compacted == false and t2.backend_session_id == nil)
 
-        t1.composer_draft = "draft-1"
-        t2.composer_draft = "draft-2"
-        assert(t1.composer_draft == "draft-1" and t2.composer_draft == "draft-2")
+      t1.composer_draft = "draft-1"
+      t2.composer_draft = "draft-2"
+      assert(t1.composer_draft == "draft-1" and t2.composer_draft == "draft-2")
 
-        local streamed = {}
-        thread.on_event(function(ev)
-          if ev.thread_id == t1.id and ev.type == "text_delta" then
-            table.insert(streamed, ev.delta)
-          end
-        end)
-
-        assert(thread.send(t1.id, "hello world"))
-        assert(t1.backend_session_id ~= nil and t2.backend_session_id == nil)
-        assert(vim.wait(3000, function()
-          return t1.status == "idle"
-        end))
-        assert(vim.o.busy == 0)
-        assert(table.concat(streamed) == "echo:hello world")
-        assert(#t1.messages == 2 and t1.messages[2].text == "echo:hello world")
-        assert(t1.messages[2].entry_id ~= nil)
-        assert(thread.reconcile(t1.id))
-        assert(#t1.messages == 2, "reconcile after live turn must not duplicate entries")
-        assert(progress_events[1] == "running" and progress_events[#progress_events] == "success")
+      local streamed = {}
+      thread.on_event(function(ev)
+        if ev.thread_id == t1.id and ev.type == "text_delta" then
+          table.insert(streamed, ev.delta)
+        end
       end)
 
-      pcall(vim.api.nvim_del_augroup_by_id, prog_group)
-      if not ok_inner then
-        error(err_inner)
-      end
+      assert(thread.send(t1.id, "hello world"))
+      assert(t1.backend_session_id ~= nil and t2.backend_session_id == nil)
+      assert(vim.wait(3000, function()
+        return t1.status == "idle"
+      end))
+      assert(vim.o.busy == 0)
+      assert(table.concat(streamed) == "echo:hello world")
+      assert(#t1.messages == 2 and t1.messages[2].text == "echo:hello world")
+      assert(t1.messages[2].entry_id ~= nil)
+      assert(thread.reconcile(t1.id))
+      assert(#t1.messages == 2, "reconcile after live turn must not duplicate entries")
+      assert(progress_events[1] == "running" and progress_events[#progress_events] == "success")
     end)
   end
 )
@@ -325,10 +234,9 @@ end)
 test(
   "detach keeps Pi alive; restart kills orphans, reconciles entries, and marks interrupted",
   function()
-    with_workspace("th-restart", function(ws, repo)
+    with_workspace("th-restart", function(ws, repo, _, on_cleanup)
       local thread = require("pide.thread")
       local workspace = require("pide.workspace")
-      local storage = require("pide.storage")
 
       local th = assert(thread.create({ ws_id = ws.id, title = "Persist" }))
       assert(thread.send(th.id, "first completed turn"))
@@ -352,18 +260,21 @@ test(
       th.composer_refs = { "r0" }
 
       local orphan_meta = assert(client:process_meta())
+      on_cleanup("kill orphan Pi process", function()
+        process.kill_verified_orphan(orphan_meta)
+      end)
       assert(vim.wait(1000, function()
         local data = client:call_sync("get_entries", 1000, nil)
         return data and #data.entries >= 3
       end))
 
+      -- Flush persisted thread state + running_process before simulating an abrupt restart.
       ws.store:close()
-      workspace.reset()
-      storage.close_all()
       local orig_stop = client.stop
       client.stop = function() end
-      thread.reset()
+      local reset_ok, reset_err = pcall(helpers.reset_all_modules)
       client.stop = orig_stop
+      assert(reset_ok, reset_err)
 
       assert(uv.kill(orphan_meta.pid, 0))
 
@@ -433,10 +344,10 @@ test("read-only second instance never kills primary Pi process or writes session
       local m_ok, m_err = thread.set_model(rid, "p", "m")
       assert(m_ok == false and m_err == "read_only")
       ]],
-      MOCK_PI,
+      helpers.MOCK_PI,
       repo
     )
-    run_child_nvim(script)
+    helpers.run_child_nvim(script)
     assert(uv.kill(primary_pid, 0), "read-only instance must not kill primary Pi process")
     assert(thread.stop(th.id))
   end)
@@ -488,7 +399,7 @@ test(
 test(
   "restore isolates cross-workspace legacy IDs and resumes by backend_session_id alone",
   function()
-    with_workspace("th-cross-ws", function(ws1)
+    with_workspace("th-cross-ws", function(ws1, _, run_dir)
       local thread = require("pide.thread")
       local workspace = require("pide.workspace")
 
@@ -500,54 +411,46 @@ test(
       local sid = th1.backend_session_id
       assert(type(sid) == "string" and sid ~= "")
 
-      local wt_base = make_temp_dir("th-cross-wt")
-      local ok_inner, err_inner = pcall(function()
-        local ws2 = assert(workspace.create_managed({
-          source_root = ws1.root,
-          name = "ws2",
-          branch = "feat/ws2-threads",
-          worktree_base = wt_base,
-          silent = true,
-        }))
+      local wt_base = run_dir .. "/worktrees"
+      vim.fn.mkdir(wt_base, "p")
+      local ws2 = assert(workspace.create_managed({
+        source_root = ws1.root,
+        name = "ws2",
+        branch = "feat/ws2-threads",
+        worktree_base = wt_base,
+        silent = true,
+      }))
 
-        assert(ws1.store:write_json("threads.json", {
-          threads = {
-            {
-              id = "t1",
-              title = "Legacy WS1",
-              status = "idle",
-              backend_session_id = sid,
-              messages = {},
-            },
+      assert(ws1.store:write_json("threads.json", {
+        threads = {
+          {
+            id = "t1",
+            title = "Legacy WS1",
+            status = "idle",
+            backend_session_id = sid,
+            messages = {},
           },
-        }))
-        assert(ws2.store:write_json("threads.json", {
-          threads = {
-            {
-              id = "t1",
-              title = "Legacy WS2",
-              status = "idle",
-              messages = { { role = "user", text = "ws2 note" } },
-            },
+        },
+      }))
+      assert(ws2.store:write_json("threads.json", {
+        threads = {
+          {
+            id = "t1",
+            title = "Legacy WS2",
+            status = "idle",
+            messages = { { role = "user", text = "ws2 note" } },
           },
-        }))
+        },
+      }))
 
-        thread.reset()
-        local r1 = assert(thread.restore_workspace(ws1))
-        local r2 = assert(thread.restore_workspace(ws2))
-        assert(#r1 == 1 and #r2 == 1)
-        assert(r1[1].id ~= r2[1].id, "cross-workspace restore must not collide on thread ID")
-        assert(
-          r1[1].backend_session_id == sid,
-          "must resume existing session by backend_session_id"
-        )
-        assert(#r1[1].messages == 2 and r1[1].messages[2].text == "echo:from ws1")
-        assert(thread.get(r1[1].id).ws_id == ws1.id and thread.get(r2[1].id).ws_id == ws2.id)
-      end)
-      rm_rf(wt_base)
-      if not ok_inner then
-        error(err_inner)
-      end
+      thread.reset()
+      local r1 = assert(thread.restore_workspace(ws1))
+      local r2 = assert(thread.restore_workspace(ws2))
+      assert(#r1 == 1 and #r2 == 1)
+      assert(r1[1].id ~= r2[1].id, "cross-workspace restore must not collide on thread ID")
+      assert(r1[1].backend_session_id == sid, "must resume existing session by backend_session_id")
+      assert(#r1[1].messages == 2 and r1[1].messages[2].text == "echo:from ws1")
+      assert(thread.get(r1[1].id).ws_id == ws1.id and thread.get(r2[1].id).ws_id == ws2.id)
     end)
   end
 )
@@ -600,10 +503,29 @@ test("tool execution refreshes clean buffers and protects dirty [+] buffers", fu
 end)
 
 test("VimLeavePre cleanly terminates spawned Pi child process group on Neovim exit", function()
-  local repo = make_git_repo("th-vimleave")
-  local pid_file = repo .. "/pi_pid.txt"
-  local ok, err = pcall(function()
-    run_child_nvim(string.format(
+  helpers.with_workspace({
+    prefix = "th-vimleave",
+    setup = false,
+    open_default = false,
+    files = { ["app.lua"] = { "initial" } },
+  }, function(ctx)
+    local meta_file = ctx.repo .. "/pi_meta.json"
+    local recorded_meta = nil
+    local function read_meta()
+      if vim.fn.filereadable(meta_file) ~= 1 then
+        return nil
+      end
+      local raw = table.concat(vim.fn.readfile(meta_file), "\n")
+      return raw ~= "" and vim.json.decode(raw) or nil
+    end
+    ctx.on_cleanup("kill orphan Pi process", function()
+      recorded_meta = recorded_meta or read_meta()
+      if recorded_meta then
+        process.kill_verified_orphan(recorded_meta)
+      end
+    end)
+
+    helpers.run_child_nvim(string.format(
       [[
       local pide = require("pide")
       local workspace = require("pide.workspace")
@@ -613,22 +535,19 @@ test("VimLeavePre cleanly terminates spawned Pi child process group on Neovim ex
       local th = assert(thread.create({ ws_id = ws.id, title = "Leave" }))
       assert(thread.send(th.id, "HOLD:exit"))
       local meta = assert(thread.get_client(th.id):process_meta())
-      vim.fn.writefile({ tostring(meta.pid) }, %q)
+      vim.fn.writefile({ vim.json.encode(meta) }, %q)
       ]],
-      MOCK_PI,
-      repo,
-      pid_file
+      helpers.MOCK_PI,
+      ctx.repo,
+      meta_file
     ))
-    local child_pid = tonumber(vim.trim(vim.fn.readfile(pid_file)[1] or ""))
+    recorded_meta = read_meta()
+    local child_pid = recorded_meta and tonumber(recorded_meta.pid) or nil
     assert(child_pid and child_pid > 0, "missing recorded pi pid")
     assert(vim.wait(1500, function()
       return not uv.kill(child_pid, 0)
     end))
   end)
-  rm_rf(repo)
-  if not ok then
-    error(err)
-  end
 end)
 
 for _, t in ipairs(tests) do
