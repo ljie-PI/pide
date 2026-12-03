@@ -1,48 +1,12 @@
 local pide = require("pide")
-local util = require("pide.util")
+local tests_dir = vim.fn.fnamemodify(debug.getinfo(1, "S").source:gsub("^@", ""), ":p:h")
+local helpers = dofile(tests_dir .. "/helpers.lua")
 
 local uv = vim.uv
-local TEST_REPO_ROOT = vim.fn.getcwd()
-local MOCK_PI = TEST_REPO_ROOT .. "/tests/mock_pi.py"
-
-local function make_run_dir(prefix)
-  local dir = string.format(
-    "%s/.pide-test-merge-%s-%s",
-    TEST_REPO_ROOT,
-    prefix or "case",
-    util.unique_token()
-  )
-  vim.fn.mkdir(dir, "p")
-  return uv.fs_realpath(dir) or dir
-end
-
-local function git(cwd, ...)
-  local out, err = util.run_git(cwd, { ... })
-  assert(out ~= nil, "git failed: " .. tostring(err))
-  return vim.trim(out)
-end
-
-local function make_git_repo(parent_dir, name)
-  local dir = parent_dir .. "/" .. (name or "repo")
-  vim.fn.mkdir(dir, "p")
-  git(dir, "init", "-b", "main")
-  git(dir, "config", "user.email", "test@pide.local")
-  git(dir, "config", "user.name", "Pide Test")
-  vim.fn.writefile(
-    { "local a = 1", "local b = 2", "local c = 3", "local d = 4", "return a + b + c + d" },
-    dir .. "/app.lua"
-  )
-  git(dir, "add", "app.lua")
-  git(dir, "commit", "-m", "init")
-  return uv.fs_realpath(dir) or dir
-end
-
-local function read_file(path)
-  local f = assert(io.open(path, "rb"))
-  local data = f:read("*a")
-  f:close()
-  return data
-end
+local MOCK_PI = helpers.MOCK_PI
+local git = helpers.git
+local make_git_repo = helpers.make_git_repo
+local read_file = helpers.read_file
 
 local function list_dir_sorted(dir)
   if vim.fn.isdirectory(dir) ~= 1 then
@@ -64,63 +28,30 @@ local function list_dir_sorted(dir)
   return out
 end
 
-local function reset_all()
-  require("pide.merge_wizard").reset()
-  require("pide.thread_tree").reset()
-  require("pide.view_stack").reset()
-  require("pide.keys").reset()
-  require("pide.menus").reset()
-  require("pide.nav").reset()
-  require("pide.floats").reset()
-  require("pide.views").reset()
-  require("pide.tabline").reset()
-  require("pide.thread_actions").reset()
-  require("pide.buffers").reset()
-  require("pide.comments").reset()
-  require("pide.comment_anchors").reset()
-  require("pide.comment_float").reset()
-  require("pide.storage").close_all()
-  require("pide.thread").reset()
-  require("pide.agent").stop_all({ grace_ms = 50, term_ms = 100 })
-  require("pide.workspace").reset()
-  require("pide.buffer_guard").reset()
-end
-
-local function cleanup_nvim(orig_cwd)
-  vim.cmd("silent! tabonly!")
-  vim.cmd("silent! only!")
-  vim.cmd("silent! enew!")
-  for _, b in ipairs(vim.api.nvim_list_bufs()) do
-    if vim.api.nvim_buf_is_valid(b) and vim.api.nvim_buf_get_name(b) ~= "" then
-      pcall(vim.api.nvim_buf_delete, b, { force = true })
-    end
-  end
-  vim.cmd("silent! cd " .. vim.fn.fnameescape(orig_cwd))
-end
-
 local function with_env(prefix, fn)
-  local orig_cwd = vim.fn.getcwd()
-  local run_dir = make_run_dir(prefix)
+  helpers.with_workspace({
+    prefix = "merge-" .. (prefix or "case"),
+    create_repo = false,
+    open_default = false,
+  }, function(ctx)
+    fn(ctx.run_dir)
+  end)
+end
 
-  vim.g.mapleader = " "
-  pide.setup({
-    agent = { command = { "python3", "-u", MOCK_PI } },
-  })
-  local ok, err = pcall(fn, run_dir)
-
-  reset_all()
-  cleanup_nvim(orig_cwd)
-  vim.fn.delete(run_dir, "rf")
-  if not ok then
-    error(err)
-  end
+local function with_workspace(prefix, fn)
+  helpers.with_workspace({
+    prefix = "merge-" .. (prefix or "case"),
+  }, function(ctx)
+    fn(ctx.ws, ctx.repo, ctx.run_dir)
+  end)
 end
 
 local function wait_idle(th, min_msgs)
-  assert(
-    vim.wait(4000, function()
+  helpers.wait_for(
+    function()
       return th.status == "idle" and #th.messages >= min_msgs
-    end, 15),
+    end,
+    4000,
     string.format(
       "timed out waiting for thread %s idle with >=%d msgs (status=%s, msgs=%d)",
       th.id,
@@ -212,16 +143,12 @@ test(
 test(
   "same-Workspace Merge auto-reuses workspace, synthesizes via Pi, and opens idle Thread tab",
   function()
-    with_env("same-ws", function(run_dir)
+    with_workspace("same-ws", function(ws)
       local buffers = require("pide.buffers")
       local comments = require("pide.comments")
       local merge = require("pide.merge")
       local thread = require("pide.thread")
       local views = require("pide.views")
-      local workspace = require("pide.workspace")
-
-      local repo = make_git_repo(run_dir, "repo")
-      local ws = assert(workspace.open_default(repo, { silent = true }))
 
       local s1 = assert(thread.create({
         ws_id = ws.id,
@@ -318,14 +245,12 @@ test(
 test(
   "cross-Workspace Merge requires target, supports existing Workspace and new Managed Workspace",
   function()
-    with_env("cross-ws", function(run_dir)
+    with_workspace("cross-ws", function(ws_def, repo)
       local merge = require("pide.merge")
       local thread = require("pide.thread")
       local views = require("pide.views")
       local workspace = require("pide.workspace")
 
-      local repo = make_git_repo(run_dir, "repo")
-      local ws_def = assert(workspace.open_default(repo, { silent = true }))
       local ws_man = assert(workspace.create_managed({
         source_root = repo,
         name = "branch-b",
@@ -398,15 +323,11 @@ test(
 test(
   "Pi summary failure and timeout automatically fall back to deterministic 7-section template",
   function()
-    with_env("fallback", function(run_dir)
+    with_workspace("fallback", function(ws)
       local comments = require("pide.comments")
       local merge = require("pide.merge")
       local merge_summary = require("pide.merge_summary")
       local thread = require("pide.thread")
-      local workspace = require("pide.workspace")
-
-      local repo = make_git_repo(run_dir, "repo")
-      local ws = assert(workspace.open_default(repo, { silent = true }))
 
       local s1 = assert(thread.create({
         ws_id = ws.id,
@@ -500,14 +421,11 @@ test(
 )
 
 test("Handoff metadata persists to .pide/threads.json and survives full restart", function()
-  with_env("persist", function(run_dir)
+  with_workspace("persist", function(ws, repo)
     local merge = require("pide.merge")
     local thread = require("pide.thread")
     local transcript_format = require("pide.transcript_format")
     local workspace = require("pide.workspace")
-
-    local repo = make_git_repo(run_dir, "repo")
-    local ws = assert(workspace.open_default(repo, { silent = true }))
 
     local s1 = assert(thread.create({
       ws_id = ws.id,
@@ -550,7 +468,9 @@ test("Handoff metadata persists to .pide/threads.json and survives full restart"
     }
 
     -- Simulate complete Neovim restart.
-    reset_all()
+    -- Flush storage before reset_all_modules() so on_before_close does not save cleared threads.
+    require("pide.storage").close_all()
+    helpers.reset_all_modules()
     pide.setup({
       agent = { command = { "python3", "-u", MOCK_PI } },
     })
@@ -587,13 +507,11 @@ end)
 test(
   "source immutability: Merge never mutates source Threads, sessions, git status, HEAD, or files",
   function()
-    with_env("immutable", function(run_dir)
+    with_workspace("immutable", function(ws_a, repo)
       local merge = require("pide.merge")
       local thread = require("pide.thread")
       local workspace = require("pide.workspace")
 
-      local repo = make_git_repo(run_dir, "repo")
-      local ws_a = assert(workspace.open_default(repo, { silent = true }))
       local ws_b = assert(workspace.create_managed({
         source_root = repo,
         name = "ws-source-b",
@@ -683,13 +601,9 @@ test(
 test(
   "first prompt injects handoff context once; Fork works on source and merged Threads afterward",
   function()
-    with_env("inject-fork", function(run_dir)
+    with_workspace("inject-fork", function(ws)
       local merge = require("pide.merge")
       local thread = require("pide.thread")
-      local workspace = require("pide.workspace")
-
-      local repo = make_git_repo(run_dir, "repo")
-      local ws = assert(workspace.open_default(repo, { silent = true }))
 
       local s1 = assert(thread.create({ ws_id = ws.id, title = "Branch1" }))
       assert(thread.send(s1.id, "explore one"))
@@ -755,7 +669,7 @@ test(
 test(
   "pide://merge 3-step keyboard wizard (<leader>am, e edit float, q restore, and create)",
   function()
-    with_env("wizard", function(run_dir)
+    with_workspace("wizard", function(ws_def, repo)
       local keys = require("pide.keys")
       local menus = require("pide.menus")
       local merge_wizard = require("pide.merge_wizard")
@@ -764,8 +678,6 @@ test(
       local views = require("pide.views")
       local workspace = require("pide.workspace")
 
-      local repo = make_git_repo(run_dir, "repo")
-      local ws_def = assert(workspace.open_default(repo, { silent = true }))
       local ws_man = assert(workspace.create_managed({
         source_root = repo,
         name = "ws-exp",
@@ -932,15 +844,12 @@ test(
 test(
   "same-Workspace wizard skips target selection, supports b/<Esc>/<C-x><CR>, and stacks on Tree",
   function()
-    with_env("wizard-same", function(run_dir)
+    with_workspace("wizard-same", function(ws)
       local merge_wizard = require("pide.merge_wizard")
       local thread = require("pide.thread")
       local thread_tree = require("pide.thread_tree")
       local view_stack = require("pide.view_stack")
-      local workspace = require("pide.workspace")
 
-      local repo = make_git_repo(run_dir, "repo")
-      local ws = assert(workspace.open_default(repo, { silent = true }))
       assert(thread.create({ ws_id = ws.id, title = "SameA" }))
       assert(thread.create({ ws_id = ws.id, title = "SameB" }))
 
@@ -995,15 +904,11 @@ test(
 test(
   "comment collection isolates unselected Threads and keeps selected-Thread and draft comments",
   function()
-    with_env("comment-filter", function(run_dir)
+    with_workspace("comment-filter", function(ws)
       local comments = require("pide.comments")
       local merge_collect = require("pide.merge_collect")
       local merge_format = require("pide.merge_format")
       local thread = require("pide.thread")
-      local workspace = require("pide.workspace")
-
-      local repo = make_git_repo(run_dir, "repo")
-      local ws = assert(workspace.open_default(repo, { silent = true }))
 
       local s1 = assert(thread.create({ ws_id = ws.id, title = "SelectedOne" }))
       local s2 = assert(thread.create({ ws_id = ws.id, title = "SelectedTwo" }))
@@ -1074,15 +979,12 @@ test(
 )
 
 test("incomplete Pi output and user cancellation fall back cleanly with notification", function()
-  with_env("pi-validate", function(run_dir)
+  with_workspace("pi-validate", function(ws, _, run_dir)
     local merge = require("pide.merge")
     local merge_format = require("pide.merge_format")
     local merge_summary = require("pide.merge_summary")
     local thread = require("pide.thread")
-    local workspace = require("pide.workspace")
 
-    local repo = make_git_repo(run_dir, "repo")
-    local ws = assert(workspace.open_default(repo, { silent = true }))
     local s1 = assert(thread.create({
       ws_id = ws.id,
       title = "ValOne",
@@ -1195,14 +1097,10 @@ end)
 test(
   "first prompt renders handoff once without duplicate header; non-merge handoff_injected is nil",
   function()
-    with_env("no-dup-render", function(run_dir)
+    with_workspace("no-dup-render", function(ws)
       local merge = require("pide.merge")
       local thread = require("pide.thread")
       local transcript_format = require("pide.transcript_format")
-      local workspace = require("pide.workspace")
-
-      local repo = make_git_repo(run_dir, "repo")
-      local ws = assert(workspace.open_default(repo, { silent = true }))
 
       local s1 = assert(thread.create({ ws_id = ws.id, title = "PlainA" }))
       local s2 = assert(thread.create({ ws_id = ws.id, title = "PlainB" }))
@@ -1312,13 +1210,11 @@ test(
 test(
   "empty base_ref input in merge_wizard defaults to HEAD and keeps Managed Workspace target",
   function()
-    with_env("empty-base-ref", function(run_dir)
+    with_workspace("empty-base-ref", function(ws_def, repo)
       local merge_wizard = require("pide.merge_wizard")
       local thread = require("pide.thread")
       local workspace = require("pide.workspace")
 
-      local repo = make_git_repo(run_dir, "repo")
-      local ws_def = assert(workspace.open_default(repo, { silent = true }))
       local ws_man = assert(workspace.create_managed({
         source_root = repo,
         name = "ws-other",
