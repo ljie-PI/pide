@@ -44,7 +44,7 @@ local function test(name, fn)
 end
 
 test(
-  "fork_thread on unmaterialized Thread copies state, lineage, plan, and enforces read_only",
+  "thread.fork on unmaterialized Thread copies state, lineage, plan, and enforces read_only",
   function()
     with_workspace("fork-unmat", function(ws)
       local thread = require("pide.thread")
@@ -74,7 +74,7 @@ test(
       table.insert(src.queue.follow_up, { id = "q2", text = "follow1" })
       table.insert(src.queue.system, { id = "q3", text = "sys1" })
 
-      local child = assert(thread.fork_thread(src.id))
+      local child = assert(thread.fork(src.id))
       assert(child.id ~= src.id)
       assert(child.backend_session_id == nil and child.session_file == nil)
       assert(child.leaf_entry_id == nil)
@@ -142,11 +142,10 @@ test(
 )
 
 test(
-  "fork_thread on materialized Pi Thread uses --fork, isolates session, guards history",
+  "thread.fork on materialized Pi Thread uses --fork, isolates session, guards history",
   function()
     with_workspace("fork-mat", function(ws)
       local thread = require("pide.thread")
-      local thread_fork = require("pide.thread_fork")
 
       local src = assert(thread.create({
         ws_id = ws.id,
@@ -163,14 +162,13 @@ test(
       local leaf_before = src.leaf_entry_id
       local src_session_id = src.backend_session_id
       local src_session_file = src.session_file
-      local src_client = thread.get_client(src.id)
       local src_disk_before = helpers.read_file(src_session_file)
       assert(leaf_before ~= nil and src_session_id ~= nil and src_session_file ~= nil)
-      assert(src_client ~= nil and src_client:is_alive())
+      assert(src.status == "idle")
 
       -- Historical entry_id must be rejected in Phase 1.
       local bad, bad_err = thread.fork(src.id, { entry_id = src.messages[1].entry_id })
-      assert(bad == nil and bad_err == thread_fork.PHASE1_HISTORY_FORK_ERR)
+      assert(bad == nil and bad_err == thread.PHASE1_HISTORY_FORK_ERR)
       assert(#thread.list(ws.id) == 1)
 
       local child = assert(thread.fork(src.id))
@@ -198,17 +196,17 @@ test(
         #child.queue.steering == 0 and #child.queue.follow_up == 0 and #child.queue.system == 0
       )
       assert(child.status == "idle")
-      local child_client = thread.get_client(child.id)
-      assert(child_client ~= nil and child_client ~= src_client and child_client:is_alive())
 
-      -- Source's client and session must remain 100% untouched.
-      assert(thread.get_client(src.id) == src_client)
+      -- Source session state must remain 100% untouched.
       assert(src.backend_session_id == src_session_id)
       assert(src.session_file == src_session_file)
+      assert(src.leaf_entry_id == leaf_before)
+      assert(#src.messages == 4)
 
       -- Child can immediately continue chatting and fork a grandchild with chained lineage.
       assert(thread.send(child.id, "child follow prompt"))
       wait_idle(child, 6)
+      assert(#src.messages == 4 and helpers.read_file(src_session_file) == src_disk_before)
       local grandchild = assert(thread.fork(child.id))
       assert(grandchild.parent_id == child.id)
       assert(#grandchild.entry_lineage == 2)
@@ -228,7 +226,6 @@ test("forking a running materialized Thread refuses cleanly and leaves source un
   with_workspace("fork-running", function(ws)
     local tabline = require("pide.tabline")
     local thread = require("pide.thread")
-    local thread_fork = require("pide.thread_fork")
     local thread_runtime = require("pide.thread_runtime")
 
     local src = assert(thread.create({
@@ -244,7 +241,6 @@ test("forking a running materialized Thread refuses cleanly and leaves source un
     wait_idle(src, 4)
 
     local leaf_before = src.leaf_entry_id
-    local src_client = thread.get_client(src.id)
     local src_session_file = src.session_file
     local count_before = #thread.list(ws.id)
 
@@ -257,7 +253,6 @@ test("forking a running materialized Thread refuses cleanly and leaves source un
     local denied, fork_err = thread.fork(src.id)
     assert(denied == nil)
     assert(type(fork_err) == "string" and fork_err:find("running", 1, true))
-    assert(fork_err == thread_fork.RUNNING_FORK_ERR)
     assert(#thread.list(ws.id) == count_before)
 
     -- `tabline.fork_and_open` surfaces the refusal cleanly at WARN level.
@@ -269,7 +264,7 @@ test("forking a running materialized Thread refuses cleanly and leaves source un
     local ok_act, act_child, act_err = pcall(tabline.fork_and_open, src.id)
     vim.notify = orig_notify
     assert(ok_act, tostring(act_child))
-    assert(act_child == nil and act_err == thread_fork.RUNNING_FORK_ERR)
+    assert(act_child == nil and act_err == fork_err)
     assert(
       #notices == 1
         and notices[1].level == vim.log.levels.WARN
@@ -277,13 +272,13 @@ test("forking a running materialized Thread refuses cleanly and leaves source un
     )
     assert(#thread.list(ws.id) == count_before)
 
-    -- Source's active turn, client, session, and queues remain 100% untouched.
+    -- Source's active turn, session, and queues remain 100% untouched.
     assert(src.status == "running")
-    assert(thread.get_client(src.id) == src_client)
     assert(src.session_file == src_session_file)
     assert(src.leaf_entry_id == leaf_before)
     assert(#src.queue.follow_up == 1 and #src.queue.steering == 1 and #src.queue.system == 1)
-    assert(thread.stop(src.id))
+    local rolled = assert(thread.stop(src.id))
+    assert(rolled.count == 2)
 
     -- `needs_input` and active reconciliation must also refuse cleanly.
     src.status = "needs_input"

@@ -327,15 +327,18 @@ test(
       local buffers = require("pide.buffers")
       local thread = require("pide.thread")
       local tabline = require("pide.tabline")
-      local transcript_format = require("pide.transcript_format")
 
-      local ev_lines = transcript_format.format_message({
-        role = "toolResult",
-        tool_name = "edit",
-        text = "ok",
-        details = {
-          files = { { status = "M", path = "app.lua" } },
-          diff_summary = "1 file changed, 2 insertions(+)",
+      local ev_lines = thread.transcript_format.render_thread_lines({
+        messages = {
+          {
+            role = "toolResult",
+            tool_name = "edit",
+            text = "ok",
+            details = {
+              files = { { status = "M", path = "app.lua" } },
+              diff_summary = "1 file changed, 2 insertions(+)",
+            },
+          },
         },
       })
       local ev_joined = table.concat(ev_lines, "\n")
