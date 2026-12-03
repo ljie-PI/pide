@@ -3,6 +3,13 @@ local util = require("pide.util")
 
 local M = {}
 
+---@alias PideUiActionName
+---| "open_more_menu"
+---| "open_model_picker"
+---| "open_merge"
+---| "toggle_comments"
+---| "format_comments_badge"
+
 ---@class PideUiActions
 ---@field open_more_menu? fun(thread_id?: string): any
 ---@field open_model_picker? fun(thread_id?: string): any
@@ -26,7 +33,9 @@ function M.configure(spec)
   local next_actions = {}
   if type(spec) == "table" then
     for k, v in pairs(spec) do
-      if ALLOWED_FIELDS[k] and type(v) == "function" then
+      if not ALLOWED_FIELDS[k] then
+        util.notify("Unknown UI action ignored: " .. tostring(k), vim.log.levels.WARN)
+      elseif type(v) == "function" then
         next_actions[k] = v
       end
     end
@@ -34,7 +43,7 @@ function M.configure(spec)
   actions = next_actions
 end
 
----@param name string
+---@param name PideUiActionName
 ---@param ... any
 ---@return any
 function M.invoke(name, ...)
@@ -46,7 +55,7 @@ function M.invoke(name, ...)
   return fn(...)
 end
 
----@param name string
+---@param name PideUiActionName
 ---@return function|nil
 function M.get(name)
   return actions[name]

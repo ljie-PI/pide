@@ -412,11 +412,18 @@ test(
       })
       ui._click_more_menu()
       assert(calls == 1)
-      ui.configure_actions({})
+      ui.configure_actions({
+        open_model_picker = function()
+          calls = calls + 10
+        end,
+      })
       ui._click_more_menu()
-      assert(calls == 1, "reconfiguring without action must safely no-op")
+      assert(calls == 1, "reconfiguring without open_more_menu must replace table cleanly")
+      ui._click_model_picker()
+      assert(calls == 11, "reconfigured open_model_picker must fire")
       ui.reset()
       ui._click_model_picker()
+      assert(calls == 11, "ui.reset() must clear configured actions safely")
     end)
   end
 )

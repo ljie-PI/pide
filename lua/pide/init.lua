@@ -35,9 +35,6 @@ function M.setup(opts)
   require("pide.comment_relocate").enable()
   require("pide.comment_dock").enable()
   require("pide.review").enable()
-  require("pide.views").set_comments_winbar_provider(function(th)
-    return require("pide.comment_dock").winbar_segment(th)
-  end)
   return M.config
 end
 

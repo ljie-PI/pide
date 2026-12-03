@@ -14,10 +14,6 @@ function M._click_model_picker()
   return ui_actions.invoke("open_model_picker")
 end
 
-function M._click_comments()
-  return ui_actions.invoke("toggle_comments")
-end
-
 function M.reset()
   ui_actions.reset()
 end
