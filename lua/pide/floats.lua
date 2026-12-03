@@ -271,6 +271,7 @@ end
 ---@field initial? string
 ---@field width? integer
 ---@field height? integer
+---@field allow_empty? boolean
 ---@field on_submit fun(text: string)
 ---@field on_cancel? fun()
 
@@ -307,7 +308,7 @@ function M.open_input(opts)
     local text = vim.trim(table.concat(lines, "\n"))
     M.leave_insert()
     handle.close({ restore_focus = true })
-    if text ~= "" and type(opts.on_submit) == "function" then
+    if (text ~= "" or opts.allow_empty == true) and type(opts.on_submit) == "function" then
       opts.on_submit(text)
     end
   end

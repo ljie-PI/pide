@@ -9,7 +9,7 @@ local views = require("pide.views")
 
 local M = {}
 
-local THINKING_LEVELS = { "off", "minimal", "low", "medium", "high", "xhigh" }
+M.THINKING_LEVELS = { "off", "minimal", "low", "medium", "high", "xhigh" }
 local custom_actions = {}
 
 ---@param name string
@@ -40,7 +40,7 @@ function M.open_model_picker(thread_id)
   end
 
   table.insert(items, { header = true, label = "Thinking Level" })
-  for _, level in ipairs(THINKING_LEVELS) do
+  for _, level in ipairs(M.THINKING_LEVELS) do
     local active = (level == th.thinking) and " *" or ""
     table.insert(items, {
       kind = "thinking",
@@ -96,6 +96,9 @@ local BUILTIN_MORE_HANDLERS = {
   end,
   fork = function(tid)
     thread_actions.fork_and_open(tid)
+  end,
+  merge = function()
+    require("pide.merge_wizard").open()
   end,
   thread_tree = function(tid)
     require("pide.thread_tree").open({ thread_id = tid })

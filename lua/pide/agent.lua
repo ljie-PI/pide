@@ -27,22 +27,30 @@ local function build_command(opts)
   table.insert(cmd, "--mode")
   table.insert(cmd, "rpc")
 
-  if opts.session_dir then
-    table.insert(cmd, "--session-dir")
-    table.insert(cmd, opts.session_dir)
-  end
-  if opts.fork_session then
-    table.insert(cmd, "--fork")
-    table.insert(cmd, opts.fork_session)
+  if opts.no_session then
+    table.insert(cmd, "--no-session")
   else
-    local session_ref = opts.session_file or opts.session_id
-    if session_ref then
-      table.insert(cmd, "--session")
-      table.insert(cmd, session_ref)
+    if opts.session_dir then
+      table.insert(cmd, "--session-dir")
+      table.insert(cmd, opts.session_dir)
+    end
+    if opts.fork_session then
+      table.insert(cmd, "--fork")
+      table.insert(cmd, opts.fork_session)
+    else
+      local session_ref = opts.session_file or opts.session_id
+      if session_ref then
+        table.insert(cmd, "--session")
+        table.insert(cmd, session_ref)
+      end
     end
   end
-  if opts.model then
-    local model_arg = opts.provider and (opts.provider .. "/" .. opts.model) or opts.model
+  if opts.no_tools then
+    table.insert(cmd, "--no-tools")
+  end
+  if type(opts.model) == "string" and opts.model ~= "" then
+    local has_provider = type(opts.provider) == "string" and opts.provider ~= ""
+    local model_arg = has_provider and (opts.provider .. "/" .. opts.model) or opts.model
     table.insert(cmd, "--model")
     table.insert(cmd, model_arg)
   end
@@ -182,10 +190,13 @@ function Client:call_sync(method, timeout_ms, ...)
     done = true
   end
   self[method](self, unpack(args, 1, argc + 1))
-  vim.wait(timeout_ms or 5000, function()
+  local _, wait_reason = vim.wait(timeout_ms or 5000, function()
     return done
   end, 10)
   if not done then
+    if wait_reason == -2 then
+      return nil, "rpc cancelled"
+    end
     return nil, "rpc timeout"
   end
   if not out_ok then
@@ -330,7 +341,7 @@ function M.spawn(opts)
   if #cmd == 0 or vim.fn.executable(cmd[1]) ~= 1 then
     return nil, string.format("agent executable not found: %s", tostring(cmd[1]))
   end
-  if opts.session_dir then
+  if opts.session_dir and not opts.no_session then
     vim.fn.mkdir(opts.session_dir, "p")
   end
 
