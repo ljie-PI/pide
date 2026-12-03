@@ -195,7 +195,7 @@ test(
 )
 
 test(
-  "cross-file dispatch isolates Threads, blocks N=0, keeps focus, deduplicates, and fires hook",
+  "cross-file dispatch isolates Threads, blocks N=0, keeps focus, deduplicates, and relocates",
   function()
     with_workspace("dock-dispatch", {
       rules = {
@@ -213,8 +213,14 @@ test(
       local dispatch = require("pide.comment_dispatch")
       local dock = require("pide.comment_dock")
       local floats = require("pide.floats")
+      local protocol = require("pide.comment_protocol")
       local thread = require("pide.thread")
       local views = require("pide.views")
+
+      assert(comments.set_inflight_checker == nil)
+      assert(dispatch.set_relocate_hook == nil)
+      assert(dispatch.pending_text == nil and dispatch.build_dedupe_key == nil)
+      assert(dispatch.format_batch_prompt == nil and dispatch.parse_comment_replies == nil)
 
       vim.cmd("edit " .. vim.fn.fnameescape(repo .. "/app.lua"))
       local code_win = vim.api.nvim_get_current_win()
@@ -246,13 +252,10 @@ test(
         selected = false,
       }))
 
-      -- Verify pre-send relocation hook runs before building prompt and outdated stays sendable.
-      local relocated_calls = {}
-      dispatch.set_relocate_hook(function(ws_id, ids)
-        table.insert(relocated_calls, { ws_id = ws_id, ids = vim.deepcopy(ids) })
-        local target_c = comments.get(c1.id, ws_id)
-        target_c.anchor = "outdated"
-      end)
+      -- Verify pre-send relocation runs before building prompt and outdated stays sendable.
+      local app_buf = vim.api.nvim_win_get_buf(code_win)
+      vim.api.nvim_buf_set_lines(app_buf, 1, 2, false, { "local b = 999 -- rewritten" })
+      assert(c1.anchor == "anchored", "c1 must stay anchored until pre-send relocation runs")
 
       -- Send Subset A (cross-file: app.lua + helper.lua) to Thread 1.
       local res_a, err_a = dispatch.send_comments({
@@ -262,7 +265,8 @@ test(
       assert(res_a ~= nil, tostring(err_a))
       assert(#res_a.comment_ids == 2)
       assert(res_a.thread.id == th1.id)
-      assert(#relocated_calls == 1 and #relocated_calls[1].ids == 2)
+      assert(c1.anchor == "outdated", "pre-send relocation must mark rewritten c1 outdated")
+      assert(c2.anchor == "anchored", "unchanged c2 must stay anchored")
       assert(vim.api.nvim_get_current_win() == code_win, "dispatch must not steal focus")
       assert(views.active_thread_id() == nil, "dispatch must not switch active Thread")
 
@@ -350,7 +354,7 @@ test(
         end_line = 1,
         text = "Pre-queued dup test",
       }))
-      local pre_key = dispatch.build_dedupe_key(th1.id, { c5 })
+      local pre_key = protocol.build_dedupe_key(th1.id, { c5 })
       assert(thread.send(th1.id, { text = "manual", dedupe_key = pre_key }))
       local dup2, dup2_err = dispatch.send_comments({
         ws_id = ws.id,
@@ -369,6 +373,7 @@ test(
   "parse_comment_replies handles formatted tags, unknown tags, and untagged Turn summary fallback",
   function()
     local dispatch = require("pide.comment_dispatch")
+    local protocol = require("pide.comment_protocol")
 
     local reply = table.concat({
       "Intro prose mentioning [C-2] inline should not split.",
@@ -380,7 +385,7 @@ test(
       "- [C-2]: Extracted helper cleanly.",
     }, "\n")
 
-    local parsed, matched = dispatch.parse_comment_replies(
+    local parsed, matched = protocol.parse_comment_replies(
       reply,
       { "C-1", "C-2", "C-3" },
       { thread_label = "Thread #1" }
@@ -454,6 +459,7 @@ test(
       local comments = require("pide.comments")
       local dispatch = require("pide.comment_dispatch")
       local dock = require("pide.comment_dock")
+      local protocol = require("pide.comment_protocol")
       local thread = require("pide.thread")
 
       local th1 = assert(thread.create({ ws_id = ws.id, title = "MainThread" }))
@@ -477,12 +483,12 @@ test(
       assert(comments.set_follow_up(c1.id, "ROUND_TWO_FOLLOWUP please add tests"))
 
       -- Same-thread prompt must omit earlier round-1 history; different-thread prompt includes it.
-      local same_prompt = dispatch.format_batch_prompt({ c1 }, th1)
+      local same_prompt = protocol.format_batch_prompt({ c1 }, th1)
       assert(same_prompt:find("ROUND_TWO_FOLLOWUP", 1, true))
       assert(not same_prompt:find("ROUND_ONE_INITIAL", 1, true))
       assert(not same_prompt:find("refactored function body", 1, true))
 
-      local diff_prompt = dispatch.format_batch_prompt({ c1 }, th2)
+      local diff_prompt = protocol.format_batch_prompt({ c1 }, th2)
       assert(diff_prompt:find("ROUND_TWO_FOLLOWUP", 1, true))
       assert(diff_prompt:find("Prior context:", 1, true))
       assert(diff_prompt:find("ROUND_ONE_INITIAL", 1, true))

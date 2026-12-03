@@ -1,6 +1,6 @@
 --- Inline extmark anchor renderer for `[C-<id>]` comments (sign + underline only, no virt_lines).
-local comment_store = require("pide.comment_store")
-local comments = require("pide.comments")
+local comment_state = require("pide.comment_state")
+local workspace = require("pide.workspace")
 
 local M = {}
 
@@ -46,7 +46,7 @@ local function render_buffer(bufnr, ctx)
     return
   end
 
-  local list = comments.list(ctx.ws.id, {
+  local list = comment_state.list(ctx.ws.id, {
     file = ctx.file,
     side = ctx.side,
     include_dismissed = false,
@@ -76,7 +76,7 @@ end
 local function refresh_file(ws_id, file)
   for _, buf in ipairs(vim.api.nvim_list_bufs()) do
     if vim.api.nvim_buf_is_valid(buf) and vim.api.nvim_buf_is_loaded(buf) then
-      local ctx = comment_store.resolve_buffer_context(buf)
+      local ctx = workspace.resolve_buffer_context(buf)
       if ctx and ctx.ws.id == ws_id and ctx.file == file then
         render_buffer(buf, ctx)
       end
@@ -89,7 +89,7 @@ function M.refresh_buffer(bufnr)
   if not bufnr or not vim.api.nvim_buf_is_valid(bufnr) or not vim.api.nvim_buf_is_loaded(bufnr) then
     return
   end
-  render_buffer(bufnr, comment_store.resolve_buffer_context(bufnr))
+  render_buffer(bufnr, workspace.resolve_buffer_context(bufnr))
 end
 
 function M.refresh_all()
@@ -113,7 +113,7 @@ function M.enable()
   if change_unsub then
     change_unsub()
   end
-  change_unsub = comments.on_change(function(ev)
+  change_unsub = comment_state.on_change(function(ev)
     if ev and ev.comment and ev.ws_id and ev.comment.file then
       refresh_file(ev.ws_id, ev.comment.file)
     elseif ev and type(ev.files) == "table" and ev.ws_id then

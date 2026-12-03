@@ -4,6 +4,8 @@ local util = require("pide.util")
 
 local M = {}
 
+M.RESOLVED_NOTICE = comment_format.RESOLVED_NOTICE
+
 ---@param c PideComment
 ---@param rt_status "queued"|"processing"|nil
 ---@return string
