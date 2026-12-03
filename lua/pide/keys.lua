@@ -33,7 +33,7 @@ M.LEADER_ITEMS = {
     key = "c",
     label = "Add / inspect Comment",
     run = function(ctx)
-      require("pide.comment_float").open_at_cursor(ctx)
+      require("pide.comments").open_at_cursor(ctx)
     end,
   },
   { key = "s", label = "Selection quick-ask (Follow-up)", run = open_selection(false) },
@@ -42,7 +42,7 @@ M.LEADER_ITEMS = {
     key = "r",
     label = "Toggle Comment Dock",
     run = function()
-      require("pide.comment_dock").toggle()
+      require("pide.comments").toggle_dock()
     end,
   },
   {

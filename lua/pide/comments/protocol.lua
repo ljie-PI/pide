@@ -1,5 +1,5 @@
 --- Pure `[C-<id>]` batch prompt assembly, dedupe hashing, and UTF-8-safe reply parsing.
-local comment_format = require("pide.comment_format")
+local comment_format = require("pide.comments.format")
 local util = require("pide.util")
 
 local M = {}

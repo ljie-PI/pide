@@ -73,7 +73,7 @@
 ---@field open_review_comment? PideReviewOpener
 
 --- Per-workspace `[C-<id>]` comment state, in-flight tracking, CRUD mutations, and change events.
-local comment_store = require("pide.comment_store")
+local comment_store = require("pide.comments.store")
 local util = require("pide.util")
 local workspace = require("pide.workspace")
 

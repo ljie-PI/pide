@@ -1,5 +1,5 @@
 --- Inline extmark anchor renderer for `[C-<id>]` comments (sign + underline only, no virt_lines).
-local comment_state = require("pide.comment_state")
+local comment_state = require("pide.comments.state")
 local workspace = require("pide.workspace")
 
 local M = {}

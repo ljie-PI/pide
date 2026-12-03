@@ -1,6 +1,6 @@
 --- Unified anchored minimal floats for viewing, creating, editing, and following up on comments.
-local comment_format = require("pide.comment_format")
-local comment_state = require("pide.comment_state")
+local comment_format = require("pide.comments.format")
+local comment_state = require("pide.comments.state")
 local config = require("pide.config")
 local floats = require("pide.floats")
 local send_keys = require("pide.send_keys")

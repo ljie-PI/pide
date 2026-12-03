@@ -139,7 +139,7 @@ local ALLOWED_INTRA_EDGES = {
     transport_pi = {},
   },
   comments = {
-    init = set_of({ "dock", "float", "anchors", "dispatch", "relocate", "state" }),
+    init = set_of({ "dock", "float", "anchors", "dispatch", "relocate", "protocol", "state" }),
     dock = set_of({ "dispatch", "float", "dock_format", "state" }),
     dock_format = set_of({ "format" }),
     float = set_of({ "format", "state" }),

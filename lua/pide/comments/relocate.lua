@@ -1,5 +1,5 @@
 --- Two-stage conservative comment relocation engine (ADR-0003).
-local comment_state = require("pide.comment_state")
+local comment_state = require("pide.comments.state")
 local util = require("pide.util")
 local workspace = require("pide.workspace")
 

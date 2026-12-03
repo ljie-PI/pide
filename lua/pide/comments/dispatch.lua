@@ -1,7 +1,7 @@
 --- Cross-file batch comment dispatch, turn reply ingestion, and dual-path queue rollback.
-local comment_protocol = require("pide.comment_protocol")
-local comment_relocate = require("pide.comment_relocate")
-local comment_state = require("pide.comment_state")
+local comment_protocol = require("pide.comments.protocol")
+local comment_relocate = require("pide.comments.relocate")
+local comment_state = require("pide.comments.state")
 local tabline = require("pide.tabline")
 local thread = require("pide.thread")
 local util = require("pide.util")

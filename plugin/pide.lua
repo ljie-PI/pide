@@ -6,7 +6,7 @@ vim.g.loaded_pide = 1
 require("pide.workspace").track_new_files()
 
 vim.api.nvim_create_user_command("PideSend", function(command)
-  if require("pide.comment_float").save_active() then
+  if require("pide.comments").save_active_editor() then
     return
   end
   if require("pide.merge").save_active_editor() then

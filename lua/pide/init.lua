@@ -35,10 +35,10 @@ local function configure_ui_actions()
       return require("pide.keys").dispatch_key("m")
     end,
     toggle_comments = function()
-      return require("pide.comment_dock").toggle()
+      return require("pide.comments").toggle_dock()
     end,
     format_comments_badge = function(th)
-      return require("pide.comment_dock").winbar_segment(th)
+      return require("pide.comments").winbar_segment(th)
     end,
   })
 end
@@ -74,28 +74,12 @@ local function ensure_registered()
   register_module("view_stack", "pide.view_stack")
   register_module("thread_tree", "pide.thread_tree")
   register_module("ui_actions", "pide.ui", { enable = configure_ui_actions })
-  register_module("comments", "pide.comments", { enable = configure_comments })
-  register_module("comment_anchors", "pide.comment_anchors", {
+  register_module("comments", "pide.comments", {
     enable = function(m)
       m.enable()
+      configure_comments()
     end,
   })
-  register_module("comment_relocate", "pide.comment_relocate", {
-    enable = function(m)
-      m.enable()
-    end,
-  })
-  register_module("comment_dispatch", "pide.comment_dispatch", {
-    enable = function(m)
-      m.enable()
-    end,
-  })
-  register_module("comment_dock", "pide.comment_dock", {
-    enable = function(m)
-      m.enable()
-    end,
-  })
-  register_module("comment_float", "pide.comment_float")
   register_module("review", "pide.review", {
     enable = function(m)
       m.enable()

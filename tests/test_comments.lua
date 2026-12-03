@@ -126,7 +126,6 @@ test(
   function()
     with_workspace("cm-persist", function(ws1, repo, ctx)
       local comments = require("pide.comments")
-      local comment_anchors = require("pide.comment_anchors")
       local workspace = require("pide.workspace")
 
       local c1 = assert(comments.create_comment({
@@ -211,7 +210,7 @@ test(
 
       -- Opening file automatically renders restored extmark anchors.
       vim.cmd("edit " .. vim.fn.fnameescape(repo .. "/app.lua"))
-      local marks = comment_anchors.get_extmarks(vim.api.nvim_get_current_buf())
+      local marks = comments.get_anchor_extmarks(vim.api.nvim_get_current_buf())
       assert(#marks == 4, "all 4 non-dismissed comments must render extmark anchors")
     end)
   end
@@ -301,7 +300,6 @@ test(
   function()
     with_workspace("cm-anchors", function(ws, repo)
       local comments = require("pide.comments")
-      local anchors = require("pide.comment_anchors")
 
       vim.cmd("edit " .. vim.fn.fnameescape(repo .. "/app.lua"))
       local buf = vim.api.nvim_get_current_buf()
@@ -321,9 +319,9 @@ test(
         text = "Outdated anchor",
       }))
       c2.anchor = "outdated"
-      anchors.refresh_buffer(buf)
+      comments.refresh_anchors(buf)
 
-      local marks = anchors.get_extmarks(buf)
+      local marks = comments.get_anchor_extmarks(buf)
       assert(#marks == 2)
       assert(vim.bo[buf].modified == false)
 
@@ -341,17 +339,17 @@ test(
       -- Resolved comment retains a subtle folded anchor.
       assert(comments.mark_sent(c1.id))
       assert(comments.set_resolved(c1.id))
-      marks = anchors.get_extmarks(buf)
+      marks = comments.get_anchor_extmarks(buf)
       assert(#marks == 2, "resolved comment must keep its folded anchor")
       assert(vim.trim(marks[1][4].sign_text or "") == "✓")
       assert(marks[1][4].virt_lines == nil)
 
       -- Dismissed comment removes its extmark immediately.
       assert(comments.dismiss(c1.id))
-      marks = anchors.get_extmarks(buf)
+      marks = comments.get_anchor_extmarks(buf)
       assert(#marks == 1 and marks[1][2] + 1 == 4, "dismissed extmark must clear immediately")
       assert(comments.dismiss(c2.id))
-      assert(#anchors.get_extmarks(buf) == 0)
+      assert(#comments.get_anchor_extmarks(buf) == 0)
       assert(vim.bo[buf].modified == false)
     end)
   end
@@ -362,7 +360,6 @@ test(
   function()
     with_workspace("cm-floats", function(ws, repo)
       local comments = require("pide.comments")
-      local comment_float = require("pide.comment_float")
       local floats = require("pide.floats")
       local keys = require("pide.keys")
       local tabline = require("pide.tabline")
@@ -381,7 +378,7 @@ test(
       -- 1. Empty line -> <leader>ac opens unified scratch editor; verify float properties first.
       keys.arm_leader_seq({ start_line = 2, end_line = 2 })
       keys.dispatch_key("c")
-      local editor = assert(comment_float.current())
+      local editor = assert(comments.current_float())
       assert(editor.mode == "new")
       assert(vim.w[editor.win].pide_overlay == true)
       assert(vim.wo[editor.win].wrap == true)
@@ -393,7 +390,7 @@ test(
       assert(next(vim.fn.maparg("<C-x><CR>", "i", false, true)) ~= nil)
       assert(next(vim.fn.maparg("<CR>", "i", false, true)) == nil)
       editor.cancel()
-      assert(comment_float.current() == nil and vim.api.nvim_get_current_win() == code_win)
+      assert(comments.current_float() == nil and vim.api.nvim_get_current_win() == code_win)
 
       -- Real <leader>ac keystroke flow: Insert <CR> stays native newline, <C-x><CR> saves.
       keys.arm_leader_seq({ start_line = 2, end_line = 2 })
@@ -404,7 +401,7 @@ test(
       assert(vim.bo[code_buf].modified == false)
 
       -- Saving switches cleanly into comment_view in Normal mode.
-      local view = assert(comment_float.current())
+      local view = assert(comments.current_float())
       assert(view.mode == "view" and view.comment_id == c1.id and vim.fn.mode() == "n")
       assert(vim.wo[view.win].wrap == true and vim.w[view.win].pide_overlay == true)
       local view_text = table.concat(vim.api.nvim_buf_get_lines(view.buf, 0, -1, false), "\n")
@@ -413,13 +410,13 @@ test(
 
       -- Esc closes view and restores exact focus to code_win.
       vim.api.nvim_feedkeys(esc, "tx", false)
-      assert(comment_float.current() == nil and #floats.active_floats() == 0)
+      assert(comments.current_float() == nil and #floats.active_floats() == 0)
       assert(vim.api.nvim_get_current_win() == code_win)
 
       -- 2. Visual multi-line selection cancel (<Esc>) creates nothing and restores focus.
       keys.arm_leader_seq({ start_line = 3, end_line = 4, visual = true })
       vim.api.nvim_feedkeys("cunsaved note" .. esc, "tx", false)
-      assert(comment_float.current() == nil and vim.api.nvim_get_current_win() == code_win)
+      assert(comments.current_float() == nil and vim.api.nvim_get_current_win() == code_win)
       assert(comments.find_at_line(ws.id, "app.lua", 3) == nil)
 
       -- 3. Visual multi-line selection save creates a range comment (3..4).
@@ -434,14 +431,14 @@ test(
       vim.api.nvim_win_set_cursor(code_win, { 2, 0 })
       keys.arm_leader_seq({ start_line = 2, end_line = 2 })
       keys.dispatch_key("c")
-      local draft_ed = assert(comment_float.current())
+      local draft_ed = assert(comments.current_float())
       assert(draft_ed.mode == "edit_draft" and draft_ed.comment_id == c1.id)
       local prefilled = table.concat(vim.api.nvim_buf_get_lines(draft_ed.buf, 0, -1, false), "\n")
       assert(prefilled == "Line one\nLine two")
       vim.api.nvim_buf_set_lines(draft_ed.buf, 0, -1, false, { "Edited draft prompt" })
       draft_ed.save()
       assert(c1.messages[1].text == "Edited draft prompt")
-      assert(comment_float.current().mode == "view")
+      assert(comments.current_float().mode == "view")
       vim.api.nvim_feedkeys(esc, "tx", false)
 
       -- 5. Sent multi-turn comment without follow-up opens view, then `e` opens stacked editor.
@@ -453,7 +450,7 @@ test(
       }))
       keys.arm_leader_seq({ start_line = 2, end_line = 2 })
       keys.dispatch_key("c")
-      local sent_view = assert(comment_float.current())
+      local sent_view = assert(comments.current_float())
       assert(sent_view.mode == "view")
       local sent_txt = table.concat(vim.api.nvim_buf_get_lines(sent_view.buf, 0, -1, false), "\n")
       assert(
@@ -463,7 +460,7 @@ test(
 
       -- Inspect stacked read-only history pane + editable scratch on `e`.
       vim.api.nvim_feedkeys("e", "tx", false)
-      local fu_ed = assert(comment_float.current())
+      local fu_ed = assert(comments.current_float())
       assert(fu_ed.mode == "follow_up")
       assert(fu_ed.history_win ~= nil and vim.api.nvim_win_is_valid(fu_ed.history_win))
       assert(vim.bo[fu_ed.history_buf].modifiable == false, "history pane must stay read-only")
@@ -485,7 +482,7 @@ test(
       assert(#c1.messages == 2 and c1.messages[1].text == "Edited draft prompt")
 
       -- View now previews draft_follow_up.
-      local after_fu_view = assert(comment_float.current())
+      local after_fu_view = assert(comments.current_float())
       assert(after_fu_view.mode == "view")
       local preview_txt =
         table.concat(vim.api.nvim_buf_get_lines(after_fu_view.buf, 0, -1, false), "\n")
@@ -495,24 +492,24 @@ test(
       -- 6. Sent comment WITH draft_follow_up -> <leader>ac goes straight to follow-up editor.
       keys.arm_leader_seq({ start_line = 2, end_line = 2 })
       keys.dispatch_key("c")
-      local reopen_fu = assert(comment_float.current())
+      local reopen_fu = assert(comments.current_float())
       assert(reopen_fu.mode == "follow_up")
       local fu_prefill = table.concat(vim.api.nvim_buf_get_lines(reopen_fu.buf, 0, -1, false), "\n")
       assert(fu_prefill == "Please verify edge case\nwith nil")
 
       -- Switching tab auto-closes BOTH stacked floats and cleanly exits Insert mode.
       assert(tabline.activate_tab(1))
-      assert(comment_float.current() == nil and #floats.active_floats() == 0)
+      assert(comments.current_float() == nil and #floats.active_floats() == 0)
       assert(vim.fn.mode() == "n")
 
       -- 7. Pressing `r` resolves comment and blocks `e` until `R` Reopen.
       assert(comments.set_follow_up(c1.id, nil))
       keys.arm_leader_seq({ start_line = 2, end_line = 2 })
       keys.dispatch_key("c")
-      assert(comment_float.current().mode == "view")
+      assert(comments.current_float().mode == "view")
       vim.api.nvim_feedkeys("r", "tx", false)
       assert(c1.confirmation == "resolved" and c1.selected == false)
-      local res_view = assert(comment_float.current())
+      local res_view = assert(comments.current_float())
       assert(res_view.mode == "view")
       local res_txt = table.concat(vim.api.nvim_buf_get_lines(res_view.buf, 0, -1, false), "\n")
       assert(res_txt:find("Resolved", 1, true) and res_txt:find("Reopen", 1, true))
@@ -521,20 +518,20 @@ test(
       -- Re-entering via <leader>ac on resolved comment stays in read-only view and blocks `e`.
       keys.arm_leader_seq({ start_line = 2, end_line = 2 })
       keys.dispatch_key("c")
-      assert(comment_float.current().mode == "view")
+      assert(comments.current_float().mode == "view")
 
       vim.api.nvim_feedkeys("e", "tx", false)
       assert(
-        comment_float.current() and comment_float.current().mode == "view",
+        comments.current_float() and comments.current_float().mode == "view",
         "pressing e on resolved comment must NOT enter editor"
       )
 
       vim.api.nvim_feedkeys("R", "tx", false)
       assert(c1.confirmation == "pending")
-      assert(comment_float.current() and comment_float.current().mode == "view")
+      assert(comments.current_float() and comments.current_float().mode == "view")
       vim.api.nvim_feedkeys("e", "tx", false)
       assert(
-        comment_float.current() and comment_float.current().mode == "follow_up",
+        comments.current_float() and comments.current_float().mode == "follow_up",
         "pressing e after R Reopen must enter follow-up editor"
       )
       vim.api.nvim_feedkeys(esc, "tx", false)
@@ -543,9 +540,9 @@ test(
       -- 8. `t` restores focus to code buffer before opening thread (capturing file tab cleanly).
       keys.arm_leader_seq({ start_line = 2, end_line = 2 })
       keys.dispatch_key("c")
-      assert(comment_float.current().mode == "view")
+      assert(comments.current_float().mode == "view")
       vim.api.nvim_feedkeys("t", "tx", false)
-      assert(comment_float.current() == nil)
+      assert(comments.current_float() == nil)
       local tw = assert(views.current_thread_windows())
       assert(vim.api.nvim_win_is_valid(tw.twin) and vim.api.nvim_win_is_valid(tw.cwin))
       local tabs = tabline.list_tabs(ws.id)
@@ -700,7 +697,6 @@ test(
   function()
     with_workspace("cm-pidesend", function(ws, repo)
       local comments = require("pide.comments")
-      local comment_float = require("pide.comment_float")
       local keys = require("pide.keys")
 
       vim.cmd("edit " .. vim.fn.fnameescape(repo .. "/app.lua"))
@@ -710,19 +706,19 @@ test(
       -- Draft creation saved via :PideSend (ADR-0004).
       keys.arm_leader_seq({ start_line = 2, end_line = 2 })
       keys.dispatch_key("c")
-      local draft_ed = assert(comment_float.current())
+      local draft_ed = assert(comments.current_float())
       assert(draft_ed.mode == "new")
       vim.api.nvim_buf_set_lines(draft_ed.buf, 0, -1, false, { "Saved via PideSend" })
       vim.cmd("PideSend")
 
       local c1 = assert(comments.find_at_line(ws.id, "app.lua", 2))
       assert(c1.messages[1].text == "Saved via PideSend")
-      assert(comment_float.current() and comment_float.current().mode == "view")
-      comment_float.close({ restore_focus = true })
+      assert(comments.current_float() and comments.current_float().mode == "view")
+      comments.close_float({ restore_focus = true })
 
       -- Follow-up saved via :PideSend.
       assert(comments.mark_sent(c1.id, { turn_ref = "t1" }, ws.id))
-      local fu_ed = assert(comment_float.open_editor({
+      local fu_ed = assert(comments.open_editor({
         comment_id = c1.id,
         ws_id = ws.id,
         origin_win = code_win,
@@ -732,9 +728,9 @@ test(
       vim.cmd("PideSend")
 
       assert(c1.draft_follow_up == "Follow-up via PideSend" and c1.selected == true)
-      assert(comment_float.current() and comment_float.current().mode == "view")
-      comment_float.close({ restore_focus = true })
-      assert(comment_float.save_active() == false)
+      assert(comments.current_float() and comments.current_float().mode == "view")
+      comments.close_float({ restore_focus = true })
+      assert(comments.save_active_editor() == false)
     end)
   end
 )
@@ -744,7 +740,6 @@ test(
   function()
     with_workspace("cm-visual-range", function(ws, repo)
       local comments = require("pide.comments")
-      local comment_float = require("pide.comment_float")
       local keys = require("pide.keys")
 
       vim.cmd("edit " .. vim.fn.fnameescape(repo .. "/app.lua"))
@@ -763,11 +758,11 @@ test(
       -- Visual selection 2..4 must NOT open C-1; it must create a new draft for 2..4.
       keys.arm_leader_seq({ start_line = 2, end_line = 4, visual = true })
       keys.dispatch_key("c")
-      local range_ed = assert(comment_float.current())
+      local range_ed = assert(comments.current_float())
       assert(range_ed.mode == "new", "visual multi-line must create new range comment")
       vim.api.nvim_buf_set_lines(range_ed.buf, 0, -1, false, { "Multi-line range comment" })
       vim.cmd("PideSend")
-      comment_float.close({ restore_focus = true })
+      comments.close_float({ restore_focus = true })
 
       local all = comments.list(ws.id)
       assert(#all == 2)
@@ -776,7 +771,7 @@ test(
       -- Repeating visual selection with exact matching range 2..4 opens that existing draft.
       keys.arm_leader_seq({ start_line = 2, end_line = 4, visual = true })
       keys.dispatch_key("c")
-      local match_ed = assert(comment_float.current())
+      local match_ed = assert(comments.current_float())
       assert(match_ed.mode == "edit_draft" and match_ed.comment_id == all[2].id)
       match_ed.cancel()
     end)
@@ -787,10 +782,9 @@ test(
   "resolved comment shows top notice, resolved-only footer, and notifies on <leader>ac",
   function()
     with_workspace("cm-resolved-ux", function(ws, repo)
-      local comment_float = require("pide.comment_float")
-      local comment_format = require("pide.comment_format")
       local comments = require("pide.comments")
       local keys = require("pide.keys")
+      local resolved_notice = "Resolved — press R to Reopen before adding a follow-up"
 
       vim.cmd("edit " .. vim.fn.fnameescape(repo .. "/app.lua"))
       local c = assert(comments.create_comment({
@@ -822,11 +816,11 @@ test(
       vim.notify = orig_notify
       assert(ok_open, tostring(open_err))
 
-      local view = assert(comment_float.current())
+      local view = assert(comments.current_float())
       assert(view.mode == "view")
       local lines = vim.api.nvim_buf_get_lines(view.buf, 0, -1, false)
       assert(
-        lines[2] == comment_format.RESOLVED_NOTICE,
+        lines[2] == resolved_notice,
         "RESOLVED_NOTICE must appear at top right under header, got: " .. tostring(lines[2])
       )
 
@@ -847,19 +841,18 @@ test(
 
       local saw_notice = false
       for _, msg in ipairs(notices) do
-        if msg:find(comment_format.RESOLVED_NOTICE, 1, true) then
+        if msg:find(resolved_notice, 1, true) then
           saw_notice = true
         end
       end
       assert(saw_notice, "opening resolved comment via <leader>ac must notify RESOLVED_NOTICE")
-      comment_float.close({ restore_focus = true })
+      comments.close_float({ restore_focus = true })
     end)
   end
 )
 
 test("stacked follow-up float in a short split never overlaps history and editor panes", function()
   with_workspace("cm-short-split", function(ws, repo)
-    local comment_float = require("pide.comment_float")
     local comments = require("pide.comments")
 
     vim.cmd("edit " .. vim.fn.fnameescape(repo .. "/app.lua"))
@@ -883,7 +876,7 @@ test("stacked follow-up float in a short split never overlaps history and editor
       }, ws.id))
     end
 
-    local fu = assert(comment_float.open_editor({
+    local fu = assert(comments.open_editor({
       comment_id = c.id,
       ws_id = ws.id,
       origin_win = short_win,
