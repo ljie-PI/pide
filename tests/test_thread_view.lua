@@ -1,76 +1,18 @@
-local pide = require("pide")
-local util = require("pide.util")
+local tests_dir = vim.fn.fnamemodify(debug.getinfo(1, "S").source:gsub("^@", ""), ":p:h")
+local helpers = dofile(tests_dir .. "/helpers.lua")
 
-local uv = vim.uv
-local TEST_REPO_ROOT = vim.fn.getcwd()
-local MOCK_PI = TEST_REPO_ROOT .. "/tests/mock_pi.py"
-
-local function make_temp_dir(prefix)
-  local dir = string.format("%s-%s", vim.fn.tempname(), prefix or "view")
-  vim.fn.mkdir(dir, "p")
-  return uv.fs_realpath(dir) or dir
-end
-
-local function git(cwd, ...)
-  local out, err = util.run_git(cwd, { ... })
-  assert(out ~= nil, "git failed: " .. tostring(err))
-  return vim.trim(out)
-end
-
-local function make_git_repo(prefix)
-  local dir = make_temp_dir(prefix)
-  git(dir, "init", "-b", "main")
-  git(dir, "config", "user.email", "test@pide.local")
-  git(dir, "config", "user.name", "Pide Test")
-  vim.fn.writefile({ "local a = 1", "local b = 2", "return a + b" }, dir .. "/app.lua")
-  vim.fn.writefile({ "local x = 10", "return x" }, dir .. "/other.lua")
-  git(dir, "add", "app.lua", "other.lua")
-  git(dir, "commit", "-m", "init")
-  return dir
-end
+local REPO_FILES = {
+  ["app.lua"] = { "local a = 1", "local b = 2", "return a + b" },
+  ["other.lua"] = { "local x = 10", "return x" },
+}
 
 local function with_workspace(prefix, fn)
-  local workspace = require("pide.workspace")
-  local storage = require("pide.storage")
-  local agent = require("pide.agent")
-  local thread = require("pide.thread")
-  local buffer_guard = require("pide.buffer_guard")
-  local buffers = require("pide.buffers")
-  local tabline = require("pide.tabline")
-  local views = require("pide.views")
-  local orig_cwd = vim.fn.getcwd()
-  local repo = make_git_repo(prefix)
-
-  pide.setup({
-    agent = { command = { "python3", "-u", MOCK_PI } },
-  })
-  local ok, err = pcall(function()
-    local ws = assert(workspace.open_default(repo, { silent = true }))
-    fn(ws, repo)
+  helpers.with_workspace({
+    prefix = prefix or "tv",
+    files = REPO_FILES,
+  }, function(ctx)
+    fn(ctx.ws, ctx.repo, ctx.run_dir)
   end)
-
-  views.reset()
-  tabline.reset()
-  require("pide.thread_actions").reset()
-  buffers.reset()
-  thread.reset()
-  agent.stop_all({ grace_ms = 50, term_ms = 100 })
-  workspace.reset()
-  storage.close_all()
-  buffer_guard.reset()
-  vim.cmd("silent! tabonly!")
-  vim.cmd("silent! only!")
-  vim.cmd("silent! enew!")
-  for _, b in ipairs(vim.api.nvim_list_bufs()) do
-    if vim.api.nvim_buf_is_valid(b) and vim.api.nvim_buf_get_name(b) ~= "" then
-      pcall(vim.api.nvim_buf_delete, b, { force = true })
-    end
-  end
-  vim.cmd("silent! cd " .. vim.fn.fnameescape(orig_cwd))
-  vim.fn.delete(repo, "rf")
-  if not ok then
-    error(err)
-  end
 end
 
 local tests = {}
@@ -256,44 +198,37 @@ test(
 )
 
 test("multi-Tabpage Workspaces isolate Thread windows without hijacking Tabpage 1", function()
-  with_workspace("tv-multitab", function(ws1)
+  with_workspace("tv-multitab", function(ws1, _, run_dir)
     local buffers = require("pide.buffers")
     local tabline = require("pide.tabline")
     local views = require("pide.views")
     local workspace = require("pide.workspace")
-    local wt_base = make_temp_dir("tv-multitab-wt")
 
-    local ok_inner, err_inner = pcall(function()
-      local th1 = assert(tabline.open_thread())
-      local bufs1 = assert(buffers.get_buffers(th1.id))
-      local tab1 = vim.api.nvim_get_current_tabpage()
-      local layout1 = assert(views.current_thread_windows())
+    local th1 = assert(tabline.open_thread())
+    local bufs1 = assert(buffers.get_buffers(th1.id))
+    local tab1 = vim.api.nvim_get_current_tabpage()
+    local layout1 = assert(views.current_thread_windows())
 
-      local ws2 = assert(workspace.create_managed({
-        source_root = ws1.root,
-        name = "ws-two",
-        branch = "feat/ws-two",
-        worktree_base = wt_base,
-        silent = true,
-      }))
-      assert(workspace.switch(ws2.id))
-      local tab2 = vim.api.nvim_get_current_tabpage()
-      assert(tab2 ~= tab1)
+    local ws2 = assert(workspace.create_managed({
+      source_root = ws1.root,
+      name = "ws-two",
+      branch = "feat/ws-two",
+      worktree_base = run_dir .. "/worktrees",
+      silent = true,
+    }))
+    assert(workspace.switch(ws2.id))
+    local tab2 = vim.api.nvim_get_current_tabpage()
+    assert(tab2 ~= tab1)
 
-      local th2 = assert(tabline.open_thread())
-      local bufs2 = assert(buffers.get_buffers(th2.id))
-      assert(vim.api.nvim_get_current_tabpage() == tab2, "must stay on Tabpage 2")
-      local layout2 = assert(views.current_thread_windows())
-      assert(layout2.twin ~= layout1.twin and layout2.cwin ~= layout1.cwin)
-      assert(vim.api.nvim_win_get_buf(layout1.twin) == bufs1.tbuf)
-      assert(vim.api.nvim_win_get_buf(layout2.twin) == bufs2.tbuf)
-      assert(tabline.active_ws_id() == ws2.id)
-      assert(tabline.render():find("[2/2]", 1, true))
-    end)
-    vim.fn.delete(wt_base, "rf")
-    if not ok_inner then
-      error(err_inner)
-    end
+    local th2 = assert(tabline.open_thread())
+    local bufs2 = assert(buffers.get_buffers(th2.id))
+    assert(vim.api.nvim_get_current_tabpage() == tab2, "must stay on Tabpage 2")
+    local layout2 = assert(views.current_thread_windows())
+    assert(layout2.twin ~= layout1.twin and layout2.cwin ~= layout1.cwin)
+    assert(vim.api.nvim_win_get_buf(layout1.twin) == bufs1.tbuf)
+    assert(vim.api.nvim_win_get_buf(layout2.twin) == bufs2.tbuf)
+    assert(tabline.active_ws_id() == ws2.id)
+    assert(tabline.render():find("[2/2]", 1, true))
   end)
 end)
 
@@ -321,9 +256,9 @@ test(
       local renders_before_send = buffers.get_stats(th.id).full_renders
       buffers.set_composer_text(th.id, "check other.lua:2")
       vim.cmd("PideSend")
-      assert(vim.wait(3000, function()
+      helpers.wait_for(function()
         return th.status == "idle"
-      end))
+      end, 3000)
       assert(buffers.composer_text(th.id) == "", "composer should clear after successful send")
       assert(#th.messages == 2 and th.messages[2].text == "echo:check other.lua:2")
       assert(
@@ -354,9 +289,9 @@ test(
 
       -- Inline :PideSend works from a file buffer using persisted active_thread_id.
       vim.cmd("PideSend ping from file")
-      assert(vim.wait(3000, function()
+      helpers.wait_for(function()
         return th.status == "unread" and #th.messages >= 4
-      end))
+      end, 3000)
       assert(tabline.open_thread(th.id))
 
       -- Interrupt rolls queued items back into composer_draft and syncs cbuf immediately.
@@ -368,10 +303,10 @@ test(
         buffers.composer_text(th.id) == "queued followup",
         "interrupt must sync rolled-back queue items into composer buffer"
       )
-      assert(vim.wait(3000, function()
+      helpers.wait_for(function()
         local last = th.messages[#th.messages]
         return th.status == "idle" and last and last.text == "echo:urgent interrupt"
-      end))
+      end, 3000)
 
       assert(tabline.activate_tab(1))
       assert(vim.api.nvim_get_current_buf() == dirty_buf)
@@ -503,9 +438,9 @@ test(
       for i = 1, 20 do
         buffers.append_stream_delta(th.id, "text_delta", string.format("chunk%d ", i))
       end
-      assert(vim.wait(300, function()
+      helpers.wait_for(function()
         return buffers.get_stats(th.id).tail_updates > tail_before
-      end))
+      end, 300)
       local stats = buffers.get_stats(th.id)
       assert(stats.full_renders == full_before, "streaming must never trigger full re-render")
       assert(stats.tail_updates < tail_before + 20, "rapid chunks must coalesce via throttle timer")

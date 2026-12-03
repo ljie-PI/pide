@@ -1,86 +1,10 @@
-local pide = require("pide")
-local util = require("pide.util")
-
-local uv = vim.uv
-local TEST_REPO_ROOT = vim.fn.getcwd()
-local MOCK_PI = TEST_REPO_ROOT .. "/tests/mock_pi.py"
-
-local function make_temp_dir(prefix)
-  local dir = string.format("%s-%s", vim.fn.tempname(), prefix or "knf")
-  vim.fn.mkdir(dir, "p")
-  return uv.fs_realpath(dir) or dir
-end
-
-local function git(cwd, ...)
-  local out, err = util.run_git(cwd, { ... })
-  assert(out ~= nil, "git failed: " .. tostring(err))
-  return vim.trim(out)
-end
-
-local function make_git_repo(prefix)
-  local dir = make_temp_dir(prefix)
-  git(dir, "init", "-b", "main")
-  git(dir, "config", "user.email", "test@pide.local")
-  git(dir, "config", "user.name", "Pide Test")
-  vim.fn.writefile(
-    { "local a = 1", "local b = 2", "local c = 3", "return a + b + c" },
-    dir .. "/app.lua"
-  )
-  git(dir, "add", "app.lua")
-  git(dir, "commit", "-m", "init")
-  return dir
-end
+local tests_dir = vim.fn.fnamemodify(debug.getinfo(1, "S").source:gsub("^@", ""), ":p:h")
+local helpers = dofile(tests_dir .. "/helpers.lua")
 
 local function with_workspace(prefix, fn)
-  local workspace = require("pide.workspace")
-  local storage = require("pide.storage")
-  local agent = require("pide.agent")
-  local thread = require("pide.thread")
-  local buffer_guard = require("pide.buffer_guard")
-  local buffers = require("pide.buffers")
-  local tabline = require("pide.tabline")
-  local views = require("pide.views")
-  local floats = require("pide.floats")
-  local nav = require("pide.nav")
-  local keys = require("pide.keys")
-  local orig_cwd = vim.fn.getcwd()
-  local repo = make_git_repo(prefix)
-
-  vim.g.mapleader = " "
-  pide.setup({
-    agent = { command = { "python3", "-u", MOCK_PI } },
-  })
-  local ok, err = pcall(function()
-    local ws = assert(workspace.open_default(repo, { silent = true }))
-    fn(ws, repo)
+  helpers.with_workspace({ prefix = prefix or "knf" }, function(ctx)
+    fn(ctx.ws, ctx.repo, ctx.run_dir)
   end)
-
-  keys.reset()
-  require("pide.menus").reset()
-  nav.reset()
-  floats.reset()
-  views.reset()
-  tabline.reset()
-  require("pide.thread_actions").reset()
-  buffers.reset()
-  thread.reset()
-  agent.stop_all({ grace_ms = 50, term_ms = 100 })
-  workspace.reset()
-  storage.close_all()
-  buffer_guard.reset()
-  vim.cmd("silent! tabonly!")
-  vim.cmd("silent! only!")
-  vim.cmd("silent! enew!")
-  for _, b in ipairs(vim.api.nvim_list_bufs()) do
-    if vim.api.nvim_buf_is_valid(b) and vim.api.nvim_buf_get_name(b) ~= "" then
-      pcall(vim.api.nvim_buf_delete, b, { force = true })
-    end
-  end
-  vim.cmd("silent! cd " .. vim.fn.fnameescape(orig_cwd))
-  vim.fn.delete(repo, "rf")
-  if not ok then
-    error(err)
-  end
 end
 
 local tests = {}
@@ -203,15 +127,11 @@ test("left Thread Nav lists only Threads, live-refreshes, and resists winfixbuf 
     assert(vim.w[panel.win].pide_panel == true)
 
     local th2 = assert(thread.create({ ws_id = ws.id, title = "Beta" }))
-    assert(
-      vim.wait(200, function()
-        local txt = table.concat(vim.api.nvim_buf_get_lines(panel.buf, 0, -1, false), "\n")
-        return txt:find("Beta", 1, true) ~= nil
-      end),
-      "open nav must live-refresh on thread creation"
-    )
+    helpers.wait_for(function()
+      return helpers.buf_text(panel.buf):find("Beta", 1, true) ~= nil
+    end, 200, "open nav must live-refresh on thread creation")
 
-    local text = table.concat(vim.api.nvim_buf_get_lines(panel.buf, 0, -1, false), "\n")
+    local text = helpers.buf_text(panel.buf)
     assert(
       text:find("Alpha", 1, true) and text:find(ws.name, 1, true) and text:find("Idle", 1, true)
     )
@@ -258,15 +178,11 @@ test(
       assert(
         thread.send(th.id, { text = "queued steer item", refs = { "app.lua:3" } }, { steer = true })
       )
-      assert(
-        vim.wait(200, function()
-          local txt = table.concat(vim.api.nvim_buf_get_lines(shelf.buf, 0, -1, false), "\n")
-          return txt:find("queued steer item", 1, true) ~= nil
-        end),
-        "open Queue Shelf must live-refresh on enqueue"
-      )
+      helpers.wait_for(function()
+        return helpers.buf_text(shelf.buf):find("queued steer item", 1, true) ~= nil
+      end, 200, "open Queue Shelf must live-refresh on enqueue")
 
-      local lines = table.concat(vim.api.nvim_buf_get_lines(shelf.buf, 0, -1, false), "\n")
+      local lines = helpers.buf_text(shelf.buf)
       assert(lines:find("queued followup item", 1, true))
       assert(
         not lines:find("Diagnostics", 1, true) and not lines:find("background status", 1, true)
@@ -313,9 +229,9 @@ test(
 
       assert(vim.api.nvim_get_current_win() == code_win)
       assert(nav.current_queue_shelf() == nil)
-      assert(vim.wait(3000, function()
+      helpers.wait_for(function()
         return th.status == "unread" and #th.messages >= 2
-      end))
+      end, 3000)
       assert(th.messages[1].text:find("app.lua:2-4", 1, true))
       assert(th.messages[1].text:find("quick question", 1, true))
 
@@ -377,7 +293,7 @@ test(
       vim.api.nvim_set_current_win(layout.twin)
       vim.api.nvim_feedkeys(".", "x", false)
       local kb_menu = assert(floats.active_floats()[1])
-      local menu_text = table.concat(vim.api.nvim_buf_get_lines(kb_menu.buf, 0, -1, false), "\n")
+      local menu_text = helpers.buf_text(kb_menu.buf)
       assert(
         menu_text:find("Fork", 1, true)
           and menu_text:find("Merge", 1, true)

@@ -1,100 +1,33 @@
 local pide = require("pide")
-local util = require("pide.util")
+local tests_dir = vim.fn.fnamemodify(debug.getinfo(1, "S").source:gsub("^@", ""), ":p:h")
+local helpers = dofile(tests_dir .. "/helpers.lua")
 
-local uv = vim.uv
-local TEST_REPO_ROOT = vim.fn.getcwd()
-local MOCK_PI = TEST_REPO_ROOT .. "/tests/mock_pi.py"
+local REPO_FILES = {
+  ["app.lua"] = {
+    "local a = 1",
+    "local b = 2",
+    "local c = 3",
+    "local d = 4",
+    "return a + b + c + d",
+  },
+}
 
-local function make_temp_dir(prefix)
-  local dir = string.format("%s-%s", vim.fn.tempname(), prefix or "tree")
-  vim.fn.mkdir(dir, "p")
-  return uv.fs_realpath(dir) or dir
-end
-
-local function git(cwd, ...)
-  local out, err = util.run_git(cwd, { ... })
-  assert(out ~= nil, "git failed: " .. tostring(err))
-  return vim.trim(out)
-end
-
-local function make_git_repo(prefix)
-  local dir = make_temp_dir(prefix)
-  git(dir, "init", "-b", "main")
-  git(dir, "config", "user.email", "test@pide.local")
-  git(dir, "config", "user.name", "Pide Test")
-  vim.fn.writefile(
-    { "local a = 1", "local b = 2", "local c = 3", "local d = 4", "return a + b + c + d" },
-    dir .. "/app.lua"
-  )
-  git(dir, "add", "app.lua")
-  git(dir, "commit", "-m", "init")
-  return dir
-end
-
-local function read_file(path)
-  local f = assert(io.open(path, "rb"))
-  local data = f:read("*a")
-  f:close()
-  return data
-end
-
-local function reset_all()
-  require("pide.thread_tree").reset()
-  require("pide.view_stack").reset()
-  require("pide.keys").reset()
-  require("pide.menus").reset()
-  require("pide.nav").reset()
-  require("pide.floats").reset()
-  require("pide.views").reset()
-  require("pide.tabline").reset()
-  require("pide.thread_actions").reset()
-  require("pide.buffers").reset()
-  require("pide.storage").close_all()
-  require("pide.thread").reset()
-  require("pide.agent").stop_all({ grace_ms = 50, term_ms = 100 })
-  require("pide.workspace").reset()
-  require("pide.buffer_guard").reset()
-end
-
-local function cleanup_nvim(orig_cwd)
-  vim.cmd("silent! tabonly!")
-  vim.cmd("silent! only!")
-  vim.cmd("silent! enew!")
-  for _, b in ipairs(vim.api.nvim_list_bufs()) do
-    if vim.api.nvim_buf_is_valid(b) and vim.api.nvim_buf_get_name(b) ~= "" then
-      pcall(vim.api.nvim_buf_delete, b, { force = true })
-    end
-  end
-  vim.cmd("silent! cd " .. vim.fn.fnameescape(orig_cwd))
-end
-
-local function with_workspace(prefix, fn)
-  local workspace = require("pide.workspace")
-  local orig_cwd = vim.fn.getcwd()
-  local repo = make_git_repo(prefix)
-
-  vim.g.mapleader = " "
-  pide.setup({
-    agent = { command = { "python3", "-u", MOCK_PI } },
-  })
-  local ok, err = pcall(function()
-    local ws = assert(workspace.open_default(repo, { silent = true }))
-    fn(ws, repo)
+local function with_workspace(prefix_or_opts, fn)
+  local opts = type(prefix_or_opts) == "table" and vim.deepcopy(prefix_or_opts)
+    or { prefix = prefix_or_opts }
+  opts.prefix = opts.prefix or "tree"
+  opts.files = opts.files or REPO_FILES
+  helpers.with_workspace(opts, function(ctx)
+    fn(ctx.ws, ctx.repo, ctx.run_dir)
   end)
-
-  reset_all()
-  cleanup_nvim(orig_cwd)
-  vim.fn.delete(repo, "rf")
-  if not ok then
-    error(err)
-  end
 end
 
 local function wait_idle(th, min_msgs)
-  assert(
-    vim.wait(4000, function()
+  helpers.wait_for(
+    function()
       return th.status == "idle" and #th.messages >= min_msgs
-    end, 15),
+    end,
+    4000,
     string.format(
       "timed out waiting for thread %s idle with >=%d msgs (status=%s, msgs=%d)",
       th.id,
@@ -231,7 +164,7 @@ test(
       local src_session_id = src.backend_session_id
       local src_session_file = src.session_file
       local src_client = thread.get_client(src.id)
-      local src_disk_before = read_file(src_session_file)
+      local src_disk_before = helpers.read_file(src_session_file)
       assert(leaf_before ~= nil and src_session_id ~= nil and src_session_file ~= nil)
       assert(src_client ~= nil and src_client:is_alive())
 
@@ -255,7 +188,7 @@ test(
       assert(vim.fn.filereadable(child.session_file) == 1)
       local child_header = vim.json.decode(vim.fn.readfile(child.session_file, "", 1)[1])
       assert(child_header.parentSession == src_session_file)
-      assert(read_file(src_session_file) == src_disk_before)
+      assert(helpers.read_file(src_session_file) == src_disk_before)
 
       assert(#child.messages == 4)
       for _, msg in ipairs(child.messages) do
@@ -400,7 +333,7 @@ test(
           message = { role = "assistant", content = { { type = "text", text = "id-only a" } } },
         }),
       }, resolved_path)
-      local id_disk_before = read_file(resolved_path)
+      local id_disk_before = helpers.read_file(resolved_path)
 
       local id_src = assert(thread.create({
         ws_id = ws.id,
@@ -413,7 +346,7 @@ test(
       assert(id_child.session_file ~= nil and id_child.session_file ~= resolved_path)
       assert(#id_child.messages == 2 and id_child.messages[2].text == "id-only a")
       assert(id_child.fork_entry_id == "e2" and id_child.leaf_entry_id == "e2")
-      assert(read_file(resolved_path) == id_disk_before)
+      assert(helpers.read_file(resolved_path) == id_disk_before)
 
       -- 2) Interrupted Thread with hanging user leaf preserves hanging leaf via `--fork`.
       local hang_sid = "66666666-7777-8888-9999-aaaaaaaaaaaa"
@@ -439,7 +372,7 @@ test(
           message = { role = "user", content = { { type = "text", text = "hanging user leaf" } } },
         }),
       }, hang_path)
-      local hang_disk_before = read_file(hang_path)
+      local hang_disk_before = helpers.read_file(hang_path)
 
       local hang_src = assert(thread.create({
         ws_id = ws.id,
@@ -469,7 +402,7 @@ test(
           and hang_child.messages[3].text == "hanging user leaf"
           and hang_child.messages[3].entry_id == "e3"
       )
-      assert(read_file(hang_path) == hang_disk_before)
+      assert(helpers.read_file(hang_path) == hang_disk_before)
     end)
   end
 )
@@ -487,7 +420,7 @@ test("post-fork sends, queues, drafts, and model/thinking changes are fully isol
     }))
     assert(thread.send(parent.id, "shared start"))
     wait_idle(parent, 2)
-    local parent_disk_before = read_file(parent.session_file)
+    local parent_disk_before = helpers.read_file(parent.session_file)
 
     local child = assert(thread.fork(parent.id))
 
@@ -499,7 +432,7 @@ test("post-fork sends, queues, drafts, and model/thinking changes are fully isol
     wait_idle(child, 4)
 
     -- Source session file must be byte-for-byte immutable while child runs!
-    assert(read_file(parent.session_file) == parent_disk_before)
+    assert(helpers.read_file(parent.session_file) == parent_disk_before)
     assert(parent.model == "mock-sonnet" and parent.thinking == "high")
     assert(parent.composer_draft == "")
     assert(#parent.messages == 2)
@@ -523,27 +456,19 @@ end)
 test(
   "restart reload from .pide/threads.json restores lineage and independent transcripts",
   function()
-    local workspace = require("pide.workspace")
-    local orig_cwd = vim.fn.getcwd()
-    local repo = make_git_repo("fork-restart")
-
-    local parent_id, child_id, grandchild_id, unmat_parent_id, unmat_child_id
-    local expected_fork_entry_id, expected_child_leaf_id
-
-    local ok, err = pcall(function()
-      pide.setup({ agent = { command = { "python3", "-u", MOCK_PI } } })
-      local ws = assert(workspace.open_default(repo, { silent = true }))
+    with_workspace("fork-restart", function(ws, repo)
+      local workspace = require("pide.workspace")
       local thread = require("pide.thread")
 
       local parent = assert(thread.create({ ws_id = ws.id, title = "PersistParent" }))
       assert(thread.send(parent.id, "common prefix"))
       wait_idle(parent, 2)
-      expected_fork_entry_id = parent.leaf_entry_id
+      local expected_fork_entry_id = parent.leaf_entry_id
 
       local child = assert(thread.fork(parent.id, { title = "PersistChild" }))
       assert(thread.send(child.id, "child branch work"))
       wait_idle(child, 4)
-      expected_child_leaf_id = child.leaf_entry_id
+      local expected_child_leaf_id = child.leaf_entry_id
 
       local grandchild = assert(thread.fork(child.id, { title = "PersistGrandchild" }))
       assert(thread.send(parent.id, "parent branch work"))
@@ -556,17 +481,19 @@ test(
       }))
       local unmat_child = assert(thread.fork(unmat_parent.id, { title = "UnmatChild" }))
 
-      parent_id = parent.id
-      child_id = child.id
-      grandchild_id = grandchild.id
-      unmat_parent_id = unmat_parent.id
-      unmat_child_id = unmat_child.id
+      local parent_id = parent.id
+      local child_id = child.id
+      local grandchild_id = grandchild.id
+      local unmat_parent_id = unmat_parent.id
+      local unmat_child_id = unmat_child.id
 
-      -- Simulate full Neovim restart by resetting all in-memory modules and closing storage.
-      reset_all()
-      cleanup_nvim(orig_cwd)
+      -- Flush and close storage while in-memory threads are still populated (matches VimLeavePre)
+      -- so workspace.reset() does not invoke on_before_close after thread.reset() clears state.
+      require("pide.storage").close_all()
+      helpers.reset_all_modules()
+      helpers.cleanup_nvim(repo)
 
-      pide.setup({ agent = { command = { "python3", "-u", MOCK_PI } } })
+      pide.setup({ agent = { command = { "python3", "-u", helpers.MOCK_PI } } })
       local ws2 = assert(workspace.open_default(repo, { silent = true }))
       local thread2 = require("pide.thread")
       local restored = assert(thread2.restore_workspace(ws2))
@@ -597,13 +524,6 @@ test(
       assert(r_unmat_child.origin == "fork" and r_unmat_child.parent_id == unmat_parent_id)
       assert(#r_unmat_child.messages == 1 and r_unmat_child.messages[1].text == "offline note")
     end)
-
-    reset_all()
-    cleanup_nvim(orig_cwd)
-    vim.fn.delete(repo, "rf")
-    if not ok then
-      error(err)
-    end
   end
 )
 
@@ -874,17 +794,13 @@ test("Thread buffer f keymap and ⋯ menu Fork / Thread Tree work end-to-end", f
 end)
 
 test("<leader>at toggles Thread Tree open/closed standalone without pide.setup()", function()
-  local workspace = require("pide.workspace")
-  local keys = require("pide.keys")
-  local thread = require("pide.thread")
-  local thread_tree = require("pide.thread_tree")
-  local view_stack = require("pide.view_stack")
-  local orig_cwd = vim.fn.getcwd()
-  local repo = make_git_repo("tree-toggle-standalone")
+  -- Deliberately skip pide.setup() to verify keys.lua direct wiring.
+  with_workspace({ prefix = "tree-toggle-standalone", setup = false }, function(ws, repo)
+    local keys = require("pide.keys")
+    local thread = require("pide.thread")
+    local thread_tree = require("pide.thread_tree")
+    local view_stack = require("pide.view_stack")
 
-  local ok, err = pcall(function()
-    -- Deliberately do NOT call pide.setup() to verify keys.lua direct wiring.
-    local ws = assert(workspace.open_default(repo, { silent = true }))
     vim.cmd("edit " .. vim.fn.fnameescape(repo .. "/app.lua"))
     local code_buf = vim.api.nvim_get_current_buf()
     local th = assert(thread.create({ ws_id = ws.id, title = "ToggleRoot" }))
@@ -900,13 +816,6 @@ test("<leader>at toggles Thread Tree open/closed standalone without pide.setup()
     assert(thread_tree.current() == nil)
     assert(vim.api.nvim_get_current_buf() == code_buf)
   end)
-
-  reset_all()
-  cleanup_nvim(orig_cwd)
-  vim.fn.delete(repo, "rf")
-  if not ok then
-    error(err)
-  end
 end)
 
 test(
@@ -992,7 +901,7 @@ test(
 test(
   "multi-tabpage Thread Trees isolate buffers, discard cleans external splits, buried refresh safe",
   function()
-    with_workspace("tree-multitab-discard", function(ws, repo)
+    with_workspace("tree-multitab-discard", function(ws, repo, run_dir)
       local keys = require("pide.keys")
       local tabline = require("pide.tabline")
       local thread = require("pide.thread")
@@ -1000,90 +909,82 @@ test(
       local view_stack = require("pide.view_stack")
       local workspace = require("pide.workspace")
 
-      local wt_base = make_temp_dir("tree-wt")
-      local ok, err = pcall(function()
-        vim.fn.writefile({ "local x = 10", "return x" }, repo .. "/other.lua")
-        vim.cmd("edit " .. vim.fn.fnameescape(repo .. "/app.lua"))
-        local app_buf = vim.api.nvim_get_current_buf()
-        local th = assert(thread.create({ ws_id = ws.id, title = "SharedRoot" }))
+      vim.fn.writefile({ "local x = 10", "return x" }, repo .. "/other.lua")
+      vim.cmd("edit " .. vim.fn.fnameescape(repo .. "/app.lua"))
+      local app_buf = vim.api.nvim_get_current_buf()
+      local th = assert(thread.create({ ws_id = ws.id, title = "SharedRoot" }))
 
-        -- Open Thread Tree in Tabpage 1 (Default Workspace).
-        local tab1 = vim.api.nvim_get_current_tabpage()
-        keys.dispatch_key("t")
-        local st1 = assert(thread_tree.current(tab1))
-        local buf1 = st1.frame.buf
-        assert(vim.api.nvim_buf_is_valid(buf1))
+      -- Open Thread Tree in Tabpage 1 (Default Workspace).
+      local tab1 = vim.api.nvim_get_current_tabpage()
+      keys.dispatch_key("t")
+      local st1 = assert(thread_tree.current(tab1))
+      local buf1 = st1.frame.buf
+      assert(vim.api.nvim_buf_is_valid(buf1))
 
-        -- Open Tabpage 2 (same Project) and open Tree on the EXACT same Thread.
-        local ws2 = assert(workspace.create_managed({
-          source_root = repo,
-          name = "tab2-branch",
-          worktree_base = wt_base,
-          silent = true,
-        }))
-        assert(workspace.switch(ws2.id))
-        local tab2 = vim.api.nvim_get_current_tabpage()
-        assert(tab2 ~= tab1)
-        local st2 = assert(thread_tree.open({ thread_id = th.id }))
-        local buf2 = st2.frame.buf
-        assert(buf2 ~= buf1)
-        assert(vim.api.nvim_buf_is_valid(buf1), "Tab 2 Tree must never wipe Tab 1's Tree buffer")
-        assert(vim.api.nvim_buf_is_valid(buf2))
-        assert(vim.api.nvim_buf_get_name(buf1):find("pide://tree/" .. th.id, 1, true))
-        assert(vim.api.nvim_buf_get_name(buf2):find("pide://tree/" .. th.id, 1, true))
-        assert(vim.api.nvim_buf_get_name(buf1) ~= vim.api.nvim_buf_get_name(buf2))
+      -- Open Tabpage 2 (same Project) and open Tree on the EXACT same Thread.
+      local ws2 = assert(workspace.create_managed({
+        source_root = repo,
+        name = "tab2-branch",
+        worktree_base = run_dir .. "/worktrees",
+        silent = true,
+      }))
+      assert(workspace.switch(ws2.id))
+      local tab2 = vim.api.nvim_get_current_tabpage()
+      assert(tab2 ~= tab1)
+      local st2 = assert(thread_tree.open({ thread_id = th.id }))
+      local buf2 = st2.frame.buf
+      assert(buf2 ~= buf1)
+      assert(vim.api.nvim_buf_is_valid(buf1), "Tab 2 Tree must never wipe Tab 1's Tree buffer")
+      assert(vim.api.nvim_buf_is_valid(buf2))
+      assert(vim.api.nvim_buf_get_name(buf1):find("pide://tree/" .. th.id, 1, true))
+      assert(vim.api.nvim_buf_get_name(buf2):find("pide://tree/" .. th.id, 1, true))
+      assert(vim.api.nvim_buf_get_name(buf1) ~= vim.api.nvim_buf_get_name(buf2))
 
-        -- Stack a view over Tab 2's Tree, fire thread_created, and ensure top cursor stays put.
-        local top_frame = view_stack.push_view({
-          kind = "overlay_stub",
-          name = "pide://merge/test",
-          lines = { "line 1", "line 2", "line 3", "line 4", "line 5" },
-          winbar = " pide://merge/test ",
-        })
-        vim.api.nvim_win_set_cursor(top_frame.win, { 5, 0 })
-        assert(thread.create({ ws_id = ws.id, title = "BgThread" }))
-        vim.wait(100, function()
-          local txt = table.concat(vim.api.nvim_buf_get_lines(buf2, 0, -1, false), "\n")
-          return txt:find("BgThread", 1, true) ~= nil
-        end, 10)
-        assert(
-          vim.api.nvim_win_get_cursor(top_frame.win)[1] == 5,
-          "buried Tree live refresh must never move cursor of active stacked view"
-        )
+      -- Stack a view over Tab 2's Tree, fire thread_created, and ensure top cursor stays put.
+      local top_frame = view_stack.push_view({
+        kind = "overlay_stub",
+        name = "pide://merge/test",
+        lines = { "line 1", "line 2", "line 3", "line 4", "line 5" },
+        winbar = " pide://merge/test ",
+      })
+      vim.api.nvim_win_set_cursor(top_frame.win, { 5, 0 })
+      assert(thread.create({ ws_id = ws.id, title = "BgThread" }))
+      helpers.wait_for(function()
+        return helpers.buf_text(buf2):find("BgThread", 1, true) ~= nil
+      end, 500, "buried Tree buffer must live-refresh on thread creation")
+      assert(
+        vim.api.nvim_win_get_cursor(top_frame.win)[1] == 5,
+        "buried Tree live refresh must never move cursor of active stacked view"
+      )
 
-        -- Close Tab 2's views cleanly and return to Tab 1.
-        assert(view_stack.pop_view(tab2))
-        assert(view_stack.pop_view(tab2))
-        assert(workspace.switch(ws.id))
-        assert(vim.api.nvim_get_current_tabpage() == tab1)
-        assert(vim.api.nvim_buf_is_valid(buf1))
-        assert(view_stack.pop_view(tab1))
-        assert(not vim.api.nvim_buf_is_valid(buf1))
+      -- Close Tab 2's views cleanly and return to Tab 1.
+      assert(view_stack.pop_view(tab2))
+      assert(view_stack.pop_view(tab2))
+      assert(workspace.switch(ws.id))
+      assert(vim.api.nvim_get_current_tabpage() == tab1)
+      assert(vim.api.nvim_buf_is_valid(buf1))
+      assert(view_stack.pop_view(tab1))
+      assert(not vim.api.nvim_buf_is_valid(buf1))
 
-        -- External split discard: Win A has app.lua, Win B has other.lua -> push Tree on Win B ->
-        -- activate_tab(app.lua) focuses Win A and cleans stale Tree buffer/window options in Win B.
-        vim.cmd("vsplit " .. vim.fn.fnameescape(repo .. "/other.lua"))
-        local other_buf = vim.api.nvim_get_current_buf()
-        local other_win = vim.api.nvim_get_current_win()
-        keys.dispatch_key("t")
-        local st_split = assert(thread_tree.current())
-        local split_tree_buf = st_split.frame.buf
-        assert(vim.api.nvim_win_get_buf(other_win) == split_tree_buf)
+      -- External split discard: Win A has app.lua, Win B has other.lua -> push Tree on Win B ->
+      -- activate_tab(app.lua) focuses Win A and cleans stale Tree buffer/window options in Win B.
+      vim.cmd("vsplit " .. vim.fn.fnameescape(repo .. "/other.lua"))
+      local other_buf = vim.api.nvim_get_current_buf()
+      local other_win = vim.api.nvim_get_current_win()
+      keys.dispatch_key("t")
+      local st_split = assert(thread_tree.current())
+      local split_tree_buf = st_split.frame.buf
+      assert(vim.api.nvim_win_get_buf(other_win) == split_tree_buf)
 
-        assert(tabline.activate_tab(1))
-        assert(view_stack.depth() == 0)
-        assert(vim.api.nvim_get_current_buf() == app_buf)
-        assert(
-          not vim.api.nvim_buf_is_valid(split_tree_buf),
-          "stale Tree buffer must be wiped even when show_file focuses external split"
-        )
-        assert(vim.api.nvim_win_get_buf(other_win) == other_buf)
-        assert(vim.wo[other_win].winfixbuf == false)
-      end)
-      vim.fn.delete(wt_base, "rf")
-      if not ok then
-        error(err)
-      end
+      assert(tabline.activate_tab(1))
+      assert(view_stack.depth() == 0)
+      assert(vim.api.nvim_get_current_buf() == app_buf)
+      assert(
+        not vim.api.nvim_buf_is_valid(split_tree_buf),
+        "stale Tree buffer must be wiped even when show_file focuses external split"
+      )
+      assert(vim.api.nvim_win_get_buf(other_win) == other_buf)
+      assert(vim.wo[other_win].winfixbuf == false)
     end)
   end
 )
