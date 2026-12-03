@@ -6,11 +6,11 @@
 ---@field origin_win? integer
 
 --- Selection quick-ask (`<leader>as` Follow-up / `<leader>aS` Steer) keeping editor focus.
-local floats = require("pide.floats")
-local tabline = require("pide.tabline")
+local floats = require("pide.ui.floats")
+local tabline = require("pide.ui.tabline")
 local thread = require("pide.thread")
 local util = require("pide.util")
-local views = require("pide.views")
+local views = require("pide.ui.views")
 local workspace = require("pide.workspace")
 
 local M = {}

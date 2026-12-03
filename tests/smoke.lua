@@ -3,7 +3,7 @@ local pide = require("pide")
 local source = debug.getinfo(1, "S").source:gsub("^@", "")
 local repo_root = vim.fn.fnamemodify(source, ":p:h:h")
 
-local ASSERT_ALL_6_DOMAINS_CLOSED = false
+local ASSERT_ALL_6_DOMAINS_CLOSED = true
 
 -- Cleared in #61 (T02a): zero L0-L3 -> L4 edges remain.
 local LEGACY_LAYER_ALLOWLIST = {}

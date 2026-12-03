@@ -27,11 +27,9 @@ local function find_line_matching(buf, needle)
 end
 
 local function assert_loop1_thread_and_tabs(ctx)
-  local buffers = require("pide.buffers")
   local keys = require("pide.keys")
-  local tabline = require("pide.tabline")
   local thread = require("pide.thread")
-  local views = require("pide.views")
+  local ui = require("pide.ui")
 
   assert(vim.fn.isdirectory(ctx.repo .. "/.pide") == 1)
   local status_out = helpers.git(ctx.repo, "status", "--porcelain")
@@ -52,10 +50,10 @@ local function assert_loop1_thread_and_tabs(ctx)
   assert(keys.dispatch_key("a"))
   assert(not keys.is_armed())
 
-  local th_id = assert(views.active_thread_id())
+  local th_id = assert(ui.active_thread_id())
   local th = assert(thread.get(th_id))
-  local bufs = assert(buffers.get_buffers(th.id))
-  local layout = assert(views.current_thread_windows())
+  local bufs = assert(ui.buffers.get_buffers(th.id))
+  local layout = assert(ui.current_thread_windows())
   assert(vim.wo[layout.twin].winfixbuf == true and vim.wo[layout.cwin].winfixbuf == true)
   assert(vim.bo[bufs.tbuf].buftype == "nofile" and vim.bo[bufs.tbuf].buflisted == true)
   assert(vim.bo[bufs.cbuf].buftype == "nofile" and vim.bo[bufs.cbuf].modifiable == true)
@@ -65,25 +63,25 @@ local function assert_loop1_thread_and_tabs(ctx)
   end)
   assert(next(q_map) == nil, "Thread buffer must not bind `q`")
 
-  buffers.set_composer_text(th.id, "Check helper.lua:2\nloop1 line 2")
+  ui.buffers.set_composer_text(th.id, "Check helper.lua:2\nloop1 line 2")
   vim.cmd("PideSend")
   helpers.wait_for(function()
     return th.status == "idle" and #th.messages == 2
   end, 4000, "waiting for Loop 1 :PideSend reply")
   assert(th.messages[2].text == "echo:Check helper.lua:2\nloop1 line 2")
 
-  buffers.set_composer_text(th.id, "draft keep 1\ndraft keep 2")
-  local renders_before = buffers.get_stats(th.id).full_renders
-  assert(tabline.activate_tab(1))
+  ui.buffers.set_composer_text(th.id, "draft keep 1\ndraft keep 2")
+  local renders_before = ui.buffers.get_stats(th.id).full_renders
+  assert(ui.activate_tab(1))
   assert(vim.api.nvim_get_current_buf() == code_buf)
   assert(vim.bo[code_buf].modified == true)
   assert(vim.api.nvim_buf_get_lines(code_buf, 0, 1, false)[1] == "local a = 99 -- unsaved edit")
   assert(vim.api.nvim_win_get_cursor(0)[1] == 2)
 
-  assert(tabline.activate_tab(2))
-  assert(buffers.composer_text(th.id) == "draft keep 1\ndraft keep 2")
+  assert(ui.activate_tab(2))
+  assert(ui.buffers.composer_text(th.id) == "draft keep 1\ndraft keep 2")
   assert(
-    buffers.get_stats(th.id).full_renders == renders_before,
+    ui.buffers.get_stats(th.id).full_renders == renders_before,
     "tab switch back to Thread must trigger zero re-renders"
   )
 
@@ -91,49 +89,46 @@ local function assert_loop1_thread_and_tabs(ctx)
 end
 
 local function assert_loop1_panels_and_ask(ws, th)
-  local buffers = require("pide.buffers")
-  local floats = require("pide.floats")
   local keys = require("pide.keys")
-  local nav = require("pide.nav")
-  local tabline = require("pide.tabline")
   local thread = require("pide.thread")
+  local ui = require("pide.ui")
 
   keys.arm_leader_seq()
   assert(keys.dispatch_key("l"))
-  local nav_panel = assert(nav.current_nav(), "<leader>al must open Left Nav")
+  local nav_panel = assert(ui.current_nav(), "<leader>al must open Left Nav")
   assert(vim.wo[nav_panel.win].winfixbuf == true)
   local nav_text = helpers.buf_text(nav_panel.buf)
   assert(nav_text:find(th.title, 1, true) and not nav_text:find("app.lua", 1, true))
   feed("q", "x")
-  assert(nav.current_nav() == nil)
+  assert(ui.current_nav() == nil)
 
-  buffers.set_composer_text(th.id, "")
+  ui.buffers.set_composer_text(th.id, "")
   table.insert(th.queue.system, { id = "sys-keep-e2e", text = "system notice" })
   assert(thread.send(th.id, "HOLD:loop1-shelf"))
   assert(thread.send(th.id, { text = "queued draft item", refs = { "app.lua:2" } }))
   keys.arm_leader_seq()
   assert(keys.dispatch_key("q"))
-  local shelf = assert(nav.current_queue_shelf(), "<leader>aq must open Queue Shelf")
+  local shelf = assert(ui.current_queue_shelf(), "<leader>aq must open Queue Shelf")
   local shelf_text = helpers.buf_text(shelf.buf)
   assert(shelf_text:find("queued draft item", 1, true))
   assert(not shelf_text:find("system notice", 1, true))
   feed("r", "x")
-  assert(buffers.composer_text(th.id):find("queued draft item", 1, true))
+  assert(ui.buffers.composer_text(th.id):find("queued draft item", 1, true))
   assert(th.composer_refs[1] == "app.lua:2")
   assert(#th.queue.system == 1 and th.queue.system[1].id == "sys-keep-e2e")
   feed("q", "x")
-  assert(nav.current_queue_shelf() == nil)
+  assert(ui.current_queue_shelf() == nil)
   assert(thread.stop(th.id))
   helpers.wait_for(function()
     return th.status == "idle"
   end, 3000, "waiting for stop to idle")
 
-  assert(tabline.activate_tab(1))
+  assert(ui.activate_tab(1))
   local code_win = vim.api.nvim_get_current_win()
   local msgs_before_ask = #th.messages
   keys.arm_leader_seq({ start_line = 2, end_line = 3, visual = true })
   assert(keys.dispatch_key("s"))
-  local ask_float = assert(floats.active_floats()[1])
+  local ask_float = assert(ui.floats.active_floats()[1])
   vim.api.nvim_buf_set_lines(ask_float.buf, 0, -1, false, { "explain lines 2-3" })
   ask_float.submit()
   assert(vim.api.nvim_get_current_win() == code_win, "<leader>as must keep editor focus")
@@ -144,7 +139,7 @@ local function assert_loop1_panels_and_ask(ws, th)
   assert(thread.send(th.id, "HOLD:loop1-steer"))
   keys.arm_leader_seq({ start_line = 1, end_line = 2, visual = true })
   assert(keys.dispatch_key("S"))
-  local steer_float = assert(floats.active_floats()[1])
+  local steer_float = assert(ui.floats.active_floats()[1])
   vim.api.nvim_buf_set_lines(steer_float.buf, 0, -1, false, { "redirect immediately" })
   steer_float.submit()
   assert(vim.api.nvim_get_current_win() == code_win, "<leader>aS must keep editor focus")
@@ -159,10 +154,10 @@ local function assert_loop1_panels_and_ask(ws, th)
     title = "PeerModelIso",
     model = "keep-peer-model",
   }))
-  assert(tabline.open_thread(th.id))
+  assert(ui.open_thread(th.id))
   keys.arm_leader_seq()
   assert(keys.dispatch_key("M"))
-  local picker = assert(floats.active_floats()[1])
+  local picker = assert(ui.floats.active_floats()[1])
   picker.confirm()
   assert(th.model == "claude-sonnet-4-5")
   assert(th2.model == "keep-peer-model", "model switch must isolate active Thread")
@@ -175,12 +170,11 @@ local function assert_loop1_panels_and_ask(ws, th)
 end
 
 local function assert_loop1_dirty_protections(ctx, th, bufs, code_buf)
-  local tabline = require("pide.tabline")
-  local views = require("pide.views")
+  local ui = require("pide.ui")
   local workspace = require("pide.workspace")
 
-  assert(tabline.open_thread(th.id))
-  local layout = assert(views.current_thread_windows())
+  assert(ui.open_thread(th.id))
+  local layout = assert(ui.current_thread_windows())
   local cite_row = assert(find_line_matching(bufs.tbuf, "helper.lua:2"))
   vim.api.nvim_set_current_win(layout.twin)
   vim.api.nvim_win_set_cursor(layout.twin, { cite_row, 0 })
@@ -191,7 +185,7 @@ local function assert_loop1_dirty_protections(ctx, th, bufs, code_buf)
   assert(vim.api.nvim_win_get_buf(layout.twin) == bufs.tbuf)
   assert(vim.api.nvim_win_get_buf(layout.cwin) == bufs.cbuf)
 
-  assert(tabline.activate_tab(1))
+  assert(ui.activate_tab(1))
   vim.cmd("silent! only!")
   local dirty_win = vim.api.nvim_get_current_win()
   assert(vim.api.nvim_win_get_buf(dirty_win) == code_buf and vim.bo[code_buf].modified == true)
@@ -331,7 +325,7 @@ end
 
 local function assert_loop2_diff_and_relocate(ctx)
   local review = require("pide.review")
-  local view_stack = require("pide.view_stack")
+  local ui = require("pide.ui")
 
   local head_sha = helpers.git(ctx.repo, "rev-parse", "HEAD")
 
@@ -395,7 +389,7 @@ local function assert_loop2_diff_and_relocate(ctx)
   vim.cmd("PideReviewToggleSide")
   st = assert(review.current())
   assert(st.narrow_side ~= before_side)
-  assert(view_stack.pop_view(), "pop_view must exit :PideReview cleanly")
+  assert(ui.pop_view(), "pop_view must exit :PideReview cleanly")
   assert(review.current() == nil)
   assert(vim.api.nvim_get_current_buf() == helper_buf and vim.bo[helper_buf].modified == true)
 
@@ -594,8 +588,7 @@ end
 local function assert_loop2_lifecycle_and_four_path_rollback(ctx, st)
   local comments = require("pide.comments")
   local review = require("pide.review")
-  local tabline = require("pide.tabline")
-  local view_stack = require("pide.view_stack")
+  local ui = require("pide.ui")
 
   vim.api.nvim_set_current_win(st.dock_st.win)
   feed("j")
@@ -633,11 +626,11 @@ local function assert_loop2_lifecycle_and_four_path_rollback(ctx, st)
   assert(vim.bo[st.helper_buf].modified == true)
   assert(vim.api.nvim_buf_get_lines(st.helper_buf, 0, 1, false)[1] == "local M = { dirty = true }")
   view_float.close({ restore_focus = true })
-  assert(view_stack.pop_view())
+  assert(ui.pop_view())
   assert(vim.bo[st.helper_buf].modified == true)
 
   assert_four_path_rollback(ctx, st.th)
-  assert(tabline.active_ws_id() == ctx.ws.id)
+  assert(ui.active_ws_id() == ctx.ws.id)
 end
 
 test(
@@ -712,17 +705,14 @@ end
 
 local function assert_loop3_fork_and_tree(ctx)
   local keys = require("pide.keys")
-  local tabline = require("pide.tabline")
   local thread = require("pide.thread")
-  local thread_tree = require("pide.thread_tree")
-  local view_stack = require("pide.view_stack")
-  local views = require("pide.views")
+  local ui = require("pide.ui")
 
   vim.cmd("edit " .. vim.fn.fnameescape(ctx.repo .. "/app.lua"))
   local code_buf = vim.api.nvim_get_current_buf()
   vim.api.nvim_win_set_cursor(0, { 2, 0 })
 
-  local root_th = assert(tabline.open_thread())
+  local root_th = assert(ui.open_thread())
   assert(thread.send(root_th.id, "Investigate auth tokens"))
   helpers.wait_for(function()
     return root_th.status == "idle" and #root_th.messages == 2
@@ -742,10 +732,10 @@ local function assert_loop3_fork_and_tree(ctx)
     return fork_th.status == "idle" and #fork_th.messages == 6
   end, 4000, "waiting for fork divergent turn")
 
-  assert(tabline.open_thread(root_th.id))
+  assert(ui.open_thread(root_th.id))
   keys.arm_leader_seq()
   assert(keys.dispatch_key("t"))
-  local tree_st = assert(thread_tree.current(), "<leader>at must open Thread Tree")
+  local tree_st = assert(ui.current_thread_tree(), "<leader>at must open Thread Tree")
   assert(helpers.buf_text(tree_st.frame.buf):find("★", 1, true), "Thread Tree must show ★")
 
   local s_map = vim.api.nvim_buf_call(tree_st.frame.buf, function()
@@ -773,8 +763,8 @@ local function assert_loop3_fork_and_tree(ctx)
   )
 
   feed("q")
-  assert(thread_tree.current() == nil and view_stack.depth() == 0)
-  assert(views.active_thread_id() == root_th.id)
+  assert(ui.current_thread_tree() == nil and ui.view_stack_depth() == 0)
+  assert(ui.active_thread_id() == root_th.id)
 
   return { root_th = root_th, fork_th = fork_th, code_buf = code_buf }
 end
@@ -782,13 +772,11 @@ end
 local function assert_loop3_wizard_keyboard_flow(ctx, code_buf)
   local keys = require("pide.keys")
   local merge = require("pide.merge")
-  local tabline = require("pide.tabline")
-  local view_stack = require("pide.view_stack")
-  local views = require("pide.views")
+  local ui = require("pide.ui")
   local workspace = require("pide.workspace")
 
   assert(workspace.switch(ctx.ws.id))
-  assert(tabline.activate_tab(1))
+  assert(ui.activate_tab(1))
   assert(vim.api.nvim_get_current_buf() == code_buf)
   vim.api.nvim_win_set_cursor(0, { 2, 0 })
 
@@ -799,7 +787,7 @@ local function assert_loop3_wizard_keyboard_flow(ctx, code_buf)
   assert(vim.api.nvim_buf_get_name(wiz_cancel.frame.buf):find("pide://merge", 1, true) ~= nil)
   assert(vim.wo[wiz_cancel.frame.win].winfixbuf == true)
   feed("q")
-  assert(merge.current_wizard() == nil and view_stack.depth() == 0)
+  assert(merge.current_wizard() == nil and ui.view_stack_depth() == 0)
   assert(vim.api.nvim_get_current_buf() == code_buf and vim.api.nvim_win_get_cursor(0)[1] == 2)
 
   keys.arm_leader_seq()
@@ -812,12 +800,12 @@ local function assert_loop3_wizard_keyboard_flow(ctx, code_buf)
   assert(wiz.step == 3 and merge.has_required_sections(wiz.summary_text))
   feed("<CR>")
 
-  assert(merge.current_wizard() == nil and view_stack.depth() == 0)
+  assert(merge.current_wizard() == nil and ui.view_stack_depth() == 0)
   local created = assert(wiz.created_thread, "Step 3 <CR> must create merged Thread")
   assert(created.ws_id == ctx.ws.id and created.origin == "merge")
   assert(created.strategy == "handoff" and created.fork_entry_id == nil)
   assert(created.status == "idle" and #created.messages == 0)
-  assert(views.active_thread_id() == created.id)
+  assert(ui.active_thread_id() == created.id)
 end
 
 local function assert_loop3_merge_wizard_and_immutability(ctx, state)

@@ -14,7 +14,7 @@
 ---@field on_close? fun()
 
 --- Unified `style = "minimal"` floating window engine with exact focus restoration.
-local tab_session = require("pide.tab_session")
+local tab_session = require("pide.ui.tab_session")
 
 local M = {}
 

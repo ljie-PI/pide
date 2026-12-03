@@ -224,8 +224,8 @@ test(
 
 test("forking a running materialized Thread refuses cleanly and leaves source untouched", function()
   with_workspace("fork-running", function(ws, _, run_dir, on_cleanup)
-    local tabline = require("pide.tabline")
     local thread = require("pide.thread")
+    local ui = require("pide.ui")
 
     local src = assert(thread.create({
       ws_id = ws.id,
@@ -254,13 +254,13 @@ test("forking a running materialized Thread refuses cleanly and leaves source un
     assert(type(fork_err) == "string" and fork_err:find("running", 1, true))
     assert(#thread.list(ws.id) == count_before)
 
-    -- `tabline.fork_and_open` surfaces the refusal cleanly at WARN level.
+    -- `ui.fork_and_open` surfaces the refusal cleanly at WARN level.
     local notices = {}
     local orig_notify = vim.notify
     vim.notify = function(msg, level)
       table.insert(notices, { msg = tostring(msg), level = level })
     end
-    local ok_act, act_child, act_err = pcall(tabline.fork_and_open, src.id)
+    local ok_act, act_child, act_err = pcall(ui.fork_and_open, src.id)
     vim.notify = orig_notify
     assert(ok_act, tostring(act_child))
     assert(act_child == nil and act_err == fork_err)
@@ -587,12 +587,8 @@ test(
   function()
     with_workspace("tree-ui", function(ws, repo)
       local keys = require("pide.keys")
-      local nav = require("pide.nav")
-      local tabline = require("pide.tabline")
       local thread = require("pide.thread")
-      local thread_tree = require("pide.thread_tree")
-      local view_stack = require("pide.view_stack")
-      local views = require("pide.views")
+      local ui = require("pide.ui")
 
       local notifications = {}
       local orig_notify = vim.notify
@@ -616,7 +612,7 @@ test(
         local child_existing = assert(thread.fork(root.id, { title = "ExistingFork" }))
 
         -- Keep Left Nav dock open to ensure push_view never hijacks dock panels.
-        local nav_panel = assert(nav.open_nav())
+        local nav_panel = assert(ui.open_nav())
         vim.api.nvim_set_current_win(nav_panel.origin_win)
         local code_win = vim.api.nvim_get_current_win()
 
@@ -624,8 +620,8 @@ test(
         keys.arm_leader_seq()
         vim.api.nvim_feedkeys("t", "x", false)
 
-        assert(view_stack.depth() == 1)
-        local st = assert(thread_tree.current())
+        assert(ui.view_stack_depth() == 1)
+        local st = assert(ui.current_thread_tree())
         local tree_buf = st.frame.buf
         local tree_win = st.frame.win
         assert(vim.api.nvim_get_current_win() == tree_win)
@@ -711,22 +707,22 @@ test(
         assert(merge_called == true, "`m` must trigger Merge hook")
 
         -- Stack a second special view (simulating #24 Merge over Thread Tree) and pop back.
-        local stacked = view_stack.push_view({
+        local stacked = ui.push_view({
           kind = "merge_stub",
           name = "pide://merge/stub",
           lines = { "Merge Preview" },
           winbar = " pide://merge/stub ",
         })
-        assert(view_stack.depth() == 2)
+        assert(ui.view_stack_depth() == 2)
         assert(vim.api.nvim_get_current_buf() == stacked.buf)
-        assert(view_stack.pop_view())
-        assert(view_stack.depth() == 1)
+        assert(ui.pop_view())
+        assert(ui.view_stack_depth() == 1)
         assert(vim.api.nvim_get_current_buf() == tree_buf)
         assert(vim.wo[tree_win].winfixbuf == true)
 
         -- Pressing `q` pops Thread Tree and restores exact dirty code view & Left Nav.
         vim.api.nvim_feedkeys("q", "x", false)
-        assert(view_stack.depth() == 0)
+        assert(ui.view_stack_depth() == 0)
         assert(not vim.api.nvim_buf_is_valid(tree_buf))
         assert(vim.api.nvim_get_current_win() == code_win)
         assert(vim.api.nvim_get_current_buf() == code_buf)
@@ -734,35 +730,35 @@ test(
         local cur = vim.api.nvim_win_get_cursor(code_win)
         assert(cur[1] == 3 and cur[2] == 4, "exact code cursor must be restored")
         assert(vim.api.nvim_win_is_valid(nav_panel.win))
-        nav.close_nav()
+        ui.close_nav()
 
         -- Enter Thread Tree from Thread dual layout (focused on composer), verify `q` restores it.
-        assert(tabline.open_thread(root.id))
-        local layout = assert(views.current_thread_windows())
+        assert(ui.open_thread(root.id))
+        local layout = assert(ui.current_thread_windows())
         vim.api.nvim_win_set_cursor(layout.twin, { 2, 0 })
         vim.api.nvim_set_current_win(layout.cwin)
         keys.dispatch_key("t")
-        assert(view_stack.depth() == 1)
+        assert(ui.view_stack_depth() == 1)
         vim.api.nvim_feedkeys("q", "x", false)
-        assert(view_stack.depth() == 0)
-        local restored_layout = assert(views.current_thread_windows())
+        assert(ui.view_stack_depth() == 0)
+        local restored_layout = assert(ui.current_thread_windows())
         assert(vim.api.nvim_get_current_win() == restored_layout.cwin)
         assert(vim.api.nvim_win_get_cursor(restored_layout.twin)[1] == 2)
 
         -- Switching tabs directly while Tree is pushed clears view_stack without winfixbuf trap.
         keys.dispatch_key("t")
-        assert(view_stack.depth() == 1)
-        assert(tabline.activate_tab(1))
-        assert(view_stack.depth() == 0)
+        assert(ui.view_stack_depth() == 1)
+        assert(ui.activate_tab(1))
+        assert(ui.view_stack_depth() == 0)
         assert(vim.api.nvim_get_current_buf() == code_buf)
 
         -- Open Thread Tree on `★` current node and press `f` -> forks and opens child Thread tab!
-        assert(tabline.open_thread(child_existing.id))
+        assert(ui.open_thread(child_existing.id))
         keys.dispatch_key("t")
-        assert(view_stack.depth() == 1)
+        assert(ui.view_stack_depth() == 1)
         vim.api.nvim_feedkeys("f", "x", false)
-        assert(view_stack.depth() == 0)
-        local new_active_id = views.active_thread_id()
+        assert(ui.view_stack_depth() == 0)
+        local new_active_id = ui.active_thread_id()
         assert(new_active_id ~= nil and new_active_id ~= child_existing.id)
         local forked_from_tree = assert(thread.get(new_active_id))
         assert(forked_from_tree.parent_id == child_existing.id)
@@ -779,72 +775,66 @@ test(
 
 test("Thread buffer f keymap and ⋯ menu Fork / Thread Tree work end-to-end", function()
   with_workspace("tree-actions-menu", function()
-    local buffers = require("pide.buffers")
-    local floats = require("pide.floats")
-    local nav = require("pide.nav")
-    local tabline = require("pide.tabline")
     local thread = require("pide.thread")
-    local thread_tree = require("pide.thread_tree")
-    local view_stack = require("pide.view_stack")
-    local views = require("pide.views")
+    local ui = require("pide.ui")
 
-    local src = assert(tabline.open_thread())
+    local src = assert(ui.open_thread())
     assert(thread.send(src.id, "menu fork test"))
     wait_idle(src, 2)
-    buffers.set_composer_text(src.id, "copied draft")
+    ui.buffers.set_composer_text(src.id, "copied draft")
 
-    local layout = assert(views.current_thread_windows())
+    local layout = assert(ui.current_thread_windows())
     vim.api.nvim_set_current_win(layout.twin)
 
     -- Normal `f` on pide://thread/<id> forks and opens child Thread tab with copied state.
     vim.api.nvim_feedkeys("f", "x", false)
-    local child1_id = views.active_thread_id()
+    local child1_id = ui.active_thread_id()
     assert(child1_id ~= nil and child1_id ~= src.id)
     local child1 = assert(thread.get(child1_id))
     assert(child1.parent_id == src.id and child1.origin == "fork")
     assert(child1.fork_entry_id == src.leaf_entry_id)
-    assert(buffers.composer_text(child1.id) == "copied draft")
-    local child1_bufs = assert(buffers.get_buffers(child1.id))
+    assert(ui.buffers.composer_text(child1.id) == "copied draft")
+    local child1_bufs = assert(ui.buffers.get_buffers(child1.id))
     local child1_text =
       table.concat(vim.api.nvim_buf_get_lines(child1_bufs.tbuf, 0, -1, false), "\n")
     assert(child1_text:find("menu fork test", 1, true))
 
     -- Left Nav immediately lists forked child Thread.
-    local panel = assert(nav.open_nav())
+    local panel = assert(ui.open_nav())
     local nav_text = table.concat(vim.api.nvim_buf_get_lines(panel.buf, 0, -1, false), "\n")
     assert(nav_text:find(child1.title, 1, true))
-    nav.close_nav()
+    ui.close_nav()
 
     -- Open `⋯` menu via `.` on Thread buffer -> item #2 is Fork from current node.
-    layout = assert(views.current_thread_windows())
+    layout = assert(ui.current_thread_windows())
     vim.api.nvim_set_current_win(layout.twin)
     vim.api.nvim_feedkeys(".", "x", false)
-    local menu1 = assert(floats.active_floats()[1])
+    local menu1 = assert(ui.floats.active_floats()[1])
     menu1.move(1)
     menu1.confirm()
-    local child2_id = views.active_thread_id()
+    local child2_id = ui.active_thread_id()
     assert(child2_id ~= nil and child2_id ~= child1_id)
     local child2 = assert(thread.get(child2_id))
     assert(child2.parent_id == child1_id and child2.origin == "fork")
 
     -- Open `⋯` menu -> navigate to Thread Tree (item #7) and confirm.
-    layout = assert(views.current_thread_windows())
+    layout = assert(ui.current_thread_windows())
     vim.api.nvim_set_current_win(layout.twin)
     vim.api.nvim_feedkeys(".", "x", false)
-    local menu2 = assert(floats.active_floats()[1])
+    local menu2 = assert(ui.floats.active_floats()[1])
     for _ = 1, 6 do
       menu2.move(1)
     end
     menu2.confirm()
-    assert(view_stack.depth() == 1)
-    assert(thread_tree.current() ~= nil)
+    assert(ui.view_stack_depth() == 1)
+    assert(ui.current_thread_tree() ~= nil)
     assert(vim.api.nvim_buf_get_name(0):find("pide://tree/" .. child2_id, 1, true))
 
     -- `q` pops back to child2 dual layout.
     vim.api.nvim_feedkeys("q", "x", false)
-    assert(view_stack.depth() == 0)
-    assert(views.active_thread_id() == child2_id)
-    assert(views.current_thread_windows() ~= nil)
+    assert(ui.view_stack_depth() == 0)
+    assert(ui.active_thread_id() == child2_id)
+    assert(ui.current_thread_windows() ~= nil)
   end)
 end)
 
@@ -853,22 +843,21 @@ test("<leader>at toggles Thread Tree open/closed standalone without pide.setup()
   with_workspace({ prefix = "tree-toggle-standalone", setup = false }, function(ws, repo)
     local keys = require("pide.keys")
     local thread = require("pide.thread")
-    local thread_tree = require("pide.thread_tree")
-    local view_stack = require("pide.view_stack")
+    local ui = require("pide.ui")
 
     vim.cmd("edit " .. vim.fn.fnameescape(repo .. "/app.lua"))
     local code_buf = vim.api.nvim_get_current_buf()
     local th = assert(thread.create({ ws_id = ws.id, title = "ToggleRoot" }))
 
     assert(keys.dispatch_key("t") == true)
-    assert(view_stack.depth() == 1)
-    local st = assert(thread_tree.current())
+    assert(ui.view_stack_depth() == 1)
+    local st = assert(ui.current_thread_tree())
     assert(vim.api.nvim_buf_get_name(st.frame.buf):find("pide://tree/" .. th.id, 1, true))
 
     -- Second dispatch_key("t") toggles Thread Tree closed and restores code buffer.
     assert(keys.dispatch_key("t") == true)
-    assert(view_stack.depth() == 0)
-    assert(thread_tree.current() == nil)
+    assert(ui.view_stack_depth() == 0)
+    assert(ui.current_thread_tree() == nil)
     assert(vim.api.nvim_get_current_buf() == code_buf)
   end)
 end)
@@ -878,11 +867,8 @@ test(
   function()
     with_workspace("view-stack-docks-thread", function(ws, repo)
       local keys = require("pide.keys")
-      local nav = require("pide.nav")
-      local tabline = require("pide.tabline")
       local thread = require("pide.thread")
-      local view_stack = require("pide.view_stack")
-      local views = require("pide.views")
+      local ui = require("pide.ui")
 
       vim.cmd("edit " .. vim.fn.fnameescape(repo .. "/app.lua"))
       local code_buf = vim.api.nvim_get_current_buf()
@@ -890,56 +876,56 @@ test(
       local th = assert(thread.create({ ws_id = ws.id, title = "DockRoot" }))
 
       -- Case 1: Nav open, Shelf closed BEFORE push -> close Nav & open Shelf inside Tree -> pop!
-      assert(nav.open_nav())
+      assert(ui.open_nav())
       vim.api.nvim_set_current_win(code_win)
-      assert(nav.current_nav() ~= nil and nav.current_queue_shelf() == nil)
+      assert(ui.current_nav() ~= nil and ui.current_queue_shelf() == nil)
 
       keys.dispatch_key("t")
-      assert(view_stack.depth() == 1)
-      nav.close_nav()
-      assert(nav.open_queue_shelf())
-      assert(nav.current_nav() == nil and nav.current_queue_shelf() ~= nil)
+      assert(ui.view_stack_depth() == 1)
+      ui.close_nav()
+      assert(ui.open_queue_shelf())
+      assert(ui.current_nav() == nil and ui.current_queue_shelf() ~= nil)
 
-      assert(view_stack.pop_view())
-      assert(view_stack.depth() == 0)
-      assert(nav.current_nav() ~= nil, "Nav open before push must be re-opened on pop")
-      assert(nav.current_queue_shelf() == nil, "Shelf opened inside Tree must be closed on pop")
+      assert(ui.pop_view())
+      assert(ui.view_stack_depth() == 0)
+      assert(ui.current_nav() ~= nil, "Nav open before push must be re-opened on pop")
+      assert(ui.current_queue_shelf() == nil, "Shelf opened inside Tree must be closed on pop")
       assert(
         vim.api.nvim_get_current_win() == code_win,
         "re-opened dock must never steal focus from restored main window"
       )
       assert(vim.api.nvim_get_current_buf() == code_buf)
-      nav.close_nav()
+      ui.close_nav()
 
       -- Case 2: Nav closed, Shelf open BEFORE push -> open Nav & close Shelf inside Tree -> pop!
-      assert(nav.open_queue_shelf())
+      assert(ui.open_queue_shelf())
       vim.api.nvim_set_current_win(code_win)
       keys.dispatch_key("t")
-      assert(nav.open_nav())
-      nav.close_queue_shelf()
-      assert(nav.current_nav() ~= nil and nav.current_queue_shelf() == nil)
+      assert(ui.open_nav())
+      ui.close_queue_shelf()
+      assert(ui.current_nav() ~= nil and ui.current_queue_shelf() == nil)
 
-      assert(view_stack.pop_view())
-      assert(nav.current_nav() == nil, "Nav opened inside Tree must be closed on pop")
-      assert(nav.current_queue_shelf() ~= nil, "Shelf open before push must be re-opened on pop")
+      assert(ui.pop_view())
+      assert(ui.current_nav() == nil, "Nav opened inside Tree must be closed on pop")
+      assert(ui.current_queue_shelf() ~= nil, "Shelf open before push must be re-opened on pop")
       assert(
         vim.api.nvim_get_current_win() == code_win,
         "re-opened shelf must never steal focus from restored main window"
       )
-      nav.close_queue_shelf()
+      ui.close_queue_shelf()
 
       -- Case 3: Single-pane Thread (cwin closed before push) restores full dual layout + winfixbuf.
-      assert(tabline.open_thread(th.id))
-      local layout = assert(views.current_thread_windows())
+      assert(ui.open_thread(th.id))
+      local layout = assert(ui.current_thread_windows())
       vim.api.nvim_win_close(layout.cwin, true)
-      assert(views.current_thread_windows() == nil)
+      assert(ui.current_thread_windows() == nil)
 
       keys.dispatch_key("t")
-      assert(view_stack.depth() == 1)
-      assert(view_stack.pop_view())
-      assert(view_stack.depth() == 0)
+      assert(ui.view_stack_depth() == 1)
+      assert(ui.pop_view())
+      assert(ui.view_stack_depth() == 0)
       local restored = assert(
-        views.current_thread_windows(),
+        ui.current_thread_windows(),
         "single-pane Thread must restore full dual layout on pop_view"
       )
       assert(restored.thread_id == th.id)
@@ -958,10 +944,8 @@ test(
   function()
     with_workspace("tree-multitab-discard", function(ws, repo, run_dir)
       local keys = require("pide.keys")
-      local tabline = require("pide.tabline")
       local thread = require("pide.thread")
-      local thread_tree = require("pide.thread_tree")
-      local view_stack = require("pide.view_stack")
+      local ui = require("pide.ui")
       local workspace = require("pide.workspace")
 
       vim.fn.writefile({ "local x = 10", "return x" }, repo .. "/other.lua")
@@ -972,7 +956,7 @@ test(
       -- Open Thread Tree in Tabpage 1 (Default Workspace).
       local tab1 = vim.api.nvim_get_current_tabpage()
       keys.dispatch_key("t")
-      local st1 = assert(thread_tree.current(tab1))
+      local st1 = assert(ui.current_thread_tree(tab1))
       local buf1 = st1.frame.buf
       assert(vim.api.nvim_buf_is_valid(buf1))
 
@@ -986,7 +970,7 @@ test(
       assert(workspace.switch(ws2.id))
       local tab2 = vim.api.nvim_get_current_tabpage()
       assert(tab2 ~= tab1)
-      local st2 = assert(thread_tree.open({ thread_id = th.id }))
+      local st2 = assert(ui.open_thread_tree({ thread_id = th.id }))
       local buf2 = st2.frame.buf
       assert(buf2 ~= buf1)
       assert(vim.api.nvim_buf_is_valid(buf1), "Tab 2 Tree must never wipe Tab 1's Tree buffer")
@@ -996,7 +980,7 @@ test(
       assert(vim.api.nvim_buf_get_name(buf1) ~= vim.api.nvim_buf_get_name(buf2))
 
       -- Stack a view over Tab 2's Tree, fire thread_created, and ensure top cursor stays put.
-      local top_frame = view_stack.push_view({
+      local top_frame = ui.push_view({
         kind = "overlay_stub",
         name = "pide://merge/test",
         lines = { "line 1", "line 2", "line 3", "line 4", "line 5" },
@@ -1013,12 +997,12 @@ test(
       )
 
       -- Close Tab 2's views cleanly and return to Tab 1.
-      assert(view_stack.pop_view(tab2))
-      assert(view_stack.pop_view(tab2))
+      assert(ui.pop_view(tab2))
+      assert(ui.pop_view(tab2))
       assert(workspace.switch(ws.id))
       assert(vim.api.nvim_get_current_tabpage() == tab1)
       assert(vim.api.nvim_buf_is_valid(buf1))
-      assert(view_stack.pop_view(tab1))
+      assert(ui.pop_view(tab1))
       assert(not vim.api.nvim_buf_is_valid(buf1))
 
       -- External split discard: Win A has app.lua, Win B has other.lua -> push Tree on Win B ->
@@ -1027,12 +1011,12 @@ test(
       local other_buf = vim.api.nvim_get_current_buf()
       local other_win = vim.api.nvim_get_current_win()
       keys.dispatch_key("t")
-      local st_split = assert(thread_tree.current())
+      local st_split = assert(ui.current_thread_tree())
       local split_tree_buf = st_split.frame.buf
       assert(vim.api.nvim_win_get_buf(other_win) == split_tree_buf)
 
-      assert(tabline.activate_tab(1))
-      assert(view_stack.depth() == 0)
+      assert(ui.activate_tab(1))
+      assert(ui.view_stack_depth() == 0)
       assert(vim.api.nvim_get_current_buf() == app_buf)
       assert(
         not vim.api.nvim_buf_is_valid(split_tree_buf),

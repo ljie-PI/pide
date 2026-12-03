@@ -1,10 +1,10 @@
 --- Left Thread navigation (`<leader>al`) and bottom Queue Shelf (`<leader>aq`) dock panels.
-local buffers = require("pide.buffers")
-local tab_session = require("pide.tab_session")
-local tabline = require("pide.tabline")
+local buffers = require("pide.ui.buffers")
+local tab_session = require("pide.ui.tab_session")
+local tabline = require("pide.ui.tabline")
 local thread = require("pide.thread")
 local util = require("pide.util")
-local views = require("pide.views")
+local views = require("pide.ui.views")
 local workspace = require("pide.workspace")
 
 local M = {}

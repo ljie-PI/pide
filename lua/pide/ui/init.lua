@@ -1,0 +1,199 @@
+--- Public UI facade orchestrating tabs, dual-buffer Thread views, docks, view stack, and floats.
+local buffers = require("pide.ui.buffers")
+local citations = require("pide.ui.citations")
+local floats = require("pide.ui.floats")
+local nav = require("pide.ui.nav")
+local selection_ask = require("pide.ui.selection_ask")
+local send_keys = require("pide.ui.send_keys")
+local tab_session = require("pide.ui.tab_session")
+local tabline = require("pide.ui.tabline")
+local thread_actions = require("pide.ui.thread_actions")
+local thread_tree = require("pide.ui.thread_tree")
+local ui_actions = require("pide.ui.actions")
+local view_stack = require("pide.ui.view_stack")
+local views = require("pide.ui.views")
+
+local M = {}
+
+function M.enable()
+  tabline.enable()
+end
+
+function M.reset()
+  ui_actions.reset()
+  thread_tree.reset()
+  view_stack.reset()
+  nav.reset()
+  floats.reset()
+  views.reset()
+  tabline.reset()
+  thread_actions.reset()
+  buffers.reset()
+  tab_session.reset()
+end
+
+M.configure_actions = ui_actions.configure
+M.on_tab_closed = tab_session.on_tab_closed
+M.prune_invalid_tabs = tab_session.prune_invalid_tabs
+M.parse_uri = tab_session.parse_uri
+M._render_tabline = tabline.render
+M._click_tab = tabline._click_tab
+M._click_thread_chip = tabline._click_thread_chip
+
+-- Statusline `%@` click handlers receive `(minwid, clicks, button, mods)`; discard them.
+function M._click_more_menu()
+  return ui_actions.invoke("open_more_menu")
+end
+
+function M._click_model_picker()
+  return ui_actions.invoke("open_model_picker")
+end
+
+function M._click_queue_shelf()
+  return nav.toggle_queue_shelf()
+end
+
+function M._click_comments()
+  return ui_actions.invoke("toggle_comments")
+end
+
+local function copy_tab_entry(entry)
+  if type(entry) ~= "table" then
+    return nil
+  end
+  local snap = {}
+  for k, v in pairs(entry) do
+    if type(v) ~= "function" then
+      snap[k] = type(v) == "table" and vim.deepcopy(v) or v
+    end
+  end
+  return snap
+end
+
+local function copy_panel_snapshot(panel)
+  if type(panel) ~= "table" then
+    return nil
+  end
+  return {
+    win = panel.win,
+    buf = panel.buf,
+  }
+end
+
+M.open_thread = tabline.open_thread
+M.fork_and_open = tabline.fork_and_open
+M.activate_tab = tabline.activate_tab
+
+---@param ws_id? string
+---@return integer|nil, table|nil
+function M.active_tab(ws_id)
+  local idx, entry = tabline.active_tab(ws_id)
+  return idx, copy_tab_entry(entry)
+end
+
+---@param ws_id? string
+---@return table[]
+function M.list_tabs(ws_id)
+  local out = {}
+  for _, entry in ipairs(tabline.list_tabs(ws_id)) do
+    table.insert(out, copy_tab_entry(entry))
+  end
+  return out
+end
+
+M.cycle_tab = tabline.cycle_tab
+M.active_ws_id = tabline.active_ws_id
+M.resolve_active_thread = tabline.resolve_active_thread
+M.register_file_tab = tabline.register_file_tab
+M.register_diff_tab = tabline.register_diff_tab
+M.set_active_diff_tab = tabline.set_active_diff_tab
+M.set_active_tab_index = tabline.set_active_index
+M.on_before_tab_switch = tabline.on_before_switch
+M.on_after_tab_switch = tabline.on_after_switch
+
+M.active_thread_id = views.active_thread_id
+M.current_thread_windows = views.current_thread_windows
+M.is_thread_visible = views.is_thread_visible
+M.refresh_winbars = views.refresh_winbars
+M.sync_composer = buffers.sync_composer_from_thread
+M.send_command = thread_actions.send_command
+M.extract_citations = citations.extract
+M.open_selection_ask = selection_ask.open
+M.capture_selection_ref = selection_ask.capture_ref
+M.open_thread_tree = thread_tree.open
+M.toggle_thread_tree = thread_tree.toggle
+
+---@param tab? integer
+---@return table|nil
+function M.current_thread_tree(tab)
+  local st = thread_tree.current(tab)
+  if not st then
+    return nil
+  end
+  return {
+    frame = st.frame and {
+      win = st.frame.win,
+      buf = st.frame.buf,
+      kind = st.frame.kind,
+    } or nil,
+    row_by_key = st.row_by_key and vim.deepcopy(st.row_by_key) or nil,
+    nodes_by_row = st.nodes_by_row and vim.deepcopy(st.nodes_by_row) or nil,
+  }
+end
+
+M.open_nav = nav.open_nav
+M.toggle_nav = nav.toggle_nav
+M.close_nav = nav.close_nav
+
+---@param tab? integer
+---@return table|nil
+function M.current_nav(tab)
+  return copy_panel_snapshot(nav.current_nav(tab))
+end
+
+M.is_nav_open = nav.is_nav_open
+M.on_nav_toggle = nav.on_toggle
+M.open_queue_shelf = nav.open_queue_shelf
+M.close_queue_shelf = nav.close_queue_shelf
+M.toggle_queue_shelf = nav.toggle_queue_shelf
+
+---@param tab? integer
+---@return table|nil
+function M.current_queue_shelf(tab)
+  return copy_panel_snapshot(nav.current_queue_shelf(tab))
+end
+M.push_view = view_stack.push_view
+M.pop_view = view_stack.pop_view
+M.drop_view_frame = view_stack.drop_frame
+M.top_view = view_stack.top
+M.view_stack_depth = view_stack.depth
+
+M.buffers = {
+  get_buffers = buffers.get_buffers,
+  get_stats = buffers.get_stats,
+  composer_text = buffers.composer_text,
+  set_composer_text = buffers.set_composer_text,
+  prepend_history = buffers.prepend_history,
+  append_stream_delta = buffers.append_stream_delta,
+}
+
+M.floats = {
+  open = floats.open,
+  open_anchored = floats.open_anchored,
+  open_picker = floats.open_picker,
+  open_input = floats.open_input,
+  close_overlays = views.close_floating_overlays,
+  leave_insert = floats.leave_insert,
+  active_floats = floats.active_floats,
+}
+
+M.send_keys = {
+  resolve = send_keys.resolve,
+  resolve_or_default = send_keys.resolve_or_default,
+  is_banned = send_keys.is_banned,
+  format_hint = send_keys.format_hint,
+  bind_composer = send_keys.bind_composer,
+  parse_command_args = send_keys.parse_command_args,
+}
+
+return M
