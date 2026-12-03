@@ -43,6 +43,14 @@ local function configure_ui_actions()
   })
 end
 
+local function configure_comments()
+  require("pide.comments").configure({
+    open_review_comment = function(c)
+      return require("pide.review").open_for_comment(c)
+    end,
+  })
+end
+
 -- Register domains bottom-up so enable runs bottom-up and reset_all runs top-down in exact reverse.
 local function ensure_registered()
   if registered then
@@ -66,7 +74,7 @@ local function ensure_registered()
   register_module("view_stack", "pide.view_stack")
   register_module("thread_tree", "pide.thread_tree")
   register_module("ui_actions", "pide.ui", { enable = configure_ui_actions })
-  register_module("comments", "pide.comments")
+  register_module("comments", "pide.comments", { enable = configure_comments })
   register_module("comment_anchors", "pide.comment_anchors", {
     enable = function(m)
       m.enable()

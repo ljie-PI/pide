@@ -1,5 +1,5 @@
 --- Private `:PideReview` session state, pure layout planner, winbar formatting, and rendering.
-local comment_dock = require("pide.comment_dock")
+local comments = require("pide.comments")
 local nav = require("pide.nav")
 local review_diff = require("pide.review.diff")
 local tabline = require("pide.tabline")
@@ -811,14 +811,14 @@ local function restore_dock_state(tab, want_open)
     return
   end
   local focus_win = vim.api.nvim_get_current_win()
-  local cur_dock = comment_dock.current()
-  if want_open and not cur_dock then
-    comment_dock.open()
+  local dock_open = comments.is_dock_open(tab)
+  if want_open and not dock_open then
+    comments.open_dock()
     if is_valid_win_in_tab(focus_win, tab) then
       pcall(vim.api.nvim_set_current_win, focus_win)
     end
-  elseif not want_open and cur_dock then
-    comment_dock.close(tab, { restore_focus = false })
+  elseif not want_open and dock_open then
+    comments.close_dock(tab, { restore_focus = false })
     if is_valid_win_in_tab(focus_win, tab) then
       pcall(vim.api.nvim_set_current_win, focus_win)
     end

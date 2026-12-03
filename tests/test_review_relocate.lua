@@ -703,6 +703,7 @@ test(
       local review = require("pide.review")
       local thread = require("pide.thread")
 
+      assert(dock.set_review_opener == nil)
       local head_sha = git(repo, "rev-parse", "HEAD")
       vim.fn.writefile(
         { "local a = 1", "local b = 222", "local c = 3", "return a + b + c" },
@@ -794,8 +795,50 @@ test(
       -- Close Review -> restores helper.lua AND keeps Dock open (pre_dock_open == true).
       review.close()
       assert(review.current() == nil)
-      assert(dock.current() ~= nil, "Dock open before review must remain open after exit")
+      assert(
+        dock.current() ~= nil and comments.is_dock_open() == true,
+        "Dock open before review must remain open after exit"
+      )
       assert(vim.api.nvim_get_current_buf() == helper_buf)
+      local code_win_after = vim.api.nvim_get_current_win()
+
+      -- Clearing review opener via comments.configure({}) falls back to safe WARN on Base <CR>;
+      -- re-configuring review.open_for_comment idempotently restores the Base-side jump.
+      local notices = {}
+      local orig_notify = vim.notify
+      vim.notify = function(msg, level)
+        table.insert(notices, { msg = tostring(msg), level = level })
+      end
+      local ok_cfg, err_cfg = pcall(function()
+        comments.configure({})
+        local cur_dock = assert(dock.current())
+        vim.api.nvim_set_current_win(cur_dock.win)
+        vim.api.nvim_feedkeys("k", "tx", false)
+        assert(cur_dock.selected_idx == 1)
+        vim.api.nvim_feedkeys(cr, "tx", false)
+        assert(review.current() == nil, "missing opener must not open :PideReview")
+        assert(comment_float.current() == nil, "missing opener must not open float")
+        assert(vim.api.nvim_win_get_buf(code_win_after) == helper_buf)
+        assert(
+          #notices == 1
+            and notices[1].level == vim.log.levels.WARN
+            and notices[1].msg:find("Review opener not configured", 1, true),
+          "missing review opener must warn on Base comment jump"
+        )
+
+        comments.configure({ open_review_comment = review.open_for_comment })
+        vim.api.nvim_set_current_win(cur_dock.win)
+        vim.api.nvim_feedkeys(cr, "tx", false)
+        local rev_re = assert(review.current(), "re-configured opener must jump to :PideReview")
+        assert(rev_re.layout == "narrow" and rev_re.narrow_side == "base")
+        local vf3 = assert(comment_float.current())
+        assert(vf3.comment_id == c_base.id and vf3.origin_win == rev_re.base_win)
+        vf3.close({ restore_focus = true })
+        review.close()
+        assert(review.current() == nil and comments.is_dock_open() == true)
+      end)
+      vim.notify = orig_notify
+      assert(ok_cfg, tostring(err_cfg))
 
       -- Batch dispatch includes exact side & fixed base_ref SHA for Base and Modified comments.
       local prompt = protocol.format_batch_prompt({ c_base, c_mod }, nil)

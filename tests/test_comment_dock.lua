@@ -190,6 +190,115 @@ test(
       assert(view3.origin_win == app_win, "clean main window must be reused without extra split")
       assert(#vim.api.nvim_tabpage_list_wins(0) == win_count_before + 1)
       view3.close({ restore_focus = true })
+
+      -- Case 4: Base-side Dock <CR> uses comments.configure (overwrite, fallback, reset).
+      assert(dock.set_review_opener == nil)
+      local c_base = assert(comments.create_comment({
+        ws_id = ws.id,
+        file = "app.lua",
+        source_type = "diff",
+        side = "base",
+        base_ref = "HEAD",
+        start_line = 2,
+        end_line = 2,
+        text = "Base comment for configure contract",
+      }))
+      assert(#st.entries == 3 and st.entries[3].id == c_base.id)
+
+      local notices = {}
+      local orig_notify = vim.notify
+      vim.notify = function(msg, level)
+        table.insert(notices, { msg = tostring(msg), level = level })
+      end
+      local ok_cfg, err_cfg = pcall(function()
+        local calls = {}
+        comments.configure({
+          open_review_comment = function(c, target_ws)
+            table.insert(calls, { tag = "v1", id = c.id, ws_id = target_ws and target_ws.id })
+            return { win = app_win, buf = app_buf }, nil
+          end,
+          unknown_option = true,
+        })
+        assert(
+          #notices == 1
+            and notices[1].level == vim.log.levels.WARN
+            and notices[1].msg:find("unknown_option", 1, true),
+          "unknown comments.configure keys must emit WARN"
+        )
+
+        vim.api.nvim_set_current_win(st.win)
+        vim.api.nvim_feedkeys("j" .. cr, "tx", false)
+        local view4 = assert(comment_float.current())
+        assert(view4.comment_id == c_base.id and view4.origin_win == app_win)
+        assert(
+          #calls == 1
+            and calls[1].tag == "v1"
+            and calls[1].id == c_base.id
+            and calls[1].ws_id == ws.id
+        )
+        view4.close({ restore_focus = true })
+
+        -- Second configure() idempotently overwrites the opener.
+        comments.configure({
+          open_review_comment = function(c)
+            table.insert(calls, { tag = "v2", id = c.id })
+            return { win = app_win, buf = app_buf }, nil
+          end,
+        })
+        vim.api.nvim_set_current_win(st.win)
+        vim.api.nvim_feedkeys(cr, "tx", false)
+        local view5 = assert(comment_float.current())
+        assert(view5.comment_id == c_base.id)
+        assert(#calls == 2 and calls[2].tag == "v2", "configure() must overwrite prior opener")
+        view5.close({ restore_focus = true })
+
+        -- Missing opener notifies safely without opening worktree file or throwing.
+        notices = {}
+        comments.configure({})
+        vim.api.nvim_set_current_win(st.win)
+        vim.api.nvim_feedkeys(cr, "tx", false)
+        assert(comment_float.current() == nil, "missing opener must not open worktree file view")
+        assert(
+          #notices == 1
+            and notices[1].level == vim.log.levels.WARN
+            and notices[1].msg:find("Review opener not configured", 1, true),
+          "missing review opener must safely notify"
+        )
+
+        -- comments.reset() clears the configured opener from comment_state.
+        comments.configure({
+          open_review_comment = function(c)
+            table.insert(calls, { tag = "after_reset", id = c.id })
+            return { win = app_win, buf = app_buf }, nil
+          end,
+        })
+        comments.reset()
+        local c_reset = assert(comments.create_comment({
+          ws_id = ws.id,
+          file = "app.lua",
+          source_type = "diff",
+          side = "base",
+          base_ref = "HEAD",
+          start_line = 2,
+          end_line = 2,
+          text = "Base comment after reset",
+        }))
+        local st_after = assert(dock.open())
+        assert(#st_after.entries == 1 and st_after.entries[1].id == c_reset.id)
+        notices = {}
+        vim.api.nvim_set_current_win(st_after.win)
+        vim.api.nvim_feedkeys(cr, "tx", false)
+        assert(#calls == 2, "reset() must clear configured review opener")
+        assert(comment_float.current() == nil)
+        assert(
+          #notices == 1
+            and notices[1].level == vim.log.levels.WARN
+            and notices[1].msg:find("Review opener not configured", 1, true),
+          "Base <CR> after reset() must fall back to safe notify"
+        )
+      end)
+      vim.notify = orig_notify
+      assert(ok_cfg, tostring(err_cfg))
     end)
   end
 )
@@ -219,6 +328,7 @@ test(
 
       assert(comments.set_inflight_checker == nil)
       assert(dispatch.set_relocate_hook == nil)
+      assert(dock.set_review_opener == nil)
       assert(dispatch.pending_text == nil and dispatch.build_dedupe_key == nil)
       assert(dispatch.format_batch_prompt == nil and dispatch.parse_comment_replies == nil)
 

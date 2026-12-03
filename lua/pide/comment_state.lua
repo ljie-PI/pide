@@ -66,8 +66,15 @@
 ---@class PideBatchRelocationOpts
 ---@field sync? boolean
 
+---@alias PideReviewOpenResult { win: integer, buf: integer }|boolean|nil
+---@alias PideReviewOpener fun(c: PideComment, ws?: table): PideReviewOpenResult, string|nil
+
+---@class PideCommentsConfig
+---@field open_review_comment? PideReviewOpener
+
 --- Per-workspace `[C-<id>]` comment state, in-flight tracking, CRUD mutations, and change events.
 local comment_store = require("pide.comment_store")
+local util = require("pide.util")
 local workspace = require("pide.workspace")
 
 local M = {}
@@ -79,11 +86,36 @@ local VALID_SOURCE_TYPES = { file = true, diff = true, plan = true }
 local VALID_SIDES = { modified = true, base = true }
 local VALID_ANCHORS = { anchored = true, moved = true, outdated = true }
 local VALID_ROLES = { user = true, agent = true }
+local ALLOWED_CONFIG_FIELDS = {
+  open_review_comment = true,
+}
 
 local store_by_ws = {}
 local ws_store_order = {}
 local change_listeners = {}
 local in_flight = {}
+---@type PideCommentsConfig
+local config = {}
+
+---@param spec? PideCommentsConfig
+function M.configure(spec)
+  local next_config = {}
+  if type(spec) == "table" then
+    for k, v in pairs(spec) do
+      if not ALLOWED_CONFIG_FIELDS[k] then
+        util.notify("Unknown comments config ignored: " .. tostring(k), vim.log.levels.WARN)
+      elseif type(v) == "function" then
+        next_config[k] = v
+      end
+    end
+  end
+  config = next_config
+end
+
+---@return PideReviewOpener|nil
+function M.get_review_opener()
+  return config.open_review_comment
+end
 
 ---@param ws_id string|nil
 ---@param comment_id string|nil
@@ -1040,6 +1072,7 @@ function M.reset()
   store_by_ws = {}
   ws_store_order = {}
   in_flight = {}
+  config = {}
   emit_change({ type = "reset" })
   change_listeners = {}
 end

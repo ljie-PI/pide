@@ -1,5 +1,5 @@
 --- Git uncommitted diff discovery, Base/Modified buffer lifecycle, and narrow diff extmarks.
-local comment_anchors = require("pide.comment_anchors")
+local comments = require("pide.comments")
 local util = require("pide.util")
 local workspace = require("pide.workspace")
 
@@ -191,7 +191,7 @@ local function create_scratch_diff_buf(name, lines, meta, bind_readonly_keys)
   if type(bind_readonly_keys) == "function" then
     bind_readonly_keys(buf)
   end
-  comment_anchors.refresh_buffer(buf)
+  comments.refresh_anchors(buf)
   return buf
 end
 
@@ -248,7 +248,7 @@ function M.open_modified_buf(opts)
   vim.b[buf].pide_diff_side = "modified"
   vim.b[buf].pide_diff_source = "diff"
   vim.b[buf].pide_diff_base_ref = opts.base_ref
-  comment_anchors.refresh_buffer(buf)
+  comments.refresh_anchors(buf)
   return { buf = buf, is_scratch = false }
 end
 
@@ -269,7 +269,7 @@ function M.untag_modified_bufs(bufs)
       vim.b[buf].pide_diff_source = nil
       vim.b[buf].pide_diff_base_ref = nil
       pcall(vim.api.nvim_buf_clear_namespace, buf, DIFF_NS, 0, -1)
-      comment_anchors.refresh_buffer(buf)
+      comments.refresh_anchors(buf)
     end
   end
 end

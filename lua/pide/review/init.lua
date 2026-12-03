@@ -1,5 +1,5 @@
 --- `:PideReview` uncommitted Diff controller, file navigation, and Comment Dock integration.
-local comment_dock = require("pide.comment_dock")
+local comments = require("pide.comments")
 local nav = require("pide.nav")
 local review_diff = require("pide.review.diff")
 local review_session = require("pide.review.session")
@@ -89,10 +89,6 @@ local function prune_closed_tabs()
 end
 
 local function bind_listeners()
-  comment_dock.set_review_opener(function(c)
-    return M.open_for_comment(c)
-  end)
-
   if tab_closed_unsub then
     tab_closed_unsub()
   end
@@ -101,7 +97,7 @@ local function bind_listeners()
   if dock_toggle_unsub then
     dock_toggle_unsub()
   end
-  dock_toggle_unsub = comment_dock.on_toggle(function(ev)
+  dock_toggle_unsub = comments.on_dock_toggle(function(ev)
     if ev and ev.tab then
       M.sync_layout(ev.tab, { preserve_panel_focus = ev.open == true })
     end
@@ -259,7 +255,7 @@ function M.open(opts)
     return nil, disc_err
   end
 
-  local pre_dock_open = comment_dock.current() ~= nil
+  local pre_dock_open = comments.is_dock_open(tab)
   local initial_side = opts.side or "modified"
 
   local session
@@ -505,7 +501,6 @@ function M.reset()
     pcall(vim.api.nvim_del_augroup_by_id, review_augroup)
     review_augroup = nil
   end
-  comment_dock.set_review_opener(nil)
 
   for tab, session in pairs(active_reviews) do
     active_reviews[tab] = nil
