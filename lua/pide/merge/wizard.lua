@@ -1,8 +1,8 @@
 --- Three-step keyboard Handoff Merge wizard (`<leader>am`, `pide://merge`) over `view_stack`.
 local config = require("pide.config")
 local floats = require("pide.floats")
-local merge_core = require("pide.merge_core")
-local merge_wizard_format = require("pide.merge_wizard_format")
+local merge_core = require("pide.merge.core")
+local merge_wizard_format = require("pide.merge.wizard_format")
 local send_keys = require("pide.send_keys")
 local thread = require("pide.thread")
 local util = require("pide.util")

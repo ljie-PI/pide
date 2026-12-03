@@ -1,14 +1,17 @@
 --- Core Handoff Merge validation, target Workspace planning, preview, and thread creation.
 local config = require("pide.config")
-local merge_collect = require("pide.merge_collect")
-local merge_format = require("pide.merge_format")
-local merge_summary = require("pide.merge_summary")
+local merge_collect = require("pide.merge.collect")
+local merge_format = require("pide.merge.format")
+local merge_summary = require("pide.merge.synthesizer")
 local tabline = require("pide.tabline")
 local thread = require("pide.thread")
 local util = require("pide.util")
 local workspace = require("pide.workspace")
 
 local M = {}
+
+M.collect_bundle = merge_collect.collect_bundle
+M.generate_summary = merge_summary.generate_summary
 
 M.MIN_SOURCES_ERR = "Merge requires at least 2 source Threads; use Fork for a single Thread"
 M.CROSS_PROJECT_ERR = "Cross-project Merge is not supported"

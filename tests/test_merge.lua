@@ -326,8 +326,6 @@ test(
     with_workspace("fallback", function(ws)
       local comments = require("pide.comments")
       local merge = require("pide.merge")
-      local merge_collect = require("pide.merge_collect")
-      local merge_summary = require("pide.merge_summary")
       local thread = require("pide.thread")
 
       local s1 = assert(thread.create({
@@ -377,10 +375,10 @@ test(
       }))
       assert(comments.dismiss(c_dismissed.id, ws.id))
 
-      local bundle = merge_collect.collect_bundle({ s1, s2 })
+      local bundle = merge.collect_bundle({ s1, s2 })
 
       -- Case A: Pi spawn/exit failure falls back cleanly.
-      local res_fail = merge_summary.generate_summary(bundle, {
+      local res_fail = merge.generate_summary(bundle, {
         command = { "false" },
         timeout_ms = 2000,
       })
@@ -395,7 +393,7 @@ test(
 
       -- Case B: Pi timeout kills hanging process cleanly and falls back promptly.
       local started = uv.now()
-      local res_timeout = merge_summary.generate_summary(bundle, {
+      local res_timeout = merge.generate_summary(bundle, {
         command = { "python3", "-u", "-c", "import time; time.sleep(5)" },
         timeout_ms = 120,
       })
@@ -672,7 +670,7 @@ test(
     with_workspace("wizard", function(ws_def, repo)
       local keys = require("pide.keys")
       local menus = require("pide.menus")
-      local merge_wizard = require("pide.merge_wizard")
+      local merge = require("pide.merge")
       local thread = require("pide.thread")
       local view_stack = require("pide.view_stack")
       local views = require("pide.views")
@@ -714,7 +712,7 @@ test(
       assert(keys.is_armed() == true)
       vim.api.nvim_feedkeys("m", "x", false)
 
-      local wiz = assert(merge_wizard.current(), "wizard must open via <leader>am")
+      local wiz = assert(merge.current_wizard(), "wizard must open via <leader>am")
       assert(wiz.step == 1)
       assert(vim.api.nvim_buf_get_name(wiz.frame.buf):find("pide://merge", 1, true))
       assert(vim.wo[wiz.frame.win].winfixbuf == true)
@@ -722,7 +720,7 @@ test(
       assert(vim.wo[wiz.frame.win].cursorline == true)
 
       local step1_text = table.concat(vim.api.nvim_buf_get_lines(wiz.frame.buf, 0, -1, false), "\n")
-      assert(step1_text:find(merge_wizard.BANNER, 1, true))
+      assert(step1_text:find(merge.WIZARD_BANNER, 1, true))
       assert(step1_text:find("IdeaOne", 1, true) and step1_text:find("IdeaTwo", 1, true))
 
       -- Pressing <CR> with 0 or 1 selected stays blocked on Step 1.
@@ -739,7 +737,7 @@ test(
 
       local step2_text = table.concat(vim.api.nvim_buf_get_lines(wiz.frame.buf, 0, -1, false), "\n")
       assert(step2_text:find("Handoff", 1, true))
-      assert(step2_text:find(merge_wizard.BANNER, 1, true))
+      assert(step2_text:find(merge.WIZARD_BANNER, 1, true))
       assert(step2_text:find("<select with w>", 1, true))
 
       -- Cross-workspace Step 2 without target blocks <CR>.
@@ -793,7 +791,7 @@ test(
 
       -- Cancel with `q`: restores exact pre-entry code file and cursor with zero mutations.
       vim.api.nvim_feedkeys("q", "x", false)
-      assert(merge_wizard.current() == nil)
+      assert(merge.current_wizard() == nil)
       assert(view_stack.depth() == 0)
       assert(vim.api.nvim_get_current_buf() == code_buf)
       local cur = vim.api.nvim_win_get_cursor(0)
@@ -806,7 +804,7 @@ test(
       vim.api.nvim_feedkeys("jj\r", "x", false)
       assert(not more_picker.is_open())
 
-      local wiz2 = assert(merge_wizard.current(), "wizard must open from ⋯ menu")
+      local wiz2 = assert(merge.current_wizard(), "wizard must open from ⋯ menu")
       local origin_tab = vim.api.nvim_get_current_tabpage()
       vim.api.nvim_feedkeys(" j \r", "x", false)
       assert(wiz2.step == 2)
@@ -845,7 +843,7 @@ test(
   "same-Workspace wizard skips target selection, supports b/<Esc>/<C-x><CR>, and stacks on Tree",
   function()
     with_workspace("wizard-same", function(ws)
-      local merge_wizard = require("pide.merge_wizard")
+      local merge = require("pide.merge")
       local thread = require("pide.thread")
       local thread_tree = require("pide.thread_tree")
       local view_stack = require("pide.view_stack")
@@ -857,7 +855,7 @@ test(
       local tree = assert(thread_tree.open())
       assert(view_stack.depth() == 1)
       vim.api.nvim_feedkeys("m", "x", false)
-      local wiz = assert(merge_wizard.current())
+      local wiz = assert(merge.current_wizard())
       assert(view_stack.depth() == 2)
 
       -- Select both same-workspace sources -> Step 2 auto-selects workspace without `w`.
@@ -895,7 +893,7 @@ test(
       vim.api.nvim_feedkeys("b", "x", false)
       assert(wiz.step == 1)
       vim.api.nvim_feedkeys("q", "x", false)
-      assert(merge_wizard.current() == nil)
+      assert(merge.current_wizard() == nil)
       assert(view_stack.depth() == 1 and view_stack.top() == tree.frame)
     end)
   end
@@ -906,8 +904,7 @@ test(
   function()
     with_workspace("comment-filter", function(ws)
       local comments = require("pide.comments")
-      local merge_collect = require("pide.merge_collect")
-      local merge_format = require("pide.merge_format")
+      local merge = require("pide.merge")
       local thread = require("pide.thread")
 
       local s1 = assert(thread.create({ ws_id = ws.id, title = "SelectedOne" }))
@@ -949,8 +946,8 @@ test(
         target_thread_id = other.id,
       }))
 
-      local bundle = merge_collect.collect_bundle({ s1, s2 })
-      local template = merge_format.build_template_summary(bundle)
+      local bundle = merge.collect_bundle({ s1, s2 })
+      local template = merge.build_template_summary(bundle)
       local links = table.concat(bundle.evidence_links, "\n")
 
       local collected_ids = {}
@@ -981,9 +978,6 @@ test(
 test("incomplete Pi output and user cancellation fall back cleanly with notification", function()
   with_workspace("pi-validate", function(ws, _, run_dir)
     local merge = require("pide.merge")
-    local merge_collect = require("pide.merge_collect")
-    local merge_format = require("pide.merge_format")
-    local merge_summary = require("pide.merge_summary")
     local thread = require("pide.thread")
 
     local s1 = assert(thread.create({
@@ -1037,7 +1031,7 @@ test("incomplete Pi output and user cancellation fall back cleanly with notifica
       end
       assert(saw_notice, "merge_threads must notify when summary falls back to template")
 
-      -- Chinese 7-section headings satisfy merge_format.has_required_sections.
+      -- Chinese 7-section headings satisfy merge.has_required_sections.
       local zh_summary = table.concat({
         "## 共同目标",
         "- 合并目标",
@@ -1054,8 +1048,8 @@ test("incomplete Pi output and user cancellation fall back cleanly with notifica
         "## 产物与来源链接",
         "- pide://thread/t-1",
       }, "\n")
-      assert(merge_format.has_required_sections(zh_summary) == true)
-      assert(merge_format.has_required_sections("## Shared Goal\n- only one") == false)
+      assert(merge.has_required_sections(zh_summary) == true)
+      assert(merge.has_required_sections("## Shared Goal\n- only one") == false)
 
       -- Simulated <C-c> interrupt during synthesis (`vim.wait` returns `false, -2`) reports
       -- cancelled rather than timeout.
@@ -1067,7 +1061,7 @@ test("incomplete Pi output and user cancellation fall back cleanly with notifica
           },
         }),
       }, slow_rules)
-      local bundle = merge_collect.collect_bundle({ s1, s2 })
+      local bundle = merge.collect_bundle({ s1, s2 })
       local orig_wait = vim.wait
       vim.wait = function(ms, cond, interval)
         if interval == 15 then
@@ -1075,7 +1069,7 @@ test("incomplete Pi output and user cancellation fall back cleanly with notifica
         end
         return orig_wait(ms, cond, interval)
       end
-      local ok_cancel, cancel_res = pcall(merge_summary.generate_summary, bundle, {
+      local ok_cancel, cancel_res = pcall(merge.generate_summary, bundle, {
         command = { "python3", "-u", MOCK_PI, "--reply-rules", slow_rules },
         timeout_ms = 5000,
       })
@@ -1187,7 +1181,7 @@ test(
   "empty base_ref input in merge_wizard defaults to HEAD and keeps Managed Workspace target",
   function()
     with_workspace("empty-base-ref", function(ws_def, repo)
-      local merge_wizard = require("pide.merge_wizard")
+      local merge = require("pide.merge")
       local thread = require("pide.thread")
       local workspace = require("pide.workspace")
 
@@ -1202,7 +1196,7 @@ test(
       assert(thread.create({ ws_id = ws_def.id, title = "CrossA" }))
       assert(thread.create({ ws_id = ws_man.id, title = "CrossB" }))
 
-      local wiz = assert(merge_wizard.open({ skip_pi_summary = true, silent = true }))
+      local wiz = assert(merge.open_wizard({ skip_pi_summary = true, silent = true }))
       vim.api.nvim_feedkeys(" j \r", "x", false)
       assert(wiz.step == 2)
 
