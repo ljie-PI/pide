@@ -1,7 +1,7 @@
 --- Private `:PideReview` session state, pure layout planner, winbar formatting, and rendering.
 local comment_dock = require("pide.comment_dock")
 local nav = require("pide.nav")
-local review_diff = require("pide.review_diff")
+local review_diff = require("pide.review.diff")
 local tabline = require("pide.tabline")
 local util = require("pide.util")
 local view_stack = require("pide.view_stack")

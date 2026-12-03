@@ -1,8 +1,8 @@
 --- `:PideReview` uncommitted Diff controller, file navigation, and Comment Dock integration.
 local comment_dock = require("pide.comment_dock")
 local nav = require("pide.nav")
-local review_diff = require("pide.review_diff")
-local review_session = require("pide.review_session")
+local review_diff = require("pide.review.diff")
+local review_session = require("pide.review.session")
 local tab_session = require("pide.tab_session")
 local tabline = require("pide.tabline")
 local util = require("pide.util")

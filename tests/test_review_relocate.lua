@@ -1532,7 +1532,7 @@ test(
 )
 
 test("static ADR-0003 guard: review_diff never passes literal HEAD to git diff or show", function()
-  local lines = vim.fn.readfile(helpers.REPO_ROOT .. "/lua/pide/review_diff.lua")
+  local lines = vim.fn.readfile(helpers.REPO_ROOT .. "/lua/pide/review/diff.lua")
   local src = table.concat(lines, "\n")
   assert(
     src:find('"diff"[^\n]*"HEAD"') == nil,
