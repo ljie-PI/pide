@@ -59,25 +59,33 @@ assert(has_nvim, "health check must verify Neovim 0.12+")
 assert(has_git, "health check must verify git")
 assert(has_pi, "health check must verify pi")
 
--- Verify user docs stay synced with Phase 1 commands and omit deleted legacy commands.
-local legacy_commands = {
-  ":PideAsk",
-  ":PideSendSelection",
-  ":PideClose",
-  "*:Pide*",
-  "`:Pide`",
-}
-for _, doc_path in ipairs({ "README.md", "doc/pide.txt" }) do
-  local raw = table.concat(vim.fn.readfile(doc_path), "\n")
-  assert(raw:find(":PideSend", 1, true), doc_path .. " must document :PideSend")
-  assert(raw:find(":PideReview", 1, true), doc_path .. " must document :PideReview")
-  for _, legacy in ipairs(legacy_commands) do
-    assert(
-      not raw:find(legacy, 1, true),
-      doc_path .. " must not document removed legacy command " .. legacy
-    )
+local function assert_docs_match_phase1_commands()
+  local source = debug.getinfo(1, "S").source:gsub("^@", "")
+  local repo_root = vim.fn.fnamemodify(source, ":p:h:h")
+  local forbidden = { ":PideAsk", ":PideSendSelection", ":PideClose" }
+
+  for _, rel in ipairs({ "README.md", "doc/pide.txt" }) do
+    local lines = vim.fn.readfile(repo_root .. "/" .. rel)
+    local raw = table.concat(lines, "\n")
+    assert(raw:find(":PideSend", 1, true), rel .. " must document :PideSend")
+    assert(raw:find(":PideReview", 1, true), rel .. " must document :PideReview")
+
+    for lnum, line in ipairs(lines) do
+      for _, legacy in ipairs(forbidden) do
+        assert(
+          not line:find(legacy, 1, true),
+          string.format("%s:%d must not document removed command %s", rel, lnum, legacy)
+        )
+      end
+      assert(
+        not (line:match(":Pide[^A-Za-z]") or line:match(":Pide$")),
+        string.format("%s:%d must not document standalone removed :Pide command", rel, lnum)
+      )
+    end
   end
 end
+
+assert_docs_match_phase1_commands()
 
 print("pide.nvim smoke tests passed")
 vim.cmd("qall!")

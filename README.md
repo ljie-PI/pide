@@ -8,11 +8,12 @@ A native agentic IDE experience inside Neovim 0.12+, powered by `pi --mode rpc`.
 
 - **Neovim**: `>= 0.12` (verified on `0.12.6`)
 - **`git`**: Required for project/worktree workspaces and `:PideReview`
-- **`pi` CLI**: Required in `PATH` (supports `pi --mode rpc`, verified on `pi 1.4.0`)
+- **`pi` CLI**: Required in `PATH` (`pi --mode rpc`, locked to `pi 1.4.0`)
 - **Platform matrix (ADR-0005)**:
-  - **Verified (Tier 1)**: macOS (APFS), kitty-protocol terminals (e.g. Ghostty), tmux 3.8
-  - **Expected (Tier 2)**: Linux with a local filesystem
-  - **Unsupported in Phase 1**: Windows; network filesystems for `.pide/` or Pi sessions (automatically detected and degraded to read-only)
+  - **Tier 1 (Verified)**: macOS / APFS, Neovim `0.12.6`, kitty-protocol terminals (Ghostty), and `tmux 3.8`
+  - **Tier 2 (Expected, unverified)**: Linux with a local filesystem (unverified; promote only after local measurement)
+  - **Unsupported in Phase 1**: Windows; network filesystems for `.pide/` and Pi sessions (degrades to read-only on detection)
+  - **Version locks**: Neovim `>= 0.12` and `pi 1.4.0` — re-verify affected ADRs on upgrade
 - **Single-writer lock**: A second live Neovim instance opening the same workspace degrades to read-only with a warning rather than corrupting `.pide/` state.
 
 ## Installation
@@ -38,6 +39,30 @@ use({
 ```
 
 Verify your environment with `:checkhealth pide`.
+
+## Quick Start (Workspaces)
+
+Commands and keymaps (`<leader>aa`, `<leader>ac`, `:PideReview`, etc.) operate on the **active Workspace**. After calling `require("pide").setup(...)`, open a Workspace for your Git repository:
+
+```lua
+require("pide").setup()
+
+local workspace = require("pide.workspace")
+
+-- Open the current Git repository as the active Default Workspace:
+local ws = workspace.open_default(vim.fn.getcwd())
+
+-- Or create an isolated Managed Workspace (git worktree) and switch to it:
+local managed = workspace.create_managed({
+  source_root = vim.fn.getcwd(),
+  name = "feature-spike",
+  branch = "feat/feature-spike",
+})
+workspace.switch(managed.id)
+
+-- Switch back to an existing Workspace by ID (each Workspace owns a Tabpage):
+workspace.switch(ws.id)
+```
 
 ## Core Concepts
 
@@ -91,7 +116,8 @@ Pressing `<leader>a` in Normal or Visual mode opens a **no-timeout** floating gu
 | `<C-x><CR>` | Unconditional fallback send / save key (`keys.composer_send_fallback`, Normal & Insert) |
 | `:PideSend` | Ex command send / save fallback (works in every terminal) |
 
-Banned keys (rejected automatically): `<D-...>` (macOS Cmd) and `<C-s>` (XOFF flow control).
+- **Banned keys**: `keys.send_key`, `keys.composer_send_fallback`, and `keys.prefix` reject `<D-...>` (macOS Cmd), `<C-s>` (XOFF flow control), and bare `<CR>` / `<Enter>` / `<Return>` (Insert-mode `<CR>` stays a native newline).
+- **Winbar hints**: Composer and editor hints never claim `<C-CR>` capability when terminal support is unknown; they display guaranteed fallback hints (such as `<C-x><CR> / :PideSend`).
 
 ### Buffer-Local Keymaps
 
@@ -135,6 +161,16 @@ Banned keys (rejected automatically): `<D-...>` (macOS Cmd) and `<C-s>` (XOFF fl
 | `R` | `Reopen` a `Resolved` comment back to `Pending` |
 | `d` | `Dismiss` comment (clears extmark & Dock; preserves Thread history) |
 | `q` / `<Esc>` | Close Comment Dock and restore focus |
+
+#### Anchored Comment Conversation Float
+
+| Key | Action |
+| --- | --- |
+| `e` | Edit draft or write a multi-line follow-up |
+| `r` | Mark `Resolved` (excluded from future sends) |
+| `R` | `Reopen` a `Resolved` comment back to `Pending` |
+| `t` | Open the comment's target Thread |
+| `q` / `<Esc>` | Close conversation float and restore focus |
 
 #### `:PideReview` Read-Only Base Pane
 
@@ -208,4 +244,3 @@ make format  # Format all Lua files with stylua
 ## License
 
 [MIT](LICENSE)
-

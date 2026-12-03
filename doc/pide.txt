@@ -6,12 +6,13 @@ License: MIT
 ==============================================================================
 CONTENTS                                                       *pide-contents*
 
-1. Introduction ............................................... |pide-intro|
-2. Commands .................................................. |pide-commands|
-3. Keymaps .................................................... |pide-keymaps|
-4. Configuration .............................................. |pide-config|
-5. Storage & Workspaces ....................................... |pide-storage|
-6. Health Check ............................................... |pide-health|
+1. Introduction ................................................. |pide-intro|
+2. Quick Start ............................................. |pide-quickstart|
+3. Commands .................................................. |pide-commands|
+4. Keymaps .................................................... |pide-keymaps|
+5. Configuration ............................................... |pide-config|
+6. Storage & Workspaces ....................................... |pide-storage|
+7. Health Check ............................................... |pide-health|
 
 ==============================================================================
 INTRODUCTION                                                     *pide-intro*
@@ -23,12 +24,38 @@ and diff comments with ADR-0003 relocation, `:PideReview` wide/narrow diff
 review, current-node Fork (`pide://tree/<id>`), and same-Project Handoff
 Merge (`pide://merge`).
 
-Requirements (ADR-0005):
-- Neovim >= 0.12
-- `git` in PATH
-- `pi` CLI (`pi --mode rpc`) in PATH
-- Local filesystem for `.pide/` and Pi sessions (network filesystems degrade
-  to read-only automatically)
+Platform matrix & requirements (ADR-0005):
+- Tier 1 (Verified): macOS / APFS, Neovim 0.12.6, kitty-protocol terminals
+  (Ghostty), and tmux 3.8.
+- Tier 2 (Expected, unverified): Linux with a local filesystem (unverified;
+  promote only after local measurement).
+- Unsupported in Phase 1: Windows; network filesystems for `.pide/` and Pi
+  sessions (degrades read-only on detection).
+- Version locks: Neovim >= 0.12 and `pi` 1.4.0 (re-verify affected ADRs on
+  upgrade).
+- External tools in PATH: `git` and `pi` (`pi --mode rpc`).
+
+==============================================================================
+QUICK START                                                 *pide-quickstart*
+
+Commands and keymaps (`<leader>aa`, `<leader>ac`, `:PideReview`, etc.)
+operate on the active Workspace. After `require("pide").setup(...)`, open a
+Workspace for your Git repository: >lua
+
+    require("pide").setup()
+
+    local workspace = require("pide.workspace")
+    local ws = workspace.open_default(vim.fn.getcwd())
+
+    -- Or create an isolated Managed Workspace (git worktree) and switch:
+    local managed = workspace.create_managed({
+      source_root = vim.fn.getcwd(),
+      name = "feature-spike",
+      branch = "feat/feature-spike",
+    })
+    workspace.switch(managed.id)
+    workspace.switch(ws.id)
+<
 
 ==============================================================================
 COMMANDS                                                      *pide-commands*
@@ -91,7 +118,13 @@ bound unconditionally without terminal detection:
     <C-x><CR>       Unconditional `keys.composer_send_fallback`
     :PideSend       Ex command fallback
 
-Banned keys rejected by configuration validation: `<D-...>` and `<C-s>`.
+Banned keys rejected by `keys.send_key`, `keys.composer_send_fallback`, and
+`keys.prefix`: `<D-...>` (Cmd), `<C-s>` (XOFF), and bare `<CR>` / `<Enter>` /
+`<Return>` (Insert-mode `<CR>` stays a native newline).
+
+Composer and editor winbar hints never claim `<C-CR>` capability when
+terminal support is unknown; they display guaranteed fallback hints (such as
+`<C-x><CR> / :PideSend`).
 
 LOCAL BUFFER KEYMAPS ~
 
@@ -125,6 +158,13 @@ Comment Dock (`pide://comments`):
     r / R           Mark Resolved / Reopen back to Pending
     d               Dismiss comment (clears extmark & Dock; keeps Thread)
     q / <Esc>       Close Dock and restore focus
+
+Anchored Comment conversation float:
+    e               Edit draft or write multi-line follow-up
+    r               Mark Resolved (excluded from future sends)
+    R               Reopen Resolved comment back to Pending
+    t               Open comment's target Thread
+    q / <Esc>       Close conversation float and restore focus
 
 `:PideReview` read-only Base pane (Modified buffer stays clean):
     <Tab>           Toggle Base / Modified side
