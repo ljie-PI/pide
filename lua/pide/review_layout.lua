@@ -6,7 +6,6 @@ local review_format = require("pide.review_format")
 local M = {}
 
 M.NARROW_THRESHOLD = 78
-M.format_winbar = review_format.format_winbar
 
 ---@class PideReviewState
 ---@field tab integer
@@ -212,12 +211,14 @@ end
 -- Enforce strict max-3-column budget (`Base | Modified | Comment Dock`) by closing Left Nav.
 ---@param tab integer
 ---@param st? PideReviewState
+---@param target_layout? "wide"|"narrow"
 ---@return boolean closed_nav
-function M.enforce_column_budget(tab, st)
+function M.enforce_column_budget(tab, st, target_layout)
   if not nav.current_nav(tab) then
     return false
   end
-  if st and st.layout == "narrow" and M.column_count(tab) <= 3 then
+  local want = target_layout or (M.is_narrow(tab, st) and "narrow" or "wide")
+  if want == "narrow" and M.column_count(tab) <= 3 then
     return false
   end
   local prev_sync = st and st.in_sync or false
@@ -436,6 +437,9 @@ local function finalize_focus_and_cursor(result, opts, keep_prev_focus, prev_win
   if opts.line then
     jump_win_cursor(result.win, result.buf, opts.line, opts.col)
   end
+  if tab ~= vim.api.nvim_get_current_tabpage() then
+    return
+  end
   if not keep_prev_focus then
     vim.api.nvim_set_current_win(result.win)
   elseif is_valid_win_in_tab(prev_win, tab) then
@@ -463,10 +467,12 @@ function M.apply_layout(st, ws, opts)
       and vim.w[prev_win].pide_panel == true
     )
 
-  M.enforce_column_budget(tab, st)
+  local narrow = M.is_narrow(tab, st)
+  if M.enforce_column_budget(tab, st, narrow and "narrow" or "wide") then
+    narrow = M.is_narrow(tab, st)
+  end
 
   local base_ref = st.file_base_refs[entry.path] or st.base_ref
-  local narrow = M.is_narrow(tab, st)
   if not is_valid_win_in_tab(st.primary_win, tab) then
     return nil
   end
@@ -592,7 +598,5 @@ function M.teardown_windows(st, opts)
   end)
   st.in_sync = false
 end
-
-M.teardown = M.teardown_windows
 
 return M

@@ -141,6 +141,7 @@ local function refresh_review_files(st, ws, requested_rel)
 end
 
 local function handle_external_refresh(target)
+  local cur_tab = vim.api.nvim_get_current_tabpage()
   for tab, st in pairs(active_reviews) do
     if
       not st.suspended
@@ -150,7 +151,11 @@ local function handle_external_refresh(target)
     then
       local ws = workspace.get(st.ws_id)
       if ws and target_overlaps_workspace(target, ws) then
-        if refresh_review_files(st, ws, nil) then
+        if tab ~= cur_tab then
+          -- Defer background-tab review re-render until TabEnter so focus never jumps tabs.
+          st.needs_refresh = true
+        elseif refresh_review_files(st, ws, nil) then
+          st.needs_refresh = false
           render_review(st, { focus_side = st.narrow_side, preserve_focus = true })
         end
       end
@@ -248,6 +253,26 @@ local function ensure_hooks()
             if ws then
               review_diff.render_narrow_diff_markers(st, ws)
             end
+          end
+        end
+      end,
+    })
+    vim.api.nvim_create_autocmd("TabEnter", {
+      group = review_augroup,
+      callback = function()
+        local tab = vim.api.nvim_get_current_tabpage()
+        local st = active_reviews[tab]
+        if
+          st
+          and st.needs_refresh
+          and not st.suspended
+          and not st.in_sync
+          and is_valid_win_in_tab(st.primary_win, tab)
+        then
+          st.needs_refresh = false
+          local ws = workspace.get(st.ws_id)
+          if ws and refresh_review_files(st, ws, nil) then
+            render_review(st, { focus_side = st.narrow_side, preserve_focus = true })
           end
         end
       end,
@@ -556,6 +581,7 @@ function M.close(tabpage)
   if not st then
     return false
   end
+  views.close_floating_overlays()
   if view_stack.top(tab) == st.frame then
     view_stack.pop_view(tab)
     return true
@@ -668,10 +694,12 @@ function M.sync_layout(tabpage, opts)
     return
   end
 
-  -- Always enforce strict max-3-column budget before any early return.
-  review_layout.enforce_column_budget(tab, st)
-
   local want_layout = review_layout.is_narrow(tab, st) and "narrow" or "wide"
+  -- Always enforce strict max-3-column budget for the upcoming layout before early return.
+  if review_layout.enforce_column_budget(tab, st, want_layout) then
+    want_layout = review_layout.is_narrow(tab, st) and "narrow" or "wide"
+  end
+
   if want_layout == st.layout then
     review_layout.refresh_winbars(st)
     return

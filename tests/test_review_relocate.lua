@@ -1544,6 +1544,107 @@ test("static ADR-0003 guard: review_diff never passes literal HEAD to git diff o
   )
 end)
 
+test(
+  "Round-2 regression: narrow->wide resize enforces max 3 columns by closing Left Nav",
+  function()
+    with_workspace("review-narrow-to-wide", function(_, repo)
+      local dock = require("pide.comment_dock")
+      local nav = require("pide.nav")
+      local review = require("pide.review")
+      local review_layout = require("pide.review_layout")
+
+      vim.fn.writefile(
+        { "local a = 1", "local b = 99", "local c = 3", "return a + b + c" },
+        repo .. "/app.lua"
+      )
+
+      -- Start narrow (110 - 42 dock - 32 nav - 2 seps = 34 < 78) with 3 cols: Nav|Diff|Dock.
+      review_layout.set_columns_override(110)
+      local st = assert(review.open({ file = "app.lua" }))
+      assert(dock.open() ~= nil)
+      assert(nav.open_nav() ~= nil)
+      review.sync_layout()
+      assert(st.layout == "narrow")
+      assert(review_layout.column_count() == 3)
+
+      -- Widen past 160 cols (160 - 42 - 32 - 2 = 84 >= 78): must close Left Nav and stay <= 3 cols.
+      review_layout.set_columns_override(160)
+      review.sync_layout()
+      assert(st.layout == "wide")
+      assert(nav.current_nav() == nil, "Left Nav must close on narrow->wide transition")
+      assert(
+        review_layout.column_count() <= 3,
+        "wide layout with Dock must never exceed 3 columns, got " .. review_layout.column_count()
+      )
+      review.close()
+    end)
+  end
+)
+
+test("Round-2 regression: background-tab buffer_guard refresh never steals Tab 1 focus", function()
+  with_workspace("review-bg-refresh", function(ws1, repo1)
+    local buffer_guard = require("pide.buffer_guard")
+    local review = require("pide.review")
+    local review_layout = require("pide.review_layout")
+    local workspace = require("pide.workspace")
+    local wt_base = make_temp_dir("review-bg-wt")
+
+    local ok_inner, err_inner = pcall(function()
+      vim.cmd("edit " .. vim.fn.fnameescape(repo1 .. "/app.lua"))
+      local tab1 = vim.api.nvim_get_current_tabpage()
+      local win1 = vim.api.nvim_get_current_win()
+
+      local ws2 = assert(workspace.create_managed({
+        source_root = ws1.root,
+        name = "ws-bg",
+        branch = "feat/ws-bg",
+        worktree_base = wt_base,
+        silent = true,
+      }))
+      assert(workspace.switch(ws2.id))
+      local tab2 = vim.api.nvim_get_current_tabpage()
+      assert(tab2 ~= tab1)
+
+      vim.fn.writefile(
+        { "local a = 1", "local b = 55", "local c = 3", "return a + b + c" },
+        ws2.root .. "/app.lua"
+      )
+      review_layout.set_columns_override(140)
+      local st2 = assert(review.open({ file = "app.lua" }))
+      assert(st2.tab == tab2)
+
+      -- Return focus to Tab 1 and trigger an external refresh on Tab 2's workspace.
+      vim.api.nvim_set_current_tabpage(tab1)
+      assert(vim.api.nvim_get_current_tabpage() == tab1)
+      vim.fn.writefile({ "local added = true" }, ws2.root .. "/bg_new.lua")
+      buffer_guard.refresh_external_changes(ws2.root, { silent = true })
+
+      assert(
+        vim.api.nvim_get_current_tabpage() == tab1 and vim.api.nvim_get_current_win() == win1,
+        "background tab review refresh must never yank focus from Tab 1"
+      )
+      assert(st2.needs_refresh == true)
+
+      -- Switching to Tab 2 flushes deferred refresh cleanly.
+      vim.api.nvim_set_current_tabpage(tab2)
+      assert(st2.needs_refresh == false)
+      local found = false
+      for _, entry in ipairs(st2.files) do
+        if entry.path == "bg_new.lua" then
+          found = true
+          break
+        end
+      end
+      assert(found, "entering Tab 2 must flush deferred external refresh")
+      review.close(tab2)
+    end)
+    vim.fn.delete(wt_base, "rf")
+    if not ok_inner then
+      error(err_inner)
+    end
+  end)
+end)
+
 local ok_all = true
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)
