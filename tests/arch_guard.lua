@@ -9,7 +9,7 @@ local ALLOWED_VLUA_FACADES = {
   ["pide.comments"] = true,
 }
 
--- Bounded ADR white-box unit-test allowlist (Plan §3.5).
+-- Bounded white-box allowlist for low-level ADR-0001/0002/0005 protocol & FS tests.
 local WHITEBOX_TEST_ALLOWLIST = {
   ["tests/test_workspace.lua"] = {
     ["pide.workspace.storage"] = true,
@@ -43,7 +43,6 @@ local FLAT_ALIASES = {
   ["pide.process"] = entry("L0", "process", false),
   ["pide.util"] = entry("L0", "util", false),
   ["pide"] = entry("L4", "init", false),
-  ["pide.init"] = entry("L4", "init", false),
   ["pide.keys"] = entry("L4", "keys", false),
   ["pide.menus"] = entry("L4", "menus", false),
   ["pide.health"] = entry("L4", "health", false),
@@ -110,7 +109,7 @@ local function set_of(list)
   return out
 end
 
--- Exact Rule 4b intra-domain allowed edges matching Plan §3.4.
+-- Rule 4b target intra-domain DAG edges enforced once a domain deepens or closes (#38).
 local ALLOWED_INTRA_EDGES = {
   workspace = {
     init = set_of({ "storage", "buffer_guard", "source" }),
@@ -174,6 +173,7 @@ local ALLOWED_INTRA_EDGES = {
     tabline = set_of({ "thread_actions", "views", "tab_session", "actions" }),
     thread_actions = set_of({ "views", "buffers", "citations", "send_keys", "actions" }),
     views = set_of({ "buffers", "send_keys", "tab_session", "actions" }),
+    -- floats registers TabClosed cleanup on tab_session (#51).
     floats = set_of({ "tab_session" }),
     buffers = {},
     send_keys = {},
@@ -233,6 +233,17 @@ local function canonicalize_module(mod)
     return "pide"
   end
   return mod:match("^(pide%.[a-z_]+)%.init$") or mod
+end
+
+---@param tbl table
+---@return string[]
+function M.sorted_keys(tbl)
+  local keys = {}
+  for k in pairs(tbl) do
+    table.insert(keys, k)
+  end
+  table.sort(keys)
+  return keys
 end
 
 ---@param mod string|nil
@@ -389,6 +400,7 @@ function M.parse_require_at(tokens, idx)
   return nil, nil
 end
 
+-- Heuristic for files formatting `v:lua.require'%s'` via helper calls or handler config tables.
 local CALLBACK_HELPER_DELIMS = {
   click_seg = "(",
   module = "=",
@@ -461,65 +473,54 @@ function M.list_repo_files(repo_root)
   return files
 end
 
-local function sorted_keys(tbl)
-  local keys = {}
-  for k in pairs(tbl) do
-    table.insert(keys, k)
-  end
-  table.sort(keys)
-  return keys
+local function add_err(ctx, rule, fmt, ...)
+  ctx.rule_counts[rule] = (ctx.rule_counts[rule] or 0) + 1
+  table.insert(ctx.errs, string.format("[%s] " .. fmt, rule, ...))
 end
 
-local function add_err(ctx, fmt, ...)
-  table.insert(ctx.errs, string.format(fmt, ...))
-end
-
+-- Iteratively prunes zero-in-degree sources and zero-out-degree sinks so only true cycle
+-- participants (and nodes bridging cycles) remain in the diagnostic output.
 local function detect_cycles(nodes, edges_by_src)
-  local indeg = {}
+  local active = {}
   for _, n in ipairs(nodes) do
-    indeg[n] = 0
+    active[n] = true
   end
-  for src, dsts in pairs(edges_by_src) do
-    if indeg[src] ~= nil then
-      for dst in pairs(dsts) do
-        if indeg[dst] ~= nil then
-          indeg[dst] = indeg[dst] + 1
+
+  local changed = true
+  while changed do
+    changed = false
+    local indeg, outdeg = {}, {}
+    for _, n in ipairs(nodes) do
+      if active[n] then
+        indeg[n] = 0
+        outdeg[n] = 0
+      end
+    end
+    for src, dsts in pairs(edges_by_src) do
+      if active[src] then
+        for dst in pairs(dsts) do
+          if active[dst] then
+            outdeg[src] = outdeg[src] + 1
+            indeg[dst] = indeg[dst] + 1
+          end
         end
+      end
+    end
+    for _, n in ipairs(nodes) do
+      if active[n] and (indeg[n] == 0 or outdeg[n] == 0) then
+        active[n] = nil
+        changed = true
       end
     end
   end
 
-  local queue = {}
-  for _, n in ipairs(nodes) do
-    if indeg[n] == 0 then
-      table.insert(queue, n)
-    end
-  end
-  local visited, head = 0, 1
-  while head <= #queue do
-    local u = queue[head]
-    head = head + 1
-    visited = visited + 1
-    for _, v in ipairs(sorted_keys(edges_by_src[u] or {})) do
-      if indeg[v] ~= nil then
-        indeg[v] = indeg[v] - 1
-        if indeg[v] == 0 then
-          table.insert(queue, v)
-        end
-      end
-    end
-  end
-
-  if visited == #nodes then
-    return nil
-  end
   local cyclic = {}
   for _, n in ipairs(nodes) do
-    if indeg[n] > 0 then
+    if active[n] then
       table.insert(cyclic, n)
     end
   end
-  return cyclic
+  return #cyclic > 0 and cyclic or nil
 end
 
 local function check_vlua_target(ctx, rel, src, dst, line, allow_key)
@@ -540,7 +541,8 @@ local function check_vlua_target(ctx, rel, src, dst, line, allow_key)
   end
   add_err(
     ctx,
-    "[rule2] %s:%d vlua_callback target must be pide.{ui,review,comments}, got %s",
+    "rule2",
+    "%s:%d vlua_callback target must be pide.{ui,review,comments}, got %s",
     rel,
     line,
     dst.module
@@ -556,7 +558,8 @@ local function check_cross_domain_ref(ctx, rel, src, dst, kind, line)
     elseif dst.domain == "L4" then
       add_err(
         ctx,
-        "[rule1] %s:%d (%s) %s -> L4 %s is forbidden",
+        "rule1",
+        "%s:%d (%s) %s -> L4 %s is forbidden",
         rel,
         line,
         kind,
@@ -566,7 +569,8 @@ local function check_cross_domain_ref(ctx, rel, src, dst, kind, line)
     else
       add_err(
         ctx,
-        "[rule3] %s:%d (%s) %s(%s) -> %s(%s) violates DAG",
+        "rule3",
+        "%s:%d (%s) %s(%s) -> %s(%s) violates DAG",
         rel,
         line,
         kind,
@@ -580,7 +584,8 @@ local function check_cross_domain_ref(ctx, rel, src, dst, kind, line)
   if ctx.closed_domains[dst.domain] and dst.is_internal then
     add_err(
       ctx,
-      "[rule2] %s:%d (%s) external access to closed %s internal %s",
+      "rule2",
+      "%s:%d (%s) external access to closed %s internal %s",
       rel,
       line,
       kind,
@@ -610,7 +615,8 @@ local function check_intra_domain_ref(ctx, rel, src, dst, kind, line)
     if not pre_deepen_ok then
       add_err(
         ctx,
-        "[rule4a] %s:%d internal %s must not lua_require facade %s",
+        "rule4a",
+        "%s:%d internal %s must not lua_require facade %s",
         rel,
         line,
         src.module,
@@ -628,7 +634,8 @@ local function check_intra_domain_ref(ctx, rel, src, dst, kind, line)
     if not allowed[dst.role] then
       add_err(
         ctx,
-        "[rule4b] %s:%d disallowed intra-%s edge %s -> %s",
+        "rule4b",
+        "%s:%d disallowed intra-%s edge %s -> %s",
         rel,
         line,
         src.domain,
@@ -642,11 +649,11 @@ end
 local function check_prod_file(ctx, rel, content)
   local src = M.classify_module(M.path_to_module(rel))
   if not src then
-    add_err(ctx, "[classify] unclassified prod file %s", rel)
+    add_err(ctx, "classify", "unclassified prod file %s", rel)
     return
   end
   if ctx.closed_domains[src.domain] and rel:match("^lua/pide/[^/]+%.lua$") then
-    add_err(ctx, "[rule2] leftover flat file %s for closed domain %s", rel, src.domain)
+    add_err(ctx, "rule2", "leftover flat file %s for closed domain %s", rel, src.domain)
   end
   ctx.intra_nodes[src.domain] = ctx.intra_nodes[src.domain] or {}
   ctx.intra_nodes[src.domain][src.module] = true
@@ -658,7 +665,7 @@ local function check_prod_file(ctx, rel, content)
     for _, ref in ipairs(refs[kind]) do
       local dst = M.classify_module(ref.target)
       if not dst then
-        add_err(ctx, "[classify] %s:%d unknown target %s", rel, ref.line, ref.target)
+        add_err(ctx, "classify", "%s:%d unknown target %s", rel, ref.line, ref.target)
       elseif src.domain ~= dst.domain then
         check_cross_domain_ref(ctx, rel, src, dst, kind, ref.line)
       else
@@ -677,7 +684,8 @@ local function check_test_file(ctx, rel, content)
       if dst and ctx.closed_domains[dst.domain] and dst.is_internal and not wb[dst.module] then
         add_err(
           ctx,
-          "[rule2-test] %s:%d penetrates closed domain %s via %s",
+          "rule2-test",
+          "%s:%d penetrates closed domain %s via %s",
           rel,
           ref.line,
           dst.domain,
@@ -690,11 +698,12 @@ end
 
 ---@param files table<string, string>
 ---@param opts? PideArchCheckOpts
----@return string[]
+---@return string[] errors, table<string, integer> rule_counts
 function M.check_snapshot(files, opts)
   opts = opts or {}
   local ctx = {
     errs = {},
+    rule_counts = {},
     closed_domains = {},
     rule4b_active = {},
     layer_allow = opts.layer_allowlist or {},
@@ -720,18 +729,18 @@ function M.check_snapshot(files, opts)
   if opts.assert_all_closed then
     for _, d in ipairs(DOMAINS) do
       if not ctx.closed_domains[d] then
-        add_err(ctx, "[closed] missing lua/pide/%s/init.lua", d)
+        add_err(ctx, "closed", "missing lua/pide/%s/init.lua", d)
       end
     end
-    for _, k in ipairs(sorted_keys(ctx.layer_allow)) do
-      add_err(ctx, "[ratchet] LEGACY_LAYER_ALLOWLIST must be empty: %s", k)
+    for _, k in ipairs(M.sorted_keys(ctx.layer_allow)) do
+      add_err(ctx, "ratchet", "LEGACY_LAYER_ALLOWLIST must be empty: %s", k)
     end
-    for _, k in ipairs(sorted_keys(ctx.cycle_allow)) do
-      add_err(ctx, "[ratchet] LEGACY_INTRA_CYCLE_ALLOWLIST must be empty: %s", k)
+    for _, k in ipairs(M.sorted_keys(ctx.cycle_allow)) do
+      add_err(ctx, "ratchet", "LEGACY_INTRA_CYCLE_ALLOWLIST must be empty: %s", k)
     end
   end
 
-  for _, rel in ipairs(sorted_keys(files)) do
+  for _, rel in ipairs(M.sorted_keys(files)) do
     if vim.startswith(rel, "lua/") or vim.startswith(rel, "plugin/") then
       check_prod_file(ctx, rel, files[rel])
     elseif vim.startswith(rel, "tests/") and rel ~= "tests/arch_guard.lua" then
@@ -739,25 +748,25 @@ function M.check_snapshot(files, opts)
     end
   end
 
-  for _, d in ipairs(sorted_keys(ctx.intra_nodes)) do
-    local cyclic = detect_cycles(sorted_keys(ctx.intra_nodes[d]), ctx.intra_edges[d] or {})
+  for _, d in ipairs(M.sorted_keys(ctx.intra_nodes)) do
+    local cyclic = detect_cycles(M.sorted_keys(ctx.intra_nodes[d]), ctx.intra_edges[d] or {})
     if cyclic then
-      add_err(ctx, "[rule4a] intra-domain cycle in %s: %s", d, table.concat(cyclic, ", "))
+      add_err(ctx, "rule4a", "intra-domain cycle in %s: %s", d, table.concat(cyclic, ", "))
     end
   end
 
-  for _, key in ipairs(sorted_keys(ctx.layer_allow)) do
+  for _, key in ipairs(M.sorted_keys(ctx.layer_allow)) do
     if not ctx.seen_layer_allow[key] then
-      add_err(ctx, "[ratchet] stale entry in LEGACY_LAYER_ALLOWLIST: %s", key)
+      add_err(ctx, "ratchet", "stale entry in LEGACY_LAYER_ALLOWLIST: %s", key)
     end
   end
-  for _, key in ipairs(sorted_keys(ctx.cycle_allow)) do
+  for _, key in ipairs(M.sorted_keys(ctx.cycle_allow)) do
     if not ctx.seen_cycle_allow[key] then
-      add_err(ctx, "[ratchet] stale entry in LEGACY_INTRA_CYCLE_ALLOWLIST: %s", key)
+      add_err(ctx, "ratchet", "stale entry in LEGACY_INTRA_CYCLE_ALLOWLIST: %s", key)
     end
   end
 
-  return ctx.errs
+  return ctx.errs, ctx.rule_counts
 end
 
 ---@param repo_root string
@@ -841,11 +850,15 @@ function M.run_self_tests()
 
   local r4a_cycle = M.check_snapshot({
     ["lua/pide/tabline.lua"] = 'local a = require("pide.thread_actions")\n',
-    ["lua/pide/thread_actions.lua"] = 'local function f() return require("pide.tabline") end\n',
+    ["lua/pide/thread_actions.lua"] = 'local v = require("pide.views")\n'
+      .. 'local function f() return require("pide.tabline") end\n',
+    ["lua/pide/views.lua"] = "return {}\n",
   }, empty_opts)
   assert(
-    #r4a_cycle == 1 and r4a_cycle[1]:find("rule4a", 1, true),
-    "rule4a must catch delayed cycle"
+    #r4a_cycle == 1
+      and r4a_cycle[1]:find("pide.tabline, pide.thread_actions", 1, true)
+      and not r4a_cycle[1]:find("pide.views", 1, true),
+    "rule4a must report only true cycle members without downstream leaves"
   )
 
   local r4a_sub_init = M.check_snapshot({
