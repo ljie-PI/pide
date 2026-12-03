@@ -25,18 +25,12 @@ local comment_unsub = nil
 local dispatch_unsub = nil
 local thread_unsub = nil
 local tab_unsub = nil
-local review_opener = nil
 local toggle_listeners = {}
 
 local function emit_toggle(ev)
   for _, fn in ipairs(vim.list_slice(toggle_listeners)) do
     pcall(fn, ev)
   end
-end
-
----@param fn (fun(c: PideComment): ({ win: integer, buf: integer }|nil, string|nil))|nil
-function M.set_review_opener(fn)
-  review_opener = fn
 end
 
 ---@param fn fun(ev: { open: boolean, tab: integer })
@@ -383,16 +377,23 @@ local function action_open_comment(st)
   if not ws then
     return
   end
+  local review_opener = comment_state.get_review_opener()
   if type(review_opener) == "function" then
-    local handled, open_err = review_opener(c)
-    if handled and handled.win and vim.api.nvim_win_is_valid(handled.win) then
+    local handled, open_err = review_opener(c, ws)
+    if type(handled) == "table" and handled.win and vim.api.nvim_win_is_valid(handled.win) then
       comment_float.open_view(c.id, { ws_id = c.workspace_id, origin_win = handled.win })
+      return
+    end
+    if handled == true then
       return
     end
     if c.side == "base" then
       util.notify("Failed to open Base diff: " .. tostring(open_err), vim.log.levels.WARN)
       return
     end
+  elseif c.side == "base" then
+    util.notify("Review opener not configured; cannot open Base diff", vim.log.levels.WARN)
+    return
   end
   local opened, err = workspace.open_file_safely(ws.root .. "/" .. c.file, c.range.start_line)
   if not opened then
@@ -632,9 +633,10 @@ function M.toggle()
   return M.open()
 end
 
+---@param tabpage? integer
 ---@return table|nil
-function M.current()
-  local tab = vim.api.nvim_get_current_tabpage()
+function M.current(tabpage)
+  local tab = tabpage or vim.api.nvim_get_current_tabpage()
   local st = docks[tab]
   if st and is_valid_win_in_tab(st.win, tab) then
     return st
@@ -680,7 +682,6 @@ function M.reset()
     pcall(vim.api.nvim_del_augroup_by_id, dock_augroup)
     dock_augroup = nil
   end
-  review_opener = nil
   toggle_listeners = {}
   for tab, st in pairs(docks) do
     M.close(tab, { restore_focus = false })

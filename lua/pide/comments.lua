@@ -8,6 +8,7 @@ local comment_state = require("pide.comment_state")
 
 local M = {}
 
+M.configure = comment_state.configure
 M.relative_path = comment_state.relative_path
 M.copy_range = comment_state.copy_range
 
@@ -60,6 +61,12 @@ M.refresh_dock = comment_dock.refresh
 M.on_dock_toggle = comment_dock.on_toggle
 M.winbar_segment = comment_dock.winbar_segment
 M._click_toggle = comment_dock._click_toggle
+
+---@param tab? integer
+---@return boolean
+function M.is_dock_open(tab)
+  return comment_dock.current(tab) ~= nil
+end
 
 function M.enable()
   comment_anchors.enable()
