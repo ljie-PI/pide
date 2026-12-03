@@ -1,10 +1,7 @@
 --- Thread-scoped Model/Thinking picker (`<leader>aM`) and winbar `⋯` actions menu.
-local buffers = require("pide.buffers")
-local floats = require("pide.floats")
-local tabline = require("pide.tabline")
 local thread = require("pide.thread")
+local ui = require("pide.ui")
 local util = require("pide.util")
-local views = require("pide.views")
 
 local M = {}
 
@@ -20,7 +17,7 @@ end
 ---@param thread_id? string
 ---@return table|nil, string|nil
 function M.open_model_picker(thread_id)
-  local th = tabline.resolve_active_thread({ thread_id = thread_id })
+  local th = ui.resolve_active_thread({ thread_id = thread_id })
   if not th then
     util.notify("No active Thread for model picker", vim.log.levels.WARN)
     return nil, "no active thread"
@@ -48,7 +45,7 @@ function M.open_model_picker(thread_id)
     })
   end
 
-  return floats.open_picker({
+  return ui.floats.open_picker({
     title = "Model & Thinking · " .. th.title,
     footer = "j/k move · Enter apply to current Thread · Esc close",
     items = items,
@@ -63,7 +60,7 @@ function M.open_model_picker(thread_id)
         util.notify("Model update failed: " .. tostring(err), vim.log.levels.WARN)
         return
       end
-      views.refresh_winbars()
+      ui.refresh_winbars()
     end,
   }),
     nil
@@ -74,7 +71,7 @@ local function run_prompt_action(tid, label, fn)
     util.notify("No active Thread", vim.log.levels.WARN)
     return
   end
-  floats.open_input({
+  ui.floats.open_input({
     relative = "editor",
     title = label .. " prompt",
     on_submit = function(text)
@@ -83,24 +80,24 @@ local function run_prompt_action(tid, label, fn)
         util.notify(label .. " failed: " .. tostring(err), vim.log.levels.WARN)
         return
       end
-      buffers.sync_composer_from_thread(tid)
-      views.refresh_winbars()
+      ui.sync_composer(tid)
+      ui.refresh_winbars()
     end,
   })
 end
 
 local BUILTIN_MORE_HANDLERS = {
   new_thread = function()
-    tabline.open_thread(nil, { create_new = true })
+    ui.open_thread(nil, { create_new = true })
   end,
   fork = function(tid)
-    tabline.fork_and_open(tid)
+    ui.fork_and_open(tid)
   end,
   merge = function()
     require("pide.merge").open_wizard()
   end,
   thread_tree = function(tid)
-    require("pide.thread_tree").open({ thread_id = tid })
+    ui.open_thread_tree({ thread_id = tid })
   end,
   model = function(tid)
     M.open_model_picker(tid)
@@ -115,8 +112,8 @@ local BUILTIN_MORE_HANDLERS = {
       util.notify("Compact failed: " .. tostring(err), vim.log.levels.WARN)
       return
     end
-    buffers.sync_composer_from_thread(tid)
-    views.refresh_winbars()
+    ui.sync_composer(tid)
+    ui.refresh_winbars()
   end,
   steer = function(tid)
     run_prompt_action(tid, "Steer", function(id, text)
@@ -133,7 +130,7 @@ local BUILTIN_MORE_HANDLERS = {
 ---@param thread_id? string
 ---@return table|nil, string|nil
 function M.open_more_menu(thread_id)
-  local th = tabline.resolve_active_thread({ thread_id = thread_id })
+  local th = ui.resolve_active_thread({ thread_id = thread_id })
   local tid = th and th.id or nil
   local items = {
     { id = "new_thread", label = "New Thread" },
@@ -146,7 +143,7 @@ function M.open_more_menu(thread_id)
     { id = "model", label = "Switch Model / Thinking" },
   }
 
-  return floats.open_picker({
+  return ui.floats.open_picker({
     title = "Thread Actions (⋯)",
     footer = "j/k move · Enter run · Esc close",
     items = items,
@@ -165,15 +162,6 @@ function M.open_more_menu(thread_id)
     end,
   }),
     nil
-end
-
--- Statusline `%@` click handlers receive `(minwid, clicks, button, mods)`; discard them.
-function M._open_model_picker()
-  M.open_model_picker()
-end
-
-function M._open_more_menu()
-  M.open_more_menu()
 end
 
 function M.reset()

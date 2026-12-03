@@ -1,13 +1,9 @@
 --- `:PideReview` uncommitted Diff controller, file navigation, and Comment Dock integration.
 local comments = require("pide.comments")
-local nav = require("pide.nav")
 local review_diff = require("pide.review.diff")
 local review_session = require("pide.review.session")
-local tab_session = require("pide.tab_session")
-local tabline = require("pide.tabline")
+local ui = require("pide.ui")
 local util = require("pide.util")
-local view_stack = require("pide.view_stack")
-local views = require("pide.views")
 local workspace = require("pide.workspace")
 
 local M = {}
@@ -82,7 +78,7 @@ local function active_session(tabpage)
 end
 
 local function prune_closed_tabs()
-  tab_session.prune_invalid_tabs(active_reviews, function(_, session)
+  ui.prune_invalid_tabs(active_reviews, function(_, session)
     session:teardown()
   end)
   restore_diffopt_if_idle()
@@ -92,7 +88,7 @@ local function bind_listeners()
   if tab_closed_unsub then
     tab_closed_unsub()
   end
-  tab_closed_unsub = tab_session.on_tab_closed(prune_closed_tabs)
+  tab_closed_unsub = ui.on_tab_closed(prune_closed_tabs)
 
   if dock_toggle_unsub then
     dock_toggle_unsub()
@@ -106,7 +102,7 @@ local function bind_listeners()
   if nav_toggle_unsub then
     nav_toggle_unsub()
   end
-  nav_toggle_unsub = nav.on_toggle(function(ev)
+  nav_toggle_unsub = ui.on_nav_toggle(function(ev)
     if ev and ev.kind == "nav" and ev.open == true and ev.tab then
       M.sync_layout(ev.tab)
     end
@@ -259,7 +255,7 @@ function M.open(opts)
   local initial_side = opts.side or "modified"
 
   local session
-  local frame = view_stack.push_view({
+  local frame = ui.push_view({
     kind = "review",
     name = "pide://diff/review",
     winbar = " Review (Diff) ",
@@ -312,7 +308,7 @@ function M.open(opts)
   })
   active_reviews[tab] = session
 
-  tabline.register_diff_tab({
+  ui.register_diff_tab({
     id = REVIEW_TAB_ID,
     label = "Review (Diff)",
     ws_id = ws.id,
@@ -320,7 +316,7 @@ function M.open(opts)
       M.open({ ws_id = ws.id })
     end,
   })
-  tabline.set_active_diff_tab(ws.id, REVIEW_TAB_ID)
+  ui.set_active_diff_tab(ws.id, REVIEW_TAB_ID)
 
   capture_diffopt()
   session:render({ focus_side = initial_side, line = opts.line })
@@ -342,7 +338,7 @@ function M.close(tabpage)
   if not session then
     return false
   end
-  views.close_floating_overlays()
+  ui.floats.close_overlays()
   if session:close_teardown() == "dropped" then
     if active_reviews[tab] == session then
       active_reviews[tab] = nil
@@ -360,7 +356,7 @@ function M.select_file(rel_path, tabpage)
   if not session then
     return false
   end
-  views.close_floating_overlays()
+  ui.floats.close_overlays()
   return session:select_file(rel_path)
 end
 
@@ -369,7 +365,7 @@ local function step_file(delta, tabpage)
   if not session then
     return false
   end
-  views.close_floating_overlays()
+  ui.floats.close_overlays()
   return session:step_file(delta)
 end
 
@@ -394,7 +390,7 @@ function M.focus_side(side, line, tabpage)
   if not session then
     return nil
   end
-  views.close_floating_overlays()
+  ui.floats.close_overlays()
   return session:focus_side(side, line)
 end
 
@@ -405,7 +401,7 @@ function M.toggle_side(tabpage)
   if not session then
     return nil
   end
-  views.close_floating_overlays()
+  ui.floats.close_overlays()
   return session:toggle_side()
 end
 

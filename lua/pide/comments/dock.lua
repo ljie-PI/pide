@@ -3,11 +3,9 @@ local comment_dispatch = require("pide.comments.dispatch")
 local comment_dock_format = require("pide.comments.dock_format")
 local comment_float = require("pide.comments.float")
 local comment_state = require("pide.comments.state")
-local floats = require("pide.floats")
-local tabline = require("pide.tabline")
 local thread = require("pide.thread")
+local ui = require("pide.ui")
 local util = require("pide.util")
-local views = require("pide.views")
 local workspace = require("pide.workspace")
 
 local M = {}
@@ -63,7 +61,7 @@ local function resolve_ws_id(tab)
       end
     end
   end
-  local active = tabline.active_ws_id()
+  local active = ui.active_ws_id()
   if active and workspace.get(active) then
     return active
   end
@@ -75,7 +73,7 @@ local function resolve_active_thread_for_ws(ws_id)
   if not ws_id then
     return nil
   end
-  local active_id = views.active_thread_id()
+  local active_id = ui.active_thread_id()
   local active_th = active_id and thread.get(active_id) or nil
   if active_th and active_th.ws_id == ws_id then
     return active_th
@@ -204,7 +202,7 @@ local function bind_hooks()
   end
   comment_unsub = comment_state.on_change(function()
     refresh_open_docks()
-    views.refresh_winbars()
+    ui.refresh_winbars()
   end)
 
   if dispatch_unsub then
@@ -226,7 +224,7 @@ local function bind_hooks()
   if tab_unsub then
     tab_unsub()
   end
-  tab_unsub = tabline.on_after_switch(function()
+  tab_unsub = ui.on_after_tab_switch(function()
     vim.schedule(refresh_open_docks)
   end)
 end
@@ -305,7 +303,7 @@ local function open_target_picker(st)
     label = "+ New independent Thread" .. (st.target_mode == "new" and " *" or ""),
   })
 
-  return floats.open_picker({
+  return ui.floats.open_picker({
     title = "Comment Send Target",
     footer = "j/k move · Enter select · Esc close",
     items = items,
@@ -412,7 +410,7 @@ local function action_open_thread(st)
     util.notify("Comment has no target Thread yet", vim.log.levels.INFO)
     return
   end
-  local _, err = tabline.open_thread(c.target_thread_id)
+  local _, err = ui.open_thread(c.target_thread_id)
   if err then
     util.notify("Failed to open thread: " .. tostring(err), vim.log.levels.WARN)
   end
@@ -591,7 +589,7 @@ function M.open()
   docks[tab] = st
   bind_dock_keys(st)
   render_dock(st)
-  views.refresh_winbars(tab)
+  ui.refresh_winbars(tab)
   emit_toggle({ open = true, tab = tab })
   return st
 end
@@ -615,7 +613,7 @@ function M.close(tabpage, opts)
   if opts.restore_focus ~= false and origin and is_valid_win_in_tab(origin, tab) then
     pcall(vim.api.nvim_set_current_win, origin)
   end
-  views.refresh_winbars(tab)
+  ui.refresh_winbars(tab)
   if was_open then
     emit_toggle({ open = false, tab = tab })
   end

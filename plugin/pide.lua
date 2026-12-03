@@ -12,7 +12,7 @@ vim.api.nvim_create_user_command("PideSend", function(command)
   if require("pide.merge").save_active_editor() then
     return
   end
-  local res, err = require("pide.thread_actions").send_command({
+  local res, err = require("pide.ui").send_command({
     args = command.args,
     bang = command.bang,
   })
@@ -26,17 +26,17 @@ end, {
 })
 
 vim.api.nvim_create_user_command("PideTabNext", function()
-  require("pide.tabline").cycle_tab(1)
+  require("pide.ui").cycle_tab(1)
 end, { desc = "Switch to next Pide workspace tab" })
 
 vim.api.nvim_create_user_command("PideTabPrev", function()
-  require("pide.tabline").cycle_tab(-1)
+  require("pide.ui").cycle_tab(-1)
 end, { desc = "Switch to previous Pide workspace tab" })
 
 vim.api.nvim_create_user_command("PideTab", function(command)
   local idx = tonumber(vim.trim(command.args))
   if idx then
-    require("pide.tabline").activate_tab(idx)
+    require("pide.ui").activate_tab(idx)
   end
 end, { nargs = 1, desc = "Switch to Pide workspace tab by index" })
 

@@ -155,6 +155,7 @@ local ALLOWED_INTRA_EDGES = {
     init = set_of({
       "actions",
       "thread_tree",
+      "thread_actions",
       "selection_ask",
       "nav",
       "tabline",

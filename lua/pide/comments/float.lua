@@ -2,9 +2,7 @@
 local comment_format = require("pide.comments.format")
 local comment_state = require("pide.comments.state")
 local config = require("pide.config")
-local floats = require("pide.floats")
-local send_keys = require("pide.send_keys")
-local tabline = require("pide.tabline")
+local ui = require("pide.ui")
 local util = require("pide.util")
 local workspace = require("pide.workspace")
 
@@ -96,7 +94,7 @@ function M.open_view(comment_id, opts)
   local title = string.format("[%s] %s · %s", c.id, loc, comment_format.format_status(c))
 
   local session
-  local handle = floats.open_anchored({
+  local handle = ui.floats.open_anchored({
     relative = "win",
     win = origin_win,
     row = geom.row,
@@ -186,7 +184,7 @@ function M.open_view(comment_id, opts)
     local cur = comment_state.get(comment_id, ws_id)
     local target_tid = cur and cur.target_thread_id or nil
     session.close({ restore_focus = true })
-    local _, err = tabline.open_thread(target_tid)
+    local _, err = ui.open_thread(target_tid)
     if err then
       util.notify("Failed to open thread: " .. tostring(err), vim.log.levels.WARN)
     end
@@ -301,8 +299,8 @@ function M.open_editor(opts)
     pcall(vim.api.nvim_set_current_win, origin_win)
   end
 
-  local resolved_keys = send_keys.resolve_or_default(config.get().keys)
-  local footer = string.format("%s save · Esc cancel", send_keys.format_hint(resolved_keys))
+  local resolved_keys = ui.send_keys.resolve_or_default(config.get().keys)
+  local footer = string.format("%s save · Esc cancel", ui.send_keys.format_hint(resolved_keys))
   local geom = compute_geometry(origin_win, {
     lines = spec.initial_lines,
     history_lines = spec.mode == "follow_up" and spec.history_lines or nil,
@@ -320,7 +318,7 @@ function M.open_editor(opts)
     end
     closing = true
     close_opts = close_opts or {}
-    floats.leave_insert()
+    ui.floats.leave_insert()
     if active_session == session then
       active_session = nil
     end
@@ -335,7 +333,7 @@ function M.open_editor(opts)
   if spec.mode == "follow_up" then
     -- Keep read-only history in a separate minimal float above the editable scratch pane so
     -- historical messages[] cannot be mutated or corrupted while editing multi-line follow-ups.
-    history_handle = floats.open_anchored({
+    history_handle = ui.floats.open_anchored({
       relative = "win",
       win = origin_win,
       row = geom.history_row,
@@ -353,7 +351,7 @@ function M.open_editor(opts)
     apply_wrap_opts(history_handle.win)
   end
 
-  editor_handle = floats.open_anchored({
+  editor_handle = ui.floats.open_anchored({
     relative = "win",
     win = origin_win,
     row = spec.mode == "follow_up" and geom.editor_row or geom.row,
@@ -419,7 +417,7 @@ function M.open_editor(opts)
   end
 
   -- ADR-0004: bind default send key + unconditional fallback; insert <CR> stays a native newline.
-  local _, key_err = send_keys.bind_composer(editor_handle.buf, config.get().keys, save)
+  local _, key_err = ui.send_keys.bind_composer(editor_handle.buf, config.get().keys, save)
   if key_err then
     util.notify(key_err .. " (using safe defaults)", vim.log.levels.WARN)
   end

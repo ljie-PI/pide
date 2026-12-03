@@ -1,12 +1,10 @@
 --- Three-step keyboard Handoff Merge wizard (`<leader>am`, `pide://merge`) over `view_stack`.
 local config = require("pide.config")
-local floats = require("pide.floats")
 local merge_core = require("pide.merge.core")
 local merge_wizard_format = require("pide.merge.wizard_format")
-local send_keys = require("pide.send_keys")
 local thread = require("pide.thread")
+local ui = require("pide.ui")
 local util = require("pide.util")
-local view_stack = require("pide.view_stack")
 local workspace = require("pide.workspace")
 
 local M = {}
@@ -187,12 +185,12 @@ local function advance_from_step1(st)
 end
 
 local function prompt_managed_workspace(st)
-  st.picker = floats.open_input({
+  st.picker = ui.floats.open_input({
     relative = "editor",
     title = "New Managed Workspace · Name",
     footer = "Enter confirm · Esc cancel",
     on_submit = function(name)
-      st.picker = floats.open_input({
+      st.picker = ui.floats.open_input({
         relative = "editor",
         title = "New Managed Workspace · Base Ref",
         initial = "HEAD",
@@ -250,7 +248,7 @@ local function pick_target_workspace(st)
     label = "Create new Managed Workspace...",
   })
 
-  st.picker = floats.open_picker({
+  st.picker = ui.floats.open_picker({
     title = "Select Target Workspace",
     footer = "j/k move · Enter select · Esc cancel",
     items = items,
@@ -288,7 +286,7 @@ local function pick_model(st)
     })
   end
 
-  st.picker = floats.open_picker({
+  st.picker = ui.floats.open_picker({
     title = "Handoff Merge · Model",
     footer = "j/k move · Enter apply · Esc cancel",
     items = items,
@@ -318,7 +316,7 @@ local function pick_thinking(st)
     })
   end
 
-  st.picker = floats.open_picker({
+  st.picker = ui.floats.open_picker({
     title = "Handoff Merge · Thinking Level",
     footer = "j/k move · Enter apply · Esc cancel",
     items = items,
@@ -368,12 +366,12 @@ local function open_summary_editor(st)
     return
   end
 
-  local resolved_keys = send_keys.resolve_or_default(config.get().keys)
-  local footer = string.format("%s save · Esc cancel", send_keys.format_hint(resolved_keys))
+  local resolved_keys = ui.send_keys.resolve_or_default(config.get().keys)
+  local footer = string.format("%s save · Esc cancel", ui.send_keys.format_hint(resolved_keys))
   local lines = vim.split(st.summary_text or "", "\n", { plain = true })
 
   local session
-  local handle = floats.open({
+  local handle = ui.floats.open({
     relative = "editor",
     lines = lines,
     width = math.min(96, math.max(56, vim.o.columns - 10)),
@@ -384,7 +382,7 @@ local function open_summary_editor(st)
     focus = true,
     modifiable = true,
     on_close = function()
-      floats.leave_insert()
+      ui.floats.leave_insert()
       if st.editor == session then
         st.editor = nil
       end
@@ -406,7 +404,7 @@ local function open_summary_editor(st)
       util.notify("Handoff summary cannot be empty", vim.log.levels.WARN)
       return false
     end
-    floats.leave_insert()
+    ui.floats.leave_insert()
     handle.close({ restore_focus = true })
     st.summary_text = text
     st.summary_edited = true
@@ -416,12 +414,12 @@ local function open_summary_editor(st)
   end
 
   local function cancel()
-    floats.leave_insert()
+    ui.floats.leave_insert()
     handle.close({ restore_focus = true })
   end
 
   -- ADR-0004: bind default send key + unconditional fallback; insert <CR> stays a native newline.
-  local _, key_err = send_keys.bind_composer(handle.buf, config.get().keys, save)
+  local _, key_err = ui.send_keys.bind_composer(handle.buf, config.get().keys, save)
   if key_err then
     util.notify(key_err .. " (using safe defaults)", vim.log.levels.WARN)
   end
@@ -455,7 +453,7 @@ local function confirm_step3(st)
     before_open = function(child)
       st.created_thread = child
       -- Pop wizard before switching workspace so the originating Tabpage restores cleanly.
-      view_stack.pop_view(st.tab)
+      ui.pop_view(st.tab)
     end,
   })
 
@@ -547,7 +545,7 @@ local function bind_wizard_keys(st)
     end
   end
   local function cancel_wizard()
-    view_stack.pop_view(st.tab)
+    ui.pop_view(st.tab)
   end
 
   map("j", move_down, "Next row")
@@ -598,7 +596,7 @@ function M.open(opts)
 
   local tab = vim.api.nvim_get_current_tabpage()
   local existing = open_wizards[tab]
-  local top = view_stack.top(tab)
+  local top = ui.top_view(tab)
   if existing and top == existing.frame and is_wizard_visible(existing) then
     render_state(existing)
     vim.api.nvim_set_current_win(existing.frame.win)
@@ -639,7 +637,7 @@ function M.open(opts)
     opts = opts,
   }
 
-  st.frame = view_stack.push_view({
+  st.frame = ui.push_view({
     kind = "merge_wizard",
     name = "pide://merge",
     winbar = merge_wizard_format.step_winbar(1),

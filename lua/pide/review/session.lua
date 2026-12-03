@@ -1,10 +1,8 @@
 --- Private `:PideReview` session state, pure layout planner, winbar formatting, and rendering.
 local comments = require("pide.comments")
-local nav = require("pide.nav")
 local review_diff = require("pide.review.diff")
-local tabline = require("pide.tabline")
+local ui = require("pide.ui")
 local util = require("pide.util")
-local view_stack = require("pide.view_stack")
 local workspace = require("pide.workspace")
 
 local M = {}
@@ -292,7 +290,7 @@ local function tree_contains_any(node, win_set)
   return false
 end
 
-local function tree_contains_dock(node)
+local function tree_contains_panel(node, uri_prefix)
   if type(node) ~= "table" then
     return false
   end
@@ -302,10 +300,10 @@ local function tree_contains_dock(node)
       return false
     end
     local buf = vim.api.nvim_win_get_buf(win)
-    return vim.startswith(vim.api.nvim_buf_get_name(buf), "pide://comments")
+    return vim.startswith(vim.api.nvim_buf_get_name(buf), uri_prefix)
   end
   for _, child in ipairs(node[2] or {}) do
-    if tree_contains_dock(child) then
+    if tree_contains_panel(child, uri_prefix) then
       return true
     end
   end
@@ -363,7 +361,7 @@ local function count_layout_columns(node)
   return 0
 end
 
-local function collect_side_metrics(node, code_wins, nav_win)
+local function collect_side_metrics(node, code_wins, nav_open)
   local metrics = {
     nav_open = false,
     nav_width = 0,
@@ -391,14 +389,10 @@ local function collect_side_metrics(node, code_wins, nav_win)
           walk(child)
         else
           local w = branch_width(child)
-          if
-            nav_win
-            and not metrics.nav_open
-            and tree_contains_any(child, { [nav_win] = true })
-          then
+          if nav_open and not metrics.nav_open and tree_contains_panel(child, "pide://nav") then
             metrics.nav_open = true
             metrics.nav_width = w
-          elseif not metrics.dock_open and tree_contains_dock(child) then
+          elseif not metrics.dock_open and tree_contains_panel(child, "pide://comments") then
             metrics.dock_open = true
             metrics.dock_width = w
           else
@@ -430,10 +424,9 @@ local function measure_layout_inputs(tab, st)
   end
   local code_wins = collect_code_wins(tab, st)
   local layout = vim.fn.winlayout(vim.api.nvim_tabpage_get_number(tab))
-  local nav_panel = nav.current_nav(tab)
-  local nav_win = nav_panel and is_valid_win_in_tab(nav_panel.win, tab) and nav_panel.win or nil
-  local metrics = collect_side_metrics(layout, code_wins, nav_win)
-  if nav_win and not metrics.nav_open then
+  local nav_open = ui.is_nav_open(tab)
+  local metrics = collect_side_metrics(layout, code_wins, nav_open)
+  if nav_open and not metrics.nav_open then
     metrics.nav_open = true
   end
   return {
@@ -465,7 +458,7 @@ local function plan_for_session(st)
   if plan.close_nav then
     local prev_sync = st.in_sync
     st.in_sync = true
-    pcall(nav.close_nav, tab)
+    pcall(ui.close_nav, tab)
     st.in_sync = prev_sync
     plan = M.plan_layout(measure_layout_inputs(tab, st))
   end
@@ -1055,14 +1048,14 @@ function Session:try_reopen(ws_id, opts)
   opts = opts or {}
   local st = states[self]
   if st.suspended and st.ws_id == ws_id then
-    while st.suspended and view_stack.top(st.tab) and view_stack.top(st.tab) ~= st.frame do
-      view_stack.pop_view(st.tab)
+    while st.suspended and ui.top_view(st.tab) and ui.top_view(st.tab) ~= st.frame do
+      ui.pop_view(st.tab)
     end
   end
   if st.closed or not is_valid_win_in_tab(st.primary_win, st.tab) then
     return "stale", nil
   end
-  if st.ws_id ~= ws_id or st.suspended or view_stack.top(st.tab) ~= st.frame then
+  if st.ws_id ~= ws_id or st.suspended or ui.top_view(st.tab) ~= st.frame then
     return "none", nil
   end
 
@@ -1077,7 +1070,7 @@ function Session:try_reopen(ws_id, opts)
     line = opts.line,
   })
   if opts.diff_tab_id then
-    tabline.set_active_diff_tab(ws.id, opts.diff_tab_id)
+    ui.set_active_diff_tab(ws.id, opts.diff_tab_id)
   end
   return "reopened", self:snapshot()
 end
@@ -1155,7 +1148,7 @@ function Session:handle_win_closed(closed_win)
   then
     return false
   end
-  view_stack.drop_frame(st.tab, st.frame)
+  ui.drop_view_frame(st.tab, st.frame)
   teardown_windows(st, { closing_win = closed_win })
   pcall(vim.cmd, "redrawtabline")
   return true
@@ -1335,7 +1328,7 @@ function Session:resume(saved, win, diff_tab_id)
     col = saved and saved.col or nil,
   })
   if diff_tab_id then
-    tabline.set_active_diff_tab(st.ws_id, diff_tab_id)
+    ui.set_active_diff_tab(st.ws_id, diff_tab_id)
   end
   return true
 end
@@ -1343,11 +1336,11 @@ end
 ---@return "popped"|"dropped"
 function Session:close_teardown()
   local st = states[self]
-  if view_stack.top(st.tab) == st.frame then
-    view_stack.pop_view(st.tab)
+  if ui.top_view(st.tab) == st.frame then
+    ui.pop_view(st.tab)
     return "popped"
   end
-  view_stack.drop_frame(st.tab, st.frame)
+  ui.drop_view_frame(st.tab, st.frame)
   teardown_windows(st)
   restore_dock_state(st.tab, st.pre_dock_open)
   return "dropped"
@@ -1358,7 +1351,7 @@ function Session:restore_after_pop(popped)
   local st = states[self]
   restore_dock_state(st.tab, st.pre_dock_open)
   if popped and popped.snapshot and popped.snapshot.active_tab_idx then
-    tabline.set_active_index(popped.snapshot.ws_id, popped.snapshot.active_tab_idx)
+    ui.set_active_tab_index(popped.snapshot.ws_id, popped.snapshot.active_tab_idx)
   end
 end
 

@@ -2,10 +2,9 @@
 local comment_protocol = require("pide.comments.protocol")
 local comment_relocate = require("pide.comments.relocate")
 local comment_state = require("pide.comments.state")
-local tabline = require("pide.tabline")
 local thread = require("pide.thread")
+local ui = require("pide.ui")
 local util = require("pide.util")
-local views = require("pide.views")
 local workspace = require("pide.workspace")
 
 local M = {}
@@ -43,7 +42,7 @@ local function resolve_workspace(ws_id)
   if ws_id then
     return workspace.get(ws_id)
   end
-  local active_id = tabline.active_ws_id()
+  local active_id = ui.active_ws_id()
   if active_id then
     local active_ws = workspace.get(active_id)
     if active_ws then
@@ -144,7 +143,7 @@ local function resolve_target_thread(ws, opts)
     end
     return target, nil
   end
-  local active_id = views.active_thread_id()
+  local active_id = ui.active_thread_id()
   local active_th = active_id and thread.get(active_id) or nil
   if active_th and active_th.ws_id == ws.id then
     return active_th, nil
@@ -400,7 +399,7 @@ function M.send_comments(opts)
   local prompt_text = comment_protocol.format_batch_prompt(sendable, target)
 
   -- Mark hidden targets unviewed so background completion becomes unread without stealing focus.
-  if not views.is_thread_visible(target.id) then
+  if not ui.is_thread_visible(target.id) then
     thread.set_viewed(target.id, false)
   end
 

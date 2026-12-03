@@ -16,7 +16,6 @@ local views_augroup = nil
 local tab_closed_unsub = nil
 local ts_unsub = nil
 local thread_event_unsub = nil
-local comments_winbar_provider = nil
 
 local function tab_state(tabpage)
   local tab = tabpage or vim.api.nvim_get_current_tabpage()
@@ -112,7 +111,7 @@ local function format_thread_winbar(th, width)
     local marker = item.id == th.id and "*" or ""
     local plain = string.format("#%d%s %s", idx, marker, item.title)
     local label = util.escape_statusline(plain)
-    local seg = click_seg("pide.tabline", "_click_thread_chip", idx, label)
+    local seg = click_seg("pide.ui", "_click_thread_chip", idx, label)
     table.insert(chips, { seg = seg, plain = plain, active = item.id == th.id })
     if item.id == th.id then
       active_chip = seg
@@ -122,7 +121,7 @@ local function format_thread_winbar(th, width)
 
   local stats = buffers.get_stats(th.id)
   local ts_note = (stats and stats.ts_degraded) and " · [TS off >2k]" or ""
-  local badge_provider = comments_winbar_provider or ui_actions.get("format_comments_badge")
+  local badge_provider = ui_actions.get("format_comments_badge")
   local comments_seg = type(badge_provider) == "function" and badge_provider(th) or ""
   local right_tail = (comments_seg ~= "" and (comments_seg .. " · ") or "")
     .. click_seg("pide.ui", "_click_more_menu", 0, " ⋯ ")
@@ -170,14 +169,14 @@ local function format_composer_winbar(th, width)
   local q_count = thread.user_queue_count(th.id)
   local q_full = q_count > 0
       and (" · " .. click_seg(
-        "pide.nav",
-        "toggle_queue_shelf",
+        "pide.ui",
+        "_click_queue_shelf",
         0,
         string.format("Q:%d (r withdraw)", q_count)
       ))
     or ""
   local q_short = q_count > 0
-      and (" · " .. click_seg("pide.nav", "toggle_queue_shelf", 0, string.format("Q:%d", q_count)))
+      and (" · " .. click_seg("pide.ui", "_click_queue_shelf", 0, string.format("Q:%d", q_count)))
     or ""
   local hint = util.escape_statusline(send_keys.format_hint(resolved))
   local more = click_seg("pide.ui", "_click_more_menu", 0, " ⋯ ")
@@ -514,9 +513,12 @@ function M.current_thread_windows()
   }
 end
 
+---@param tabpage? integer
 ---@return string|nil
-function M.active_thread_id()
-  return tab_state().active_thread_id
+function M.active_thread_id(tabpage)
+  local tab = tabpage or vim.api.nvim_get_current_tabpage()
+  local st = state_by_tab[tab]
+  return st and st.active_thread_id or nil
 end
 
 ---@param thread_id string|nil
@@ -533,13 +535,7 @@ function M.is_thread_visible(thread_id, tabpage)
   return is_valid_win_in_tab(st.twin, tab) or is_valid_win_in_tab(st.cwin, tab)
 end
 
----@param fn (fun(th: table): string)|nil
-function M.set_comments_winbar_provider(fn)
-  comments_winbar_provider = fn
-end
-
 function M.reset()
-  comments_winbar_provider = nil
   if tab_closed_unsub then
     tab_closed_unsub()
     tab_closed_unsub = nil
