@@ -1,105 +1,16 @@
-local pide = require("pide")
 local process = require("pide.process")
 local tests_dir = vim.fn.fnamemodify(debug.getinfo(1, "S").source:gsub("^@", ""), ":p:h")
 local helpers = dofile(tests_dir .. "/helpers.lua")
 
 local uv = vim.uv
 
-local function rm_rf(path)
-  if path and path ~= "" and uv.fs_lstat(path) then
-    assert(vim.fn.delete(path, "rf") == 0, "failed to remove temp path: " .. path)
-  end
-end
-
-local function finalize(ok, err, cleanup_steps)
-  local cleanup_errs = {}
-  for _, step in ipairs(cleanup_steps) do
-    local c_ok, c_err = pcall(step)
-    if not c_ok then
-      table.insert(cleanup_errs, tostring(c_err))
-    end
-  end
-  if #cleanup_errs > 0 then
-    local msg = "cleanup failed:\n  " .. table.concat(cleanup_errs, "\n  ")
-    error(ok and msg or (tostring(err) .. "\n" .. msg), 0)
-  end
-  if not ok then
-    error(err, 0)
-  end
-end
-
-local function make_thread_repo(run_dir)
-  return helpers.make_git_repo(run_dir .. "/repo", {
-    files = { ["app.lua"] = { "initial" } },
-  })
-end
-
 local function with_workspace(prefix, fn)
-  local workspace = require("pide.workspace")
-  local orig_cwd = vim.fn.getcwd()
-  local orig_notify = vim.notify
-  local run_dir = nil
-  local extra_cleanups = {}
-  local function on_cleanup(step)
-    table.insert(extra_cleanups, step)
-  end
-
-  local ok, err = pcall(function()
-    run_dir = helpers.make_temp_dir(prefix or "thread")
-    local repo = make_thread_repo(run_dir)
-    pide.setup({
-      agent = { command = { "python3", "-u", helpers.MOCK_PI } },
-    })
-    local ws = assert(workspace.open_default(repo, { silent = true }))
-    fn(ws, repo, run_dir, on_cleanup)
+  helpers.with_workspace({
+    prefix = prefix or "thread",
+    files = { ["app.lua"] = { "initial" } },
+  }, function(ctx)
+    fn(ctx.ws, ctx.repo, ctx.run_dir, ctx.on_cleanup)
   end)
-
-  local cleanup_steps = {
-    function()
-      vim.notify = orig_notify
-    end,
-  }
-  for i = #extra_cleanups, 1, -1 do
-    table.insert(cleanup_steps, extra_cleanups[i])
-  end
-  table.insert(cleanup_steps, helpers.reset_all_modules)
-  table.insert(cleanup_steps, function()
-    helpers.cleanup_nvim(orig_cwd)
-  end)
-  table.insert(cleanup_steps, function()
-    rm_rf(run_dir)
-  end)
-  finalize(ok, err, cleanup_steps)
-end
-
-local function run_child_nvim(lua_code)
-  local wrapped = string.format(
-    [[
-    local ok_run, run_err = pcall(function()
-      %s
-    end)
-    if not ok_run then
-      io.stderr:write(tostring(run_err) .. "\n")
-      vim.cmd("cquit 1")
-    end
-    vim.cmd("qall!")
-    ]],
-    lua_code
-  )
-  local res = vim
-    .system({
-      "nvim",
-      "--headless",
-      "-u",
-      helpers.REPO_ROOT .. "/tests/minimal_init.lua",
-      "-c",
-      "lua " .. wrapped,
-    }, { cwd = helpers.REPO_ROOT, text = true })
-    :wait()
-  assert(
-    res.code == 0,
-    string.format("child nvim failed (%d): %s %s", res.code, res.stdout or "", res.stderr or "")
-  )
 end
 
 local tests = {}
@@ -114,7 +25,7 @@ test(
       local thread = require("pide.thread")
       local progress_events = {}
       local prog_group = vim.api.nvim_create_augroup("TestPideProgress", { clear = true })
-      on_cleanup(function()
+      on_cleanup("delete Progress augroup", function()
         vim.api.nvim_del_augroup_by_id(prog_group)
       end)
       vim.api.nvim_create_autocmd("Progress", {
@@ -349,7 +260,7 @@ test(
       th.composer_refs = { "r0" }
 
       local orphan_meta = assert(client:process_meta())
-      on_cleanup(function()
+      on_cleanup("kill orphan Pi process", function()
         process.kill_verified_orphan(orphan_meta)
       end)
       assert(vim.wait(1000, function()
@@ -436,7 +347,7 @@ test("read-only second instance never kills primary Pi process or writes session
       helpers.MOCK_PI,
       repo
     )
-    run_child_nvim(script)
+    helpers.run_child_nvim(script)
     assert(uv.kill(primary_pid, 0), "read-only instance must not kill primary Pi process")
     assert(thread.stop(th.id))
   end)
@@ -592,21 +503,29 @@ test("tool execution refreshes clean buffers and protects dirty [+] buffers", fu
 end)
 
 test("VimLeavePre cleanly terminates spawned Pi child process group on Neovim exit", function()
-  local run_dir = nil
-  local meta_file = nil
-  local recorded_meta = nil
-  local function read_meta()
-    if not meta_file or vim.fn.filereadable(meta_file) ~= 1 then
-      return nil
+  helpers.with_workspace({
+    prefix = "th-vimleave",
+    setup = false,
+    open_default = false,
+    files = { ["app.lua"] = { "initial" } },
+  }, function(ctx)
+    local meta_file = ctx.repo .. "/pi_meta.json"
+    local recorded_meta = nil
+    local function read_meta()
+      if vim.fn.filereadable(meta_file) ~= 1 then
+        return nil
+      end
+      local raw = table.concat(vim.fn.readfile(meta_file), "\n")
+      return raw ~= "" and vim.json.decode(raw) or nil
     end
-    local raw = table.concat(vim.fn.readfile(meta_file), "\n")
-    return raw ~= "" and vim.json.decode(raw) or nil
-  end
-  local ok, err = pcall(function()
-    run_dir = helpers.make_temp_dir("th-vimleave")
-    local repo = make_thread_repo(run_dir)
-    meta_file = repo .. "/pi_meta.json"
-    run_child_nvim(string.format(
+    ctx.on_cleanup("kill orphan Pi process", function()
+      recorded_meta = recorded_meta or read_meta()
+      if recorded_meta then
+        process.kill_verified_orphan(recorded_meta)
+      end
+    end)
+
+    helpers.run_child_nvim(string.format(
       [[
       local pide = require("pide")
       local workspace = require("pide.workspace")
@@ -619,7 +538,7 @@ test("VimLeavePre cleanly terminates spawned Pi child process group on Neovim ex
       vim.fn.writefile({ vim.json.encode(meta) }, %q)
       ]],
       helpers.MOCK_PI,
-      repo,
+      ctx.repo,
       meta_file
     ))
     recorded_meta = read_meta()
@@ -629,18 +548,6 @@ test("VimLeavePre cleanly terminates spawned Pi child process group on Neovim ex
       return not uv.kill(child_pid, 0)
     end))
   end)
-
-  finalize(ok, err, {
-    function()
-      recorded_meta = recorded_meta or read_meta()
-      if recorded_meta then
-        process.kill_verified_orphan(recorded_meta)
-      end
-    end,
-    function()
-      rm_rf(run_dir)
-    end,
-  })
 end)
 
 for _, t in ipairs(tests) do

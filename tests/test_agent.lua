@@ -4,60 +4,30 @@ local helpers = dofile(tests_dir .. "/helpers.lua")
 
 local uv = vim.uv
 
-local function rm_rf(path)
-  if path and path ~= "" and uv.fs_lstat(path) then
-    assert(vim.fn.delete(path, "rf") == 0, "failed to remove temp path: " .. path)
-  end
-end
-
-local function finalize(ok, err, cleanup_steps)
-  local cleanup_errs = {}
-  for _, step in ipairs(cleanup_steps) do
-    local c_ok, c_err = pcall(step)
-    if not c_ok then
-      table.insert(cleanup_errs, tostring(c_err))
-    end
-  end
-  if #cleanup_errs > 0 then
-    local msg = "cleanup failed:\n  " .. table.concat(cleanup_errs, "\n  ")
-    error(ok and msg or (tostring(err) .. "\n" .. msg), 0)
-  end
-  if not ok then
-    error(err, 0)
-  end
-end
-
 local function with_mock_client(prefix, fn)
   local agent = require("pide.agent")
-  local orig_cwd = vim.fn.getcwd()
-  local dir = nil
-  local proc_meta = nil
-  local ok, err = pcall(function()
-    dir = helpers.make_temp_dir(prefix or "agent")
+  helpers.with_workspace({
+    prefix = prefix or "agent",
+    create_repo = false,
+    setup = false,
+  }, function(ctx)
     local client, spawn_err = agent.spawn({
-      command = { "python3", "-u", helpers.MOCK_PI },
-      cwd = dir,
-      session_dir = dir .. "/sessions",
+      command = ctx.cmd,
+      cwd = ctx.run_dir,
+      session_dir = ctx.run_dir .. "/sessions",
     })
     assert(client, "spawn failed: " .. tostring(spawn_err))
-    proc_meta = client:process_meta()
-    fn(client, dir)
-  end)
-
-  finalize(ok, err, {
-    helpers.reset_all_modules,
-    function()
+    local proc_meta = client:process_meta()
+    ctx.on_cleanup("stop mock agent", function()
+      if client:is_alive() then
+        client:stop({ grace_ms = 50, term_ms = 100 })
+      end
       if proc_meta then
         process.kill_verified_orphan(proc_meta)
       end
-    end,
-    function()
-      helpers.cleanup_nvim(orig_cwd)
-    end,
-    function()
-      rm_rf(dir)
-    end,
-  })
+    end)
+    fn(client, ctx.run_dir, ctx)
+  end)
 end
 
 local tests = {}
@@ -138,8 +108,19 @@ test("agent resyncs clamped thinking level and fork session id via get_state", f
 end)
 
 test("agent stop terminates grandchild holding inherited stdout without hanging", function()
-  with_mock_client("agent-stop", function(client)
+  with_mock_client("agent-stop", function(client, _, ctx)
     local child_pid = nil
+    ctx.on_cleanup("kill leaked grandchild", function()
+      if child_pid and uv.kill(child_pid, 0) then
+        pcall(client.stop, client, { grace_ms = 50, term_ms = 100 })
+        if uv.kill(child_pid, 0) then
+          pcall(uv.kill, child_pid, 9)
+          vim.wait(1000, function()
+            return not uv.kill(child_pid, 0)
+          end)
+        end
+      end
+    end)
     client.on_event = function(ev)
       if
         ev.type == "message_update"
