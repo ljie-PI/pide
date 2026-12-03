@@ -116,13 +116,19 @@ end)
 test("left Thread Nav lists only Threads, live-refreshes, and resists winfixbuf hijack", function()
   with_workspace("knf-nav", function(ws, repo)
     local nav = require("pide.nav")
+    local tab_session = require("pide.tab_session")
     local tabline = require("pide.tabline")
     local thread = require("pide.thread")
     local views = require("pide.views")
 
     vim.cmd("edit " .. vim.fn.fnameescape(repo .. "/app.lua"))
+    local tab1 = vim.api.nvim_get_current_tabpage()
+    assert(nav.is_nav_open() == false and nav.is_nav_open(tab1) == false)
     local th1 = assert(thread.create({ ws_id = ws.id, title = "Alpha" }))
     local panel = assert(nav.toggle_nav())
+    assert(nav.is_nav_open() == true and nav.is_nav_open(tab1) == true)
+    local parsed_nav = tab_session.parse_uri(vim.api.nvim_buf_get_name(panel.buf))
+    assert(parsed_nav and parsed_nav.kind == "nav" and parsed_nav.id == tostring(tab1))
     assert(vim.wo[panel.win].winfixbuf == true and vim.wo[panel.win].winfixwidth == true)
     assert(vim.w[panel.win].pide_panel == true)
 
@@ -145,13 +151,40 @@ test("left Thread Nav lists only Threads, live-refreshes, and resists winfixbuf 
     vim.api.nvim_feedkeys("j", "x", false)
     vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<CR>", true, false, true), "x", false)
     assert(views.active_thread_id() == th2.id)
-    assert(nav.current_nav() == nil)
+    assert(nav.current_nav() == nil and nav.is_nav_open() == false)
 
     assert(tabline.activate_tab(1))
     local code_win = vim.api.nvim_get_current_win()
-    assert(nav.toggle_nav() ~= nil)
+    assert(nav.toggle_nav() ~= nil and nav.is_nav_open() == true)
     vim.api.nvim_feedkeys("q", "x", false)
-    assert(nav.current_nav() == nil and vim.api.nvim_get_current_win() == code_win)
+    assert(
+      nav.current_nav() == nil
+        and nav.is_nav_open() == false
+        and vim.api.nvim_get_current_win() == code_win
+    )
+
+    -- Closing a second tabpage must clean up its nav/shelf panels via tab_session.on_tab_closed.
+    local closed_events = {}
+    local unsub_closed = tab_session.on_tab_closed(function(tabnr)
+      table.insert(closed_events, tabnr)
+    end)
+    vim.cmd("tabnew")
+    local tab2 = vim.api.nvim_get_current_tabpage()
+    local tab2_nav = assert(nav.toggle_nav())
+    local tab2_shelf = assert(nav.toggle_queue_shelf())
+    local parsed_queue = tab_session.parse_uri(vim.api.nvim_buf_get_name(tab2_shelf.buf))
+    assert(parsed_queue and parsed_queue.kind == "queue" and parsed_queue.id == tostring(tab2))
+    assert(nav.is_nav_open(tab2) == true and nav.is_nav_open(tab1) == false)
+    vim.cmd("tabclose!")
+    assert(#closed_events == 1)
+    assert(nav.is_nav_open(tab2) == false and nav.current_queue_shelf(tab2) == nil)
+    assert(not vim.api.nvim_buf_is_valid(tab2_nav.buf))
+    assert(not vim.api.nvim_buf_is_valid(tab2_shelf.buf))
+
+    unsub_closed()
+    vim.cmd("tabnew")
+    vim.cmd("tabclose!")
+    assert(#closed_events == 1, "unsubscribed tab_session listener must not fire")
   end)
 end)
 
@@ -311,12 +344,48 @@ test(
       assert(vim.wo[layout.cwin].winbar:find("claude-sonnet-4-5", 1, true))
 
       nav.toggle_nav()
+      assert(nav.is_nav_open() == true)
       layout = assert(views.current_thread_windows())
       vim.api.nvim_win_set_width(layout.twin, 45)
       views.refresh_winbars()
       assert(not vim.wo[layout.twin].winbar:find("pide://thread/", 1, true))
       assert(vim.wo[layout.twin].winbar:find("_click_more_menu", 1, true))
       nav.close_nav()
+      assert(nav.is_nav_open() == false)
+
+      -- Closing another tabpage must prune only that tab's floats via tab_session.on_tab_closed.
+      local tab1_win = vim.api.nvim_get_current_win()
+      local tab1_float = floats.open({ lines = { "keep-tab1" } })
+      local tab2_closed = 0
+      vim.cmd("tabnew")
+      local tab2_float = floats.open({
+        lines = { "drop-tab2" },
+        on_close = function()
+          tab2_closed = tab2_closed + 1
+        end,
+      })
+      vim.cmd("tabclose!")
+      assert(not tab2_float.is_open() and tab2_closed == 1)
+      assert(not vim.api.nvim_buf_is_valid(tab2_float.buf))
+      assert(tab1_float.is_open() and #floats.active_floats() == 1)
+
+      local tab3_closed = 0
+      vim.cmd("tabnew")
+      local tab3_float = floats.open({
+        lines = { "drop-tab3" },
+        on_close = function()
+          tab3_closed = tab3_closed + 1
+        end,
+      })
+      vim.cmd("noautocmd tabclose!")
+      assert(tab3_closed == 0)
+      vim.api.nvim_exec_autocmds("TabClosed", { pattern = "2" })
+      assert(not tab3_float.is_open() and tab3_closed == 1)
+      assert(not vim.api.nvim_buf_is_valid(tab3_float.buf))
+      assert(tab1_float.is_open() and #floats.active_floats() == 1)
+
+      tab1_float.close()
+      assert(#floats.active_floats() == 0 and vim.api.nvim_get_current_win() == tab1_win)
 
       -- Verify ui.configure_actions idempotent overwrite, safe missing-action fallback, and reset.
       local ui = require("pide.ui")

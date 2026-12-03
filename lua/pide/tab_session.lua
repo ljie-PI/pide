@@ -51,10 +51,21 @@ end
 -- Neovim TabClosed reports 1-based tabpagenr in ev.match rather than a tabpage handle,
 -- so tab-keyed maps prune closed entries by checking handle validity.
 ---@param tbl table<integer, any>
-function M.prune_invalid_tabs(tbl)
-  for tab in pairs(tbl) do
+---@param on_prune? fun(tab: integer, value: any)
+function M.prune_invalid_tabs(tbl, on_prune)
+  local pruned = nil
+  for tab, value in pairs(tbl) do
     if not vim.api.nvim_tabpage_is_valid(tab) then
       tbl[tab] = nil
+      if type(on_prune) == "function" then
+        pruned = pruned or {}
+        table.insert(pruned, { tab = tab, value = value })
+      end
+    end
+  end
+  if pruned then
+    for _, item in ipairs(pruned) do
+      pcall(on_prune, item.tab, item.value)
     end
   end
 end
