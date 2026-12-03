@@ -1,83 +1,18 @@
 local pide = require("pide")
-local util = require("pide.util")
-
-local uv = vim.uv
-local TEST_REPO_ROOT = vim.fn.getcwd()
-local MOCK_PI = TEST_REPO_ROOT .. "/tests/mock_pi.py"
-
-local function make_temp_dir(prefix)
-  local dir = string.format("%s-%s", vim.fn.tempname(), prefix or "comments")
-  vim.fn.mkdir(dir, "p")
-  return uv.fs_realpath(dir) or dir
-end
-
-local function git(cwd, ...)
-  local out, err = util.run_git(cwd, { ... })
-  assert(out ~= nil, "git failed: " .. tostring(err))
-  return vim.trim(out)
-end
-
-local function make_git_repo(prefix)
-  local dir = make_temp_dir(prefix)
-  git(dir, "init", "-b", "main")
-  git(dir, "config", "user.email", "test@pide.local")
-  git(dir, "config", "user.name", "Pide Test")
-  vim.fn.writefile(
-    { "local a = 1", "local b = 2", "local c = 3", "return a + b + c" },
-    dir .. "/app.lua"
-  )
-  git(dir, "add", "app.lua")
-  git(dir, "commit", "-m", "init")
-  return dir
-end
-
-local function reset_all_modules()
-  require("pide.comment_float").reset()
-  require("pide.comment_anchors").reset()
-  require("pide.comments").reset()
-  require("pide.keys").reset()
-  require("pide.menus").reset()
-  require("pide.nav").reset()
-  require("pide.floats").reset()
-  require("pide.views").reset()
-  require("pide.tabline").reset()
-  require("pide.thread_actions").reset()
-  require("pide.buffers").reset()
-  require("pide.thread").reset()
-  require("pide.agent").stop_all({ grace_ms = 50, term_ms = 100 })
-  require("pide.workspace").reset()
-  require("pide.storage").close_all()
-  require("pide.buffer_guard").reset()
-  vim.cmd("silent! tabonly!")
-  vim.cmd("silent! only!")
-  vim.cmd("silent! enew!")
-  for _, b in ipairs(vim.api.nvim_list_bufs()) do
-    if vim.api.nvim_buf_is_valid(b) and vim.api.nvim_buf_get_name(b) ~= "" then
-      pcall(vim.api.nvim_buf_delete, b, { force = true })
-    end
-  end
-end
+local tests_dir = vim.fn.fnamemodify(debug.getinfo(1, "S").source:gsub("^@", ""), ":p:h")
+local helpers = dofile(tests_dir .. "/helpers.lua")
 
 local function with_workspace(prefix, fn)
-  local workspace = require("pide.workspace")
   local orig_cwd = vim.fn.getcwd()
-  local repo = make_git_repo(prefix)
-
-  vim.g.mapleader = " "
-  pide.setup({
-    agent = { command = { "python3", "-u", MOCK_PI } },
-  })
-  local ok, err = pcall(function()
-    local ws = assert(workspace.open_default(repo, { silent = true }))
-    fn(ws, repo)
+  helpers.with_workspace({ prefix = prefix }, function(ctx)
+    local function restart()
+      helpers.reset_all_modules()
+      helpers.cleanup_nvim(orig_cwd)
+      vim.g.mapleader = " "
+      pide.setup({ agent = { command = ctx.cmd } })
+    end
+    fn(ctx.ws, ctx.repo, { run_dir = ctx.run_dir, restart = restart })
   end)
-
-  reset_all_modules()
-  vim.cmd("silent! cd " .. vim.fn.fnameescape(orig_cwd))
-  vim.fn.delete(repo, "rf")
-  if not ok then
-    error(err)
-  end
 end
 
 local tests = {}
@@ -90,7 +25,7 @@ test(
   function()
     with_workspace("cm-create", function(ws, repo)
       local comments = require("pide.comments")
-      local head_sha = git(repo, "rev-parse", "HEAD")
+      local head_sha = helpers.git(repo, "rev-parse", "HEAD")
 
       vim.cmd("edit " .. vim.fn.fnameescape(repo .. "/app.lua"))
       local buf = vim.api.nvim_get_current_buf()
@@ -189,16 +124,10 @@ test(
 test(
   "atomic .pide/comments.json persistence and restore_workspace preserve full state and IDs",
   function()
-    local comments = require("pide.comments")
-    local comment_anchors = require("pide.comment_anchors")
-    local workspace = require("pide.workspace")
-    local orig_cwd = vim.fn.getcwd()
-    local repo = make_git_repo("cm-persist")
-
-    local ok, err = pcall(function()
-      vim.g.mapleader = " "
-      pide.setup({ agent = { command = { "python3", "-u", MOCK_PI } } })
-      local ws1 = assert(workspace.open_default(repo, { silent = true }))
+    with_workspace("cm-persist", function(ws1, repo, ctx)
+      local comments = require("pide.comments")
+      local comment_anchors = require("pide.comment_anchors")
+      local workspace = require("pide.workspace")
 
       local c1 = assert(comments.create_comment({
         ws_id = ws1.id,
@@ -246,8 +175,7 @@ test(
       local expected_base_ref = c2.base_ref
 
       -- Simulate fresh Neovim restart.
-      reset_all_modules()
-      pide.setup({ agent = { command = { "python3", "-u", MOCK_PI } } })
+      ctx.restart()
       local ws2 = assert(workspace.open_default(repo, { silent = true }))
       local restored, rerr = comments.restore_workspace(ws2)
       assert(rerr == nil and #restored == 3)
@@ -286,13 +214,6 @@ test(
       local marks = comment_anchors.get_extmarks(vim.api.nvim_get_current_buf())
       assert(#marks == 4, "all 4 non-dismissed comments must render extmark anchors")
     end)
-
-    reset_all_modules()
-    vim.cmd("silent! cd " .. vim.fn.fnameescape(orig_cwd))
-    vim.fn.delete(repo, "rf")
-    if not ok then
-      error(err)
-    end
   end
 )
 
@@ -640,16 +561,11 @@ test(
 )
 
 test("multi-workspace restore preserves immutable C-1 IDs and per-workspace sequences", function()
-  local comments = require("pide.comments")
-  local workspace = require("pide.workspace")
-  local orig_cwd = vim.fn.getcwd()
-  local repo_a = make_git_repo("cm-multi-a")
-  local repo_b = make_git_repo("cm-multi-b")
+  with_workspace("cm-multi", function(ws_a, repo_a, ctx)
+    local comments = require("pide.comments")
+    local workspace = require("pide.workspace")
+    local repo_b = helpers.make_git_repo(ctx.run_dir, "repo-b")
 
-  local ok, err = pcall(function()
-    vim.g.mapleader = " "
-    pide.setup({ agent = { command = { "python3", "-u", MOCK_PI } } })
-    local ws_a = assert(workspace.open_default(repo_a, { silent = true }))
     local ca1 = assert(comments.create_comment({
       ws_id = ws_a.id,
       file = "app.lua",
@@ -670,8 +586,7 @@ test("multi-workspace restore preserves immutable C-1 IDs and per-workspace sequ
     assert(cb1.id == "C-1", "each workspace must maintain independent C-1..N sequence")
 
     -- Simulate restart and restore both workspaces; neither C-1 ID may be rewritten (ADR-0003).
-    reset_all_modules()
-    pide.setup({ agent = { command = { "python3", "-u", MOCK_PI } } })
+    ctx.restart()
     local ws_a2 = assert(workspace.open_default(repo_a, { silent = true }))
     local ws_b2 = assert(workspace.open_default(repo_b, { silent = true }))
 
@@ -703,14 +618,6 @@ test("multi-workspace restore preserves immutable C-1 IDs and per-workspace sequ
     local saved_b = assert(ws_b2.store:read_json("comments.json", {}))
     assert(#saved_b.comments == 1 and saved_b.comments[1].id == "C-1" and saved_b.next_seq == 2)
   end)
-
-  reset_all_modules()
-  vim.cmd("silent! cd " .. vim.fn.fnameescape(orig_cwd))
-  vim.fn.delete(repo_a, "rf")
-  vim.fn.delete(repo_b, "rf")
-  if not ok then
-    error(err)
-  end
 end)
 
 test("strict state transitions, failed-write isolation, and base_ref error on side=base", function()
