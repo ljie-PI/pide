@@ -401,13 +401,13 @@ test(
   "boundary 6: external disk change via buffer_guard, debounced TextChanged, and restart restore",
   function()
     with_workspace("reloc-external", function(ws, repo)
-      local buffer_guard = require("pide.buffer_guard")
       local comments = require("pide.comments")
       local relocate = require("pide.comment_relocate")
+      local workspace = require("pide.workspace")
 
       vim.cmd("edit " .. vim.fn.fnameescape(repo .. "/app.lua"))
       local app_buf = vim.api.nvim_get_current_buf()
-      buffer_guard.attach()
+      workspace.attach_buffer_guard()
 
       local c1 = assert(comments.create_comment({
         ws_id = ws.id,
@@ -442,7 +442,7 @@ test(
         "return M",
       }, repo .. "/helper.lua")
 
-      local res = buffer_guard.refresh_external_changes(ws.root, { silent = true })
+      local res = workspace.refresh_external_changes(ws.root, { silent = true })
       assert(#res.refreshed == 1 and res.refreshed[1].buf == app_buf)
       assert(c1.range.start_line == 4 and c1.anchor == "moved")
       assert(c2.range.start_line == 3 and c2.anchor == "moved")
@@ -1345,12 +1345,12 @@ test(
   "Round-1 regression: buffer_guard refreshes :PideReview safely & toggle closes comment_view",
   function()
     with_workspace("review-refresh-overlays", function(ws, repo)
-      local buffer_guard = require("pide.buffer_guard")
       local comment_float = require("pide.comment_float")
       local comments = require("pide.comments")
       local review = require("pide.review")
       local review_diff = require("pide.review_diff")
       local review_layout = require("pide.review_layout")
+      local workspace = require("pide.workspace")
 
       vim.fn.writefile(
         { "local a = 1", "local b = 22", "local c = 3", "return a + b + c" },
@@ -1359,7 +1359,7 @@ test(
       -- Dirty [+] helper.lua in memory must never be clobbered by external refresh.
       vim.cmd("edit " .. vim.fn.fnameescape(repo .. "/helper.lua"))
       local helper_buf = vim.api.nvim_get_current_buf()
-      buffer_guard.attach()
+      workspace.attach_buffer_guard()
       vim.api.nvim_buf_set_lines(
         helper_buf,
         2,
@@ -1402,7 +1402,7 @@ test(
       }, repo .. "/app.lua")
       vim.fn.writefile({ "-- disk conflict" }, repo .. "/helper.lua")
 
-      local res = buffer_guard.refresh_external_changes(ws.root, { silent = true })
+      local res = workspace.refresh_external_changes(ws.root, { silent = true })
       assert(#res.conflicts == 1 and res.conflicts[1].buf == helper_buf)
       assert(vim.bo[helper_buf].modified == true, "dirty [+] buffer must never be clobbered")
       assert(
@@ -1486,7 +1486,6 @@ test(
 
 test("Round-2 regression: background-tab buffer_guard refresh never steals Tab 1 focus", function()
   with_workspace("review-bg-refresh", function(ws1, repo1, run_dir)
-    local buffer_guard = require("pide.buffer_guard")
     local review = require("pide.review")
     local review_layout = require("pide.review_layout")
     local workspace = require("pide.workspace")
@@ -1520,7 +1519,7 @@ test("Round-2 regression: background-tab buffer_guard refresh never steals Tab 1
     vim.api.nvim_set_current_tabpage(tab1)
     assert(vim.api.nvim_get_current_tabpage() == tab1)
     vim.fn.writefile({ "local added = true" }, ws2.root .. "/bg_new.lua")
-    buffer_guard.refresh_external_changes(ws2.root, { silent = true })
+    workspace.refresh_external_changes(ws2.root, { silent = true })
 
     assert(
       vim.api.nvim_get_current_tabpage() == tab1 and vim.api.nvim_get_current_win() == win1,

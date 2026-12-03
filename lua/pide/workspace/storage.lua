@@ -1,7 +1,7 @@
 --- Atomic `.pide/` workspace persistence and Git local exclude management (ADR-0002).
-local fs = require("pide.fs")
-local lock = require("pide.lock")
-local mount = require("pide.mount")
+local fs = require("pide.workspace.fs")
+local lock = require("pide.workspace.lock")
+local mount = require("pide.workspace.mount")
 local util = require("pide.util")
 
 local M = {}

@@ -1,8 +1,8 @@
 --- Workspace lifecycle, Tabpage `:tcd` isolation, buffer guard, and source-query facade.
-local buffer_guard = require("pide.buffer_guard")
-local storage = require("pide.storage")
+local buffer_guard = require("pide.workspace.buffer_guard")
+local storage = require("pide.workspace.storage")
 local util = require("pide.util")
-local workspace_source = require("pide.workspace_source")
+local workspace_source = require("pide.workspace.source")
 
 local M = {}
 

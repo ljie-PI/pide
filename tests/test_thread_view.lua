@@ -310,7 +310,7 @@ test(
 
       assert(tabline.activate_tab(1))
       assert(vim.api.nvim_get_current_buf() == dirty_buf)
-      local jumped = assert(require("pide.buffer_guard").open_file_safely(repo .. "/other.lua", 2))
+      local jumped = assert(require("pide.workspace").open_file_safely(repo .. "/other.lua", 2))
       assert(jumped.buf ~= dirty_buf)
       assert(vim.api.nvim_buf_get_lines(dirty_buf, 0, 1, false)[1] == "dirty edit")
       assert(vim.bo[dirty_buf].modified == true)
@@ -416,7 +416,7 @@ test(
 
       -- Citation split from a >2k degraded Thread must not inherit foldenable=false.
       local split_res =
-        assert(require("pide.buffer_guard").open_file_safely(ws.root .. "/other.lua", 1))
+        assert(require("pide.workspace").open_file_safely(ws.root .. "/other.lua", 1))
       assert(vim.wo[split_res.win].foldenable == true, "citation split must restore foldenable")
       assert(vim.wo[split_res.win].winbar == "")
 

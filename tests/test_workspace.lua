@@ -43,7 +43,7 @@ test(
   "storage creates .pide layout, writes JSON atomically, sweeps temp artifacts, and hides .pide",
   function()
     with_repo("storage-basic", function(repo)
-      local storage = require("pide.storage")
+      local storage = require("pide.workspace.storage")
       local pide_dir = repo .. "/.pide"
       mkdir_p(pide_dir .. "/artifacts")
       vim.fn.writefile({ '{"partial":' }, pide_dir .. "/threads.json.tmp.99999.1")
@@ -126,7 +126,7 @@ test(
 
 test("single-writer lock degrades second live nvim to read-only without mutating disk", function()
   with_repo("lock-live", function(repo)
-    local storage = require("pide.storage")
+    local storage = require("pide.workspace.storage")
     local store = assert(storage.open(repo, { silent = true }))
     assert(not store.read_only)
     assert(store:write_json("threads.json", { v = 1 }))
@@ -137,7 +137,7 @@ test("single-writer lock degrades second live nvim to read-only without mutating
 
     helpers.run_child_nvim(string.format(
       [[
-      local storage = require("pide.storage")
+      local storage = require("pide.workspace.storage")
       local warnings = {}
       vim.notify = function(msg, level)
         table.insert(warnings, { msg = msg, level = level })
@@ -165,7 +165,7 @@ end)
 
 test("lockfile reclaims dead PID lock and stale lock.reclaim left after SIGKILL", function()
   with_repo("lock-dead", function(repo)
-    local storage = require("pide.storage")
+    local storage = require("pide.workspace.storage")
     local host = uv.os_gethostname() or "unknown"
     local dead_payload = {
       pid = 99999999,
@@ -189,7 +189,7 @@ end)
 
 test("lockfile reclaims reused PID when start_time mismatches", function()
   with_repo("lock-reused", function(repo)
-    local storage = require("pide.storage")
+    local storage = require("pide.workspace.storage")
     write_lock_file(repo .. "/.pide/lock", {
       pid = vim.fn.getpid(),
       pgid = vim.fn.getpid(),
@@ -205,7 +205,7 @@ end)
 
 test("lockfile degrades to read-only on foreign host, invalid pid, or corrupt JSON", function()
   with_repo("lock-degrade", function(repo)
-    local storage = require("pide.storage")
+    local storage = require("pide.workspace.storage")
     local host = uv.os_gethostname() or "unknown"
 
     write_lock_file(repo .. "/.pide/lock", {
@@ -243,7 +243,7 @@ test("lockfile reclaims zombie process lock", function()
     return
   end
   with_repo("lock-zombie", function(repo, _, ctx)
-    local storage = require("pide.storage")
+    local storage = require("pide.workspace.storage")
     local py = table.concat({
       "import os, sys, time",
       "pid = os.fork()",
@@ -303,8 +303,8 @@ end)
 
 test("filesystem detection identifies local FS and degrades network FS to read-only", function()
   with_repo("lock-nfs", function(repo, _, ctx)
-    local mount = require("pide.mount")
-    local storage = require("pide.storage")
+    local mount = require("pide.workspace.mount")
+    local storage = require("pide.workspace.storage")
 
     local real_fs = mount.detect_type(repo)
     assert(type(real_fs) == "string" and real_fs ~= "", "expected detected local fs type")
@@ -342,7 +342,7 @@ end)
 
 test("interrupted .tmp files leave previous JSON intact and corrupt JSON fails safely", function()
   with_repo("json-recovery", function(repo)
-    local storage = require("pide.storage")
+    local storage = require("pide.workspace.storage")
     local s1 = storage.open(repo, { silent = true })
     assert(s1:write_json("threads.json", { saved = "good" }, { sync = false }))
     s1:close()
@@ -560,7 +560,7 @@ test(
   "buffer_guard refreshes clean buffers and protects dirty [+] same-size and new files",
   function()
     with_repo("ws-dirty-guard", function(repo)
-      local buffer_guard = require("pide.buffer_guard")
+      local buffer_guard = require("pide.workspace.buffer_guard")
       buffer_guard.attach()
 
       local clean_file = repo .. "/clean.lua"
@@ -612,7 +612,7 @@ test(
   "buffer_guard refreshes clean buffers under noautoread and detects pre-opened dirty conflicts",
   function()
     with_repo("ws-dirty-unattached", function(repo, _, ctx)
-      local buffer_guard = require("pide.buffer_guard")
+      local buffer_guard = require("pide.workspace.buffer_guard")
       local orig_autoread = vim.o.autoread
       ctx.on_cleanup("restore autoread", function()
         vim.o.autoread = orig_autoread
@@ -681,7 +681,7 @@ test("VimLeavePre releases workspace lock cleanly on normal Neovim exit", functi
   with_repo("lock-leave", function(repo)
     helpers.run_child_nvim(string.format(
       [[
-      local storage = require("pide.storage")
+      local storage = require("pide.workspace.storage")
       local s = storage.open(%q, { silent = true })
       assert(not s.read_only)
       assert(vim.fn.filereadable(%q) == 1)

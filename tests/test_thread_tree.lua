@@ -489,7 +489,7 @@ test(
 
       -- Flush and close storage while in-memory threads are still populated (matches VimLeavePre)
       -- so workspace.reset() does not invoke on_before_close after thread.reset() clears state.
-      require("pide.storage").close_all()
+      require("pide.workspace").close_all_stores()
       helpers.reset_all_modules()
       helpers.cleanup_nvim(repo)
 

@@ -470,7 +470,7 @@ test("Handoff metadata persists to .pide/threads.json and survives full restart"
 
     -- Simulate complete Neovim restart.
     -- Flush storage before reset_all_modules() so on_before_close does not save cleared threads.
-    require("pide.storage").close_all()
+    require("pide.workspace").close_all_stores()
     helpers.reset_all_modules()
     pide.setup({
       agent = { command = { "python3", "-u", MOCK_PI } },
