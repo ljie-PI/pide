@@ -63,9 +63,9 @@ local function wait_idle(th, min_msgs)
 end
 
 local function assert_all_sections(text)
-  local merge_summary = require("pide.merge_summary")
+  local merge = require("pide.merge")
   local last_pos = 0
-  for _, heading in ipairs(merge_summary.SECTIONS) do
+  for _, heading in ipairs(merge.SECTIONS) do
     local s = text:find(heading, 1, true)
     assert(s ~= nil, "missing required section heading: " .. heading)
     assert(s > last_pos, "section heading out of order: " .. heading)
@@ -326,6 +326,7 @@ test(
     with_workspace("fallback", function(ws)
       local comments = require("pide.comments")
       local merge = require("pide.merge")
+      local merge_collect = require("pide.merge_collect")
       local merge_summary = require("pide.merge_summary")
       local thread = require("pide.thread")
 
@@ -376,7 +377,7 @@ test(
       }))
       assert(comments.dismiss(c_dismissed.id, ws.id))
 
-      local bundle = merge_summary.collect_bundle({ s1, s2 })
+      local bundle = merge_collect.collect_bundle({ s1, s2 })
 
       -- Case A: Pi spawn/exit failure falls back cleanly.
       local res_fail = merge_summary.generate_summary(bundle, {
@@ -981,6 +982,7 @@ test(
 test("incomplete Pi output and user cancellation fall back cleanly with notification", function()
   with_workspace("pi-validate", function(ws, _, run_dir)
     local merge = require("pide.merge")
+    local merge_collect = require("pide.merge_collect")
     local merge_format = require("pide.merge_format")
     local merge_summary = require("pide.merge_summary")
     local thread = require("pide.thread")
@@ -1066,7 +1068,7 @@ test("incomplete Pi output and user cancellation fall back cleanly with notifica
           },
         }),
       }, slow_rules)
-      local bundle = merge_summary.collect_bundle({ s1, s2 })
+      local bundle = merge_collect.collect_bundle({ s1, s2 })
       local orig_wait = vim.wait
       vim.wait = function(ms, cond, interval)
         if interval == 15 then
