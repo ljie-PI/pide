@@ -10,7 +10,6 @@ local protocol = require("pide.comments.protocol")
 local M = {}
 
 M.protocol = {
-  pending_text = protocol.pending_text,
   build_dedupe_key = protocol.build_dedupe_key,
   format_batch_prompt = protocol.format_batch_prompt,
   parse_comment_replies = protocol.parse_comment_replies,

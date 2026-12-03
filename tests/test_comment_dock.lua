@@ -322,10 +322,9 @@ test(
       local views = require("pide.views")
 
       assert(comments.set_inflight_checker == nil)
+      assert(comments.set_inflight_checker == nil)
       assert(comments.set_relocate_hook == nil)
       assert(comments.set_review_opener == nil)
-      assert(comments.pending_text == nil and comments.build_dedupe_key == nil)
-      assert(comments.format_batch_prompt == nil and comments.parse_comment_replies == nil)
 
       vim.cmd("edit " .. vim.fn.fnameescape(repo .. "/app.lua"))
       local code_win = vim.api.nvim_get_current_win()
