@@ -11,12 +11,6 @@ local VALID_ANCHORS = { anchored = true, moved = true, outdated = true }
 local VALID_PERSISTED = { draft = true, sent = true, dismissed = true }
 local VALID_ROLES = { user = true, agent = true }
 
--- Thin forwards retained until #48 migrates untouched comment_* callers to pide.workspace.
-M.is_workspace_read_only = workspace.is_read_only
-M.relative_path = workspace.relative_path
-M.resolve_buffer_context = workspace.resolve_buffer_context
-M.resolve_base_ref = workspace.resolve_base_ref
-
 local function nil_if_json_null(v)
   if v == nil or v == vim.NIL then
     return nil

@@ -1,6 +1,5 @@
 --- Two-stage conservative comment relocation engine (ADR-0003).
-local comment_dispatch = require("pide.comment_dispatch")
-local comments = require("pide.comments")
+local comment_state = require("pide.comment_state")
 local util = require("pide.util")
 local workspace = require("pide.workspace")
 
@@ -258,7 +257,7 @@ local function to_id_set(comment_ids)
 end
 
 local function collect_file_patches(ws, rel, id_set, base_cache, patches, results_by_id)
-  local list = comments.list(ws.id, { file = rel, include_dismissed = false })
+  local list = comment_state.list(ws.id, { file = rel, include_dismissed = false })
   if #list == 0 then
     return false
   end
@@ -303,7 +302,7 @@ local function commit_relocation_batch(ws_id, patches, results_by_id, sync)
   if #patches == 0 and not sync then
     return {}
   end
-  local saved_list = comments.batch_update_relocations(ws_id, patches, { sync = sync })
+  local saved_list = comment_state.batch_update_relocations(ws_id, patches, { sync = sync })
   if not saved_list then
     return {}
   end
@@ -372,7 +371,7 @@ function M.relocate_workspace(ws_id, comment_ids, opts)
   end
 
   local id_set = to_id_set(comment_ids)
-  local list = comments.list(ws.id, { include_dismissed = false })
+  local list = comment_state.list(ws.id, { include_dismissed = false })
   local files = {}
   local seen_files = {}
   for _, c in ipairs(list) do
@@ -498,12 +497,7 @@ end
 function M.enable()
   M.reset()
 
-  -- Pre-send relocation ensures Agent always receives fresh line ranges and `anchor` state.
-  comment_dispatch.set_relocate_hook(function(ws_id, comment_ids)
-    M.relocate_workspace(ws_id, comment_ids, { sync = true })
-  end)
-
-  comment_unsub = comments.on_change(function(ev)
+  comment_unsub = comment_state.on_change(function(ev)
     if ev and ev.type == "restored" and ev.ws_id and (ev.count or 0) > 0 then
       M.relocate_workspace(ev.ws_id, nil, { sync = true })
     end
@@ -552,7 +546,6 @@ function M.reset()
     refresh_unsub()
     refresh_unsub = nil
   end
-  comment_dispatch.set_relocate_hook(nil)
 end
 
 return M

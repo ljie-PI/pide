@@ -1,7 +1,6 @@
 --- Unified anchored minimal floats for viewing, creating, editing, and following up on comments.
 local comment_format = require("pide.comment_format")
-local comment_store = require("pide.comment_store")
-local comments = require("pide.comments")
+local comment_state = require("pide.comment_state")
 local config = require("pide.config")
 local floats = require("pide.floats")
 local send_keys = require("pide.send_keys")
@@ -79,7 +78,7 @@ end
 ---@return table|nil, string|nil
 function M.open_view(comment_id, opts)
   opts = opts or {}
-  local c = comments.get(comment_id, opts.ws_id)
+  local c = comment_state.get(comment_id, opts.ws_id)
   if not c then
     return nil, "unknown comment: " .. tostring(comment_id)
   end
@@ -140,7 +139,7 @@ function M.open_view(comment_id, opts)
   vim.keymap.set("n", "q", close_view, map_opts)
 
   vim.keymap.set("n", "e", function()
-    local cur = comments.get(comment_id, ws_id)
+    local cur = comment_state.get(comment_id, ws_id)
     if not cur then
       close_view()
       return
@@ -153,7 +152,7 @@ function M.open_view(comment_id, opts)
       util.notify("Dismissed comment cannot be edited", vim.log.levels.INFO)
       return
     end
-    local rt_status = comments.inflight_status(cur)
+    local rt_status = comment_state.inflight_status(cur)
     if rt_status then
       util.notify(
         string.format("Comment is %s; wait for reply or withdraw from Queue Shelf", rt_status),
@@ -166,7 +165,7 @@ function M.open_view(comment_id, opts)
   end, map_opts)
 
   vim.keymap.set("n", "r", function()
-    local updated, err = comments.set_resolved(comment_id, ws_id)
+    local updated, err = comment_state.set_resolved(comment_id, ws_id)
     if not updated then
       util.notify("Resolve failed: " .. tostring(err), vim.log.levels.WARN)
       return
@@ -175,7 +174,7 @@ function M.open_view(comment_id, opts)
   end, map_opts)
 
   vim.keymap.set("n", "R", function()
-    local updated, err = comments.reopen(comment_id, ws_id)
+    local updated, err = comment_state.reopen(comment_id, ws_id)
     if not updated then
       util.notify("Reopen failed: " .. tostring(err), vim.log.levels.WARN)
       return
@@ -184,7 +183,7 @@ function M.open_view(comment_id, opts)
   end, map_opts)
 
   vim.keymap.set("n", "t", function()
-    local cur = comments.get(comment_id, ws_id)
+    local cur = comment_state.get(comment_id, ws_id)
     local target_tid = cur and cur.target_thread_id or nil
     session.close({ restore_focus = true })
     local _, err = tabline.open_thread(target_tid)
@@ -198,7 +197,7 @@ end
 
 local function prepare_editor_spec(opts)
   if opts.comment_id then
-    local c = comments.get(opts.comment_id, opts.ws_id)
+    local c = comment_state.get(opts.comment_id, opts.ws_id)
     if not c then
       return nil, "unknown comment: " .. tostring(opts.comment_id)
     end
@@ -208,7 +207,7 @@ local function prepare_editor_spec(opts)
     if c.persisted == "dismissed" then
       return nil, "cannot edit dismissed comment"
     end
-    if comments.inflight_status(c) then
+    if comment_state.inflight_status(c) then
       return nil, "cannot edit follow-up while queued or processing"
     end
     local loc = comment_format.format_location(c.file, c.side, c.range)
@@ -238,7 +237,7 @@ local function prepare_editor_spec(opts)
 
   local buf = (opts.buf and vim.api.nvim_buf_is_valid(opts.buf)) and opts.buf
     or vim.api.nvim_get_current_buf()
-  local buf_ctx, ctx_err = comment_store.resolve_buffer_context(buf)
+  local buf_ctx, ctx_err = workspace.resolve_buffer_context(buf)
 
   local ws = (opts.ws_id and workspace.get(opts.ws_id))
     or (buf_ctx and buf_ctx.ws)
@@ -249,7 +248,7 @@ local function prepare_editor_spec(opts)
 
   local rel_file
   if opts.file then
-    rel_file = comment_store.relative_path(ws.root, opts.file)
+    rel_file = workspace.relative_path(ws.root, opts.file)
   elseif buf_ctx then
     rel_file = buf_ctx.file
   end
@@ -389,7 +388,7 @@ function M.open_editor(opts)
 
     local saved, err
     if spec.mode == "new" then
-      saved, err = comments.create_comment({
+      saved, err = comment_state.create_comment({
         ws_id = spec.ws_id,
         buf = spec.buf,
         file = spec.file,
@@ -401,9 +400,9 @@ function M.open_editor(opts)
         base_ref = spec.base_ref,
       })
     elseif spec.mode == "edit_draft" then
-      saved, err = comments.edit_draft(spec.comment.id, text, spec.ws_id)
+      saved, err = comment_state.edit_draft(spec.comment.id, text, spec.ws_id)
     else
-      saved, err = comments.set_follow_up(spec.comment.id, text, spec.ws_id)
+      saved, err = comment_state.set_follow_up(spec.comment.id, text, spec.ws_id)
     end
 
     if not saved then
@@ -476,7 +475,7 @@ function M.open_at_cursor(ctx)
 
   local buf = (ctx.buf and vim.api.nvim_buf_is_valid(ctx.buf)) and ctx.buf
     or vim.api.nvim_win_get_buf(origin_win)
-  local buf_ctx, ctx_err = comment_store.resolve_buffer_context(buf)
+  local buf_ctx, ctx_err = workspace.resolve_buffer_context(buf)
   if not buf_ctx then
     util.notify("Comment unavailable: " .. tostring(ctx_err), vim.log.levels.WARN)
     return nil, ctx_err
@@ -491,7 +490,7 @@ function M.open_at_cursor(ctx)
   local existing
   if ctx.visual == true and start_line ~= end_line then
     local _, matches =
-      comments.find_at_line(buf_ctx.ws.id, buf_ctx.file, start_line, { side = buf_ctx.side })
+      comment_state.find_at_line(buf_ctx.ws.id, buf_ctx.file, start_line, { side = buf_ctx.side })
     for _, c in ipairs(matches) do
       if c.range.start_line == start_line and c.range.end_line == end_line then
         if
@@ -503,7 +502,7 @@ function M.open_at_cursor(ctx)
     end
   else
     existing =
-      comments.find_at_line(buf_ctx.ws.id, buf_ctx.file, start_line, { side = buf_ctx.side })
+      comment_state.find_at_line(buf_ctx.ws.id, buf_ctx.file, start_line, { side = buf_ctx.side })
   end
 
   if not existing then
@@ -535,7 +534,7 @@ function M.open_at_cursor(ctx)
 
   if
     existing.persisted == "sent"
-    and not comments.inflight_status(existing)
+    and not comment_state.inflight_status(existing)
     and type(existing.draft_follow_up) == "string"
     and vim.trim(existing.draft_follow_up) ~= ""
   then

@@ -2,8 +2,7 @@
 local comment_dispatch = require("pide.comment_dispatch")
 local comment_dock_format = require("pide.comment_dock_format")
 local comment_float = require("pide.comment_float")
-local comment_format = require("pide.comment_format")
-local comments = require("pide.comments")
+local comment_state = require("pide.comment_state")
 local floats = require("pide.floats")
 local tabline = require("pide.tabline")
 local thread = require("pide.thread")
@@ -139,14 +138,14 @@ local function render_dock(st)
       and vim.api.nvim_win_get_width(st.win)
     or DOCK_WIDTH
   local prev_id = st.entries[st.selected_idx] and st.entries[st.selected_idx].id or nil
-  local list = ws_id and comments.list(ws_id, { include_dismissed = false }) or {}
+  local list = ws_id and comment_state.list(ws_id, { include_dismissed = false }) or {}
 
   local lines, entries = comment_dock_format.render({
     comments = list,
     target_label = resolve_target_label(st, ws_id),
     width = width,
-    is_sendable = comments.is_sendable,
-    runtime_status = comment_dispatch.runtime_status,
+    is_sendable = comment_state.is_sendable,
+    runtime_status = comment_state.runtime_status,
   })
 
   st.entries = entries
@@ -209,7 +208,7 @@ local function bind_hooks()
   if comment_unsub then
     comment_unsub()
   end
-  comment_unsub = comments.on_change(function()
+  comment_unsub = comment_state.on_change(function()
     refresh_open_docks()
     views.refresh_winbars()
   end)
@@ -269,7 +268,7 @@ local function focused_comment(st)
   if not entry then
     return nil
   end
-  return comments.get(entry.id, entry.ws_id)
+  return comment_state.get(entry.id, entry.ws_id)
 end
 
 local function move_selection(st, delta)
@@ -344,11 +343,11 @@ local function action_toggle_select(st)
   if not c then
     return
   end
-  if not comments.is_sendable(c) then
+  if not comment_state.is_sendable(c) then
     util.notify("Only draft or follow-up comments can be selected", vim.log.levels.INFO)
     return
   end
-  comments.toggle_selected(c.id, c.workspace_id)
+  comment_state.toggle_selected(c.id, c.workspace_id)
 end
 
 local function action_edit_comment(st)
@@ -357,10 +356,10 @@ local function action_edit_comment(st)
     return
   end
   if c.confirmation == "resolved" then
-    util.notify(comment_format.RESOLVED_NOTICE, vim.log.levels.INFO)
+    util.notify(comment_dock_format.RESOLVED_NOTICE, vim.log.levels.INFO)
     return
   end
-  local rt_status = comments.inflight_status(c)
+  local rt_status = comment_state.inflight_status(c)
   if rt_status then
     util.notify(
       string.format("Comment is %s; wait for reply or withdraw from Queue Shelf", rt_status),
@@ -423,7 +422,7 @@ local function action_resolve_comment(st)
   if not c then
     return
   end
-  local updated, err = comments.set_resolved(c.id, c.workspace_id)
+  local updated, err = comment_state.set_resolved(c.id, c.workspace_id)
   if not updated then
     util.notify("Resolve failed: " .. tostring(err), vim.log.levels.WARN)
   end
@@ -434,7 +433,7 @@ local function action_reopen_comment(st)
   if not c then
     return
   end
-  local updated, err = comments.reopen(c.id, c.workspace_id)
+  local updated, err = comment_state.reopen(c.id, c.workspace_id)
   if not updated then
     util.notify("Reopen failed: " .. tostring(err), vim.log.levels.WARN)
   end
@@ -449,7 +448,7 @@ local function action_dismiss_comment(st)
   if cur_float and cur_float.comment_id == c.id then
     comment_float.close({ restore_focus = false })
   end
-  local updated, err = comments.dismiss(c.id, c.workspace_id)
+  local updated, err = comment_state.dismiss(c.id, c.workspace_id)
   if not updated then
     util.notify("Dismiss failed: " .. tostring(err), vim.log.levels.WARN)
   end
@@ -651,8 +650,8 @@ end
 ---@return string
 function M.winbar_segment(th)
   local ws_id = (th and th.ws_id) or resolve_ws_id()
-  local count = ws_id and #comments.list(ws_id, { include_dismissed = false }) or 0
-  return string.format("%%0@v:lua.require'pide.comment_dock'._click_toggle@Comments(%d)%%X", count)
+  local count = ws_id and #comment_state.list(ws_id, { include_dismissed = false }) or 0
+  return string.format("%%0@v:lua.require'pide.comments'._click_toggle@Comments(%d)%%X", count)
 end
 
 -- Statusline `%@` click handlers receive `(minwid, clicks, button, mods)`; discard them.
