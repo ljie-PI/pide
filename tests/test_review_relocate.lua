@@ -495,8 +495,7 @@ test(
         dock_open = true,
         dock_width = 42,
       })
-      assert(p_wide.mode == "wide" and p_wide.available_width == 78)
-      assert(p_wide.close_nav == false and p_wide.close_dock == false)
+      assert(p_wide.mode == "wide" and p_wide.available_width == 78 and p_wide.close_nav == false)
 
       local p_narrow = review.plan_layout({
         columns = 120,
@@ -505,8 +504,9 @@ test(
         dock_open = true,
         dock_width = 42,
       })
-      assert(p_narrow.mode == "narrow" and p_narrow.available_width == 77)
-      assert(p_narrow.close_nav == false and p_narrow.close_dock == false)
+      assert(
+        p_narrow.mode == "narrow" and p_narrow.available_width == 77 and p_narrow.close_nav == false
+      )
 
       local p_budget = review.plan_layout({
         columns = 160,
@@ -515,8 +515,9 @@ test(
         dock_open = true,
         dock_width = 42,
       })
-      assert(p_budget.mode == "wide" and p_budget.available_width == 117)
-      assert(p_budget.close_nav == true and p_budget.close_dock == false)
+      assert(
+        p_budget.mode == "wide" and p_budget.available_width == 117 and p_budget.close_nav == true
+      )
 
       local p_narrow3 = review.plan_layout({
         columns = 110,
@@ -525,8 +526,11 @@ test(
         dock_open = true,
         dock_width = 42,
       })
-      assert(p_narrow3.mode == "narrow" and p_narrow3.available_width == 34)
-      assert(p_narrow3.close_nav == false and p_narrow3.close_dock == false)
+      assert(
+        p_narrow3.mode == "narrow"
+          and p_narrow3.available_width == 34
+          and p_narrow3.close_nav == false
+      )
 
       -- Create disk change on app.lua AND unsaved dirty [+] change on helper.lua.
       vim.fn.writefile(
@@ -1327,10 +1331,11 @@ test(
 )
 
 test(
-  "Round-1 regression: stacking <leader>at Tree over :PideReview and popping restores Diff",
+  "Round-1 regression: stacking <leader>at Tree & <leader>am Merge over :PideReview restores Diff",
   function()
     with_workspace("review-stack-tree", function(ws, repo)
       local keys = require("pide.keys")
+      local merge = require("pide.merge")
       local review = require("pide.review")
       local thread = require("pide.thread")
       local thread_tree = require("pide.thread_tree")
@@ -1396,6 +1401,34 @@ test(
         vim.api.nvim_buf_get_lines(resumed.base_buf, 0, 1, false)[1] == "local M = {}",
         "must restore live Base buffer rather than empty placeholder frame.buf"
       )
+
+      -- Stack <leader>am (Handoff Merge wizard) over resumed :PideReview.
+      keys.arm_leader_seq()
+      keys.dispatch_key("m")
+
+      assert(merge.current_wizard() ~= nil, "Handoff Merge wizard must open over Review")
+      assert(review.current() == nil, "Review must suspend while Merge wizard is on top")
+      assert(
+        vim.o.diffopt == "internal,filler,closeoff",
+        "suspending Review for <leader>am must immediately restore global diffopt"
+      )
+      assert(view_stack.depth() == 2)
+
+      -- Pop Merge wizard via `q` -> cleanly resumes :PideReview and re-applies diffopt!
+      vim.api.nvim_feedkeys("q", "tx", false)
+
+      assert(merge.current_wizard() == nil)
+      assert(view_stack.depth() == 1)
+      resumed = assert(review.current(), "popping Merge wizard must resume :PideReview")
+      assert(resumed.layout == "wide")
+      assert(resumed.files[resumed.file_idx].path == "helper.lua")
+      assert(vim.wo[resumed.base_win].diff == true and vim.wo[resumed.mod_win].diff == true)
+      assert(
+        vim.o.diffopt:find("inline:char", 1, true) ~= nil,
+        "resuming Review after <leader>am must re-apply diffopt"
+      )
+      assert(vim.api.nvim_get_current_win() == resumed.base_win)
+      assert(vim.api.nvim_win_get_cursor(resumed.base_win)[1] == 3)
 
       review.close()
       assert(review.current() == nil and view_stack.depth() == 0)
@@ -1573,9 +1606,11 @@ test("Round-2 regression: background-tab buffer_guard refresh never steals Tab 1
       { "local a = 1", "local b = 55", "local c = 3", "return a + b + c" },
       ws2.root .. "/app.lua"
     )
+    vim.o.diffopt = "internal,filler,closeoff"
     review.set_columns_override(140)
     local st2 = assert(review.open({ file = "app.lua" }))
     assert(st2.tab == tab2)
+    assert(vim.o.diffopt:find("inline:char", 1, true) ~= nil)
 
     -- Return focus to Tab 1 and trigger an external refresh on Tab 2's workspace.
     vim.api.nvim_set_current_tabpage(tab1)
@@ -1601,7 +1636,16 @@ test("Round-2 regression: background-tab buffer_guard refresh never steals Tab 1
       end
     end
     assert(found, "entering Tab 2 must flush deferred external refresh")
-    review.close(tab2)
+
+    -- Closing Tab 2 via :tabclose cleans up closed-tab Review session and restores diffopt.
+    vim.cmd("tabclose")
+    assert(not vim.api.nvim_tabpage_is_valid(tab2), "tab2 must be closed")
+    assert(review.current(tab2) == nil, "tab_session.on_tab_closed must clear closed tab Review")
+    assert(review.close(tab2) == false, "closed tab must have no lingering active Review session")
+    assert(
+      vim.o.diffopt == "internal,filler,closeoff",
+      "closing tabpage hosting Review must restore global diffopt"
+    )
   end)
 end)
 

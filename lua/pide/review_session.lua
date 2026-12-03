@@ -1,7 +1,11 @@
 --- Private `:PideReview` session state, pure layout planner, winbar formatting, and rendering.
+local comment_dock = require("pide.comment_dock")
 local nav = require("pide.nav")
 local review_diff = require("pide.review_diff")
+local tabline = require("pide.tabline")
 local util = require("pide.util")
+local view_stack = require("pide.view_stack")
+local workspace = require("pide.workspace")
 
 local M = {}
 
@@ -16,8 +20,11 @@ local DEFAULT_HANDLERS = {
 }
 
 local columns_override = nil
+
+---@type table<PideReviewSession, table>
 local states = setmetatable({}, { __mode = "k" })
 
+---@class PideReviewSession
 local Session = {}
 Session.__index = Session
 
@@ -52,15 +59,37 @@ Session.__index = Session
 ---@field mode "wide"|"narrow"
 ---@field available_width integer
 ---@field close_nav boolean
----@field close_dock boolean
 
----@class PideReviewApplyOpts
+---@class PideReviewRenderOpts
 ---@field focus_side? "base"|"modified"
 ---@field line? integer
 ---@field col? integer
----@field bind_readonly_keys? fun(buf: integer)
 ---@field preserve_panel_focus? boolean
 ---@field preserve_focus? boolean
+
+---@class PideReviewReopenOpts
+---@field file? string
+---@field side? "base"|"modified"
+---@field line? integer
+---@field base_ref? string
+---@field diff_tab_id? string
+
+---@class PideReviewSuspendedState
+---@field ws_id string
+---@field file string|nil
+---@field side "base"|"modified"
+---@field line integer
+---@field col integer
+
+---@class PideReviewFrameSnapshot
+---@field ws_id? string
+---@field active_tab_idx? integer
+---@field bufnr? integer
+
+---@class PideReviewFrame
+---@field win integer
+---@field buf integer
+---@field snapshot? PideReviewFrameSnapshot
 
 ---@class PideReviewSnapshot
 ---@field tab integer
@@ -70,7 +99,7 @@ Session.__index = Session
 ---@field file_idx integer
 ---@field narrow_side "base"|"modified"
 ---@field layout "wide"|"narrow"|nil
----@field primary_win integer
+---@field primary_win integer|nil
 ---@field base_win integer|nil
 ---@field mod_win integer|nil
 ---@field base_buf integer|nil
@@ -84,10 +113,13 @@ Session.__index = Session
 ---@field base_ref string
 ---@field files PideReviewFileEntry[]
 ---@field file_idx? integer
+---@field requested_rel? string
+---@field pin_base_ref? string
 ---@field narrow_side? "base"|"modified"
 ---@field primary_win integer
----@field frame table
+---@field frame PideReviewFrame
 ---@field pre_dock_open? boolean
+---@field bind_readonly_keys? fun(buf: integer)
 
 ---@param cols integer|nil
 function M.set_columns_override(cols)
@@ -163,7 +195,6 @@ function M.plan_layout(opts)
   local available = math.max(0, total_cols - nav_cols - dock_cols - extra_cols)
   local mode = available < M.NARROW_THRESHOLD and "narrow" or "wide"
   local close_nav = false
-  local close_dock = false
 
   local narrow_cols = tonumber(opts.total_columns)
     or (1 + (nav_open and 1 or 0) + (dock_open and 1 or 0))
@@ -179,7 +210,6 @@ function M.plan_layout(opts)
     mode = mode,
     available_width = available,
     close_nav = close_nav,
-    close_dock = close_dock,
   }
 end
 
@@ -333,7 +363,6 @@ local function count_layout_columns(node)
   return 0
 end
 
--- Collect adjacent vertical side splits (+ 1 separator column per sibling branch).
 local function collect_side_metrics(node, code_wins, nav_win)
   local metrics = {
     nav_open = false,
@@ -419,7 +448,7 @@ local function measure_layout_inputs(tab, st)
 end
 
 ---@param tabpage? integer
----@param session? table
+---@param session? PideReviewSession
 ---@return integer
 function M.effective_code_width(tabpage, session)
   local tab = tabpage or vim.api.nvim_get_current_tabpage()
@@ -570,26 +599,26 @@ local function refresh_winbars(st)
   end
 end
 
-local function open_base_for_session(st, ws, entry, base_ref, bind_readonly_keys)
+local function open_base_for_session(st, ws, entry, base_ref)
   local opened = review_diff.open_base_buf({
     tab = st.tab,
     ws = ws,
     path = entry.path,
     base_ref = base_ref,
     base_data = get_cached_base(st, ws, entry.path, base_ref),
-    bind_readonly_keys = bind_readonly_keys,
+    bind_readonly_keys = st.bind_readonly_keys,
   })
   st.scratch_bufs[opened.buf] = true
   return opened.buf
 end
 
-local function open_modified_for_session(st, ws, entry, base_ref, bind_readonly_keys)
+local function open_modified_for_session(st, ws, entry, base_ref)
   local opened = review_diff.open_modified_buf({
     tab = st.tab,
     ws = ws,
     path = entry.path,
     base_ref = base_ref,
-    bind_readonly_keys = bind_readonly_keys,
+    bind_readonly_keys = st.bind_readonly_keys,
   })
   if opened.is_scratch then
     st.scratch_bufs[opened.buf] = true
@@ -622,15 +651,14 @@ local function apply_narrow_layout(st, ws, entry, base_ref, opts)
 
   local target_buf, is_scratch
   if side == "base" then
-    target_buf = open_base_for_session(st, ws, entry, base_ref, opts.bind_readonly_keys)
+    target_buf = open_base_for_session(st, ws, entry, base_ref)
     is_scratch = true
     st.base_buf = target_buf
     st.mod_buf = nil
     st.base_win = primary_win
     st.mod_win = nil
   else
-    target_buf, is_scratch =
-      open_modified_for_session(st, ws, entry, base_ref, opts.bind_readonly_keys)
+    target_buf, is_scratch = open_modified_for_session(st, ws, entry, base_ref)
     st.mod_buf = target_buf
     st.base_buf = nil
     st.mod_win = primary_win
@@ -657,8 +685,7 @@ local function apply_wide_layout(st, ws, entry, base_ref, opts)
   disable_diff_in_win(st.mod_win, tab)
   vim.o.diffopt = review_diff.ensure_diffopt(vim.o.diffopt)
 
-  local mod_buf, mod_is_scratch =
-    open_modified_for_session(st, ws, entry, base_ref, opts.bind_readonly_keys)
+  local mod_buf, mod_is_scratch = open_modified_for_session(st, ws, entry, base_ref)
   st.mod_buf = mod_buf
   st.mod_win = primary_win
 
@@ -675,7 +702,7 @@ local function apply_wide_layout(st, ws, entry, base_ref, opts)
     st.base_win = vim.api.nvim_get_current_win()
   end
 
-  local base_buf = open_base_for_session(st, ws, entry, base_ref, opts.bind_readonly_keys)
+  local base_buf = open_base_for_session(st, ws, entry, base_ref)
   st.base_buf = base_buf
   set_win_buf_safely(st.base_win, base_buf)
   vim.w[st.base_win].pide_review_win = true
@@ -712,6 +739,89 @@ local function finalize_focus_and_cursor(result, opts, keep_prev_focus, prev_win
     vim.api.nvim_set_current_win(result.win)
   elseif is_valid_win_in_tab(prev_win, tab) then
     vim.api.nvim_set_current_win(prev_win)
+  end
+end
+
+local function render_session(st, ws, opts, precomputed_plan)
+  opts = opts or {}
+  local tab = st.tab
+  local entry = st.files[st.file_idx]
+  if not entry then
+    return nil
+  end
+
+  local prev_win = vim.api.nvim_get_current_win()
+  local keep_prev_focus = (opts.preserve_focus == true and is_valid_win_in_tab(prev_win, tab))
+    or (
+      opts.preserve_panel_focus == true
+      and is_valid_win_in_tab(prev_win, tab)
+      and vim.w[prev_win].pide_panel == true
+    )
+
+  local plan = precomputed_plan or plan_for_session(st)
+  local base_ref = st.file_base_refs[entry.path] or st.base_ref
+  if not is_valid_win_in_tab(st.primary_win, tab) then
+    return nil
+  end
+
+  st.in_sync = true
+  local ok, result = pcall(function()
+    local target = plan.mode == "narrow" and apply_narrow_layout(st, ws, entry, base_ref, opts)
+      or apply_wide_layout(st, ws, entry, base_ref, opts)
+    finalize_focus_and_cursor(target, opts, keep_prev_focus, prev_win, tab)
+    return target
+  end)
+  st.in_sync = false
+
+  if not ok then
+    error(result)
+  end
+  return result
+end
+
+local function pin_current_base_ref(st, ws, base_ref)
+  if not base_ref or not ws then
+    return
+  end
+  local entry = st.files[st.file_idx]
+  local resolved_sha = workspace.resolve_base_ref(ws.root, base_ref)
+  if entry and resolved_sha then
+    st.file_base_refs[entry.path] = resolved_sha
+  end
+end
+
+local function target_overlaps_workspace(target, ws)
+  if type(target) == "string" then
+    local real_target = util.normalize_path(target)
+    return util.is_normalized_path_within(ws.root, real_target)
+      or util.is_normalized_path_within(real_target, ws.root)
+  end
+  if type(target) == "table" then
+    for _, path in ipairs(target) do
+      if type(path) == "string" and workspace.relative_path(ws.root, path) ~= nil then
+        return true
+      end
+    end
+  end
+  return false
+end
+
+local function restore_dock_state(tab, want_open)
+  if not vim.api.nvim_tabpage_is_valid(tab) then
+    return
+  end
+  local focus_win = vim.api.nvim_get_current_win()
+  local cur_dock = comment_dock.current()
+  if want_open and not cur_dock then
+    comment_dock.open()
+    if is_valid_win_in_tab(focus_win, tab) then
+      pcall(vim.api.nvim_set_current_win, focus_win)
+    end
+  elseif not want_open and cur_dock then
+    comment_dock.close(tab, { restore_focus = false })
+    if is_valid_win_in_tab(focus_win, tab) then
+      pcall(vim.api.nvim_set_current_win, focus_win)
+    end
   end
 end
 
@@ -759,6 +869,9 @@ end
 
 local function teardown_windows(st, opts)
   opts = opts or {}
+  if st.closed then
+    return
+  end
   local tab = st.tab
   local closing_win = opts.closing_win
 
@@ -817,20 +930,25 @@ local function teardown_windows(st, opts)
     delete_scratch_bufs(st)
     reset_window_refs(st)
   end)
+  if not opts.suspend then
+    st.closed = true
+    st.primary_win = nil
+  end
   st.in_sync = false
 end
 
 ---@param opts PideReviewSessionOpts
----@return table
+---@return PideReviewSession
 function M.new(opts)
   local self = setmetatable({}, Session)
-  states[self] = {
+  local files = opts.files or {}
+  local st = {
     tab = opts.tab,
     ws_id = opts.ws_id,
     base_ref = opts.base_ref,
     file_base_refs = {},
-    files = opts.files or {},
-    file_idx = opts.file_idx or 1,
+    files = files,
+    file_idx = opts.file_idx or find_file_index(files, opts.requested_rel) or 1,
     narrow_side = opts.narrow_side or "modified",
     layout = nil,
     primary_win = opts.primary_win,
@@ -840,115 +958,86 @@ function M.new(opts)
     mod_buf = nil,
     frame = opts.frame,
     pre_dock_open = opts.pre_dock_open == true,
+    bind_readonly_keys = opts.bind_readonly_keys,
     base_cache = {},
     tagged_mod_bufs = {},
     diff_marked_bufs = {},
     scratch_bufs = {},
     in_sync = false,
     suspended = false,
+    closed = false,
     needs_refresh = false,
   }
+  if opts.pin_base_ref then
+    pin_current_base_ref(st, workspace.get(opts.ws_id), opts.pin_base_ref)
+  end
+  states[self] = st
   return self
 end
 
----@return integer
-function Session:tab()
-  return states[self].tab
-end
-
----@return string
-function Session:ws_id()
-  return states[self].ws_id
-end
-
----@return table
-function Session:frame()
-  return states[self].frame
-end
-
----@return boolean
-function Session:pre_dock_open()
-  return states[self].pre_dock_open
-end
-
----@return boolean
-function Session:is_suspended()
-  return states[self].suspended
-end
-
----@return boolean
-function Session:is_in_sync()
-  return states[self].in_sync
-end
-
----@return boolean
-function Session:is_primary_valid()
-  local st = states[self]
-  return is_valid_win_in_tab(st.primary_win, st.tab)
-end
-
----@return boolean
-function Session:needs_refresh()
-  return states[self].needs_refresh
-end
-
----@param flag boolean
-function Session:mark_needs_refresh(flag)
-  states[self].needs_refresh = flag == true
-end
-
----@return "base"|"modified"
-function Session:narrow_side()
-  return states[self].narrow_side
-end
-
----@return string|nil
-function Session:current_file_path()
-  local st = states[self]
-  local entry = st.files[st.file_idx]
-  return entry and entry.path or nil
-end
-
----@param win integer
----@return boolean
-function Session:owns_window(win)
-  local st = states[self]
-  return win == st.base_win or win == st.mod_win or win == st.primary_win
-end
-
----@param buf integer
----@return boolean
-function Session:is_narrow_modified_buf(buf)
-  local st = states[self]
-  return st.layout == "narrow" and st.narrow_side == "modified" and st.mod_buf == buf
-end
-
----@param resolved_sha string|nil
-function Session:pin_current_base_ref(resolved_sha)
-  local st = states[self]
-  local entry = st.files[st.file_idx]
-  if entry and resolved_sha then
-    st.file_base_refs[entry.path] = resolved_sha
+local function active_ws(st)
+  if st.closed then
+    return nil
   end
+  return workspace.get(st.ws_id)
 end
 
----@param latest_head string|nil
----@return string
-function Session:update_base_ref(latest_head)
+local function can_auto_refresh(st)
+  return not st.closed
+    and not st.suspended
+    and not st.in_sync
+    and vim.api.nvim_tabpage_is_valid(st.tab)
+    and is_valid_win_in_tab(st.primary_win, st.tab)
+end
+
+---@return boolean
+function Session:is_visible()
   local st = states[self]
+  return not st.closed and not st.suspended and is_valid_win_in_tab(st.primary_win, st.tab)
+end
+
+---@param opts? PideReviewRenderOpts
+---@return { win: integer, buf: integer }|nil
+function Session:render(opts)
+  local st = states[self]
+  local ws = active_ws(st)
+  if not ws then
+    return nil
+  end
+  return render_session(st, ws, opts)
+end
+
+---@param requested_rel? string
+---@return boolean
+function Session:refresh_files(requested_rel)
+  local st = states[self]
+  local ws = active_ws(st)
+  if not ws then
+    return false
+  end
+
+  local latest_head = workspace.resolve_base_ref(ws.root)
   if latest_head and latest_head ~= st.base_ref then
     st.base_ref = latest_head
     st.base_cache = {}
   end
-  return st.base_ref
-end
 
----@param files PideReviewFileEntry[]
----@param requested_rel? string
-function Session:apply_file_list(files, requested_rel)
-  local st = states[self]
   local prev_path = st.files[st.file_idx] and st.files[st.file_idx].path or nil
-  st.files = files
+  local discovered = review_diff.discover_changes(ws, {
+    file = requested_rel,
+    base_ref = st.base_ref,
+  })
+  if not discovered and prev_path then
+    discovered = review_diff.discover_changes(ws, {
+      file = prev_path,
+      base_ref = st.base_ref,
+    })
+  end
+  if not discovered then
+    return false
+  end
+
+  st.files = discovered.files
   local next_idx = find_file_index(st.files, requested_rel)
     or find_file_index(st.files, prev_path)
     or 1
@@ -956,13 +1045,132 @@ function Session:apply_file_list(files, requested_rel)
     untag_session_modified_bufs(st)
   end
   st.file_idx = next_idx
+  return true
+end
+
+---@param ws_id string
+---@param opts? PideReviewReopenOpts
+---@return "reopened"|"stale"|"none", PideReviewSnapshot|nil
+function Session:try_reopen(ws_id, opts)
+  opts = opts or {}
+  local st = states[self]
+  if st.suspended and st.ws_id == ws_id then
+    while st.suspended and view_stack.top(st.tab) and view_stack.top(st.tab) ~= st.frame do
+      view_stack.pop_view(st.tab)
+    end
+  end
+  if st.closed or not is_valid_win_in_tab(st.primary_win, st.tab) then
+    return "stale", nil
+  end
+  if st.ws_id ~= ws_id or st.suspended or view_stack.top(st.tab) ~= st.frame then
+    return "none", nil
+  end
+
+  local ws = active_ws(st)
+  if not ws then
+    return "stale", nil
+  end
+  self:refresh_files(opts.file)
+  pin_current_base_ref(st, ws, opts.base_ref)
+  render_session(st, ws, {
+    focus_side = opts.side or st.narrow_side or "modified",
+    line = opts.line,
+  })
+  if opts.diff_tab_id then
+    tabline.set_active_diff_tab(ws.id, opts.diff_tab_id)
+  end
+  return "reopened", self:snapshot()
+end
+
+---@param target string|string[]
+---@param cur_tab? integer
+---@return boolean refreshed
+function Session:handle_external_refresh(target, cur_tab)
+  local st = states[self]
+  if not can_auto_refresh(st) then
+    return false
+  end
+  local ws = active_ws(st)
+  if not ws or not target_overlaps_workspace(target, ws) then
+    return false
+  end
+  local active_tab = cur_tab or vim.api.nvim_get_current_tabpage()
+  if st.tab ~= active_tab then
+    -- Defer background-tab review re-render until TabEnter so focus never jumps tabs.
+    st.needs_refresh = true
+    return false
+  end
+  if not self:refresh_files(nil) then
+    return false
+  end
+  st.needs_refresh = false
+  render_session(st, ws, { focus_side = st.narrow_side, preserve_focus = true })
+  return true
+end
+
+---@return boolean refreshed
+function Session:flush_deferred_refresh()
+  local st = states[self]
+  if not st.needs_refresh or not can_auto_refresh(st) then
+    return false
+  end
+  st.needs_refresh = false
+  local ws = active_ws(st)
+  if not ws or not self:refresh_files(nil) then
+    return false
+  end
+  render_session(st, ws, { focus_side = st.narrow_side, preserve_focus = true })
+  return true
+end
+
+---@param buf integer
+function Session:handle_text_changed(buf)
+  local st = states[self]
+  if
+    st.closed
+    or st.in_sync
+    or st.suspended
+    or st.layout ~= "narrow"
+    or st.narrow_side ~= "modified"
+    or st.mod_buf ~= buf
+    or not vim.api.nvim_tabpage_is_valid(st.tab)
+  then
+    return
+  end
+  local ws = active_ws(st)
+  if ws then
+    render_session_narrow_markers(st, ws)
+  end
+end
+
+---@param closed_win integer
+---@return boolean handled
+function Session:handle_win_closed(closed_win)
+  local st = states[self]
+  if
+    st.closed
+    or st.in_sync
+    or st.suspended
+    or (closed_win ~= st.base_win and closed_win ~= st.mod_win and closed_win ~= st.primary_win)
+  then
+    return false
+  end
+  view_stack.drop_frame(st.tab, st.frame)
+  teardown_windows(st, { closing_win = closed_win })
+  pcall(vim.cmd, "redrawtabline")
+  return true
 end
 
 ---@param rel_path string
 ---@return boolean
 function Session:select_file(rel_path)
   local st = states[self]
-  local idx = find_file_index(st.files, rel_path)
+  local ws = active_ws(st)
+  if not ws then
+    return false
+  end
+  local rel = workspace.relative_path(ws.root, rel_path) or rel_path
+  local idx = find_file_index(st.files, rel)
   if not idx then
     return false
   end
@@ -970,6 +1178,7 @@ function Session:select_file(rel_path)
     untag_session_modified_bufs(st)
     st.file_idx = idx
   end
+  render_session(st, ws, { focus_side = st.narrow_side })
   return true
 end
 
@@ -977,7 +1186,8 @@ end
 ---@return boolean
 function Session:step_file(delta)
   local st = states[self]
-  if #st.files == 0 then
+  local ws = #st.files > 0 and active_ws(st) or nil
+  if not ws then
     return false
   end
   local next_idx = ((st.file_idx - 1 + delta) % #st.files) + 1
@@ -985,56 +1195,60 @@ function Session:step_file(delta)
     untag_session_modified_bufs(st)
     st.file_idx = next_idx
   end
+  render_session(st, ws, { focus_side = st.narrow_side })
   return true
 end
 
----@param ws table
----@param opts? PideReviewApplyOpts
+---@param side "base"|"modified"
+---@param line? integer
 ---@return { win: integer, buf: integer }|nil
-function Session:render(ws, opts)
-  opts = opts or {}
+function Session:focus_side(side, line)
   local st = states[self]
-  local tab = st.tab
-  local entry = st.files[st.file_idx]
-  if not entry then
+  local ws = active_ws(st)
+  if not ws then
     return nil
   end
-
-  local prev_win = vim.api.nvim_get_current_win()
-  local keep_prev_focus = (opts.preserve_focus == true and is_valid_win_in_tab(prev_win, tab))
-    or (
-      opts.preserve_panel_focus == true
-      and is_valid_win_in_tab(prev_win, tab)
-      and vim.w[prev_win].pide_panel == true
-    )
-
-  local plan = plan_for_session(st)
-  local base_ref = st.file_base_refs[entry.path] or st.base_ref
-  if not is_valid_win_in_tab(st.primary_win, tab) then
-    return nil
-  end
-
-  st.in_sync = true
-  local ok, result = pcall(function()
-    local target = plan.mode == "narrow" and apply_narrow_layout(st, ws, entry, base_ref, opts)
-      or apply_wide_layout(st, ws, entry, base_ref, opts)
-    finalize_focus_and_cursor(target, opts, keep_prev_focus, prev_win, tab)
-    return target
-  end)
-  st.in_sync = false
-
-  if not ok then
-    error(result)
-  end
-  return result
+  local target_side = side == "base" and "base" or "modified"
+  st.narrow_side = target_side
+  return render_session(st, ws, {
+    focus_side = target_side,
+    line = line,
+  })
 end
 
----@param ws table
----@param opts? { bind_readonly_keys?: fun(buf: integer), preserve_panel_focus?: boolean }
-function Session:sync_layout(ws, opts)
+---@return "base"|"modified"|nil
+function Session:toggle_side()
+  local st = states[self]
+  local ws = active_ws(st)
+  if not ws then
+    return nil
+  end
+  if st.layout == "wide" then
+    local cur = vim.api.nvim_get_current_win()
+    local next_side = (cur == st.base_win) and "modified" or "base"
+    st.narrow_side = next_side
+    local target_win = next_side == "base" and st.base_win or st.mod_win
+    if is_valid_win_in_tab(target_win, st.tab) then
+      vim.api.nvim_set_current_win(target_win)
+    end
+    return next_side
+  end
+
+  local next_side = st.narrow_side == "base" and "modified" or "base"
+  st.narrow_side = next_side
+  render_session(st, ws, { focus_side = next_side })
+  return next_side
+end
+
+---@param opts? { preserve_panel_focus?: boolean }
+function Session:sync_layout(opts)
   opts = opts or {}
   local st = states[self]
-  if st.in_sync or st.suspended or not is_valid_win_in_tab(st.primary_win, st.tab) then
+  if not can_auto_refresh(st) then
+    return
+  end
+  local ws = active_ws(st)
+  if not ws then
     return
   end
 
@@ -1054,60 +1268,16 @@ function Session:sync_layout(ws, opts)
       focus_side = "modified"
     end
   end
-  self:render(ws, {
+  render_session(st, ws, {
     focus_side = focus_side,
-    bind_readonly_keys = opts.bind_readonly_keys,
     preserve_panel_focus = opts.preserve_panel_focus == true,
-  })
+  }, plan)
 end
 
----@param ws table
----@param side "base"|"modified"
----@param line? integer
----@param bind_readonly_keys? fun(buf: integer)
----@return { win: integer, buf: integer }|nil
-function Session:focus_side(ws, side, line, bind_readonly_keys)
-  local st = states[self]
-  local target_side = side == "base" and "base" or "modified"
-  st.narrow_side = target_side
-  return self:render(ws, {
-    focus_side = target_side,
-    line = line,
-    bind_readonly_keys = bind_readonly_keys,
-  })
-end
-
----@param ws table
----@param bind_readonly_keys? fun(buf: integer)
----@return "base"|"modified"
-function Session:toggle_side(ws, bind_readonly_keys)
-  local st = states[self]
-  if st.layout == "wide" then
-    local cur = vim.api.nvim_get_current_win()
-    local next_side = (cur == st.base_win) and "modified" or "base"
-    st.narrow_side = next_side
-    local target_win = next_side == "base" and st.base_win or st.mod_win
-    if is_valid_win_in_tab(target_win, st.tab) then
-      vim.api.nvim_set_current_win(target_win)
-    end
-    return next_side
-  end
-
-  local next_side = st.narrow_side == "base" and "modified" or "base"
-  st.narrow_side = next_side
-  self:render(ws, { focus_side = next_side, bind_readonly_keys = bind_readonly_keys })
-  return next_side
-end
-
----@param ws table
-function Session:refresh_narrow_markers(ws)
-  render_session_narrow_markers(states[self], ws)
-end
-
----@return table|nil
+---@return PideReviewSuspendedState|nil
 function Session:suspend()
   local st = states[self]
-  if st.suspended then
+  if st.closed or st.suspended then
     return nil
   end
 
@@ -1138,17 +1308,58 @@ function Session:suspend()
   }
 
   st.suspended = true
-  teardown_windows(st)
+  teardown_windows(st, { suspend = true })
   return saved
 end
 
+---@param saved? PideReviewSuspendedState
 ---@param win integer
----@param side? "base"|"modified"
-function Session:begin_resume(win, side)
+---@param diff_tab_id? string
+---@return boolean resumed
+function Session:resume(saved, win, diff_tab_id)
   local st = states[self]
+  local ws = workspace.get(st.ws_id)
+  if st.closed or not ws or not is_valid_win_in_tab(win, st.tab) then
+    teardown_windows(st)
+    return false
+  end
+
   st.suspended = false
   st.primary_win = win
-  st.narrow_side = side or st.narrow_side or "modified"
+  st.narrow_side = (saved and saved.side) or st.narrow_side or "modified"
+
+  self:refresh_files(saved and saved.file or nil)
+  render_session(st, ws, {
+    focus_side = st.narrow_side,
+    line = saved and saved.line or nil,
+    col = saved and saved.col or nil,
+  })
+  if diff_tab_id then
+    tabline.set_active_diff_tab(st.ws_id, diff_tab_id)
+  end
+  return true
+end
+
+---@return "popped"|"dropped"
+function Session:close_teardown()
+  local st = states[self]
+  if view_stack.top(st.tab) == st.frame then
+    view_stack.pop_view(st.tab)
+    return "popped"
+  end
+  view_stack.drop_frame(st.tab, st.frame)
+  teardown_windows(st)
+  restore_dock_state(st.tab, st.pre_dock_open)
+  return "dropped"
+end
+
+---@param popped? PideReviewFrame
+function Session:restore_after_pop(popped)
+  local st = states[self]
+  restore_dock_state(st.tab, st.pre_dock_open)
+  if popped and popped.snapshot and popped.snapshot.active_tab_idx then
+    tabline.set_active_index(popped.snapshot.ws_id, popped.snapshot.active_tab_idx)
+  end
 end
 
 ---@param opts? { closing_win?: integer }
