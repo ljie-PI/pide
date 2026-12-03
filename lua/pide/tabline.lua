@@ -357,20 +357,14 @@ end
 ---@param id string
 function M.set_active_diff_tab(ws_id, id)
   local target_ws = ws_id or current_ws_id()
-  if not target_ws then
-    return
-  end
-  local list = tabs_by_ws[target_ws]
+  local list = target_ws and tabs_by_ws[target_ws] or nil
   if not list then
     return
   end
   local idx = find_tab(list, function(t)
     return t.kind == "diff" and t.id == id
   end)
-  if idx then
-    active_idx_by_ws[target_ws] = idx
-    pcall(vim.cmd, "redrawtabline")
-  end
+  M.set_active_index(target_ws, idx)
 end
 
 ---@param idx integer

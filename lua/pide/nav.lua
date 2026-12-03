@@ -27,6 +27,26 @@ local panels = {
 local panel_augroup = nil
 local thread_event_unsub = nil
 local tab_after_unsub = nil
+local toggle_listeners = {}
+
+local function emit_toggle(ev)
+  for _, fn in ipairs(vim.list_slice(toggle_listeners)) do
+    pcall(fn, ev)
+  end
+end
+
+---@param fn fun(ev: { kind: "nav"|"shelf", open: boolean, tab: integer })
+---@return fun() unsubscribe
+function M.on_toggle(fn)
+  table.insert(toggle_listeners, fn)
+  return function()
+    for i = #toggle_listeners, 1, -1 do
+      if toggle_listeners[i] == fn then
+        table.remove(toggle_listeners, i)
+      end
+    end
+  end
+end
 
 local function is_valid_win_in_tab(win, tab)
   return win ~= nil and vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_tabpage(win) == tab
@@ -214,7 +234,8 @@ local function close_panel(kind, tabpage, restore_focus)
     return false
   end
   local origin = st.origin_win
-  if is_valid_win_in_tab(st.win, tab) and #vim.api.nvim_tabpage_list_wins(tab) > 1 then
+  local was_open = is_valid_win_in_tab(st.win, tab)
+  if was_open and #vim.api.nvim_tabpage_list_wins(tab) > 1 then
     pcall(vim.api.nvim_win_close, st.win, true)
   end
   st.win = nil
@@ -223,6 +244,9 @@ local function close_panel(kind, tabpage, restore_focus)
   end
   if SPECS[kind].refresh_winbars then
     views.refresh_winbars(tab)
+  end
+  if was_open then
+    emit_toggle({ kind = kind, open = false, tab = tab })
   end
   return true
 end
@@ -274,6 +298,7 @@ local function open_panel(kind)
   if spec.refresh_winbars then
     views.refresh_winbars(tab)
   end
+  emit_toggle({ kind = kind, open = true, tab = tab })
   return st
 end
 
@@ -287,8 +312,8 @@ local function toggle_panel(kind)
   return open_panel(kind)
 end
 
-local function current_panel(kind)
-  local tab = vim.api.nvim_get_current_tabpage()
+local function current_panel(kind, tabpage)
+  local tab = tabpage or vim.api.nvim_get_current_tabpage()
   local st = panels[kind][tab]
   if st and is_valid_win_in_tab(st.win, tab) then
     return st
@@ -376,17 +401,20 @@ function M.toggle_queue_shelf()
   return toggle_panel("shelf")
 end
 
+---@param tabpage? integer
 ---@return table|nil
-function M.current_nav()
-  return current_panel("nav")
+function M.current_nav(tabpage)
+  return current_panel("nav", tabpage)
 end
 
+---@param tabpage? integer
 ---@return table|nil
-function M.current_queue_shelf()
-  return current_panel("shelf")
+function M.current_queue_shelf(tabpage)
+  return current_panel("shelf", tabpage)
 end
 
 function M.reset()
+  toggle_listeners = {}
   if thread_event_unsub then
     thread_event_unsub()
     thread_event_unsub = nil

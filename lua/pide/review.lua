@@ -1,11 +1,14 @@
 --- `:PideReview` uncommitted Diff controller, file navigation, and Comment Dock integration.
+local buffer_guard = require("pide.buffer_guard")
 local comment_dock = require("pide.comment_dock")
 local comment_store = require("pide.comment_store")
 local nav = require("pide.nav")
+local review_diff = require("pide.review_diff")
 local review_layout = require("pide.review_layout")
 local tabline = require("pide.tabline")
 local util = require("pide.util")
 local view_stack = require("pide.view_stack")
+local views = require("pide.views")
 local workspace = require("pide.workspace")
 
 local M = {}
@@ -14,15 +17,26 @@ local REVIEW_TAB_ID = "review"
 
 local active_reviews = {}
 local saved_diffopt = nil
-local resize_augroup = nil
+local review_augroup = nil
 local dock_toggle_unsub = nil
+local nav_toggle_unsub = nil
+local refresh_unsub = nil
 
 local function is_valid_win_in_tab(win, tab)
   return win ~= nil and vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_tabpage(win) == tab
 end
 
+local function has_visible_review()
+  for _, st in pairs(active_reviews) do
+    if not st.suspended then
+      return true
+    end
+  end
+  return false
+end
+
 local function restore_diffopt_if_idle()
-  if next(active_reviews) == nil and saved_diffopt ~= nil then
+  if not has_visible_review() and saved_diffopt ~= nil then
     vim.o.diffopt = saved_diffopt
     saved_diffopt = nil
   end
@@ -69,28 +83,182 @@ local function render_review(st, opts)
   return review_layout.apply_layout(st, ws, {
     focus_side = opts.focus_side,
     line = opts.line,
+    col = opts.col,
     bind_readonly_keys = bind_readonly_keys(st.tab),
     preserve_panel_focus = opts.preserve_panel_focus,
+    preserve_focus = opts.preserve_focus,
   }),
     nil
 end
 
+local function target_overlaps_workspace(target, ws)
+  if type(target) == "string" then
+    local real_target = util.normalize_path(target)
+    return util.is_normalized_path_within(ws.root, real_target)
+      or util.is_normalized_path_within(real_target, ws.root)
+  end
+  if type(target) == "table" then
+    for _, path in ipairs(target) do
+      if type(path) == "string" and comment_store.relative_path(ws.root, path) ~= nil then
+        return true
+      end
+    end
+  end
+  return false
+end
+
+local function refresh_review_files(st, ws, requested_rel)
+  local latest_head = comment_store.resolve_base_ref(ws.root)
+  if latest_head and latest_head ~= st.base_ref then
+    st.base_ref = latest_head
+    st.base_cache = {}
+  end
+
+  local prev_path = st.files[st.file_idx] and st.files[st.file_idx].path or nil
+  local discovered = review_diff.discover_changes(ws, {
+    file = requested_rel,
+    base_ref = st.base_ref,
+  })
+  if not discovered and prev_path then
+    discovered = review_diff.discover_changes(ws, {
+      file = prev_path,
+      base_ref = st.base_ref,
+    })
+  end
+  if not discovered then
+    return false
+  end
+
+  st.files = discovered.files
+  local next_idx = find_file_index(st.files, requested_rel)
+    or find_file_index(st.files, prev_path)
+    or 1
+  if next_idx ~= st.file_idx or (st.files[next_idx] and st.files[next_idx].path ~= prev_path) then
+    review_diff.untag_modified_bufs(st)
+  end
+  st.file_idx = next_idx
+  return true
+end
+
+local function handle_external_refresh(target)
+  for tab, st in pairs(active_reviews) do
+    if
+      not st.suspended
+      and not st.in_sync
+      and vim.api.nvim_tabpage_is_valid(tab)
+      and is_valid_win_in_tab(st.primary_win, tab)
+    then
+      local ws = workspace.get(st.ws_id)
+      if ws and target_overlaps_workspace(target, ws) then
+        if refresh_review_files(st, ws, nil) then
+          render_review(st, { focus_side = st.narrow_side, preserve_focus = true })
+        end
+      end
+    end
+  end
+end
+
+local function handle_manual_win_close(st, closed_win)
+  local tab = st.tab
+  if active_reviews[tab] == st then
+    active_reviews[tab] = nil
+  end
+  view_stack.drop_frame(tab, st.frame)
+  review_layout.teardown_windows(st, { closing_win = closed_win })
+  restore_diffopt_if_idle()
+  pcall(vim.cmd, "redrawtabline")
+end
+
+local function bind_listeners()
+  comment_dock.set_review_opener(function(c)
+    return M.open_for_comment(c)
+  end)
+
+  if dock_toggle_unsub then
+    dock_toggle_unsub()
+  end
+  dock_toggle_unsub = comment_dock.on_toggle(function(ev)
+    if ev and ev.tab then
+      M.sync_layout(ev.tab, { preserve_panel_focus = ev.open == true })
+    end
+  end)
+
+  if nav_toggle_unsub then
+    nav_toggle_unsub()
+  end
+  nav_toggle_unsub = nav.on_toggle(function(ev)
+    if ev and ev.kind == "nav" and ev.open == true and ev.tab then
+      M.sync_layout(ev.tab)
+    end
+  end)
+
+  if refresh_unsub then
+    refresh_unsub()
+  end
+  refresh_unsub = buffer_guard.on_refresh(function(target)
+    handle_external_refresh(target)
+  end)
+end
+
 local function ensure_hooks()
-  if not resize_augroup then
-    resize_augroup = vim.api.nvim_create_augroup("PideReview", { clear = true })
+  if not review_augroup then
+    review_augroup = vim.api.nvim_create_augroup("PideReview", { clear = true })
     vim.api.nvim_create_autocmd({ "WinResized", "VimResized" }, {
-      group = resize_augroup,
+      group = review_augroup,
       callback = function()
         M.sync_layout(vim.api.nvim_get_current_tabpage())
       end,
     })
+    vim.api.nvim_create_autocmd("WinClosed", {
+      group = review_augroup,
+      callback = function(ev)
+        local closed_win = tonumber(ev.match)
+        if not closed_win then
+          return
+        end
+        for _, st in pairs(active_reviews) do
+          if
+            not st.in_sync
+            and not st.suspended
+            and (
+              closed_win == st.base_win
+              or closed_win == st.mod_win
+              or closed_win == st.primary_win
+            )
+          then
+            handle_manual_win_close(st, closed_win)
+            return
+          end
+        end
+      end,
+    })
+    vim.api.nvim_create_autocmd({ "TextChanged", "TextChangedI" }, {
+      group = review_augroup,
+      callback = function(ev)
+        for tab, st in pairs(active_reviews) do
+          if
+            not st.in_sync
+            and not st.suspended
+            and st.layout == "narrow"
+            and st.narrow_side == "modified"
+            and st.mod_buf == ev.buf
+            and vim.api.nvim_tabpage_is_valid(tab)
+          then
+            local ws = workspace.get(st.ws_id)
+            if ws then
+              review_diff.render_narrow_diff_markers(st, ws)
+            end
+          end
+        end
+      end,
+    })
     vim.api.nvim_create_autocmd("TabClosed", {
-      group = resize_augroup,
+      group = review_augroup,
       callback = function()
         for tab, st in pairs(active_reviews) do
           if not vim.api.nvim_tabpage_is_valid(tab) then
             active_reviews[tab] = nil
-            review_layout.teardown(st)
+            review_layout.teardown_windows(st)
           end
         end
         restore_diffopt_if_idle()
@@ -98,16 +266,8 @@ local function ensure_hooks()
     })
   end
 
-  comment_dock.set_review_opener(function(c)
-    return M.open_for_comment(c)
-  end)
-
-  if not dock_toggle_unsub then
-    dock_toggle_unsub = comment_dock.on_toggle(function(ev)
-      if ev and ev.tab then
-        M.sync_layout(ev.tab, { preserve_panel_focus = ev.open == true })
-      end
-    end)
+  if not dock_toggle_unsub or not nav_toggle_unsub or not refresh_unsub then
+    bind_listeners()
   end
 end
 
@@ -127,23 +287,9 @@ local function restore_dock_state(tab, want_open)
   end
 end
 
----@class PideReviewOpenOpts
----@field file? string
----@field side? "base"|"modified"
----@field line? integer
----@field base_ref? string
----@field ws_id? string
----@field silent? boolean
-
----@param opts? PideReviewOpenOpts
----@return table|nil, string|nil
-function M.open(opts)
-  opts = opts or {}
-  ensure_hooks()
-
-  local ws
+local function resolve_target_workspace(opts)
   if opts.ws_id then
-    ws = workspace.get(opts.ws_id)
+    local ws = workspace.get(opts.ws_id)
     if not ws then
       return nil, "unknown workspace: " .. tostring(opts.ws_id)
     end
@@ -154,54 +300,153 @@ function M.open(opts)
         return nil, switch_err
       end
     end
-  else
-    ws = workspace.current()
+    return ws, nil
   end
+  local ws = workspace.current()
   if not ws then
     if not opts.silent then
       util.notify("No active workspace for :PideReview", vim.log.levels.WARN)
     end
     return nil, "no active workspace"
   end
+  return ws, nil
+end
+
+local function pin_file_base_ref(st, ws, base_ref)
+  local cur_entry = st.files[st.file_idx]
+  if cur_entry and base_ref then
+    local resolved = comment_store.resolve_base_ref(ws.root, base_ref)
+    if resolved then
+      st.file_base_refs[cur_entry.path] = resolved
+    end
+  end
+end
+
+local function uncover_suspended_review(tab, existing)
+  while existing.suspended and view_stack.top(tab) and view_stack.top(tab) ~= existing.frame do
+    view_stack.pop_view(tab)
+  end
+end
+
+---@param tabpage? integer
+---@return table|nil
+function M.suspend_for_stack(tabpage)
+  local tab = tabpage or vim.api.nvim_get_current_tabpage()
+  local st = active_reviews[tab]
+  if not st or st.suspended then
+    return nil
+  end
+
+  local cur_win = vim.api.nvim_get_current_win()
+  local side = st.narrow_side or "modified"
+  if st.layout == "wide" then
+    if cur_win == st.base_win then
+      side = "base"
+    elseif cur_win == st.mod_win then
+      side = "modified"
+    end
+  end
+
+  local cursor_win = side == "base" and st.base_win or st.mod_win
+  if not is_valid_win_in_tab(cursor_win, tab) then
+    cursor_win = st.primary_win
+  end
+  local cursor = is_valid_win_in_tab(cursor_win, tab) and vim.api.nvim_win_get_cursor(cursor_win)
+    or { 1, 0 }
+  local entry = st.files[st.file_idx]
+  local saved = {
+    ws_id = st.ws_id,
+    file = entry and entry.path or nil,
+    side = side,
+    line = cursor[1],
+    col = cursor[2],
+  }
+
+  st.suspended = true
+  review_layout.teardown_windows(st)
+  restore_diffopt_if_idle()
+  return saved
+end
+
+---@param st PideReviewState
+---@param saved table|nil
+---@param win integer
+---@return boolean
+function M.resume_from_stack(st, saved, win)
+  if not st or active_reviews[st.tab] ~= st then
+    return false
+  end
+  local ws = workspace.get(st.ws_id)
+  if not ws or not is_valid_win_in_tab(win, st.tab) then
+    active_reviews[st.tab] = nil
+    review_layout.teardown_windows(st)
+    restore_diffopt_if_idle()
+    return false
+  end
+
+  st.suspended = false
+  st.primary_win = win
+  if saved_diffopt == nil then
+    saved_diffopt = vim.o.diffopt
+  end
+
+  local saved_file = saved and saved.file or nil
+  local saved_side = saved and saved.side or st.narrow_side or "modified"
+  refresh_review_files(st, ws, saved_file)
+  st.narrow_side = saved_side
+
+  render_review(st, {
+    focus_side = saved_side,
+    line = saved and saved.line or nil,
+    col = saved and saved.col or nil,
+  })
+  tabline.set_active_diff_tab(st.ws_id, REVIEW_TAB_ID)
+  return true
+end
+
+---@class PideReviewOpenOpts
+---@field file? string
+---@field side? "base"|"modified"
+---@field line? integer
+---@field base_ref? string
+---@field ws_id? string
+---@field silent? boolean
+
+---@param opts? PideReviewOpenOpts
+---@return PideReviewState|nil, string|nil
+function M.open(opts)
+  opts = opts or {}
+  ensure_hooks()
+
+  local ws, ws_err = resolve_target_workspace(opts)
+  if not ws then
+    return nil, ws_err
+  end
 
   local tab = vim.api.nvim_get_current_tabpage()
   local requested_rel = opts.file and comment_store.relative_path(ws.root, opts.file) or nil
   local existing = active_reviews[tab]
+  if existing and existing.suspended and existing.ws_id == ws.id then
+    uncover_suspended_review(tab, existing)
+    existing = active_reviews[tab]
+  end
   if existing and not is_valid_win_in_tab(existing.primary_win, tab) then
     active_reviews[tab] = nil
-    review_layout.teardown(existing)
+    review_layout.teardown_windows(existing)
     restore_diffopt_if_idle()
     existing = nil
   end
 
   if existing and existing.ws_id == ws.id and view_stack.top(tab) == existing.frame then
-    local discovered =
-      review_layout.discover_changes(ws, { file = requested_rel, base_ref = existing.base_ref })
-    if discovered then
-      local prev_path = existing.files[existing.file_idx] and existing.files[existing.file_idx].path
-      existing.files = discovered.files
-      local target_idx = find_file_index(existing.files, requested_rel)
-        or find_file_index(existing.files, prev_path)
-        or 1
-      if target_idx ~= existing.file_idx then
-        review_layout.untag_modified_bufs(existing)
-      end
-      existing.file_idx = target_idx
-    end
-    local cur_entry = existing.files[existing.file_idx]
-    if cur_entry and opts.base_ref then
-      local resolved = comment_store.resolve_base_ref(ws.root, opts.base_ref)
-      if resolved then
-        existing.file_base_refs[cur_entry.path] = resolved
-      end
-    end
+    refresh_review_files(existing, ws, requested_rel)
+    pin_file_base_ref(existing, ws, opts.base_ref)
     local target_side = opts.side or existing.narrow_side or "modified"
     render_review(existing, { focus_side = target_side, line = opts.line })
     tabline.set_active_diff_tab(ws.id, REVIEW_TAB_ID)
     return existing, nil
   end
 
-  local discovered, disc_err = review_layout.discover_changes(ws, { file = requested_rel })
+  local discovered, disc_err = review_diff.discover_changes(ws, { file = requested_rel })
   if not discovered then
     if not opts.silent then
       util.notify("PideReview: " .. tostring(disc_err), vim.log.levels.INFO)
@@ -222,12 +467,22 @@ function M.open(opts)
     kind = "review",
     name = "pide://diff/review",
     winbar = " Review (Diff) ",
+    on_suspend = function()
+      if st then
+        return M.suspend_for_stack(tab)
+      end
+    end,
+    on_resume = function(saved, target_win)
+      if st then
+        M.resume_from_stack(st, saved, target_win)
+      end
+    end,
     on_pop = function()
       if st then
         if active_reviews[tab] == st then
           active_reviews[tab] = nil
         end
-        review_layout.teardown(st)
+        review_layout.teardown_windows(st)
       end
       restore_diffopt_if_idle()
     end,
@@ -240,12 +495,6 @@ function M.open(opts)
   })
   -- Keep placeholder buffer alive while `frame.win` swaps to live Base/Modified diff buffers.
   vim.bo[frame.buf].bufhidden = "hide"
-
-  -- Close Left Nav while in Review so Wide layout strictly obeys max 3 columns; view_stack
-  -- already snapshotted `nav_open` and restores it automatically on `pop_view`.
-  if nav.current_nav() then
-    nav.close_nav(tab)
-  end
 
   st = {
     tab = tab,
@@ -265,18 +514,13 @@ function M.open(opts)
     pre_dock_open = pre_dock_open,
     base_cache = {},
     tagged_mod_bufs = {},
+    diff_marked_bufs = {},
     scratch_bufs = {},
     in_sync = false,
+    suspended = false,
   }
 
-  local cur_entry = st.files[st.file_idx]
-  if cur_entry and opts.base_ref then
-    local resolved = comment_store.resolve_base_ref(ws.root, opts.base_ref)
-    if resolved then
-      st.file_base_refs[cur_entry.path] = resolved
-    end
-  end
-
+  pin_file_base_ref(st, ws, opts.base_ref)
   active_reviews[tab] = st
 
   tabline.register_diff_tab({
@@ -294,11 +538,11 @@ function M.open(opts)
 end
 
 ---@param tabpage? integer
----@return table|nil
+---@return PideReviewState|nil
 function M.current(tabpage)
   local tab = tabpage or vim.api.nvim_get_current_tabpage()
   local st = active_reviews[tab]
-  if st and is_valid_win_in_tab(st.primary_win, tab) then
+  if st and not st.suspended and is_valid_win_in_tab(st.primary_win, tab) then
     return st
   end
   return nil
@@ -317,7 +561,8 @@ function M.close(tabpage)
     return true
   end
   active_reviews[tab] = nil
-  review_layout.teardown(st)
+  view_stack.drop_frame(tab, st.frame)
+  review_layout.teardown_windows(st)
   restore_dock_state(tab, st.pre_dock_open)
   restore_diffopt_if_idle()
   return true
@@ -331,6 +576,7 @@ function M.select_file(rel_path, tabpage)
   if not st then
     return false
   end
+  views.close_floating_overlays()
   local ws = workspace.get(st.ws_id)
   local rel = (ws and comment_store.relative_path(ws.root, rel_path)) or rel_path
   local idx = find_file_index(st.files, rel)
@@ -338,7 +584,7 @@ function M.select_file(rel_path, tabpage)
     return false
   end
   if idx ~= st.file_idx then
-    review_layout.untag_modified_bufs(st)
+    review_diff.untag_modified_bufs(st)
     st.file_idx = idx
   end
   render_review(st, { focus_side = st.narrow_side })
@@ -350,9 +596,10 @@ local function step_file(delta, tabpage)
   if not st or #st.files == 0 then
     return false
   end
+  views.close_floating_overlays()
   local next_idx = ((st.file_idx - 1 + delta) % #st.files) + 1
   if next_idx ~= st.file_idx then
-    review_layout.untag_modified_bufs(st)
+    review_diff.untag_modified_bufs(st)
     st.file_idx = next_idx
   end
   render_review(st, { focus_side = st.narrow_side })
@@ -380,10 +627,10 @@ function M.focus_side(side, line, tabpage)
   if not st then
     return nil
   end
+  views.close_floating_overlays()
   local target_side = side == "base" and "base" or "modified"
   st.narrow_side = target_side
-  local res = render_review(st, { focus_side = target_side, line = line })
-  return res
+  return render_review(st, { focus_side = target_side, line = line })
 end
 
 ---@param tabpage? integer
@@ -393,6 +640,7 @@ function M.toggle_side(tabpage)
   if not st then
     return nil
   end
+  views.close_floating_overlays()
   if st.layout == "wide" then
     local cur = vim.api.nvim_get_current_win()
     local next_side = (cur == st.base_win) and "modified" or "base"
@@ -416,49 +664,16 @@ function M.sync_layout(tabpage, opts)
   opts = opts or {}
   local tab = tabpage or vim.api.nvim_get_current_tabpage()
   local st = active_reviews[tab]
-  if not st or st.in_sync or not is_valid_win_in_tab(st.primary_win, tab) then
+  if not st or st.in_sync or st.suspended or not is_valid_win_in_tab(st.primary_win, tab) then
     return
   end
-  local want_layout = review_layout.is_narrow(tab) and "narrow" or "wide"
+
+  -- Always enforce strict max-3-column budget before any early return.
+  review_layout.enforce_column_budget(tab, st)
+
+  local want_layout = review_layout.is_narrow(tab, st) and "narrow" or "wide"
   if want_layout == st.layout then
-    local entry = st.files[st.file_idx]
-    if entry then
-      local base_ref = st.file_base_refs[entry.path] or st.base_ref
-      if st.layout == "narrow" and is_valid_win_in_tab(st.primary_win, tab) then
-        vim.wo[st.primary_win].winbar = review_layout.format_winbar({
-          mode = "narrow",
-          side = st.narrow_side,
-          file = entry.path,
-          idx = st.file_idx,
-          total = #st.files,
-          base_ref = base_ref,
-          width = vim.api.nvim_win_get_width(st.primary_win),
-        })
-      elseif st.layout == "wide" then
-        if is_valid_win_in_tab(st.base_win, tab) then
-          vim.wo[st.base_win].winbar = review_layout.format_winbar({
-            mode = "wide",
-            side = "base",
-            file = entry.path,
-            idx = st.file_idx,
-            total = #st.files,
-            base_ref = base_ref,
-            width = vim.api.nvim_win_get_width(st.base_win),
-          })
-        end
-        if is_valid_win_in_tab(st.mod_win, tab) then
-          vim.wo[st.mod_win].winbar = review_layout.format_winbar({
-            mode = "wide",
-            side = "modified",
-            file = entry.path,
-            idx = st.file_idx,
-            total = #st.files,
-            base_ref = base_ref,
-            width = vim.api.nvim_win_get_width(st.mod_win),
-          })
-        end
-      end
-    end
+    review_layout.refresh_winbars(st)
     return
   end
 
@@ -529,6 +744,7 @@ end
 
 function M.enable()
   ensure_hooks()
+  bind_listeners()
 end
 
 function M.reset()
@@ -536,15 +752,23 @@ function M.reset()
     dock_toggle_unsub()
     dock_toggle_unsub = nil
   end
-  if resize_augroup then
-    pcall(vim.api.nvim_del_augroup_by_id, resize_augroup)
-    resize_augroup = nil
+  if nav_toggle_unsub then
+    nav_toggle_unsub()
+    nav_toggle_unsub = nil
+  end
+  if refresh_unsub then
+    refresh_unsub()
+    refresh_unsub = nil
+  end
+  if review_augroup then
+    pcall(vim.api.nvim_del_augroup_by_id, review_augroup)
+    review_augroup = nil
   end
   comment_dock.set_review_opener(nil)
 
   for tab, st in pairs(active_reviews) do
     active_reviews[tab] = nil
-    review_layout.teardown(st)
+    review_layout.teardown_windows(st)
   end
   active_reviews = {}
   review_layout.set_columns_override(nil)

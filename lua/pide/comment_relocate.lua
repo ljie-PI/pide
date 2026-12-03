@@ -1,6 +1,5 @@
 --- Two-stage conservative comment relocation engine (ADR-0003).
 local buffer_guard = require("pide.buffer_guard")
-local comment_anchors = require("pide.comment_anchors")
 local comment_dispatch = require("pide.comment_dispatch")
 local comment_store = require("pide.comment_store")
 local comments = require("pide.comments")
@@ -15,13 +14,6 @@ local augroup_id = nil
 local comment_unsub = nil
 local refresh_unsub = nil
 local timers_by_buf = {}
-
-local function copy_range(r)
-  return {
-    start_line = r.start_line,
-    end_line = r.end_line,
-  }
-end
 
 local function same_range(a, b)
   return a ~= nil and b ~= nil and a.start_line == b.start_line and a.end_line == b.end_line
@@ -121,7 +113,7 @@ local function make_result(c, next_range, next_anchor, next_basis)
     or (c.anchor ~= next_anchor)
     or (c.basis ~= next_basis)
   return {
-    range = copy_range(next_range),
+    range = comment_store.copy_range(next_range),
     anchor = next_anchor,
     basis = next_basis,
     changed = changed,
@@ -137,11 +129,49 @@ local function snapshot_fields(c)
   return quote, hash, range
 end
 
-local function preserved_anchor_on_match(c, matched_range, snap_range)
-  if c.anchor == "outdated" then
-    return same_range(matched_range, snap_range) and "anchored" or "moved"
+local function anchor_for_matched_range(matched_range, snap_range)
+  return same_range(matched_range, snap_range) and "anchored" or "moved"
+end
+
+local function relocate_via_hunks(c, current_lines, current_text, snap_quote, snap_hash, snap_range)
+  if type(c.basis) ~= "string" or c.basis == "" or current_text == c.basis then
+    return nil
   end
-  return c.anchor == "moved" and "moved" or "anchored"
+  local mapped = map_range_via_hunks(c.basis, current_text, c.range)
+  if mapped == nil then
+    return nil
+  end
+  local slice = slice_lines(current_lines, mapped.start_line, mapped.end_line)
+  if slice == nil or vim.fn.sha256(slice) ~= snap_hash then
+    return nil
+  end
+  local anchor = anchor_for_matched_range(mapped, snap_range)
+  if same_range(mapped, c.range) then
+    return make_result(c, mapped, anchor, current_text)
+  end
+  -- ADR-0003 guard: moved + non-unique quote -> outdated (xdiff aligns duplicate blocks).
+  local hits = find_quote_matches(current_lines, snap_quote)
+  if #hits == 1 then
+    return make_result(c, mapped, anchor, current_text)
+  end
+  return make_result(c, c.range, "outdated", c.basis)
+end
+
+local function relocate_via_unique_quote(c, current_lines, current_text, snap_quote, snap_range)
+  -- Guard against surviving-duplicate hijack: if `snap_quote` already appeared >= 2 times in
+  -- `c.basis`, rewriting the commented occurrence must NOT re-anchor onto an unrelated twin.
+  if type(c.basis) == "string" and c.basis ~= "" then
+    local basis_lines = comment_store.lines_from_text(c.basis)
+    if #find_quote_matches(basis_lines, snap_quote) >= 2 then
+      return make_result(c, c.range, "outdated", c.basis)
+    end
+  end
+
+  local hits = find_quote_matches(current_lines, snap_quote)
+  if #hits == 1 then
+    return make_result(c, hits[1], anchor_for_matched_range(hits[1], snap_range), current_text)
+  end
+  return make_result(c, c.range, "outdated", c.basis)
 end
 
 ---@class PideRelocationResult
@@ -181,46 +211,17 @@ function M.relocate_comment(c, current_lines_or_nil, opts)
   if current_text == c.basis then
     local slice = slice_lines(current_lines, c.range.start_line, c.range.end_line)
     if slice ~= nil and vim.fn.sha256(slice) == snap_hash then
-      return make_result(
-        c,
-        c.range,
-        preserved_anchor_on_match(c, c.range, snap_range),
-        current_text
-      )
+      return make_result(c, c.range, anchor_for_matched_range(c.range, snap_range), current_text)
     end
   end
 
-  -- Stage 1: diff `c.basis` against `current_text` + exact hash verify.
-  if type(c.basis) == "string" and c.basis ~= "" and current_text ~= c.basis then
-    local mapped = map_range_via_hunks(c.basis, current_text, c.range)
-    if mapped ~= nil then
-      local slice = slice_lines(current_lines, mapped.start_line, mapped.end_line)
-      if slice ~= nil and vim.fn.sha256(slice) == snap_hash then
-        local moved = not same_range(mapped, c.range)
-        if not moved then
-          return make_result(
-            c,
-            mapped,
-            preserved_anchor_on_match(c, mapped, snap_range),
-            current_text
-          )
-        end
-        -- ADR-0003 guard: moved + non-unique quote -> outdated (xdiff aligns duplicate blocks).
-        local hits = find_quote_matches(current_lines, snap_quote)
-        if #hits == 1 then
-          return make_result(c, mapped, "moved", current_text)
-        end
-        return make_result(c, c.range, "outdated", c.basis)
-      end
-    end
+  local stage1 =
+    relocate_via_hunks(c, current_lines, current_text, snap_quote, snap_hash, snap_range)
+  if stage1 ~= nil then
+    return stage1
   end
 
-  -- Stage 2: conservative unique-quote fallback (count == 1 -> moved; 0 or >= 2 -> outdated).
-  local hits = find_quote_matches(current_lines, snap_quote)
-  if #hits == 1 then
-    return make_result(c, hits[1], "moved", current_text)
-  end
-  return make_result(c, c.range, "outdated", c.basis)
+  return relocate_via_unique_quote(c, current_lines, current_text, snap_quote, snap_range)
 end
 
 local function is_base_ref_readable(ws, base_ref, cache)
@@ -230,8 +231,7 @@ local function is_base_ref_readable(ws, base_ref, cache)
   if cache and cache[base_ref] ~= nil then
     return cache[base_ref]
   end
-  local out = util.run_git(ws.root, { "rev-parse", "--verify", base_ref .. "^{commit}" })
-  local ok = out ~= nil and vim.trim(out) ~= ""
+  local ok = comment_store.resolve_base_ref(ws.root, base_ref) ~= nil
   if cache then
     cache[base_ref] = ok
   end
@@ -256,20 +256,71 @@ local function to_id_set(comment_ids)
   return has_any and set or nil
 end
 
-local function refresh_matching_buffers(ws_id, rel_file)
-  for _, buf in ipairs(vim.api.nvim_list_bufs()) do
-    if vim.api.nvim_buf_is_valid(buf) and vim.api.nvim_buf_is_loaded(buf) then
-      local ctx = comment_store.resolve_buffer_context(buf)
-      if ctx and ctx.ws.id == ws_id and ctx.file == rel_file then
-        comment_anchors.refresh_buffer(buf)
+local function collect_file_patches(ws, rel, id_set, base_cache, patches, results_by_id)
+  local list = comments.list(ws.id, { file = rel, include_dismissed = false })
+  if #list == 0 then
+    return false
+  end
+
+  local targets = {}
+  local need_worktree_lines = false
+  for _, c in ipairs(list) do
+    if not id_set or id_set[c.id] then
+      table.insert(targets, c)
+      if c.side ~= "base" then
+        need_worktree_lines = true
       end
     end
   end
+  if #targets == 0 then
+    return false
+  end
+
+  local current_lines = need_worktree_lines and comment_store.read_current_lines(ws, rel) or nil
+  for _, c in ipairs(targets) do
+    local res
+    if c.side == "base" then
+      local readable = is_base_ref_readable(ws, c.base_ref, base_cache)
+      res = M.relocate_comment(c, nil, { base_unreadable = not readable })
+    else
+      res = M.relocate_comment(c, current_lines)
+    end
+    if res.changed then
+      results_by_id[c.id] = res
+      table.insert(patches, {
+        id = c.id,
+        range = res.range,
+        anchor = res.anchor,
+        basis = res.basis,
+      })
+    end
+  end
+  return true
+end
+
+local function commit_relocation_batch(ws_id, patches, results_by_id, sync)
+  if #patches == 0 and not sync then
+    return {}
+  end
+  local saved_list = comments.batch_update_relocations(ws_id, patches, { sync = sync })
+  if not saved_list then
+    return {}
+  end
+  local updated = {}
+  for _, saved in ipairs(saved_list) do
+    table.insert(updated, {
+      id = saved.id,
+      comment = saved,
+      result = results_by_id[saved.id],
+    })
+  end
+  return updated
 end
 
 ---@class PideRelocateFileOpts
 ---@field comment_ids? string[]|table<string, boolean>
 ---@field base_cache? table<string, boolean>
+---@field sync? boolean
 
 ---@param ws_id string
 ---@param rel_file string
@@ -283,59 +334,37 @@ function M.relocate_file(ws_id, rel_file, opts)
   end
 
   local rel = comment_store.relative_path(ws.root, rel_file) or rel_file
-  local list = comments.list(ws.id, { file = rel, include_dismissed = false })
-  if #list == 0 then
+  local patches = {}
+  local results_by_id = {}
+  local has_targets = collect_file_patches(
+    ws,
+    rel,
+    to_id_set(opts.comment_ids),
+    opts.base_cache or {},
+    patches,
+    results_by_id
+  )
+  if not has_targets then
     return {}
   end
-
-  local id_set = to_id_set(opts.comment_ids)
-  local targets = {}
-  local need_worktree_lines = false
-  for _, c in ipairs(list) do
-    if not id_set or id_set[c.id] then
-      table.insert(targets, c)
-      if c.side ~= "base" then
-        need_worktree_lines = true
-      end
-    end
-  end
-  if #targets == 0 then
-    return {}
-  end
-
-  local current_lines = need_worktree_lines and comment_store.read_current_lines(ws, rel) or nil
-  local base_cache = opts.base_cache or {}
-  local updated = {}
-
-  for _, c in ipairs(targets) do
-    local res
-    if c.side == "base" then
-      local readable = is_base_ref_readable(ws, c.base_ref, base_cache)
-      res = M.relocate_comment(c, nil, { base_unreadable = not readable })
-    else
-      res = M.relocate_comment(c, current_lines)
-    end
-
-    if res.changed then
-      local saved = comments.update_relocation(c.id, {
-        range = res.range,
-        anchor = res.anchor,
-        basis = res.basis,
-      }, ws.id)
-      if saved then
-        table.insert(updated, { id = c.id, comment = saved, result = res })
-      end
-    end
-  end
-
-  refresh_matching_buffers(ws.id, rel)
-  return updated
+  return commit_relocation_batch(ws.id, patches, results_by_id, opts.sync == true)
 end
 
 ---@param ws_id string
----@param comment_ids? string[]
+---@param comment_ids? string[]|table
+---@param opts? { sync?: boolean }
 ---@return table[]
-function M.relocate_workspace(ws_id, comment_ids)
+function M.relocate_workspace(ws_id, comment_ids, opts)
+  if
+    opts == nil
+    and type(comment_ids) == "table"
+    and comment_ids.sync ~= nil
+    and comment_ids[1] == nil
+  then
+    opts = comment_ids
+    comment_ids = nil
+  end
+  opts = opts or {}
   local ws = workspace.get(ws_id)
   if not ws then
     return {}
@@ -351,19 +380,17 @@ function M.relocate_workspace(ws_id, comment_ids)
       table.insert(files, c.file)
     end
   end
+  if #files == 0 then
+    return {}
+  end
 
   local base_cache = {}
-  local all_updated = {}
+  local all_patches = {}
+  local results_by_id = {}
   for _, rel in ipairs(files) do
-    local file_updates = M.relocate_file(ws.id, rel, {
-      comment_ids = id_set,
-      base_cache = base_cache,
-    })
-    for _, item in ipairs(file_updates) do
-      table.insert(all_updated, item)
-    end
+    collect_file_patches(ws, rel, id_set, base_cache, all_patches, results_by_id)
   end
-  return all_updated
+  return commit_relocation_batch(ws.id, all_patches, results_by_id, opts.sync == true)
 end
 
 local function cancel_timer(buf)
@@ -378,7 +405,7 @@ local function cancel_timer(buf)
   end
 end
 
-local function relocate_buf_now(buf)
+local function relocate_buf_now(buf, sync)
   cancel_timer(buf)
   if not buf or not vim.api.nvim_buf_is_valid(buf) or not vim.api.nvim_buf_is_loaded(buf) then
     return
@@ -387,7 +414,7 @@ local function relocate_buf_now(buf)
   if not ctx or ctx.side == "base" then
     return
   end
-  M.relocate_file(ctx.ws.id, ctx.file)
+  M.relocate_file(ctx.ws.id, ctx.file, { sync = sync == true })
 end
 
 local function schedule_buf_relocate(buf)
@@ -400,7 +427,7 @@ local function schedule_buf_relocate(buf)
   cancel_timer(buf)
   local timer = vim.uv.new_timer()
   if not timer then
-    relocate_buf_now(buf)
+    relocate_buf_now(buf, false)
     return
   end
   timers_by_buf[buf] = timer
@@ -410,7 +437,7 @@ local function schedule_buf_relocate(buf)
     vim.schedule_wrap(function()
       if timers_by_buf[buf] == timer then
         cancel_timer(buf)
-        relocate_buf_now(buf)
+        relocate_buf_now(buf, false)
       end
     end)
   )
@@ -424,13 +451,14 @@ local function handle_external_refresh(target)
         util.is_normalized_path_within(ws.root, real_target)
         or util.is_normalized_path_within(real_target, ws.root)
       then
-        M.relocate_workspace(ws.id)
+        M.relocate_workspace(ws.id, nil, { sync = true })
       end
     end
     return
   end
 
   if type(target) == "table" then
+    local files_by_ws = {}
     local seen = {}
     for _, path in ipairs(target) do
       if type(path) == "string" then
@@ -440,8 +468,26 @@ local function handle_external_refresh(target)
           local key = ws.id .. "\0" .. rel
           if not seen[key] then
             seen[key] = true
-            M.relocate_file(ws.id, rel)
+            files_by_ws[ws.id] = files_by_ws[ws.id] or {}
+            table.insert(files_by_ws[ws.id], rel)
           end
+        end
+      end
+    end
+    for ws_id, rel_files in pairs(files_by_ws) do
+      local ws = workspace.get(ws_id)
+      if ws then
+        local base_cache = {}
+        local patches = {}
+        local results_by_id = {}
+        local has_targets = false
+        for _, rel in ipairs(rel_files) do
+          if collect_file_patches(ws, rel, nil, base_cache, patches, results_by_id) then
+            has_targets = true
+          end
+        end
+        if has_targets then
+          commit_relocation_batch(ws.id, patches, results_by_id, true)
         end
       end
     end
@@ -453,12 +499,12 @@ function M.enable()
 
   -- Pre-send relocation ensures Agent always receives fresh line ranges and `anchor` state.
   comment_dispatch.set_relocate_hook(function(ws_id, comment_ids)
-    M.relocate_workspace(ws_id, comment_ids)
+    M.relocate_workspace(ws_id, comment_ids, { sync = true })
   end)
 
   comment_unsub = comments.on_change(function(ev)
     if ev and ev.type == "restored" and ev.ws_id and (ev.count or 0) > 0 then
-      M.relocate_workspace(ev.ws_id)
+      M.relocate_workspace(ev.ws_id, nil, { sync = true })
     end
   end)
 
@@ -476,7 +522,7 @@ function M.enable()
   vim.api.nvim_create_autocmd({ "BufWritePost", "FileChangedShellPost", "BufReadPost" }, {
     group = augroup_id,
     callback = function(ev)
-      relocate_buf_now(ev.buf)
+      relocate_buf_now(ev.buf, true)
     end,
   })
   vim.api.nvim_create_autocmd("BufWipeout", {

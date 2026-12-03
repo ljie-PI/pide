@@ -1,12 +1,35 @@
---- Uncommitted Diff (`HEAD` vs worktree) loader and wide (`>= 78`) / narrow (`< 78`) layout.
-local comment_anchors = require("pide.comment_anchors")
-local comment_store = require("pide.comment_store")
+--- Wide (`>= 78`) / narrow (`< 78`) layout mechanics and max-3-column budget for `:PideReview`.
 local nav = require("pide.nav")
-local util = require("pide.util")
+local review_diff = require("pide.review_diff")
+local review_format = require("pide.review_format")
 
 local M = {}
 
 M.NARROW_THRESHOLD = 78
+M.format_winbar = review_format.format_winbar
+
+---@class PideReviewState
+---@field tab integer
+---@field ws_id string
+---@field base_ref string
+---@field file_base_refs table<string, string>
+---@field files PideReviewFileEntry[]
+---@field file_idx integer
+---@field narrow_side "base"|"modified"
+---@field layout "wide"|"narrow"|nil
+---@field primary_win integer
+---@field base_win integer|nil
+---@field mod_win integer|nil
+---@field base_buf integer|nil
+---@field mod_buf integer|nil
+---@field frame table
+---@field pre_dock_open boolean
+---@field base_cache table<string, { lines: string[], exists: boolean }>
+---@field tagged_mod_bufs table<integer, boolean>
+---@field diff_marked_bufs table<integer, boolean>
+---@field scratch_bufs table<integer, boolean>
+---@field in_sync boolean
+---@field suspended boolean
 
 local columns_override = nil
 
@@ -19,359 +42,193 @@ local function is_valid_win_in_tab(win, tab)
   return win ~= nil and vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_tabpage(win) == tab
 end
 
----@param tabpage? integer
----@return integer
-function M.effective_code_width(tabpage)
-  local tab = tabpage or vim.api.nvim_get_current_tabpage()
-  local dock_cols = 0
+local function is_floating_win(win)
+  return vim.api.nvim_win_get_config(win).relative ~= ""
+end
+
+local function collect_code_wins(tab, st)
+  local code_wins = {}
+  if st then
+    for _, win in ipairs({ st.primary_win, st.base_win, st.mod_win }) do
+      if is_valid_win_in_tab(win, tab) then
+        code_wins[win] = true
+      end
+    end
+  end
   for _, win in ipairs(vim.api.nvim_tabpage_list_wins(tab)) do
-    if
-      vim.api.nvim_win_get_config(win).relative == ""
-      and vim.w[win].pide_panel == true
-      and vim.wo[win].winfixwidth == true
-    then
-      dock_cols = dock_cols + vim.api.nvim_win_get_width(win)
+    if not is_floating_win(win) and vim.w[win].pide_review_win == true then
+      code_wins[win] = true
     end
   end
-  local total_cols = columns_override or vim.o.columns
-  return math.max(0, total_cols - dock_cols)
+  if next(code_wins) ~= nil then
+    return code_wins
+  end
+
+  local cur = vim.api.nvim_get_current_win()
+  if
+    is_valid_win_in_tab(cur, tab)
+    and not is_floating_win(cur)
+    and vim.w[cur].pide_panel ~= true
+  then
+    code_wins[cur] = true
+    return code_wins
+  end
+  for _, win in ipairs(vim.api.nvim_tabpage_list_wins(tab)) do
+    if not is_floating_win(win) and vim.w[win].pide_panel ~= true then
+      code_wins[win] = true
+      return code_wins
+    end
+  end
+  return code_wins
+end
+
+local function tree_contains_any(node, win_set)
+  if type(node) ~= "table" then
+    return false
+  end
+  if node[1] == "leaf" then
+    return win_set[node[2]] == true
+  end
+  for _, child in ipairs(node[2] or {}) do
+    if tree_contains_any(child, win_set) then
+      return true
+    end
+  end
+  return false
+end
+
+local function branch_width(node)
+  if type(node) ~= "table" then
+    return 0
+  end
+  if node[1] == "leaf" then
+    local win = node[2]
+    return (win and vim.api.nvim_win_is_valid(win)) and vim.api.nvim_win_get_width(win) or 0
+  end
+  local children = node[2] or {}
+  if node[1] == "col" then
+    local widest = 0
+    for _, child in ipairs(children) do
+      widest = math.max(widest, branch_width(child))
+    end
+    return widest
+  end
+  if node[1] == "row" then
+    local sum = 0
+    for _, child in ipairs(children) do
+      sum = sum + branch_width(child)
+    end
+    return sum + math.max(0, #children - 1)
+  end
+  return 0
+end
+
+-- Subtract adjacent vertical side splits plus 1 vertical separator column per sibling branch.
+local function subtract_side_cols(node, win_set)
+  if type(node) ~= "table" or node[1] == "leaf" then
+    return 0
+  end
+  local children = node[2] or {}
+  if node[1] == "col" then
+    for _, child in ipairs(children) do
+      if tree_contains_any(child, win_set) then
+        return subtract_side_cols(child, win_set)
+      end
+    end
+    return 0
+  end
+  if node[1] == "row" then
+    local consumed = 0
+    for _, child in ipairs(children) do
+      if tree_contains_any(child, win_set) then
+        consumed = consumed + subtract_side_cols(child, win_set)
+      else
+        consumed = consumed + branch_width(child) + 1
+      end
+    end
+    return consumed
+  end
+  return 0
+end
+
+local function count_layout_columns(node)
+  if type(node) ~= "table" then
+    return 0
+  end
+  if node[1] == "leaf" then
+    return 1
+  end
+  local children = node[2] or {}
+  if node[1] == "row" then
+    local sum = 0
+    for _, child in ipairs(children) do
+      sum = sum + count_layout_columns(child)
+    end
+    return sum
+  end
+  if node[1] == "col" then
+    local widest = 0
+    for _, child in ipairs(children) do
+      widest = math.max(widest, count_layout_columns(child))
+    end
+    return widest
+  end
+  return 0
 end
 
 ---@param tabpage? integer
----@return boolean
-function M.is_narrow(tabpage)
-  return M.effective_code_width(tabpage) < M.NARROW_THRESHOLD
-end
-
----@param current_diffopt string|nil
----@return string
-function M.ensure_diffopt(current_diffopt)
-  local parts = {}
-  local has_indent = false
-  local has_inline = false
-
-  for item in tostring(current_diffopt or ""):gmatch("[^,]+") do
-    if item == "indent-heuristic" then
-      has_indent = true
-      table.insert(parts, item)
-    elseif vim.startswith(item, "inline:") then
-      if not has_inline then
-        table.insert(parts, "inline:char")
-        has_inline = true
-      end
-    elseif item ~= "" then
-      table.insert(parts, item)
-    end
-  end
-
-  if not has_indent then
-    table.insert(parts, "indent-heuristic")
-  end
-  if not has_inline then
-    table.insert(parts, "inline:char")
-  end
-  return table.concat(parts, ",")
-end
-
-local function parse_name_status_z(raw)
-  local entries = {}
-  if type(raw) ~= "string" or raw == "" then
-    return entries
-  end
-  local tokens = vim.split(raw, "\0", { plain = true })
-  local i = 1
-  while i + 1 <= #tokens do
-    local code = tokens[i]
-    local path = tokens[i + 1]
-    if code ~= "" and path ~= "" then
-      table.insert(entries, { status = code:sub(1, 1), path = path })
-    end
-    i = i + 2
-  end
-  return entries
-end
-
-local function parse_nul_paths(raw)
-  local paths = {}
-  if type(raw) ~= "string" or raw == "" then
-    return paths
-  end
-  for _, p in ipairs(vim.split(raw, "\0", { plain = true })) do
-    if p ~= "" then
-      table.insert(paths, p)
-    end
-  end
-  return paths
-end
-
-local function find_loaded_file_buf(abs_path)
-  local target = util.normalize_path(abs_path)
-  for _, buf in ipairs(vim.api.nvim_list_bufs()) do
-    if vim.api.nvim_buf_is_valid(buf) and vim.api.nvim_buf_is_loaded(buf) then
-      if vim.bo[buf].buftype == "" and vim.b[buf].pide_diff_side ~= "base" then
-        local name = vim.api.nvim_buf_get_name(buf)
-        if name ~= "" and util.normalize_path(name) == target then
-          return buf
-        end
-      end
-    end
-  end
-  return nil
-end
-
----@class PideReviewFileEntry
----@field path string
----@field status string
-
----@param ws table
----@param opts? { file?: string, base_ref?: string }
----@return { base_ref: string, files: PideReviewFileEntry[] }|nil, string|nil
-function M.discover_changes(ws, opts)
-  opts = opts or {}
-  if not ws or type(ws.root) ~= "string" then
-    return nil, "no active workspace"
-  end
-
-  local head_sha = comment_store.resolve_base_ref(ws.root, opts.base_ref)
-  if not head_sha then
-    return nil, "failed to resolve HEAD commit"
-  end
-
-  local by_path = {}
-  local diff_out = util.run_git(ws.root, { "diff", "--name-status", "--no-renames", "-z", "HEAD" })
-  for _, item in ipairs(parse_name_status_z(diff_out)) do
-    by_path[item.path] = { path = item.path, status = item.status }
-  end
-
-  local untracked_out =
-    util.run_git(ws.root, { "ls-files", "--others", "--exclude-standard", "-z" })
-  for _, path in ipairs(parse_nul_paths(untracked_out)) do
-    if not by_path[path] then
-      by_path[path] = { path = path, status = "?" }
-    end
-  end
-
-  -- Include unsaved [+] workspace buffers so live in-memory edits are reviewable without saving.
-  for _, buf in ipairs(vim.api.nvim_list_bufs()) do
-    if
-      vim.api.nvim_buf_is_valid(buf)
-      and vim.api.nvim_buf_is_loaded(buf)
-      and vim.bo[buf].buftype == ""
-      and vim.bo[buf].modified
-      and vim.b[buf].pide_diff_side ~= "base"
-    then
-      local rel = comment_store.relative_path(ws.root, vim.api.nvim_buf_get_name(buf))
-      if rel and not by_path[rel] then
-        by_path[rel] = { path = rel, status = "M" }
-      end
-    end
-  end
-
-  if type(opts.file) == "string" and opts.file ~= "" then
-    local req_rel = comment_store.relative_path(ws.root, opts.file)
-    if req_rel and not by_path[req_rel] then
-      by_path[req_rel] = { path = req_rel, status = "C" }
-    end
-  end
-
-  local files = {}
-  for _, entry in pairs(by_path) do
-    table.insert(files, entry)
-  end
-  table.sort(files, function(a, b)
-    return a.path < b.path
-  end)
-
-  if #files == 0 then
-    return nil, "no uncommitted changes"
-  end
-
-  return {
-    base_ref = head_sha,
-    files = files,
-  }, nil
-end
-
----@param ws table
----@param rel_path string
----@param base_ref string
----@param cache? table
----@return { lines: string[], exists: boolean }
-function M.load_base_lines(ws, rel_path, base_ref, cache)
-  local key = tostring(base_ref or "") .. "\0" .. rel_path
-  if cache and cache[key] then
-    return cache[key]
-  end
-
-  local out = base_ref and util.run_git(ws.root, { "show", base_ref .. ":" .. rel_path }) or nil
-  local entry = out ~= nil and { lines = comment_store.lines_from_text(out), exists = true }
-    or { lines = { "" }, exists = false }
-  if cache then
-    cache[key] = entry
-  end
-  return entry
-end
-
-local function create_scratch_diff_buf(name, lines, meta, bind_readonly_keys)
-  local existing = vim.fn.bufnr("^" .. vim.fn.escape(name, "\\.*[]^$~") .. "$")
-  local buf
-  if existing ~= -1 and vim.api.nvim_buf_is_valid(existing) then
-    -- Reuse in-place so deleting an existing buffer never closes a winfixbuf window showing it.
-    buf = existing
-    vim.bo[buf].modifiable = true
-  else
-    buf = vim.api.nvim_create_buf(false, true)
-    pcall(vim.api.nvim_buf_set_name, buf, name)
-  end
-  vim.bo[buf].buftype = "nofile"
-  vim.bo[buf].bufhidden = "wipe"
-  vim.bo[buf].swapfile = false
-  vim.bo[buf].buflisted = false
-
-  local ok_ft, ft = pcall(vim.filetype.match, { filename = meta.file })
-  if ok_ft and type(ft) == "string" and ft ~= "" then
-    vim.bo[buf].filetype = ft
-  end
-
-  vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
-  vim.bo[buf].modifiable = false
-  vim.bo[buf].modified = false
-
-  vim.b[buf].pide_ws_id = meta.ws_id
-  vim.b[buf].pide_diff_file = meta.file
-  vim.b[buf].pide_diff_side = meta.side
-  vim.b[buf].pide_diff_base_ref = meta.base_ref
-  vim.b[buf].pide_diff_source = "diff"
-
-  if type(bind_readonly_keys) == "function" then
-    bind_readonly_keys(buf)
-  end
-  comment_anchors.refresh_buffer(buf)
-  return buf
-end
-
----@param st table
----@param ws table
----@param entry PideReviewFileEntry
----@param base_ref string
----@param bind_readonly_keys? fun(buf: integer)
 ---@return integer
-function M.create_base_buf(st, ws, entry, base_ref, bind_readonly_keys)
-  local data = M.load_base_lines(ws, entry.path, base_ref, st.base_cache)
-  local name = string.format("pide://diff/base/%d/%s", st.tab, entry.path)
-  local buf = create_scratch_diff_buf(name, data.lines, {
-    ws_id = ws.id,
-    file = entry.path,
-    side = "base",
-    base_ref = base_ref,
-  }, bind_readonly_keys)
-  st.scratch_bufs[buf] = true
-  return buf
-end
-
----@param st table
----@param ws table
----@param entry PideReviewFileEntry
----@param base_ref string
----@param bind_readonly_keys? fun(buf: integer)
----@return integer buf, boolean is_scratch
-function M.acquire_modified_buf(st, ws, entry, base_ref, bind_readonly_keys)
-  local abs_path = ws.root .. "/" .. entry.path
-  local existing = find_loaded_file_buf(abs_path)
-  local buf = existing
-
-  if not buf then
-    local stat = vim.uv.fs_stat(abs_path)
-    if stat and stat.type == "file" then
-      buf = vim.fn.bufadd(abs_path)
-      -- Tag before bufload so BufEnter fired during load keeps the active Review diff tab.
-      st.tagged_mod_bufs[buf] = true
-      vim.b[buf].pide_diff_side = "modified"
-      vim.b[buf].pide_diff_source = "diff"
-      vim.b[buf].pide_diff_base_ref = base_ref
-      vim.fn.bufload(buf)
-    else
-      local name = string.format("pide://diff/deleted/%d/%s", st.tab, entry.path)
-      local deleted_buf = create_scratch_diff_buf(name, { "" }, {
-        ws_id = ws.id,
-        file = entry.path,
-        side = "modified",
-        base_ref = base_ref,
-      }, bind_readonly_keys)
-      st.scratch_bufs[deleted_buf] = true
-      return deleted_buf, true
-    end
+function M.column_count(tabpage)
+  local tab = tabpage or vim.api.nvim_get_current_tabpage()
+  if not vim.api.nvim_tabpage_is_valid(tab) then
+    return 0
   end
-
-  -- Tag the live workspace buffer without reloading or disturbing [+] unsaved edits.
-  st.tagged_mod_bufs[buf] = true
-  vim.b[buf].pide_diff_side = "modified"
-  vim.b[buf].pide_diff_source = "diff"
-  vim.b[buf].pide_diff_base_ref = base_ref
-  comment_anchors.refresh_buffer(buf)
-  return buf, false
+  local layout = vim.fn.winlayout(vim.api.nvim_tabpage_get_number(tab))
+  return count_layout_columns(layout)
 end
 
----@param st table
-function M.untag_modified_bufs(st)
-  for buf in pairs(st.tagged_mod_bufs or {}) do
-    if vim.api.nvim_buf_is_valid(buf) then
-      vim.b[buf].pide_diff_side = nil
-      vim.b[buf].pide_diff_source = nil
-      vim.b[buf].pide_diff_base_ref = nil
-      comment_anchors.refresh_buffer(buf)
-    end
+---@param tabpage? integer
+---@param st? PideReviewState
+---@return integer
+function M.effective_code_width(tabpage, st)
+  local tab = tabpage or vim.api.nvim_get_current_tabpage()
+  local total_cols = columns_override or vim.o.columns
+  if not vim.api.nvim_tabpage_is_valid(tab) then
+    return math.max(0, total_cols)
   end
-  st.tagged_mod_bufs = {}
+  local code_wins = collect_code_wins(tab, st)
+  local layout = vim.fn.winlayout(vim.api.nvim_tabpage_get_number(tab))
+  local side_cols = subtract_side_cols(layout, code_wins)
+  return math.max(0, total_cols - side_cols)
 end
 
-local function click_seg(fn, text)
-  return string.format("%%0@v:lua.require'pide.review'.%s@%s%%X", fn, text)
+---@param tabpage? integer
+---@param st? PideReviewState
+---@return boolean
+function M.is_narrow(tabpage, st)
+  return M.effective_code_width(tabpage, st) < M.NARROW_THRESHOLD
 end
 
----@class PideReviewWinbarOpts
----@field mode "wide"|"narrow"
----@field side "base"|"modified"
----@field file string
----@field idx integer
----@field total integer
----@field base_ref string
----@field width? integer
-
----@param opts PideReviewWinbarOpts
----@return string
-function M.format_winbar(opts)
-  local short_sha = tostring(opts.base_ref or ""):sub(1, 7)
-  local side_label = opts.side == "base" and string.format("Base (%s)", short_sha) or "Modified"
-  local idx_tag = string.format("[%d/%d]", opts.idx, opts.total)
-  local nav_right = click_seg("_prev_file", " < ")
-    .. click_seg("_next_file", " > ")
-    .. click_seg("_close", " × ")
-
-  local max_name = math.max(10, (opts.width or 80) - (opts.mode == "narrow" and 44 or 42))
-  local display_file = util.escape_statusline(util.truncate_display_width(opts.file, max_name))
-
-  if opts.mode == "narrow" then
-    local toggle_seg = click_seg("_toggle_side", " Base ⇄ Modified ")
-    return string.format(
-      " %s %s · %s · %s%%=%s",
-      idx_tag,
-      display_file,
-      util.escape_statusline(side_label),
-      toggle_seg,
-      nav_right
-    )
+-- Enforce strict max-3-column budget (`Base | Modified | Comment Dock`) by closing Left Nav.
+---@param tab integer
+---@param st? PideReviewState
+---@return boolean closed_nav
+function M.enforce_column_budget(tab, st)
+  if not nav.current_nav(tab) then
+    return false
   end
-
-  local hint = opts.side == "base" and " · ]f/[f · q exit" or ""
-  return string.format(
-    " %s %s · %s%s%%=%s",
-    idx_tag,
-    display_file,
-    util.escape_statusline(side_label),
-    hint,
-    nav_right
-  )
+  if st and st.layout == "narrow" and M.column_count(tab) <= 3 then
+    return false
+  end
+  local prev_sync = st and st.in_sync or false
+  if st then
+    st.in_sync = true
+  end
+  pcall(nav.close_nav, tab)
+  if st then
+    st.in_sync = prev_sync
+  end
+  return true
 end
 
 local function set_win_buf_safely(win, buf)
@@ -389,22 +246,204 @@ local function disable_diff_in_win(win, tab)
   end
 end
 
-local function jump_win_line(win, buf, line)
+local function clear_review_win_tag(win, tab)
+  if is_valid_win_in_tab(win, tab) then
+    vim.w[win].pide_review_win = nil
+  end
+end
+
+local function jump_win_cursor(win, buf, line, col)
   if not line or not vim.api.nvim_win_is_valid(win) or not vim.api.nvim_buf_is_valid(buf) then
     return
   end
   local max_line = math.max(1, vim.api.nvim_buf_line_count(buf))
-  local target = math.max(1, math.min(math.floor(line), max_line))
-  pcall(vim.api.nvim_win_set_cursor, win, { target, 0 })
+  local target_line = math.max(1, math.min(math.floor(line), max_line))
+  local target_col = math.max(0, math.floor(tonumber(col) or 0))
+  pcall(vim.api.nvim_win_set_cursor, win, { target_line, target_col })
+end
+
+---@param st PideReviewState
+function M.refresh_winbars(st)
+  local entry = st.files[st.file_idx]
+  if not entry then
+    return
+  end
+  local tab = st.tab
+  local base_ref = st.file_base_refs[entry.path] or st.base_ref
+
+  if st.layout == "narrow" and is_valid_win_in_tab(st.primary_win, tab) then
+    vim.wo[st.primary_win].winbar = review_format.format_winbar({
+      mode = "narrow",
+      side = st.narrow_side,
+      file = entry.path,
+      status = entry.status,
+      idx = st.file_idx,
+      total = #st.files,
+      base_ref = base_ref,
+      width = vim.api.nvim_win_get_width(st.primary_win),
+    })
+  elseif st.layout == "wide" then
+    if is_valid_win_in_tab(st.base_win, tab) then
+      vim.wo[st.base_win].winbar = review_format.format_winbar({
+        mode = "wide",
+        side = "base",
+        file = entry.path,
+        status = entry.status,
+        idx = st.file_idx,
+        total = #st.files,
+        base_ref = base_ref,
+        width = vim.api.nvim_win_get_width(st.base_win),
+      })
+    end
+    if is_valid_win_in_tab(st.mod_win, tab) then
+      vim.wo[st.mod_win].winbar = review_format.format_winbar({
+        mode = "wide",
+        side = "modified",
+        file = entry.path,
+        status = entry.status,
+        idx = st.file_idx,
+        total = #st.files,
+        base_ref = base_ref,
+        width = vim.api.nvim_win_get_width(st.mod_win),
+      })
+    end
+  end
 end
 
 ---@class PideReviewApplyOpts
 ---@field focus_side? "base"|"modified"
 ---@field line? integer
+---@field col? integer
 ---@field bind_readonly_keys? fun(buf: integer)
 ---@field preserve_panel_focus? boolean
+---@field preserve_focus? boolean
 
----@param st table
+---@param st PideReviewState
+---@param ws table
+---@param entry PideReviewFileEntry
+---@param base_ref string
+---@param opts PideReviewApplyOpts
+---@return { win: integer, buf: integer }
+function M.apply_narrow_layout(st, ws, entry, base_ref, opts)
+  local tab = st.tab
+  local primary_win = st.primary_win
+
+  disable_diff_in_win(st.base_win, tab)
+  disable_diff_in_win(st.mod_win, tab)
+
+  if
+    st.base_win
+    and st.base_win ~= primary_win
+    and is_valid_win_in_tab(st.base_win, tab)
+    and #vim.api.nvim_tabpage_list_wins(tab) > 1
+  then
+    clear_review_win_tag(st.base_win, tab)
+    pcall(vim.api.nvim_win_close, st.base_win, true)
+  end
+
+  st.layout = "narrow"
+  local side = opts.focus_side or st.narrow_side or "modified"
+  st.narrow_side = side
+
+  local target_buf, is_scratch
+  if side == "base" then
+    target_buf = review_diff.create_base_buf(st, ws, entry, base_ref, opts.bind_readonly_keys)
+    is_scratch = true
+    st.base_buf = target_buf
+    st.mod_buf = nil
+    st.base_win = primary_win
+    st.mod_win = nil
+  else
+    target_buf, is_scratch =
+      review_diff.acquire_modified_buf(st, ws, entry, base_ref, opts.bind_readonly_keys)
+    st.mod_buf = target_buf
+    st.base_buf = nil
+    st.mod_win = primary_win
+    st.base_win = nil
+  end
+
+  set_win_buf_safely(primary_win, target_buf)
+  vim.w[primary_win].pide_review_win = true
+  vim.wo[primary_win].winfixbuf = is_scratch
+  vim.wo[primary_win].number = true
+
+  review_diff.render_narrow_diff_markers(st, ws)
+  M.refresh_winbars(st)
+  return { win = primary_win, buf = target_buf }
+end
+
+---@param st PideReviewState
+---@param ws table
+---@param entry PideReviewFileEntry
+---@param base_ref string
+---@param opts PideReviewApplyOpts
+---@return { win: integer, buf: integer }
+function M.apply_wide_layout(st, ws, entry, base_ref, opts)
+  local tab = st.tab
+  local primary_win = st.primary_win
+
+  review_diff.clear_narrow_diff_markers(st)
+  st.layout = "wide"
+  disable_diff_in_win(st.base_win, tab)
+  disable_diff_in_win(st.mod_win, tab)
+  vim.o.diffopt = review_diff.ensure_diffopt(vim.o.diffopt)
+
+  local mod_buf, mod_is_scratch =
+    review_diff.acquire_modified_buf(st, ws, entry, base_ref, opts.bind_readonly_keys)
+  st.mod_buf = mod_buf
+  st.mod_win = primary_win
+
+  -- Swap `primary_win` to `mod_buf` before creating `base_buf` so switching from narrow Base
+  -- (where `base_buf` has `bufhidden = "wipe"`) does not wipe the newly reused `base_buf`.
+  set_win_buf_safely(primary_win, mod_buf)
+  vim.w[primary_win].pide_review_win = true
+  vim.wo[primary_win].winfixbuf = mod_is_scratch
+  vim.wo[primary_win].number = true
+
+  if not st.base_win or st.base_win == primary_win or not is_valid_win_in_tab(st.base_win, tab) then
+    vim.api.nvim_set_current_win(primary_win)
+    vim.cmd("leftabove vsplit")
+    st.base_win = vim.api.nvim_get_current_win()
+  end
+
+  local base_buf = review_diff.create_base_buf(st, ws, entry, base_ref, opts.bind_readonly_keys)
+  st.base_buf = base_buf
+  set_win_buf_safely(st.base_win, base_buf)
+  vim.w[st.base_win].pide_review_win = true
+  vim.wo[st.base_win].winfixbuf = true
+  vim.wo[st.base_win].winfixwidth = false
+  vim.wo[st.base_win].winfixheight = false
+  vim.wo[st.base_win].number = true
+
+  vim.api.nvim_win_call(st.base_win, function()
+    vim.cmd("diffthis")
+  end)
+  vim.api.nvim_win_call(st.mod_win, function()
+    vim.cmd("diffthis")
+  end)
+  pcall(vim.cmd, "diffupdate")
+
+  M.refresh_winbars(st)
+
+  local target_side = opts.focus_side or st.narrow_side or "modified"
+  st.narrow_side = target_side
+  local target_win = target_side == "base" and st.base_win or st.mod_win
+  local target_buf = target_side == "base" and base_buf or mod_buf
+  return { win = target_win, buf = target_buf }
+end
+
+local function finalize_focus_and_cursor(result, opts, keep_prev_focus, prev_win, tab)
+  if opts.line then
+    jump_win_cursor(result.win, result.buf, opts.line, opts.col)
+  end
+  if not keep_prev_focus then
+    vim.api.nvim_set_current_win(result.win)
+  elseif is_valid_win_in_tab(prev_win, tab) then
+    vim.api.nvim_set_current_win(prev_win)
+  end
+end
+
+---@param st PideReviewState
 ---@param ws table
 ---@param opts? PideReviewApplyOpts
 ---@return { win: integer, buf: integer }|nil
@@ -417,159 +456,27 @@ function M.apply_layout(st, ws, opts)
   end
 
   local prev_win = vim.api.nvim_get_current_win()
-  local keep_panel_focus = opts.preserve_panel_focus == true
-    and is_valid_win_in_tab(prev_win, tab)
-    and vim.w[prev_win].pide_panel == true
+  local keep_prev_focus = (opts.preserve_focus == true and is_valid_win_in_tab(prev_win, tab))
+    or (
+      opts.preserve_panel_focus == true
+      and is_valid_win_in_tab(prev_win, tab)
+      and vim.w[prev_win].pide_panel == true
+    )
 
-  -- Enforce strict max-3-column budget (`Base | Modified | Comment Dock`) by closing Left Nav.
-  if nav.current_nav() then
-    nav.close_nav(tab)
-  end
+  M.enforce_column_budget(tab, st)
 
   local base_ref = st.file_base_refs[entry.path] or st.base_ref
-  local narrow = M.is_narrow(tab)
-  local primary_win = st.primary_win
-  if not is_valid_win_in_tab(primary_win, tab) then
+  local narrow = M.is_narrow(tab, st)
+  if not is_valid_win_in_tab(st.primary_win, tab) then
     return nil
   end
 
   st.in_sync = true
   local ok, result = pcall(function()
-    if narrow then
-      disable_diff_in_win(st.base_win, tab)
-      disable_diff_in_win(st.mod_win, tab)
-
-      if
-        st.base_win
-        and st.base_win ~= primary_win
-        and is_valid_win_in_tab(st.base_win, tab)
-        and #vim.api.nvim_tabpage_list_wins(tab) > 1
-      then
-        pcall(vim.api.nvim_win_close, st.base_win, true)
-      end
-
-      st.layout = "narrow"
-      local side = opts.focus_side or st.narrow_side or "modified"
-      st.narrow_side = side
-
-      local target_buf, is_scratch
-      if side == "base" then
-        target_buf = M.create_base_buf(st, ws, entry, base_ref, opts.bind_readonly_keys)
-        is_scratch = true
-        st.base_buf = target_buf
-        st.mod_buf = nil
-        st.base_win = primary_win
-        st.mod_win = nil
-      else
-        target_buf, is_scratch =
-          M.acquire_modified_buf(st, ws, entry, base_ref, opts.bind_readonly_keys)
-        st.mod_buf = target_buf
-        st.base_buf = nil
-        st.mod_win = primary_win
-        st.base_win = nil
-      end
-
-      set_win_buf_safely(primary_win, target_buf)
-      vim.wo[primary_win].winfixbuf = is_scratch
-      vim.wo[primary_win].number = true
-      vim.wo[primary_win].winbar = M.format_winbar({
-        mode = "narrow",
-        side = side,
-        file = entry.path,
-        idx = st.file_idx,
-        total = #st.files,
-        base_ref = base_ref,
-        width = vim.api.nvim_win_get_width(primary_win),
-      })
-      comment_anchors.refresh_buffer(target_buf)
-
-      if opts.line then
-        jump_win_line(primary_win, target_buf, opts.line)
-      end
-      if not keep_panel_focus then
-        vim.api.nvim_set_current_win(primary_win)
-      elseif is_valid_win_in_tab(prev_win, tab) then
-        vim.api.nvim_set_current_win(prev_win)
-      end
-      return { win = primary_win, buf = target_buf }
-    end
-
-    -- Wide (`effective_code_width >= 78`): side-by-side `Base | Modified` + optional Comment Dock.
-    st.layout = "wide"
-    disable_diff_in_win(st.base_win, tab)
-    disable_diff_in_win(st.mod_win, tab)
-    vim.o.diffopt = M.ensure_diffopt(vim.o.diffopt)
-
-    local mod_buf, mod_is_scratch =
-      M.acquire_modified_buf(st, ws, entry, base_ref, opts.bind_readonly_keys)
-    local base_buf = M.create_base_buf(st, ws, entry, base_ref, opts.bind_readonly_keys)
-    st.mod_buf = mod_buf
-    st.base_buf = base_buf
-    st.mod_win = primary_win
-
-    set_win_buf_safely(primary_win, mod_buf)
-    vim.wo[primary_win].winfixbuf = mod_is_scratch
-    vim.wo[primary_win].number = true
-
-    if
-      not st.base_win
-      or st.base_win == primary_win
-      or not is_valid_win_in_tab(st.base_win, tab)
-    then
-      vim.api.nvim_set_current_win(primary_win)
-      vim.cmd("leftabove vsplit")
-      st.base_win = vim.api.nvim_get_current_win()
-    end
-
-    set_win_buf_safely(st.base_win, base_buf)
-    vim.wo[st.base_win].winfixbuf = true
-    vim.wo[st.base_win].winfixwidth = false
-    vim.wo[st.base_win].winfixheight = false
-    vim.wo[st.base_win].number = true
-
-    vim.api.nvim_win_call(st.base_win, function()
-      vim.cmd("diffthis")
-    end)
-    vim.api.nvim_win_call(st.mod_win, function()
-      vim.cmd("diffthis")
-    end)
-    pcall(vim.cmd, "diffupdate")
-
-    vim.wo[st.base_win].winbar = M.format_winbar({
-      mode = "wide",
-      side = "base",
-      file = entry.path,
-      idx = st.file_idx,
-      total = #st.files,
-      base_ref = base_ref,
-      width = vim.api.nvim_win_get_width(st.base_win),
-    })
-    vim.wo[st.mod_win].winbar = M.format_winbar({
-      mode = "wide",
-      side = "modified",
-      file = entry.path,
-      idx = st.file_idx,
-      total = #st.files,
-      base_ref = base_ref,
-      width = vim.api.nvim_win_get_width(st.mod_win),
-    })
-
-    comment_anchors.refresh_buffer(base_buf)
-    comment_anchors.refresh_buffer(mod_buf)
-
-    local target_side = opts.focus_side or st.narrow_side or "modified"
-    st.narrow_side = target_side
-    local target_win = target_side == "base" and st.base_win or st.mod_win
-    local target_buf = target_side == "base" and base_buf or mod_buf
-    if opts.line then
-      jump_win_line(target_win, target_buf, opts.line)
-    end
-    if not keep_panel_focus then
-      vim.api.nvim_set_current_win(target_win)
-    elseif is_valid_win_in_tab(prev_win, tab) then
-      vim.api.nvim_set_current_win(prev_win)
-    end
-    return { win = target_win, buf = target_buf }
+    local target = narrow and M.apply_narrow_layout(st, ws, entry, base_ref, opts)
+      or M.apply_wide_layout(st, ws, entry, base_ref, opts)
+    finalize_focus_and_cursor(target, opts, keep_prev_focus, prev_win, tab)
+    return target
   end)
   st.in_sync = false
 
@@ -579,52 +486,113 @@ function M.apply_layout(st, ws, opts)
   return result
 end
 
----@param st table
-function M.teardown(st)
+local function delete_scratch_bufs(st)
+  for buf in pairs(st.scratch_bufs or {}) do
+    if vim.api.nvim_buf_is_valid(buf) then
+      pcall(vim.api.nvim_buf_delete, buf, { force = true })
+    end
+  end
+  st.scratch_bufs = {}
+end
+
+local function reset_window_refs(st)
+  st.base_win = nil
+  st.mod_win = nil
+  st.base_buf = nil
+  st.mod_buf = nil
+  st.layout = nil
+end
+
+local function count_other_main_wins(tab, excluded)
+  local count = 0
+  for _, win in ipairs(vim.api.nvim_tabpage_list_wins(tab)) do
+    if not excluded[win] and not is_floating_win(win) and vim.w[win].pide_panel ~= true then
+      count = count + 1
+    end
+  end
+  return count
+end
+
+local function pick_fallback_buf(st)
+  if
+    st.mod_buf
+    and vim.api.nvim_buf_is_valid(st.mod_buf)
+    and not (st.scratch_bufs and st.scratch_bufs[st.mod_buf])
+  then
+    return st.mod_buf
+  end
+  local snap = st.frame and st.frame.snapshot or nil
+  if snap and snap.bufnr and vim.api.nvim_buf_is_valid(snap.bufnr) then
+    return snap.bufnr
+  end
+  return vim.api.nvim_create_buf(true, false)
+end
+
+---@param st PideReviewState
+---@param opts? { closing_win?: integer }
+function M.teardown_windows(st, opts)
+  opts = opts or {}
   local tab = st.tab
+  local closing_win = opts.closing_win
+
   st.in_sync = true
   pcall(function()
     disable_diff_in_win(st.base_win, tab)
     disable_diff_in_win(st.mod_win, tab)
+    clear_review_win_tag(st.base_win, tab)
+    clear_review_win_tag(st.mod_win, tab)
+    clear_review_win_tag(st.primary_win, tab)
 
-    if
-      st.base_win
-      and st.base_win ~= st.primary_win
-      and is_valid_win_in_tab(st.base_win, tab)
-      and #vim.api.nvim_tabpage_list_wins(tab) > 1
-    then
-      pcall(vim.api.nvim_win_close, st.base_win, true)
-    end
-    if is_valid_win_in_tab(st.primary_win, tab) then
-      vim.wo[st.primary_win].winfixbuf = false
-      -- Swap primary_win off any review scratch buffer before deleting scratch_bufs so
-      -- nvim_buf_delete never closes primary_win while a side dock is open.
-      local cur_buf = vim.api.nvim_win_get_buf(st.primary_win)
+    if closing_win then
+      local other_win = (closing_win == st.base_win) and st.mod_win
+        or ((closing_win == st.mod_win) and st.base_win or nil)
+      if other_win and other_win ~= closing_win and is_valid_win_in_tab(other_win, tab) then
+        vim.wo[other_win].winfixbuf = false
+        vim.wo[other_win].winbar = ""
+        local other_buf = vim.api.nvim_win_get_buf(other_win)
+        if st.scratch_bufs and st.scratch_bufs[other_buf] then
+          if count_other_main_wins(tab, { [closing_win] = true, [other_win] = true }) > 0 then
+            pcall(vim.api.nvim_win_close, other_win, true)
+          else
+            set_win_buf_safely(other_win, pick_fallback_buf(st))
+          end
+        end
+      end
+    else
       if
-        st.scratch_bufs
-        and st.scratch_bufs[cur_buf]
-        and st.frame
-        and st.frame.buf
-        and vim.api.nvim_buf_is_valid(st.frame.buf)
+        st.base_win
+        and st.base_win ~= st.primary_win
+        and is_valid_win_in_tab(st.base_win, tab)
+        and #vim.api.nvim_tabpage_list_wins(tab) > 1
       then
-        pcall(vim.api.nvim_win_set_buf, st.primary_win, st.frame.buf)
+        pcall(vim.api.nvim_win_close, st.base_win, true)
+      end
+      if is_valid_win_in_tab(st.primary_win, tab) then
+        vim.wo[st.primary_win].winfixbuf = false
+        vim.wo[st.primary_win].winbar = ""
+        -- Swap primary_win off any review scratch buffer before deleting scratch_bufs so
+        -- nvim_buf_delete never closes primary_win while a side dock is open.
+        local cur_buf = vim.api.nvim_win_get_buf(st.primary_win)
+        if
+          st.scratch_bufs
+          and st.scratch_bufs[cur_buf]
+          and st.frame
+          and st.frame.buf
+          and vim.api.nvim_buf_is_valid(st.frame.buf)
+        then
+          pcall(vim.api.nvim_win_set_buf, st.primary_win, st.frame.buf)
+        end
       end
     end
 
-    M.untag_modified_bufs(st)
-
-    for buf in pairs(st.scratch_bufs or {}) do
-      if vim.api.nvim_buf_is_valid(buf) then
-        pcall(vim.api.nvim_buf_delete, buf, { force = true })
-      end
-    end
-    st.scratch_bufs = {}
-    st.base_win = nil
-    st.mod_win = nil
-    st.base_buf = nil
-    st.mod_buf = nil
+    review_diff.clear_narrow_diff_markers(st)
+    review_diff.untag_modified_bufs(st)
+    delete_scratch_bufs(st)
+    reset_window_refs(st)
   end)
   st.in_sync = false
 end
+
+M.teardown = M.teardown_windows
 
 return M

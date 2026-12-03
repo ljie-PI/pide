@@ -46,6 +46,7 @@ local function build_basis(lines)
   return table.concat(lines, "\n") .. "\n"
 end
 
+M.copy_range = copy_range
 M.lines_from_text = lines_from_text
 M.build_basis = build_basis
 
@@ -63,6 +64,8 @@ local function normalize_possibly_new_path(path)
   end
   return expanded
 end
+
+M.normalize_possibly_new_path = normalize_possibly_new_path
 
 ---@param ws_or_id table|string|nil
 ---@return boolean
@@ -208,7 +211,9 @@ function M.resolve_base_ref(ws_root, requested_ref)
   return sha
 end
 
-local function find_loaded_buffer(abs_path)
+---@param abs_path string
+---@return integer|nil
+function M.find_loaded_file_buf(abs_path)
   local target = normalize_possibly_new_path(abs_path)
   for _, buf in ipairs(vim.api.nvim_list_bufs()) do
     if vim.api.nvim_buf_is_valid(buf) and vim.api.nvim_buf_is_loaded(buf) then
@@ -222,6 +227,8 @@ local function find_loaded_buffer(abs_path)
   end
   return nil
 end
+
+local find_loaded_buffer = M.find_loaded_file_buf
 
 local function read_buffer_lines(buf)
   local raw_lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
@@ -472,8 +479,9 @@ end
 ---@param ws table
 ---@param next_seq integer
 ---@param comment_list PideComment[]
+---@param opts? { sync?: boolean }
 ---@return boolean, string|nil
-function M.save_workspace(ws, next_seq, comment_list)
+function M.save_workspace(ws, next_seq, comment_list, opts)
   if M.is_workspace_read_only(ws) then
     return false, "read_only"
   end
@@ -481,11 +489,12 @@ function M.save_workspace(ws, next_seq, comment_list)
   for _, c in ipairs(comment_list) do
     table.insert(serialized, M.serialize(c))
   end
+  local sync = not opts or opts.sync ~= false
   return ws.store:write_json(COMMENTS_FILE, {
     version = 1,
     next_seq = next_seq,
     comments = serialized,
-  }, { sync = true })
+  }, { sync = sync })
 end
 
 return M
