@@ -1,7 +1,5 @@
 --- `:PideReview` uncommitted Diff controller, file navigation, and Comment Dock integration.
-local buffer_guard = require("pide.buffer_guard")
 local comment_dock = require("pide.comment_dock")
-local comment_store = require("pide.comment_store")
 local nav = require("pide.nav")
 local review_diff = require("pide.review_diff")
 local review_layout = require("pide.review_layout")
@@ -99,7 +97,7 @@ local function target_overlaps_workspace(target, ws)
   end
   if type(target) == "table" then
     for _, path in ipairs(target) do
-      if type(path) == "string" and comment_store.relative_path(ws.root, path) ~= nil then
+      if type(path) == "string" and workspace.relative_path(ws.root, path) ~= nil then
         return true
       end
     end
@@ -108,7 +106,7 @@ local function target_overlaps_workspace(target, ws)
 end
 
 local function refresh_review_files(st, ws, requested_rel)
-  local latest_head = comment_store.resolve_base_ref(ws.root)
+  local latest_head = workspace.resolve_base_ref(ws.root)
   if latest_head and latest_head ~= st.base_ref then
     st.base_ref = latest_head
     st.base_cache = {}
@@ -200,7 +198,7 @@ local function bind_listeners()
   if refresh_unsub then
     refresh_unsub()
   end
-  refresh_unsub = buffer_guard.on_refresh(function(target)
+  refresh_unsub = workspace.on_buffer_refresh(function(target)
     handle_external_refresh(target)
   end)
 end
@@ -340,7 +338,7 @@ end
 local function pin_file_base_ref(st, ws, base_ref)
   local cur_entry = st.files[st.file_idx]
   if cur_entry and base_ref then
-    local resolved = comment_store.resolve_base_ref(ws.root, base_ref)
+    local resolved = workspace.resolve_base_ref(ws.root, base_ref)
     if resolved then
       st.file_base_refs[cur_entry.path] = resolved
     end
@@ -449,7 +447,7 @@ function M.open(opts)
   end
 
   local tab = vim.api.nvim_get_current_tabpage()
-  local requested_rel = opts.file and comment_store.relative_path(ws.root, opts.file) or nil
+  local requested_rel = opts.file and workspace.relative_path(ws.root, opts.file) or nil
   local existing = active_reviews[tab]
   if existing and existing.suspended and existing.ws_id == ws.id then
     uncover_suspended_review(tab, existing)
@@ -604,7 +602,7 @@ function M.select_file(rel_path, tabpage)
   end
   views.close_floating_overlays()
   local ws = workspace.get(st.ws_id)
-  local rel = (ws and comment_store.relative_path(ws.root, rel_path)) or rel_path
+  local rel = (ws and workspace.relative_path(ws.root, rel_path)) or rel_path
   local idx = find_file_index(st.files, rel)
   if not idx then
     return false

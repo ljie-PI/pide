@@ -1,6 +1,5 @@
 --- Thread lifecycle, run control, unified queue rollback, and workspace recovery (ADR-0001/0002).
 local agent = require("pide.agent")
-local buffer_guard = require("pide.buffer_guard")
 local config = require("pide.config")
 local process = require("pide.process")
 local thread_fork = require("pide.thread_fork")
@@ -539,7 +538,7 @@ function M.restore_workspace(ws)
   if not read_only then
     persist_workspace(ws.id)
   end
-  buffer_guard.refresh_external_changes(ws.root)
+  workspace.refresh_external_changes(ws.root)
   return restored, nil
 end
 

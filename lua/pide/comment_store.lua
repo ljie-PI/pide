@@ -1,5 +1,4 @@
---- Comment buffer/path resolution, source capture, and `.pide/comments.json` store (ADR-0003).
-local fs = require("pide.fs")
+--- Comment snapshot assembly and `.pide/comments.json` serialization (ADR-0003).
 local util = require("pide.util")
 local workspace = require("pide.workspace")
 
@@ -11,6 +10,12 @@ local VALID_SIDES = { modified = true, base = true }
 local VALID_ANCHORS = { anchored = true, moved = true, outdated = true }
 local VALID_PERSISTED = { draft = true, sent = true, dismissed = true }
 local VALID_ROLES = { user = true, agent = true }
+
+-- Thin forwards retained until #48 migrates untouched comment_* callers to pide.workspace.
+M.is_workspace_read_only = workspace.is_read_only
+M.relative_path = workspace.relative_path
+M.resolve_buffer_context = workspace.resolve_buffer_context
+M.resolve_base_ref = workspace.resolve_base_ref
 
 local function nil_if_json_null(v)
   if v == nil or v == vim.NIL then
@@ -26,209 +31,7 @@ local function copy_range(r)
   }
 end
 
-local function lines_from_text(raw)
-  local normalized = (raw or ""):gsub("\r\n", "\n"):gsub("\r", "\n")
-  if normalized == "" then
-    return { "" }
-  end
-  if vim.endswith(normalized, "\n") then
-    normalized = normalized:sub(1, -2)
-  end
-  return vim.split(normalized, "\n", { plain = true })
-end
-
--- Trailing LF on non-empty basis keeps vim.text.diff from treating the last line as modified
--- when lines are appended at EOF (ADR-0003).
-local function build_basis(lines)
-  if #lines == 0 or (#lines == 1 and lines[1] == "") then
-    return ""
-  end
-  return table.concat(lines, "\n") .. "\n"
-end
-
 M.copy_range = copy_range
-M.lines_from_text = lines_from_text
-M.build_basis = build_basis
-
-local function normalize_possibly_new_path(path)
-  local expanded = util.expand_path(path)
-  local real = vim.uv.fs_realpath(expanded)
-  if real then
-    return real
-  end
-  local parent = vim.fn.fnamemodify(expanded, ":h")
-  local tail = vim.fn.fnamemodify(expanded, ":t")
-  local real_parent = vim.uv.fs_realpath(parent)
-  if real_parent and tail ~= "" then
-    return real_parent == "/" and ("/" .. tail) or (real_parent .. "/" .. tail)
-  end
-  return expanded
-end
-
-M.normalize_possibly_new_path = normalize_possibly_new_path
-
----@param ws_or_id table|string|nil
----@return boolean
-function M.is_workspace_read_only(ws_or_id)
-  local ws = type(ws_or_id) == "string" and workspace.get(ws_or_id) or ws_or_id
-  return type(ws) ~= "table"
-    or ws.read_only == true
-    or not ws.store
-    or ws.store.read_only
-    or ws.store.closed
-end
-
----@param ws_root string
----@param path string|nil
----@return string|nil
-function M.relative_path(ws_root, path)
-  if type(path) ~= "string" or vim.trim(path) == "" then
-    return nil
-  end
-  local real_root = util.normalize_path(ws_root)
-  local candidate = path
-  if not vim.startswith(candidate, "/") then
-    candidate = candidate:gsub("^%./", "")
-    candidate = real_root .. "/" .. candidate
-  end
-  local real_path = normalize_possibly_new_path(candidate)
-  if not util.is_normalized_path_within(real_path, real_root) or real_path == real_root then
-    return nil
-  end
-  if real_root == "/" then
-    return real_path:sub(2)
-  end
-  return real_path:sub(#real_root + 2)
-end
-
----@param path string|nil
----@return table|nil
-function M.find_workspace_for_path(path)
-  if type(path) ~= "string" or path == "" then
-    return nil
-  end
-  local best = nil
-  local best_len = -1
-  for _, ws in ipairs(workspace.list()) do
-    if util.is_path_within(path, ws.root) and #ws.root > best_len then
-      best = ws
-      best_len = #ws.root
-    end
-  end
-  return best
-end
-
----@class PideCommentBufferContext
----@field ws table
----@field file string
----@field side "modified"|"base"
----@field source_type "file"|"diff"|"plan"
----@field base_ref string|nil
-
----@param buf integer
----@return PideCommentBufferContext|nil, string|nil
-function M.resolve_buffer_context(buf)
-  if not buf or not vim.api.nvim_buf_is_valid(buf) then
-    return nil, "invalid buffer"
-  end
-
-  local explicit_ws = vim.b[buf].pide_ws_id and workspace.get(vim.b[buf].pide_ws_id) or nil
-  local diff_file = vim.b[buf].pide_diff_file
-  if type(diff_file) == "string" and diff_file ~= "" then
-    local ws = explicit_ws
-      or (vim.startswith(diff_file, "/") and M.find_workspace_for_path(diff_file))
-      or workspace.current()
-    if not ws then
-      return nil, "no active workspace"
-    end
-    local rel = M.relative_path(ws.root, diff_file)
-    if not rel then
-      return nil, "buffer is not a workspace file"
-    end
-    local side = vim.b[buf].pide_diff_side or "modified"
-    return {
-      ws = ws,
-      file = rel,
-      side = side,
-      source_type = vim.b[buf].pide_diff_source or "diff",
-      base_ref = vim.b[buf].pide_diff_base_ref,
-    },
-      nil
-  end
-
-  if vim.bo[buf].buftype ~= "" then
-    return nil, "buffer is not a workspace file"
-  end
-
-  local name = vim.api.nvim_buf_get_name(buf)
-  if name == "" then
-    return nil, "buffer is not a workspace file"
-  end
-
-  local ws = M.find_workspace_for_path(name)
-  if not ws and explicit_ws and M.relative_path(explicit_ws.root, name) then
-    ws = explicit_ws
-  end
-  if not ws then
-    if #workspace.list() == 0 then
-      return nil, "no active workspace"
-    end
-    return nil, "buffer is not a workspace file"
-  end
-
-  local rel = M.relative_path(ws.root, name)
-  if not rel then
-    return nil, "buffer is not a workspace file"
-  end
-
-  local side = vim.b[buf].pide_diff_side or "modified"
-  local source_type = vim.b[buf].pide_diff_source
-    or (vim.b[buf].pide_diff_side and "diff" or "file")
-  return {
-    ws = ws,
-    file = rel,
-    side = side,
-    source_type = source_type,
-    base_ref = vim.b[buf].pide_diff_base_ref,
-  },
-    nil
-end
-
----@param ws_root string
----@param requested_ref? string
----@return string|nil
-function M.resolve_base_ref(ws_root, requested_ref)
-  local args = requested_ref and { "rev-parse", "--verify", requested_ref .. "^{commit}" }
-    or { "rev-parse", "HEAD" }
-  local out = util.run_git(ws_root, args)
-  if not out then
-    return nil
-  end
-  local sha = vim.trim(out)
-  if sha == "" or sha == "HEAD" then
-    return nil
-  end
-  return sha
-end
-
----@param abs_path string
----@return integer|nil
-function M.find_loaded_file_buf(abs_path)
-  local target = normalize_possibly_new_path(abs_path)
-  for _, buf in ipairs(vim.api.nvim_list_bufs()) do
-    if vim.api.nvim_buf_is_valid(buf) and vim.api.nvim_buf_is_loaded(buf) then
-      if vim.bo[buf].buftype == "" and vim.b[buf].pide_diff_side ~= "base" then
-        local name = vim.api.nvim_buf_get_name(buf)
-        if name ~= "" and normalize_possibly_new_path(name) == target then
-          return buf
-        end
-      end
-    end
-  end
-  return nil
-end
-
-local find_loaded_buffer = M.find_loaded_file_buf
 
 local function read_buffer_lines(buf)
   local raw_lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
@@ -252,46 +55,22 @@ local function read_source_lines(ws, rel_path, side, base_ref, explicit_buf)
     if base_ref then
       local out = util.run_git(ws.root, { "show", base_ref .. ":" .. rel_path })
       if out then
-        return lines_from_text(out)
+        return workspace.lines_from_text(out)
       end
     end
     return { "" }
   end
   -- Dirty buffer lines always beat disk content (ADR-0003).
   local abs_path = ws.root .. "/" .. rel_path
-  local loaded_buf = find_loaded_buffer(abs_path)
+  local loaded_buf = workspace.find_loaded_file_buf(abs_path)
   if loaded_buf then
     return read_buffer_lines(loaded_buf)
   end
-  local disk_raw = fs.read_file(abs_path)
+  local disk_raw = workspace.read_file(abs_path)
   if disk_raw then
-    return lines_from_text(disk_raw)
+    return workspace.lines_from_text(disk_raw)
   end
   return { "" }
-end
-
----@param ws table
----@param rel_path string
----@return string[]|nil, "buffer"|"disk"|"missing"
-function M.read_current_lines(ws, rel_path)
-  if not ws or type(rel_path) ~= "string" or rel_path == "" then
-    return nil, "missing"
-  end
-  local abs_path = ws.root .. "/" .. rel_path
-  local loaded_buf = find_loaded_buffer(abs_path)
-  -- Dirty buffer lines beat disk content; clean buffers defer to disk so external edits
-  -- and deletions are detected even before :checktime runs (ADR-0003).
-  if loaded_buf and vim.bo[loaded_buf].modified then
-    return read_buffer_lines(loaded_buf), "buffer"
-  end
-  local st = vim.uv.fs_stat(abs_path)
-  if st and st.type == "file" then
-    local disk_raw = fs.read_file(abs_path)
-    if disk_raw ~= nil then
-      return lines_from_text(disk_raw), "disk"
-    end
-  end
-  return nil, "missing"
 end
 
 ---@param ws table
@@ -320,7 +99,7 @@ function M.capture_source(ws, rel_path, side, base_ref, start_line, end_line, ex
   end
   local quote = table.concat(excerpt, "\n")
   local hash = vim.fn.sha256(quote)
-  local basis = build_basis(lines)
+  local basis = workspace.build_basis(lines)
   local range = { start_line = s, end_line = e }
 
   return {
@@ -482,7 +261,7 @@ end
 ---@param opts? { sync?: boolean }
 ---@return boolean, string|nil
 function M.save_workspace(ws, next_seq, comment_list, opts)
-  if M.is_workspace_read_only(ws) then
+  if workspace.is_read_only(ws) then
     return false, "read_only"
   end
   local serialized = {}
