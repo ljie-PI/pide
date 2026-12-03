@@ -431,7 +431,7 @@ class MockPi:
             time.sleep(0.01)
             self.emit_raw(part1[half:] + "\n" + part2 + "\n")
             reply_text = "part-A part-B"
-        elif message.startswith("Synthesize a Handoff Merge summary"):
+        elif message.startswith("Synthesize a Handoff Merge summary") and not self.reply_rules:
             source_lines = [
                 ln.strip()
                 for ln in message.splitlines()

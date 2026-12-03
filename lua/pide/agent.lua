@@ -48,8 +48,9 @@ local function build_command(opts)
   if opts.no_tools then
     table.insert(cmd, "--no-tools")
   end
-  if opts.model then
-    local model_arg = opts.provider and (opts.provider .. "/" .. opts.model) or opts.model
+  if type(opts.model) == "string" and opts.model ~= "" then
+    local has_provider = type(opts.provider) == "string" and opts.provider ~= ""
+    local model_arg = has_provider and (opts.provider .. "/" .. opts.model) or opts.model
     table.insert(cmd, "--model")
     table.insert(cmd, model_arg)
   end
@@ -189,10 +190,13 @@ function Client:call_sync(method, timeout_ms, ...)
     done = true
   end
   self[method](self, unpack(args, 1, argc + 1))
-  vim.wait(timeout_ms or 5000, function()
+  local _, wait_reason = vim.wait(timeout_ms or 5000, function()
     return done
   end, 10)
   if not done then
+    if wait_reason == -2 then
+      return nil, "rpc cancelled"
+    end
     return nil, "rpc timeout"
   end
   if not out_ok then

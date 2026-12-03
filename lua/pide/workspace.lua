@@ -73,7 +73,10 @@ local function read_git_repo_info(path)
     nil
 end
 
-local function resolve_commit_sha(root, ref)
+---@param root string
+---@param ref string
+---@return string|nil, string|nil
+function M.resolve_commit_sha(root, ref)
   local sha_out, sha_err = util.run_git(root, { "rev-parse", "--verify", ref .. "^{commit}" })
   if not sha_out then
     return nil, string.format("invalid base_ref %q: %s", ref, tostring(sha_err))
@@ -235,7 +238,7 @@ local function open_existing_workspace(root, expected_kind, opts)
   local base_candidate = opts.base_ref or meta.base_ref
   local resolved_base = id_info.head_sha
   if base_candidate then
-    local sha, sha_err = resolve_commit_sha(id_info.root, base_candidate)
+    local sha, sha_err = M.resolve_commit_sha(id_info.root, base_candidate)
     if not sha then
       return nil, sha_err
     end
@@ -287,7 +290,7 @@ function M.create_managed(opts)
     return nil, err
   end
 
-  local resolved_base, sha_err = resolve_commit_sha(source_info.root, opts.base_ref or "HEAD")
+  local resolved_base, sha_err = M.resolve_commit_sha(source_info.root, opts.base_ref or "HEAD")
   if not resolved_base then
     return nil, sha_err
   end

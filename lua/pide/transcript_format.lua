@@ -136,7 +136,11 @@ function M.render_thread_lines(th)
     end
     table.insert(lines, "")
   end
-  if type(th.handoff_context) == "string" and vim.trim(th.handoff_context) ~= "" then
+  if
+    type(th.handoff_context) == "string"
+    and vim.trim(th.handoff_context) ~= ""
+    and th.handoff_injected ~= true
+  then
     table.insert(lines, "## Handoff Context")
     append_lines(lines, M.split_lines(th.handoff_context))
     table.insert(lines, "")

@@ -1,10 +1,10 @@
 --- Three-step keyboard Handoff Merge wizard (`<leader>am`, `pide://merge`) over `view_stack`.
 local floats = require("pide.floats")
+local menus = require("pide.menus")
 local merge = require("pide.merge")
-local merge_summary = require("pide.merge_summary")
+local merge_wizard_format = require("pide.merge_wizard_format")
 local pide = require("pide")
 local send_keys = require("pide.send_keys")
-local tabline = require("pide.tabline")
 local thread = require("pide.thread")
 local util = require("pide.util")
 local view_stack = require("pide.view_stack")
@@ -12,13 +12,11 @@ local workspace = require("pide.workspace")
 
 local M = {}
 
-M.BANNER =
-  "Context-only Handoff Merge: merges Thread context only — never merges or moves source code."
-
-local THINKING_LEVELS = { "off", "minimal", "low", "medium", "high", "xhigh" }
+M.BANNER = merge_wizard_format.BANNER
 
 local open_wizards = {}
 local active_editor = nil
+local STEPS
 
 local function is_wizard_visible(st)
   return st.frame ~= nil
@@ -40,45 +38,6 @@ local function close_child_floats(st)
   st.picker = nil
 end
 
-local function format_model_label(provider, model)
-  if type(model) ~= "string" or model == "" then
-    return "(default)"
-  end
-  if type(provider) == "string" and provider ~= "" then
-    return provider .. "/" .. model
-  end
-  return model
-end
-
-local function step_winbar(step)
-  if step == 1 then
-    return " pide://merge · [1 Select Sources]  2 Target & Config  3 Summary & Confirm"
-      .. " · Space toggle · Enter next · q back "
-  end
-  if step == 2 then
-    return " pide://merge · 1 Select Sources  [2 Target & Config]  3 Summary & Confirm"
-      .. " · w target · M model · T thinking · b back · Enter next · q cancel "
-  end
-  return " pide://merge · 1 Select Sources  2 Target & Config  [3 Summary & Confirm]"
-    .. " · e edit · b back · Enter create · q cancel "
-end
-
-local function step_header_lines(step)
-  local bar
-  if step == 1 then
-    bar = "[1 Select Sources] -> 2 Target & Config -> 3 Summary & Confirm"
-  elseif step == 2 then
-    bar = "1 Select Sources -> [2 Target & Config] -> 3 Summary & Confirm"
-  else
-    bar = "1 Select Sources -> 2 Target & Config -> [3 Summary & Confirm]"
-  end
-  return {
-    "Handoff Merge · " .. bar,
-    "! " .. M.BANNER,
-    string.rep("─", 78),
-  }
-end
-
 local function selected_source_ids(st)
   local ids = {}
   local seen = {}
@@ -91,209 +50,45 @@ local function selected_source_ids(st)
   return ids
 end
 
-local function build_step1_lines(st)
-  local lines = step_header_lines(1)
-  st.sources = merge.project_threads(st.project_id)
-  st.row_to_thread = {}
-  st.selectable_rows = {}
-
-  local count = 0
-  for _, th in ipairs(st.sources) do
-    if st.selected[th.id] then
-      count = count + 1
-    end
+local function build_target_opts(st)
+  local target_opts = {}
+  if st.target_mode == "existing" then
+    target_opts.target_ws_id = st.target_ws_id
+  elseif st.target_mode == "managed" then
+    target_opts.create_managed = st.managed_spec
   end
-
-  table.insert(
-    lines,
-    string.format(
-      "Step 1 · Select at least 2 source Threads in this Project (%d selected):",
-      count
-    )
-  )
-  table.insert(lines, "")
-
-  if #st.sources == 0 then
-    table.insert(lines, "  (no Threads available in current Project)")
-  else
-    for _, th in ipairs(st.sources) do
-      local ws = workspace.get(th.ws_id)
-      local ws_label = ws and string.format("%s · %s", ws.name, ws.branch or "HEAD")
-        or tostring(th.ws_id)
-      local mark = st.selected[th.id] and "[x]" or "[ ]"
-      local row = #lines + 1
-      table.insert(
-        lines,
-        string.format(
-          "  %s %s  [%s]  (%s, origin:%s, %d msgs)",
-          mark,
-          th.title or th.id,
-          ws_label,
-          th.status or "idle",
-          th.origin or "new",
-          #(th.messages or {})
-        )
-      )
-      st.row_to_thread[row] = th.id
-      table.insert(st.selectable_rows, row)
-    end
-  end
-
-  table.insert(lines, "")
-  if st.notice then
-    table.insert(lines, "WARNING: " .. st.notice)
-    table.insert(lines, "")
-  end
-  table.insert(lines, "Keys: j/k move · Space toggle · Enter next step · q/Esc cancel")
-  return lines
-end
-
-local function format_target_line(st)
-  if st.validation and st.validation.same_workspace then
-    local ws = workspace.get(st.validation.shared_ws_id)
-    local label = ws and string.format("%s [%s]", ws.name, ws.branch or "HEAD")
-      or tostring(st.validation.shared_ws_id)
-    return string.format("Target Workspace: %s (auto — same workspace)", label)
-  end
-  if st.target_mode == "existing" and st.target_ws_id then
-    local ws = workspace.get(st.target_ws_id)
-    local label = ws and string.format("%s [%s]", ws.name, ws.branch or "HEAD")
-      or tostring(st.target_ws_id)
-    return string.format("Target Workspace: %s (existing workspace)", label)
-  end
-  if st.target_mode == "managed" and st.managed_spec then
-    local base_ref = (st.managed_spec.base_ref and st.managed_spec.base_ref ~= "")
-        and st.managed_spec.base_ref
-      or "HEAD"
-    return string.format(
-      "Target Workspace: [New Managed Workspace] name=%s · base_ref=%s",
-      tostring(st.managed_spec.name),
-      base_ref
-    )
-  end
-  return "Target Workspace: <select with w>  (required for cross-workspace Merge)"
-end
-
-local function build_step2_lines(st)
-  local lines = step_header_lines(2)
-  local sources = st.validation and st.validation.sources or {}
-  table.insert(lines, string.format("Step 2 · Target Workspace & Config (%d sources):", #sources))
-  for _, th in ipairs(sources) do
-    local ws = workspace.get(th.ws_id)
-    local ws_label = ws and string.format("%s · %s", ws.name, ws.branch or "HEAD")
-      or tostring(th.ws_id)
-    table.insert(lines, string.format("  - %s  [%s]", th.title or th.id, ws_label))
-  end
-
-  table.insert(lines, "")
-  table.insert(lines, "Strategy: Handoff — no fabricated shared history prefix")
-  table.insert(lines, format_target_line(st))
-  table.insert(lines, "Model (M): " .. format_model_label(st.provider, st.model))
-  table.insert(lines, "Thinking (T): " .. tostring(st.thinking or "(default)"))
-  table.insert(lines, "")
-  if st.notice then
-    table.insert(lines, "WARNING: " .. st.notice)
-    table.insert(lines, "")
-  end
-  table.insert(
-    lines,
-    "Keys: w target workspace · M model · T thinking · b/<BS> back"
-      .. " · Enter generate summary · q cancel"
-  )
-  return lines
-end
-
-local function format_summary_source_label(st)
-  local res = st.summary_result
-  if st.summary_edited then
-    local base = (res and res.fallback) and "Template fallback" or "Pi"
-    return "Edited (from " .. base .. ")"
-  end
-  if res and res.source == "pi" then
-    return "Pi"
-  end
-  if res and res.fallback then
-    return "Template fallback (" .. tostring(res.fallback_reason or "unavailable") .. ")"
-  end
-  return "Template"
-end
-
-local function build_step3_lines(st)
-  local lines = step_header_lines(3)
-  table.insert(lines, "Step 3 · Summary Preview, Edit & Confirm:")
-  table.insert(lines, format_target_line(st))
-  table.insert(
-    lines,
-    string.format(
-      "Model: %s · Thinking: %s · Strategy: handoff",
-      format_model_label(st.provider, st.model),
-      tostring(st.thinking or "(default)")
-    )
-  )
-  table.insert(lines, "Source: " .. format_summary_source_label(st))
-  table.insert(lines, "Result Thread opens as `idle` (no automatic Agent turn).")
-  table.insert(lines, string.rep("─", 78))
-
-  for _, line in ipairs(vim.split(st.summary_text or "", "\n", { plain = true })) do
-    table.insert(lines, line)
-  end
-
-  table.insert(lines, string.rep("─", 78))
-  if st.notice then
-    table.insert(lines, "WARNING: " .. st.notice)
-  end
-  table.insert(
-    lines,
-    "Keys: e edit summary · b/<BS> back · Enter create idle Thread · q/Esc cancel"
-  )
-  return lines
+  return target_opts
 end
 
 local function render_state(st, focus_thread_id)
   if not st.frame or not vim.api.nvim_buf_is_valid(st.frame.buf) then
     return
   end
+  local step_def = STEPS[st.step]
   local visible = is_wizard_visible(st)
   local prev_row = visible and vim.api.nvim_win_get_cursor(st.frame.win)[1] or nil
-  local prev_tid = (st.step == 1 and prev_row) and st.row_to_thread[prev_row] or nil
-  local wanted_tid = focus_thread_id or prev_tid
+  local wanted_tid = focus_thread_id
+    or (step_def.capture_focus and step_def.capture_focus(st, prev_row))
 
-  local lines
-  if st.step == 1 then
-    lines = build_step1_lines(st)
-  elseif st.step == 2 then
-    lines = build_step2_lines(st)
-  else
-    lines = build_step3_lines(st)
+  if step_def.prepare_render then
+    step_def.prepare_render(st)
   end
+  local rendered = merge_wizard_format.render_step(st.step, st)
+  st.row_to_thread = rendered.row_to_thread
+  st.selectable_rows = rendered.selectable_rows
 
-  st.frame.win_opts.winbar = step_winbar(st.step)
+  st.frame.win_opts.winbar = rendered.winbar
   if visible then
-    vim.wo[st.frame.win].winbar = st.frame.win_opts.winbar
+    vim.wo[st.frame.win].winbar = rendered.winbar
   end
 
   vim.bo[st.frame.buf].modifiable = true
-  vim.api.nvim_buf_set_lines(st.frame.buf, 0, -1, false, lines)
+  vim.api.nvim_buf_set_lines(st.frame.buf, 0, -1, false, rendered.lines)
   vim.bo[st.frame.buf].modifiable = false
   vim.bo[st.frame.buf].modified = false
 
-  if visible then
-    if st.step == 1 then
-      local target_row = st.selectable_rows[1]
-      if wanted_tid then
-        for row, tid in pairs(st.row_to_thread) do
-          if tid == wanted_tid then
-            target_row = row
-            break
-          end
-        end
-      end
-      if target_row then
-        pcall(vim.api.nvim_win_set_cursor, st.frame.win, { target_row, 0 })
-      end
-    else
-      pcall(vim.api.nvim_win_set_cursor, st.frame.win, { 1, 0 })
-    end
+  if visible and step_def.focus_cursor then
+    step_def.focus_cursor(st, wanted_tid)
   end
 end
 
@@ -327,21 +122,41 @@ local function move_cursor_line(st, delta)
   vim.api.nvim_win_set_cursor(st.frame.win, { next_row, 0 })
 end
 
-local function init_default_model_config(st)
-  local first = st.validation and st.validation.sources[1] or {}
-  local cfg = pide.config.agent or {}
-  if st.model == nil then
-    st.model = cfg.model or first.model
-    st.provider = cfg.provider or first.provider
+local function focus_step1_cursor(st, wanted_tid)
+  local target_row = st.selectable_rows[1]
+  if wanted_tid then
+    for row, tid in pairs(st.row_to_thread) do
+      if tid == wanted_tid then
+        target_row = row
+        break
+      end
+    end
   end
-  if st.thinking == nil then
-    st.thinking = cfg.thinking or first.thinking
+  if target_row then
+    pcall(vim.api.nvim_win_set_cursor, st.frame.win, { target_row, 0 })
   end
 end
 
+local function focus_top_cursor(st)
+  pcall(vim.api.nvim_win_set_cursor, st.frame.win, { 1, 0 })
+end
+
+local function toggle_step1_selection(st)
+  if not is_wizard_visible(st) then
+    return
+  end
+  local row = vim.api.nvim_win_get_cursor(st.frame.win)[1]
+  local tid = st.row_to_thread[row]
+  if not tid then
+    return
+  end
+  st.selected[tid] = not st.selected[tid] or nil
+  st.notice = nil
+  render_state(st, tid)
+end
+
 local function advance_from_step1(st)
-  local ids = selected_source_ids(st)
-  local validation, err = merge.validate_sources(ids)
+  local validation, err = merge.validate_sources(selected_source_ids(st))
   if not validation then
     st.notice = err
     util.notify(tostring(err), vim.log.levels.WARN)
@@ -359,7 +174,15 @@ local function advance_from_step1(st)
     st.target_ws_id = nil
     st.managed_spec = nil
   end
-  init_default_model_config(st)
+
+  local defaults = merge.default_model_config(validation.sources)
+  if not st.model_overridden then
+    st.provider = defaults.provider
+    st.model = defaults.model
+  end
+  if not st.thinking_overridden then
+    st.thinking = defaults.thinking
+  end
   st.step = 2
   render_state(st)
 end
@@ -374,14 +197,19 @@ local function prompt_managed_workspace(st)
         relative = "editor",
         title = "New Managed Workspace · Base Ref",
         initial = "HEAD",
+        allow_empty = true,
         footer = "Enter confirm (default HEAD) · Esc cancel",
         on_submit = function(base_ref)
           st.picker = nil
+          local effective_ref = vim.trim(base_ref or "")
+          if effective_ref == "" then
+            effective_ref = "HEAD"
+          end
           st.target_mode = "managed"
           st.target_ws_id = nil
           st.managed_spec = {
             name = name,
-            base_ref = base_ref,
+            base_ref = effective_ref,
             worktree_base = st.opts.worktree_base,
             silent = st.opts.silent,
           }
@@ -400,7 +228,7 @@ local function prompt_managed_workspace(st)
 end
 
 local function pick_target_workspace(st)
-  if st.step ~= 2 or not st.validation then
+  if not st.validation then
     return
   end
   if st.validation.same_workspace then
@@ -446,7 +274,7 @@ local function pick_target_workspace(st)
 end
 
 local function pick_model(st)
-  if st.step ~= 2 or not st.validation then
+  if not st.validation then
     return
   end
   local first_id = st.validation.sources[1] and st.validation.sources[1].id or nil
@@ -455,7 +283,7 @@ local function pick_model(st)
     local active = (m.id == st.model) and " *" or ""
     local prov = m.provider ~= "" and (m.provider .. "/") or ""
     table.insert(items, {
-      provider = m.provider,
+      provider = m.provider ~= "" and m.provider or nil,
       model = m.id,
       label = prov .. m.id .. active,
     })
@@ -469,6 +297,7 @@ local function pick_model(st)
       st.picker = nil
       st.provider = item.provider
       st.model = item.model
+      st.model_overridden = true
       render_state(st)
     end,
     on_cancel = function()
@@ -478,11 +307,11 @@ local function pick_model(st)
 end
 
 local function pick_thinking(st)
-  if st.step ~= 2 or not st.validation then
+  if not st.validation then
     return
   end
   local items = { { header = true, label = "Thinking Level" } }
-  for _, level in ipairs(THINKING_LEVELS) do
+  for _, level in ipairs(menus.THINKING_LEVELS) do
     local active = (level == st.thinking) and " *" or ""
     table.insert(items, {
       level = level,
@@ -497,6 +326,7 @@ local function pick_thinking(st)
     on_select = function(item)
       st.picker = nil
       st.thinking = item.level
+      st.thinking_overridden = true
       render_state(st)
     end,
     on_cancel = function()
@@ -505,84 +335,35 @@ local function pick_thinking(st)
   })
 end
 
-local function has_valid_target_choice(st)
-  if not st.validation then
-    return false
-  end
-  if st.validation.same_workspace then
-    return true
-  end
-  if
-    st.target_mode == "existing"
-    and type(st.target_ws_id) == "string"
-    and st.target_ws_id ~= ""
-  then
-    return true
-  end
-  if
-    st.target_mode == "managed"
-    and type(st.managed_spec) == "table"
-    and type(st.managed_spec.name) == "string"
-    and vim.trim(st.managed_spec.name) ~= ""
-  then
-    return true
-  end
-  return false
-end
-
 local function advance_from_step2(st)
-  if not has_valid_target_choice(st) then
-    st.notice = merge.TARGET_REQUIRED_ERR
-    util.notify(merge.TARGET_REQUIRED_ERR, vim.log.levels.WARN)
-    render_state(st)
-    return
-  end
-
-  local target_opts = {}
-  if st.target_mode == "existing" then
-    target_opts.target_ws_id = st.target_ws_id
-  elseif st.target_mode == "managed" then
-    target_opts.create_managed = st.managed_spec
-  end
-  local ok_target, target_err = merge.validate_target(st.validation, target_opts)
-  if not ok_target then
-    st.notice = tostring(target_err)
+  local target_opts = build_target_opts(st)
+  local preview, err = merge.prepare_preview(vim.tbl_extend("force", target_opts, {
+    validation = st.validation,
+    provider = st.provider,
+    model = st.model,
+    thinking = st.thinking,
+    summary_timeout_ms = st.opts.summary_timeout_ms,
+    summary_command = st.opts.summary_command,
+    skip_pi_summary = st.opts.skip_pi_summary == true,
+    silent = st.opts.silent,
+  }))
+  if not preview then
+    st.notice = tostring(err)
     util.notify(st.notice, vim.log.levels.WARN)
     render_state(st)
     return
   end
 
-  local bundle = merge_summary.collect_bundle(st.validation.sources)
-  local first_ws = workspace.get(st.validation.sources[1].ws_id)
-  local res = merge_summary.generate_summary(bundle, {
-    provider = st.provider,
-    model = st.model,
-    thinking = st.thinking,
-    timeout_ms = st.opts.summary_timeout_ms,
-    command = st.opts.summary_command,
-    skip_pi = st.opts.skip_pi_summary == true,
-    cwd = first_ws and first_ws.root or nil,
-  })
-
-  st.bundle = bundle
-  st.summary_result = res
-  st.summary_text = res.text
+  st.bundle = preview.bundle
+  st.summary_result = preview.summary
+  st.summary_text = preview.summary.text
   st.summary_edited = false
   st.notice = nil
-  if res.fallback then
-    util.notify(
-      "Pi summary unavailable (" .. tostring(res.fallback_reason) .. "); using structured template",
-      vim.log.levels.INFO
-    )
-  end
   st.step = 3
   render_state(st)
 end
 
 local function open_summary_editor(st)
-  if st.step ~= 3 then
-    return
-  end
   if st.editor and st.editor.is_open() then
     vim.api.nvim_set_current_win(st.editor.win)
     return
@@ -660,139 +441,132 @@ local function open_summary_editor(st)
 end
 
 local function confirm_step3(st)
-  if st.step ~= 3 or not st.validation then
+  if not st.validation then
     return
   end
-  local merge_opts = {
+  local merge_opts = vim.tbl_extend("force", build_target_opts(st), {
     source_ids = st.validation.source_ids,
+    validation = st.validation,
+    bundle = st.bundle,
     provider = st.provider,
     model = st.model,
     thinking = st.thinking,
     summary_text = st.summary_text,
     summary_metadata = st.summary_result and st.summary_result.metadata or nil,
-    open_tab = false,
-  }
-  if st.target_mode == "existing" then
-    merge_opts.target_ws_id = st.target_ws_id
-  elseif st.target_mode == "managed" then
-    merge_opts.create_managed = st.managed_spec
-  end
+    before_open = function(child)
+      st.created_thread = child
+      -- Pop wizard before switching workspace so the originating Tabpage restores cleanly.
+      view_stack.pop_view(st.tab)
+    end,
+  })
 
   local child, err = merge.merge_threads(merge_opts)
   if not child then
     st.notice = "Merge failed: " .. tostring(err)
     util.notify(st.notice, vim.log.levels.WARN)
     render_state(st)
-    return
+  elseif err then
+    util.notify("Merge opened with warning: " .. tostring(err), vim.log.levels.WARN)
   end
-
-  st.created_thread = child
-  -- Pop wizard before switching workspace/opening tab so the originating Tabpage restores cleanly.
-  view_stack.pop_view(st.tab)
-
-  local cur_ws = workspace.current()
-  if not cur_ws or cur_ws.id ~= child.ws_id then
-    workspace.switch(child.ws_id)
-  end
-  tabline.open_thread(child.id)
 end
+
+STEPS = {
+  [1] = {
+    prev_step = nil,
+    prepare_render = function(st)
+      st.sources = merge.project_threads(st.project_id)
+    end,
+    capture_focus = function(st, prev_row)
+      return prev_row and st.row_to_thread[prev_row] or nil
+    end,
+    focus_cursor = focus_step1_cursor,
+    move = move_step1,
+    confirm = advance_from_step1,
+    actions = {
+      toggle = toggle_step1_selection,
+    },
+  },
+  [2] = {
+    prev_step = 1,
+    focus_cursor = focus_top_cursor,
+    move = move_cursor_line,
+    confirm = advance_from_step2,
+    actions = {
+      pick_target = pick_target_workspace,
+      pick_model = pick_model,
+      pick_thinking = pick_thinking,
+    },
+  },
+  [3] = {
+    prev_step = 2,
+    focus_cursor = focus_top_cursor,
+    move = move_cursor_line,
+    confirm = confirm_step3,
+    actions = {
+      edit_summary = open_summary_editor,
+    },
+  },
+}
+
+local function run_step_action(st, action_name)
+  local step_def = STEPS[st.step]
+  local fn = step_def and step_def.actions and step_def.actions[action_name]
+  if fn then
+    fn(st)
+  end
+end
+
+local ACTION_KEYS = {
+  { "<Space>", "toggle", "Toggle source Thread selection" },
+  { "w", "pick_target", "Select target Workspace" },
+  { "M", "pick_model", "Select Model" },
+  { "T", "pick_thinking", "Select Thinking level" },
+  { "e", "edit_summary", "Edit Handoff summary" },
+}
 
 local function bind_wizard_keys(st)
   local map_opts = { buffer = st.frame.buf, silent = true, nowait = true }
-
-  local function down()
-    if st.step == 1 then
-      move_step1(st, 1)
-    else
-      move_cursor_line(st, 1)
-    end
+  local function map(lhs, fn, desc)
+    vim.keymap.set("n", lhs, fn, vim.tbl_extend("force", map_opts, { desc = desc }))
   end
-  local function up()
-    if st.step == 1 then
-      move_step1(st, -1)
-    else
-      move_cursor_line(st, -1)
-    end
+
+  local function move_down()
+    STEPS[st.step].move(st, 1)
   end
-  vim.keymap.set("n", "j", down, vim.tbl_extend("force", map_opts, { desc = "Next row" }))
-  vim.keymap.set("n", "<Down>", down, vim.tbl_extend("force", map_opts, { desc = "Next row" }))
-  vim.keymap.set("n", "k", up, vim.tbl_extend("force", map_opts, { desc = "Previous row" }))
-  vim.keymap.set("n", "<Up>", up, vim.tbl_extend("force", map_opts, { desc = "Previous row" }))
-
-  vim.keymap.set("n", "<Space>", function()
-    if st.step ~= 1 or not is_wizard_visible(st) then
-      return
-    end
-    local row = vim.api.nvim_win_get_cursor(st.frame.win)[1]
-    local tid = st.row_to_thread[row]
-    if not tid then
-      return
-    end
-    st.selected[tid] = not st.selected[tid] or nil
-    st.notice = nil
-    render_state(st, tid)
-  end, vim.tbl_extend("force", map_opts, { desc = "Toggle source Thread selection" }))
-
-  vim.keymap.set("n", "<CR>", function()
-    if st.step == 1 then
-      advance_from_step1(st)
-    elseif st.step == 2 then
-      advance_from_step2(st)
-    else
-      confirm_step3(st)
-    end
-  end, vim.tbl_extend("force", map_opts, { desc = "Advance or confirm Handoff Merge" }))
-
-  vim.keymap.set("n", "w", function()
-    pick_target_workspace(st)
-  end, vim.tbl_extend("force", map_opts, { desc = "Select target Workspace" }))
-
-  vim.keymap.set("n", "M", function()
-    pick_model(st)
-  end, vim.tbl_extend("force", map_opts, { desc = "Select Model" }))
-
-  vim.keymap.set("n", "T", function()
-    pick_thinking(st)
-  end, vim.tbl_extend("force", map_opts, { desc = "Select Thinking level" }))
-
-  vim.keymap.set("n", "e", function()
-    open_summary_editor(st)
-  end, vim.tbl_extend("force", map_opts, { desc = "Edit Handoff summary" }))
-
+  local function move_up()
+    STEPS[st.step].move(st, -1)
+  end
+  local function confirm()
+    STEPS[st.step].confirm(st)
+  end
   local function step_back()
-    if st.step == 2 then
-      st.step = 1
-      st.notice = nil
-      render_state(st)
-    elseif st.step == 3 then
-      st.step = 2
+    local prev = STEPS[st.step].prev_step
+    if prev then
+      st.step = prev
       st.notice = nil
       render_state(st)
     end
   end
-  vim.keymap.set("n", "b", step_back, vim.tbl_extend("force", map_opts, { desc = "Previous step" }))
-  vim.keymap.set(
-    "n",
-    "<BS>",
-    step_back,
-    vim.tbl_extend("force", map_opts, { desc = "Previous step" })
-  )
-
   local function cancel_wizard()
     view_stack.pop_view(st.tab)
   end
-  vim.keymap.set(
-    "n",
-    "q",
-    cancel_wizard,
-    vim.tbl_extend("force", map_opts, { desc = "Cancel Handoff Merge" })
-  )
-  vim.keymap.set(
-    "n",
-    "<Esc>",
-    cancel_wizard,
-    vim.tbl_extend("force", map_opts, { desc = "Cancel Handoff Merge" })
-  )
+
+  map("j", move_down, "Next row")
+  map("<Down>", move_down, "Next row")
+  map("k", move_up, "Previous row")
+  map("<Up>", move_up, "Previous row")
+  map("<CR>", confirm, "Advance or confirm Handoff Merge")
+  map("b", step_back, "Previous step")
+  map("<BS>", step_back, "Previous step")
+  map("q", cancel_wizard, "Cancel Handoff Merge")
+  map("<Esc>", cancel_wizard, "Cancel Handoff Merge")
+
+  for _, spec in ipairs(ACTION_KEYS) do
+    local action = spec[2]
+    map(spec[1], function()
+      run_step_action(st, action)
+    end, spec[3])
+  end
 end
 
 ---@return boolean
@@ -852,6 +626,8 @@ function M.open(opts)
     provider = nil,
     model = nil,
     thinking = nil,
+    model_overridden = false,
+    thinking_overridden = false,
     bundle = nil,
     summary_result = nil,
     summary_text = "",
@@ -867,7 +643,7 @@ function M.open(opts)
   st.frame = view_stack.push_view({
     kind = "merge_wizard",
     name = "pide://merge",
-    winbar = step_winbar(1),
+    winbar = merge_wizard_format.step_winbar(1),
     cursorline = true,
     number = false,
     wrap = true,

@@ -18,6 +18,10 @@ end
 ---@return table
 function M.build_thread(ws, spec)
   local queue_in = spec.queue or {}
+  local handoff_injected = nil
+  if spec.handoff_context ~= nil then
+    handoff_injected = spec.handoff_injected == true
+  end
   return {
     id = spec.id,
     ws_id = ws.id,
@@ -39,7 +43,7 @@ function M.build_thread(ws, spec)
     evidence_links = spec.evidence_links and vim.deepcopy(spec.evidence_links) or nil,
     target_workspace_id = spec.target_workspace_id,
     handoff_context = spec.handoff_context,
-    handoff_injected = spec.handoff_injected == true,
+    handoff_injected = handoff_injected,
     provider = spec.provider,
     model = spec.model,
     thinking = spec.thinking,

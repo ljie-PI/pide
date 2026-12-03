@@ -154,6 +154,22 @@ function M.create(opts)
     return nil, "read_only"
   end
 
+  local function non_empty(val)
+    return type(val) == "string" and val ~= "" and val or nil
+  end
+  local cfg = pide.config.agent or {}
+  local opt_model = non_empty(opts.model)
+  local opt_provider = non_empty(opts.provider)
+  local model = opt_model or non_empty(cfg.model)
+  -- Keep (provider, model) paired: an explicit model never inherits a mismatched default provider.
+  local provider
+  if opt_model ~= nil then
+    provider = opt_provider
+  else
+    provider = opt_provider or non_empty(cfg.provider)
+  end
+  local thinking = non_empty(opts.thinking) or non_empty(cfg.thinking)
+
   local th = register_thread(ws, {
     id = opts.id,
     title = opts.title,
@@ -172,9 +188,9 @@ function M.create(opts)
     target_workspace_id = opts.target_workspace_id,
     handoff_context = opts.handoff_context,
     handoff_injected = opts.handoff_injected,
-    provider = opts.provider or pide.config.agent.provider,
-    model = opts.model or pide.config.agent.model,
-    thinking = opts.thinking or pide.config.agent.thinking,
+    provider = provider,
+    model = model,
+    thinking = thinking,
     messages = opts.messages,
     composer_draft = opts.composer_draft,
     composer_refs = opts.composer_refs,

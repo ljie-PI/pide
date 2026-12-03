@@ -1,4 +1,6 @@
 --- Same-project Handoff Merge validation, target Workspace orchestration, and thread creation.
+local merge_collect = require("pide.merge_collect")
+local merge_format = require("pide.merge_format")
 local merge_summary = require("pide.merge_summary")
 local pide = require("pide")
 local tabline = require("pide.tabline")
@@ -14,6 +16,10 @@ M.CROSS_PROJECT_ERR = "Cross-project Merge is not supported"
 M.TARGET_REQUIRED_ERR = "Cross-workspace Merge requires selecting an existing target Workspace"
   .. " or creating a new Managed Workspace"
 M.READ_ONLY_ERR = "read_only"
+
+local function non_empty(val)
+  return type(val) == "string" and val ~= "" and val or nil
+end
 
 local function thread_project_id(th)
   local ws = workspace.get(th.ws_id)
@@ -179,45 +185,7 @@ function M.validate_sources(source_ids, opts)
     nil
 end
 
----@param sources_or_validation table
----@param opts? { target_ws_id?: string, create_managed?: table }
----@return boolean, string|nil
-function M.validate_target(sources_or_validation, opts)
-  opts = opts or {}
-  local validation, val_err = normalize_validation(sources_or_validation)
-  if not validation then
-    return false, val_err
-  end
-  if opts.target_ws_id ~= nil then
-    local _, err = validate_existing_target(opts.target_ws_id, validation.project_id)
-    return err == nil, err
-  end
-  if type(opts.create_managed) == "table" then
-    local source_root, root_err = resolve_managed_source_root(validation, opts.create_managed)
-    if not source_root then
-      return false, root_err
-    end
-    local base_ref = opts.create_managed.base_ref
-    if type(base_ref) == "string" and vim.trim(base_ref) ~= "" then
-      local sha, sha_err =
-        util.run_git(source_root, { "rev-parse", "--verify", base_ref .. "^{commit}" })
-      if not sha then
-        return false, string.format("invalid base_ref %q: %s", base_ref, tostring(sha_err))
-      end
-    end
-    return true, nil
-  end
-  if validation.same_workspace then
-    local _, err = validate_existing_target(validation.shared_ws_id, validation.project_id)
-    return err == nil, err
-  end
-  return false, M.TARGET_REQUIRED_ERR
-end
-
----@param sources_or_validation table
----@param opts? { target_ws_id?: string, create_managed?: table }
----@return table|nil, string|nil
-function M.resolve_target_workspace(sources_or_validation, opts)
+local function plan_target(sources_or_validation, opts)
   opts = opts or {}
   local validation, val_err = normalize_validation(sources_or_validation)
   if not validation then
@@ -225,7 +193,11 @@ function M.resolve_target_workspace(sources_or_validation, opts)
   end
 
   if opts.target_ws_id ~= nil then
-    return validate_existing_target(opts.target_ws_id, validation.project_id)
+    local ws, err = validate_existing_target(opts.target_ws_id, validation.project_id)
+    if not ws then
+      return nil, err
+    end
+    return { mode = "existing", validation = validation, workspace = ws }, nil
   end
 
   if type(opts.create_managed) == "table" then
@@ -234,32 +206,77 @@ function M.resolve_target_workspace(sources_or_validation, opts)
     if not source_root then
       return nil, root_err
     end
-    local created, create_err = workspace.create_managed({
+    local base_ref = non_empty(type(cm.base_ref) == "string" and vim.trim(cm.base_ref) or nil)
+    if base_ref then
+      local sha, sha_err = workspace.resolve_commit_sha(source_root, base_ref)
+      if not sha then
+        return nil, sha_err
+      end
+    end
+    return {
+      mode = "managed",
+      validation = validation,
       source_root = source_root,
-      name = cm.name,
-      branch = cm.branch,
-      base_ref = cm.base_ref,
-      worktree_base = cm.worktree_base,
-      path = cm.path,
-      silent = cm.silent,
-    })
-    if not created then
-      return nil, create_err
-    end
-    if created.project_id ~= validation.project_id then
-      return nil, M.CROSS_PROJECT_ERR
-    end
-    if thread_store.is_workspace_read_only(created.id) then
-      return nil, M.READ_ONLY_ERR
-    end
-    return created, nil
+      spec = cm,
+      project_id = validation.project_id,
+    },
+      nil
   end
 
   if validation.same_workspace then
-    return validate_existing_target(validation.shared_ws_id, validation.project_id)
+    local ws, err = validate_existing_target(validation.shared_ws_id, validation.project_id)
+    if not ws then
+      return nil, err
+    end
+    return { mode = "existing", validation = validation, workspace = ws }, nil
   end
 
   return nil, M.TARGET_REQUIRED_ERR
+end
+
+local function materialize_target(plan)
+  if plan.mode == "existing" then
+    return plan.workspace, nil
+  end
+  local cm = plan.spec
+  local created, create_err = workspace.create_managed({
+    source_root = plan.source_root,
+    name = cm.name,
+    branch = cm.branch,
+    base_ref = cm.base_ref,
+    worktree_base = cm.worktree_base,
+    path = cm.path,
+    silent = cm.silent,
+  })
+  if not created then
+    return nil, create_err
+  end
+  if created.project_id ~= plan.project_id then
+    return nil, M.CROSS_PROJECT_ERR
+  end
+  if thread_store.is_workspace_read_only(created.id) then
+    return nil, M.READ_ONLY_ERR
+  end
+  return created, nil
+end
+
+---@param sources_or_validation table
+---@param opts? { target_ws_id?: string, create_managed?: table }
+---@return boolean, string|nil
+function M.validate_target(sources_or_validation, opts)
+  local plan, err = plan_target(sources_or_validation, opts)
+  return plan ~= nil, err
+end
+
+---@param sources_or_validation table
+---@param opts? { target_ws_id?: string, create_managed?: table }
+---@return table|nil, string|nil
+function M.resolve_target_workspace(sources_or_validation, opts)
+  local plan, err = plan_target(sources_or_validation, opts)
+  if not plan then
+    return nil, err
+  end
+  return materialize_target(plan)
 end
 
 local function default_merge_title(sources)
@@ -275,22 +292,120 @@ local function default_merge_title(sources)
   return raw
 end
 
-local function resolve_model_config(sources, opts)
-  local first = sources[1] or {}
+--- Resolve `(provider, model, thinking)` keeping `(provider, model)` strictly paired as one unit.
+---@param sources table[]
+---@param opts? { provider?: string, model?: string, thinking?: string }
+---@return { provider: string|nil, model: string|nil, thinking: string|nil }
+function M.default_model_config(sources, opts)
+  opts = opts or {}
+  local first = (type(sources) == "table" and sources[1]) or {}
   local cfg = pide.config.agent or {}
-  local model = opts.model or cfg.model or first.model
-  local provider
-  if opts.model ~= nil then
-    provider = opts.provider
+
+  local opt_model = non_empty(opts.model)
+  local opt_provider = non_empty(opts.provider)
+  local cfg_model = non_empty(cfg.model)
+  local cfg_provider = non_empty(cfg.provider)
+  local first_model = non_empty(first.model)
+  local first_provider = non_empty(first.provider)
+
+  local provider, model
+  if opt_model then
+    model = opt_model
+    provider = opt_provider
+  elseif cfg_model then
+    model = cfg_model
+    provider = opt_provider or cfg_provider
+  elseif first_model then
+    model = first_model
+    provider = opt_provider or first_provider
   else
-    provider = opts.provider or cfg.provider or first.provider
+    model = nil
+    provider = opt_provider or cfg_provider or first_provider
   end
-  local thinking = opts.thinking or cfg.thinking or first.thinking
-  return provider, model, thinking
+
+  local thinking = non_empty(opts.thinking) or non_empty(cfg.thinking) or non_empty(first.thinking)
+  return {
+    provider = provider,
+    model = model,
+    thinking = thinking,
+  }
+end
+
+---@param child table
+---@return boolean, string|nil
+function M.open_merged_thread(child)
+  local cur_ws = workspace.current()
+  if not cur_ws or cur_ws.id ~= child.ws_id then
+    local switched, switch_err = workspace.switch(child.ws_id)
+    if not switched then
+      return false, switch_err
+    end
+  end
+  local _, open_err = tabline.open_thread(child.id)
+  if open_err then
+    return false, open_err
+  end
+  return true, nil
+end
+
+---@class PideMergePreviewOpts
+---@field source_ids? string[]
+---@field validation? table
+---@field target_ws_id? string
+---@field create_managed? table
+---@field provider? string
+---@field model? string
+---@field thinking? string
+---@field skip_pi_summary? boolean
+---@field summary_timeout_ms? integer
+---@field summary_command? string|string[]
+---@field silent? boolean
+
+---@param opts PideMergePreviewOpts
+---@return table|nil, string|nil
+function M.prepare_preview(opts)
+  opts = opts or {}
+  local plan, target_err = plan_target(opts.validation or opts.source_ids, opts)
+  if not plan then
+    return nil, target_err
+  end
+
+  local validation = plan.validation
+  local model_cfg = M.default_model_config(validation.sources, opts)
+  local bundle = merge_collect.collect_bundle(validation.sources)
+  local first_ws = workspace.get(validation.sources[1].ws_id)
+  local summary = merge_summary.generate_summary(bundle, {
+    provider = model_cfg.provider,
+    model = model_cfg.model,
+    thinking = model_cfg.thinking,
+    timeout_ms = opts.summary_timeout_ms,
+    command = opts.summary_command,
+    skip_pi = opts.skip_pi_summary == true,
+    cwd = first_ws and first_ws.root or nil,
+  })
+
+  if summary.fallback and not opts.silent then
+    util.notify(
+      "Handoff summary fell back to template: " .. tostring(summary.fallback_reason),
+      vim.log.levels.INFO
+    )
+  end
+
+  return {
+    plan = plan,
+    validation = validation,
+    bundle = bundle,
+    summary = summary,
+    provider = model_cfg.provider,
+    model = model_cfg.model,
+    thinking = model_cfg.thinking,
+  },
+    nil
 end
 
 ---@class PideMergeOpts
 ---@field source_ids string[]
+---@field validation? table
 ---@field target_ws_id? string
 ---@field create_managed? table
 ---@field title? string
@@ -299,38 +414,34 @@ end
 ---@field thinking? string
 ---@field summary_text? string
 ---@field summary_metadata? table
+---@field bundle? table
 ---@field skip_pi_summary? boolean
 ---@field summary_timeout_ms? integer
 ---@field summary_command? string|string[]
+---@field silent? boolean
+---@field before_open? fun(child: table)
 ---@field open_tab? boolean
 
 ---@param opts PideMergeOpts
 ---@return table|nil, string|nil, table|nil
 function M.merge_threads(opts)
   opts = opts or {}
-  local validation, val_err = M.validate_sources(opts.source_ids, {
-    target_ws_id = opts.target_ws_id,
-  })
-  if not validation then
-    return nil, val_err, nil
-  end
+  local plan, validation, bundle, summary_res, final_summary_text, metadata
+  local provider, model, thinking
 
-  -- Validate target choice, project boundary, and writability before spawning Pi or worktrees.
-  local ok_target, target_err = M.validate_target(validation, opts)
-  if not ok_target then
-    return nil, target_err, nil
-  end
-
-  local provider, model, thinking = resolve_model_config(validation.sources, opts)
-  local bundle = merge_summary.collect_bundle(validation.sources)
-
-  local summary_res
-  local final_summary_text
-  local metadata
   if type(opts.summary_text) == "string" and vim.trim(opts.summary_text) ~= "" then
+    local target_err
+    plan, target_err = plan_target(opts.validation or opts.source_ids, opts)
+    if not plan then
+      return nil, target_err, nil
+    end
+    validation = plan.validation
+    local model_cfg = M.default_model_config(validation.sources, opts)
+    provider, model, thinking = model_cfg.provider, model_cfg.model, model_cfg.thinking
+    bundle = opts.bundle or merge_collect.collect_bundle(validation.sources)
     final_summary_text = vim.trim(opts.summary_text)
     metadata = opts.summary_metadata and vim.deepcopy(opts.summary_metadata)
-      or merge_summary.build_template_summary(bundle)
+      or merge_format.build_template_summary(bundle)
     metadata.included_summary = final_summary_text
     summary_res = {
       text = final_summary_text,
@@ -340,21 +451,20 @@ function M.merge_threads(opts)
       metadata = metadata,
     }
   else
-    local first_ws = workspace.get(validation.sources[1].ws_id)
-    summary_res = merge_summary.generate_summary(bundle, {
-      provider = provider,
-      model = model,
-      thinking = thinking,
-      timeout_ms = opts.summary_timeout_ms,
-      command = opts.summary_command,
-      skip_pi = opts.skip_pi_summary == true,
-      cwd = first_ws and first_ws.root or nil,
-    })
+    local preview, preview_err = M.prepare_preview(opts)
+    if not preview then
+      return nil, preview_err, nil
+    end
+    plan = preview.plan
+    validation = preview.validation
+    bundle = preview.bundle
+    summary_res = preview.summary
     final_summary_text = summary_res.text
     metadata = summary_res.metadata
+    provider, model, thinking = preview.provider, preview.model, preview.thinking
   end
 
-  local target_ws, res_err = M.resolve_target_workspace(validation, opts)
+  local target_ws, res_err = materialize_target(plan)
   if not target_ws then
     return nil, res_err, nil
   end
@@ -387,16 +497,13 @@ function M.merge_threads(opts)
     return nil, create_err, nil
   end
 
+  if type(opts.before_open) == "function" then
+    opts.before_open(child)
+  end
+
   if opts.open_tab ~= false then
-    local cur_ws = workspace.current()
-    if not cur_ws or cur_ws.id ~= target_ws.id then
-      local switched, switch_err = workspace.switch(target_ws.id)
-      if not switched then
-        return child, switch_err, { target_workspace = target_ws, summary = summary_res }
-      end
-    end
-    local _, open_err = tabline.open_thread(child.id)
-    if open_err then
+    local ok_open, open_err = M.open_merged_thread(child)
+    if not ok_open then
       return child, open_err, { target_workspace = target_ws, summary = summary_res }
     end
   end

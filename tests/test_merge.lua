@@ -992,6 +992,384 @@ test(
   end
 )
 
+test(
+  "comment collection isolates unselected Threads and keeps selected-Thread and draft comments",
+  function()
+    with_env("comment-filter", function(run_dir)
+      local comments = require("pide.comments")
+      local merge_collect = require("pide.merge_collect")
+      local merge_format = require("pide.merge_format")
+      local thread = require("pide.thread")
+      local workspace = require("pide.workspace")
+
+      local repo = make_git_repo(run_dir, "repo")
+      local ws = assert(workspace.open_default(repo, { silent = true }))
+
+      local s1 = assert(thread.create({ ws_id = ws.id, title = "SelectedOne" }))
+      local s2 = assert(thread.create({ ws_id = ws.id, title = "SelectedTwo" }))
+      local other = assert(thread.create({ ws_id = ws.id, title = "UnselectedOther" }))
+
+      local c_sel = assert(comments.create_comment({
+        ws_id = ws.id,
+        file = "app.lua",
+        start_line = 1,
+        end_line = 1,
+        text = "SELECTED_THREAD_COMMENT",
+      }))
+      assert(comments.mark_sent(c_sel.id, { target_thread_id = s1.id }, ws.id))
+
+      local c_draft = assert(comments.create_comment({
+        ws_id = ws.id,
+        file = "app.lua",
+        start_line = 2,
+        end_line = 2,
+        text = "UNSCOPED_DRAFT_COMMENT",
+      }))
+
+      local c_other = assert(comments.create_comment({
+        ws_id = ws.id,
+        file = "app.lua",
+        start_line = 3,
+        end_line = 3,
+        text = "LEAKED_UNSELECTED_COMMENT",
+      }))
+      assert(comments.mark_sent(c_other.id, { target_thread_id = other.id }, ws.id))
+
+      local c_other_draft = assert(comments.create_comment({
+        ws_id = ws.id,
+        file = "app.lua",
+        start_line = 4,
+        end_line = 4,
+        text = "LEAKED_UNSELECTED_DRAFT",
+        target_thread_id = other.id,
+      }))
+
+      local bundle = merge_collect.collect_bundle({ s1, s2 })
+      local template = merge_format.build_template_summary(bundle)
+      local links = table.concat(bundle.evidence_links, "\n")
+
+      local collected_ids = {}
+      for _, item in ipairs(bundle.unresolved_comments) do
+        collected_ids[item.id] = true
+      end
+      assert(collected_ids[c_sel.id] == true, "comment targeting selected Thread must be included")
+      assert(collected_ids[c_draft.id] == true, "unscoped workspace draft comment must be included")
+      assert(
+        collected_ids[c_other.id] == nil,
+        "comment sent to unselected Thread must NOT be leaked"
+      )
+      assert(
+        collected_ids[c_other_draft.id] == nil,
+        "draft targeted to unselected Thread must NOT be leaked"
+      )
+
+      assert(template.text:find("SELECTED_THREAD_COMMENT", 1, true))
+      assert(template.text:find("UNSCOPED_DRAFT_COMMENT", 1, true))
+      assert(not template.text:find("LEAKED_UNSELECTED_COMMENT", 1, true))
+      assert(not template.text:find("LEAKED_UNSELECTED_DRAFT", 1, true))
+      assert(links:find(c_sel.id, 1, true) and links:find(c_draft.id, 1, true))
+      assert(not links:find(c_other.id, 1, true) and not links:find(c_other_draft.id, 1, true))
+    end)
+  end
+)
+
+test("incomplete Pi output and user cancellation fall back cleanly with notification", function()
+  with_env("pi-validate", function(run_dir)
+    local merge = require("pide.merge")
+    local merge_format = require("pide.merge_format")
+    local merge_summary = require("pide.merge_summary")
+    local thread = require("pide.thread")
+    local workspace = require("pide.workspace")
+
+    local repo = make_git_repo(run_dir, "repo")
+    local ws = assert(workspace.open_default(repo, { silent = true }))
+    local s1 = assert(thread.create({
+      ws_id = ws.id,
+      title = "ValOne",
+      messages = {
+        { role = "user", text = "Goal" },
+        { role = "assistant", text = "Done one" },
+      },
+    }))
+    local s2 = assert(thread.create({
+      ws_id = ws.id,
+      title = "ValTwo",
+      messages = {
+        { role = "user", text = "Goal" },
+        { role = "assistant", text = "Done two" },
+      },
+    }))
+
+    local partial_rules = run_dir .. "/partial_rules.json"
+    vim.fn.writefile({
+      vim.json.encode({
+        default = "## Shared Goal\n- Missing the remaining 6 headings",
+      }),
+    }, partial_rules)
+
+    local notices = {}
+    local orig_notify = vim.notify
+    vim.notify = function(msg, level)
+      table.insert(notices, { msg = tostring(msg), level = level })
+    end
+
+    local ok, err = pcall(function()
+      local child, merge_err, info = merge.merge_threads({
+        source_ids = { s1.id, s2.id },
+        summary_command = { "python3", "-u", MOCK_PI, "--reply-rules", partial_rules },
+        open_tab = false,
+      })
+      assert(child ~= nil, tostring(merge_err))
+      assert(info.summary.source == "template")
+      assert(info.summary.fallback == true)
+      assert(info.summary.fallback_reason == "incomplete Pi summary sections")
+      assert_all_sections(info.summary.text)
+
+      local saw_notice = false
+      for _, n in ipairs(notices) do
+        if n.msg:find("Handoff summary fell back to template:", 1, true) then
+          saw_notice = true
+          break
+        end
+      end
+      assert(saw_notice, "merge_threads must notify when summary falls back to template")
+
+      -- Chinese 7-section headings satisfy merge_format.has_required_sections.
+      local zh_summary = table.concat({
+        "## 共同目标",
+        "- 合并目标",
+        "## 各来源结论",
+        "- 结论",
+        "## 关键决策",
+        "- 决策",
+        "## 验证证据",
+        "- 证据",
+        "## 未决项",
+        "- 无",
+        "## 冲突与假设",
+        "- 仅合并上下文",
+        "## 产物与来源链接",
+        "- pide://thread/t-1",
+      }, "\n")
+      assert(merge_format.has_required_sections(zh_summary) == true)
+      assert(merge_format.has_required_sections("## Shared Goal\n- only one") == false)
+
+      -- Simulated <C-c> interrupt during synthesis (`vim.wait` returns `false, -2`) reports
+      -- cancelled rather than timeout.
+      local slow_rules = run_dir .. "/slow_rules.json"
+      vim.fn.writefile({
+        vim.json.encode({
+          rules = {
+            { delay_ms = 2000, reply = "never reached" },
+          },
+        }),
+      }, slow_rules)
+      local bundle = merge_summary.collect_bundle({ s1, s2 })
+      local orig_wait = vim.wait
+      vim.wait = function(ms, cond, interval)
+        if interval == 15 then
+          return false, -2
+        end
+        return orig_wait(ms, cond, interval)
+      end
+      local ok_cancel, cancel_res = pcall(merge_summary.generate_summary, bundle, {
+        command = { "python3", "-u", MOCK_PI, "--reply-rules", slow_rules },
+        timeout_ms = 5000,
+      })
+      vim.wait = orig_wait
+      assert(ok_cancel, tostring(cancel_res))
+      assert(cancel_res.fallback == true and cancel_res.source == "template")
+      assert(
+        cancel_res.fallback_reason == "summary synthesis cancelled",
+        "expected cancelled reason, got: " .. tostring(cancel_res.fallback_reason)
+      )
+    end)
+
+    vim.notify = orig_notify
+    if not ok then
+      error(err)
+    end
+  end)
+end)
+
+test(
+  "first prompt renders handoff once without duplicate header; non-merge handoff_injected is nil",
+  function()
+    with_env("no-dup-render", function(run_dir)
+      local merge = require("pide.merge")
+      local thread = require("pide.thread")
+      local transcript_format = require("pide.transcript_format")
+      local workspace = require("pide.workspace")
+
+      local repo = make_git_repo(run_dir, "repo")
+      local ws = assert(workspace.open_default(repo, { silent = true }))
+
+      local s1 = assert(thread.create({ ws_id = ws.id, title = "PlainA" }))
+      local s2 = assert(thread.create({ ws_id = ws.id, title = "PlainB" }))
+      assert(s1.handoff_injected == nil, "non-merge thread must keep handoff_injected == nil")
+      assert(s2.handoff_injected == nil, "non-merge thread must keep handoff_injected == nil")
+
+      local marker = "SINGLE_RENDER_HANDOFF_99"
+      local merged = assert(merge.merge_threads({
+        source_ids = { s1.id, s2.id },
+        summary_text = "## Shared Goal\n- " .. marker,
+        open_tab = false,
+      }))
+      assert(merged.handoff_injected == false)
+
+      local before_render = table.concat(transcript_format.render_thread_lines(merged), "\n")
+      assert(before_render:find("## Handoff Context", 1, true))
+      assert(before_render:find(marker, 1, true))
+
+      assert(thread.send(merged.id, "First user question"))
+      wait_idle(merged, 2)
+      assert(merged.handoff_injected == true)
+
+      local after_render = table.concat(transcript_format.render_thread_lines(merged), "\n")
+      assert(
+        not after_render:find("## Handoff Context", 1, true),
+        "must not render duplicate ## Handoff Context header after first prompt injection"
+      )
+      local agent_pos = assert(after_render:find("### Agent", 1, true))
+      local user_part = after_render:sub(1, agent_pos - 1)
+      local _, marker_count = user_part:gsub(marker, "")
+      assert(
+        marker_count == 1,
+        "handoff marker should appear exactly once in user transcript, got: "
+          .. tostring(marker_count)
+      )
+    end)
+  end
+)
+
+test(
+  "model/provider pairing avoids mismatched config provider and empty provider slash prefix",
+  function()
+    with_env("model-pairing", function(run_dir)
+      local agent = require("pide.agent")
+      local merge = require("pide.merge")
+      local thread = require("pide.thread")
+      local workspace = require("pide.workspace")
+
+      pide.setup({
+        agent = {
+          command = { "python3", "-u", MOCK_PI },
+          provider = "anthropic",
+          model = "claude-sonnet-4-5",
+        },
+      })
+
+      local repo = make_git_repo(run_dir, "repo")
+      local ws = assert(workspace.open_default(repo, { silent = true }))
+
+      local s1 = assert(thread.create({
+        ws_id = ws.id,
+        title = "OpenAISrc",
+        provider = "openai",
+        model = "gpt-5.2",
+      }))
+      local s2 = assert(thread.create({ ws_id = ws.id, title = "DefaultSrc" }))
+
+      -- Explicit model without provider must NOT inherit pide.config.agent.provider ("anthropic").
+      local no_prov_th = assert(thread.create({
+        ws_id = ws.id,
+        title = "ExplicitModelOnly",
+        model = "gpt-5.2",
+      }))
+      assert(no_prov_th.model == "gpt-5.2" and no_prov_th.provider == nil)
+
+      local merged = assert(merge.merge_threads({
+        source_ids = { s1.id, s2.id },
+        model = "gpt-5.2",
+        skip_pi_summary = true,
+        open_tab = false,
+      }))
+      assert(merged.model == "gpt-5.2" and merged.provider == nil)
+
+      -- Empty string provider must never produce `--model "/gpt-5.2"`.
+      local client, err = agent.spawn({
+        command = { "python3", "-u", MOCK_PI },
+        cwd = ws.root,
+        no_session = true,
+        provider = "",
+        model = "gpt-5.2",
+      })
+      assert(client ~= nil, tostring(err))
+      local state, st_err = client:call_sync("get_state", 3000)
+      client:stop({ grace_ms = 50, term_ms = 100 })
+      assert(type(state) == "table", tostring(st_err))
+      assert(state.model.id == "gpt-5.2")
+      assert(
+        state.model.provider == "mock-provider",
+        "empty provider must not produce leading slash in --model (got provider="
+          .. tostring(state.model.provider)
+          .. ")"
+      )
+    end)
+  end
+)
+
+test(
+  "empty base_ref input in merge_wizard defaults to HEAD and keeps Managed Workspace target",
+  function()
+    with_env("empty-base-ref", function(run_dir)
+      local merge_wizard = require("pide.merge_wizard")
+      local thread = require("pide.thread")
+      local workspace = require("pide.workspace")
+
+      local repo = make_git_repo(run_dir, "repo")
+      local ws_def = assert(workspace.open_default(repo, { silent = true }))
+      local ws_man = assert(workspace.create_managed({
+        source_root = repo,
+        name = "ws-other",
+        base_ref = "HEAD",
+        silent = true,
+      }))
+      assert(workspace.switch(ws_def.id))
+
+      assert(thread.create({ ws_id = ws_def.id, title = "CrossA" }))
+      assert(thread.create({ ws_id = ws_man.id, title = "CrossB" }))
+
+      local wiz = assert(merge_wizard.open({ skip_pi_summary = true, silent = true }))
+      vim.api.nvim_feedkeys(" j \r", "x", false)
+      assert(wiz.step == 2)
+
+      -- Open target picker -> select "Create new Managed Workspace...".
+      vim.api.nvim_feedkeys("w", "x", false)
+      assert(wiz.picker ~= nil and wiz.picker.is_open())
+      vim.api.nvim_feedkeys("jj\r", "x", false)
+
+      -- Enter workspace name.
+      assert(wiz.picker ~= nil and wiz.picker.is_open())
+      vim.api.nvim_buf_set_lines(wiz.picker.buf, 0, -1, false, { "empty-ref-ws" })
+      wiz.picker.submit()
+
+      -- Clear base_ref input to empty and submit: must default to HEAD, NOT drop managed target.
+      assert(wiz.picker ~= nil and wiz.picker.is_open())
+      vim.api.nvim_buf_set_lines(wiz.picker.buf, 0, -1, false, { "" })
+      wiz.picker.submit()
+
+      assert(wiz.target_mode == "managed", "empty base_ref must preserve managed workspace mode")
+      assert(wiz.managed_spec ~= nil)
+      assert(wiz.managed_spec.name == "empty-ref-ws")
+      assert(wiz.managed_spec.base_ref == "HEAD")
+
+      -- Advance to Step 3 and verify explicit winbar/footer key hints.
+      vim.api.nvim_feedkeys("\r", "x", false)
+      assert(wiz.step == 3)
+      assert(
+        wiz.frame.win_opts.winbar:find(
+          "e edit · Enter confirm · b prev step · q cancel",
+          1,
+          true
+        )
+      )
+      local step3_text = table.concat(vim.api.nvim_buf_get_lines(wiz.frame.buf, 0, -1, false), "\n")
+      assert(step3_text:find("b/<BS> prev step", 1, true))
+    end)
+  end
+)
+
 for _, item in ipairs(tests) do
   local ok, err = pcall(item.fn)
   if not ok then

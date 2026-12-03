@@ -21,12 +21,6 @@ local function open_selection(steer)
   end
 end
 
-local function unimplemented(key, label)
-  return function()
-    util.notify(string.format("<leader>a%s not wired yet (%s)", key, label), vim.log.levels.INFO)
-  end
-end
-
 M.LEADER_ITEMS = {
   {
     key = "a",
