@@ -14,19 +14,63 @@
 ---@field on_close? fun()
 
 --- Unified `style = "minimal"` floating window engine with exact focus restoration.
+local tab_session = require("pide.tab_session")
+
 local M = {}
 
 local active_handles = {}
+local handles_by_tab = {}
+local tab_closed_unsub = nil
 
 local function clamp(val, min_v, max_v)
   return math.max(min_v, math.min(max_v, val))
 end
 
-local function remove_handle(handle)
-  for i = #active_handles, 1, -1 do
-    if active_handles[i] == handle then
-      table.remove(active_handles, i)
+local function remove_from_list(list, handle)
+  for i = #list, 1, -1 do
+    if list[i] == handle then
+      table.remove(list, i)
     end
+  end
+end
+
+local function track_handle(handle, tab)
+  table.insert(active_handles, handle)
+  local list = handles_by_tab[tab]
+  if not list then
+    list = {}
+    handles_by_tab[tab] = list
+  end
+  table.insert(list, handle)
+end
+
+local function remove_handle(handle, tab)
+  remove_from_list(active_handles, handle)
+  local list = tab and handles_by_tab[tab] or nil
+  if list then
+    remove_from_list(list, handle)
+    if #list == 0 then
+      handles_by_tab[tab] = nil
+    end
+  end
+end
+
+local function prune_closed_tabs()
+  tab_session.prune_invalid_tabs(handles_by_tab, function(_, list)
+    for _, h in ipairs(vim.list_slice(list)) do
+      h.close({ restore_focus = false })
+    end
+  end)
+  for _, h in ipairs(vim.list_slice(active_handles)) do
+    if not h.is_open() then
+      h.close({ restore_focus = false })
+    end
+  end
+end
+
+local function ensure_hooks()
+  if not tab_closed_unsub then
+    tab_closed_unsub = tab_session.on_tab_closed(prune_closed_tabs)
   end
 end
 
@@ -34,6 +78,7 @@ end
 ---@return table handle
 function M.open(opts)
   opts = opts or {}
+  ensure_hooks()
 
   local origin_win = vim.api.nvim_get_current_win()
   local buf = vim.api.nvim_create_buf(false, true)
@@ -89,11 +134,13 @@ function M.open(opts)
 
   local enter = opts.focus ~= false
   local win = vim.api.nvim_open_win(buf, enter, win_cfg)
+  local tab = vim.api.nvim_win_get_tabpage(win)
   vim.w[win].pide_overlay = true
   vim.wo[win].winfixbuf = true
   vim.wo[win].cursorline = opts.modifiable ~= true
 
   local closed = false
+  local win_closed_id = nil
   local handle = {
     win = win,
     buf = buf,
@@ -110,7 +157,11 @@ function M.open(opts)
     end
     closed = true
     close_opts = close_opts or {}
-    remove_handle(handle)
+    if win_closed_id then
+      pcall(vim.api.nvim_del_autocmd, win_closed_id)
+      win_closed_id = nil
+    end
+    remove_handle(handle, tab)
     if vim.api.nvim_win_is_valid(win) then
       pcall(vim.api.nvim_win_close, win, true)
     end
@@ -129,13 +180,14 @@ function M.open(opts)
     end
   end
 
-  vim.api.nvim_create_autocmd("WinClosed", {
+  win_closed_id = vim.api.nvim_create_autocmd("WinClosed", {
     pattern = tostring(win),
     once = true,
     callback = function()
+      win_closed_id = nil
       if not closed then
         closed = true
-        remove_handle(handle)
+        remove_handle(handle, tab)
         if vim.api.nvim_buf_is_valid(buf) then
           pcall(vim.api.nvim_buf_delete, buf, { force = true })
         end
@@ -146,7 +198,7 @@ function M.open(opts)
     end,
   })
 
-  table.insert(active_handles, handle)
+  track_handle(handle, tab)
   return handle
 end
 
@@ -353,8 +405,13 @@ function M.active_floats()
 end
 
 function M.reset()
+  if tab_closed_unsub then
+    tab_closed_unsub()
+    tab_closed_unsub = nil
+  end
   M.close_all({ restore_focus = false })
   active_handles = {}
+  handles_by_tab = {}
 end
 
 return M

@@ -1,5 +1,6 @@
 --- Left Thread navigation (`<leader>al`) and bottom Queue Shelf (`<leader>aq`) dock panels.
 local buffers = require("pide.buffers")
+local tab_session = require("pide.tab_session")
 local tabline = require("pide.tabline")
 local thread = require("pide.thread")
 local util = require("pide.util")
@@ -25,6 +26,7 @@ local panels = {
   shelf = {},
 }
 local panel_augroup = nil
+local tab_closed_unsub = nil
 local thread_event_unsub = nil
 local tab_after_unsub = nil
 local toggle_listeners = {}
@@ -184,27 +186,33 @@ local function refresh_open_panels()
   end
 end
 
+local function prune_closed_tabs()
+  for _, map in pairs(panels) do
+    tab_session.prune_invalid_tabs(map, function(_, st)
+      if
+        st
+        and st.buf
+        and vim.api.nvim_buf_is_valid(st.buf)
+        and #vim.fn.win_findbuf(st.buf) == 0
+      then
+        pcall(vim.api.nvim_buf_delete, st.buf, { force = true })
+      end
+    end)
+  end
+end
+
 local function ensure_hooks()
   if not panel_augroup then
     panel_augroup = vim.api.nvim_create_augroup("PideNavPanels", { clear = true })
-    vim.api.nvim_create_autocmd("TabClosed", {
-      group = panel_augroup,
-      callback = function()
-        for _, map in pairs(panels) do
-          for tab in pairs(map) do
-            if not vim.api.nvim_tabpage_is_valid(tab) then
-              map[tab] = nil
-            end
-          end
-        end
-      end,
-    })
     vim.api.nvim_create_autocmd("TabEnter", {
       group = panel_augroup,
       callback = function()
         vim.schedule(refresh_open_panels)
       end,
     })
+  end
+  if not tab_closed_unsub then
+    tab_closed_unsub = tab_session.on_tab_closed(prune_closed_tabs)
   end
   if not thread_event_unsub then
     thread_event_unsub = thread.on_event(function(ev)
@@ -263,7 +271,7 @@ local function open_panel(kind)
   end
 
   local origin_win = vim.api.nvim_get_current_win()
-  local buf = create_panel_buf(spec.name_prefix .. tostring(tab))
+  local buf = create_panel_buf(tab_session.make_uri(spec.uri_kind, tab))
   vim.cmd(spec.split_cmd)
   local win = vim.api.nvim_get_current_win()
   vim.api.nvim_win_set_buf(win, buf)
@@ -323,7 +331,7 @@ end
 
 SPECS = {
   nav = {
-    name_prefix = "pide://nav/",
+    uri_kind = "nav",
     split_cmd = string.format("topleft %dvsplit", NAV_WIDTH),
     fix_dim = "winfixwidth",
     winbar = " Threads ",
@@ -342,7 +350,7 @@ SPECS = {
     end,
   },
   shelf = {
-    name_prefix = "pide://queue/",
+    uri_kind = "queue",
     split_cmd = string.format("botright %dsplit", SHELF_HEIGHT),
     fix_dim = "winfixheight",
     winbar = " Queue Shelf ",
@@ -408,6 +416,12 @@ function M.current_nav(tabpage)
 end
 
 ---@param tabpage? integer
+---@return boolean
+function M.is_nav_open(tabpage)
+  return M.current_nav(tabpage) ~= nil
+end
+
+---@param tabpage? integer
 ---@return table|nil
 function M.current_queue_shelf(tabpage)
   return current_panel("shelf", tabpage)
@@ -415,6 +429,10 @@ end
 
 function M.reset()
   toggle_listeners = {}
+  if tab_closed_unsub then
+    tab_closed_unsub()
+    tab_closed_unsub = nil
+  end
   if thread_event_unsub then
     thread_event_unsub()
     thread_event_unsub = nil
