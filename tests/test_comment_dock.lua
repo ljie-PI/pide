@@ -1,112 +1,82 @@
 local pide = require("pide")
-local util = require("pide.util")
-
-local uv = vim.uv
-local TEST_REPO_ROOT = uv.fs_realpath(vim.fn.getcwd()) or vim.fn.getcwd()
-local MOCK_PI = TEST_REPO_ROOT .. "/tests/mock_pi.py"
-local SCRATCH_BASE = TEST_REPO_ROOT .. "/.pide-test-scratch"
-local tmp_seq = 0
-
-local function make_temp_dir(prefix)
-  tmp_seq = tmp_seq + 1
-  local dir = string.format("%s/%s-%d-%d", SCRATCH_BASE, prefix or "dock", vim.fn.getpid(), tmp_seq)
-  vim.fn.mkdir(dir, "p")
-  return uv.fs_realpath(dir) or dir
-end
-
-local function git(cwd, ...)
-  local out, err = util.run_git(cwd, { ... })
-  assert(out ~= nil, "git failed: " .. tostring(err))
-  return vim.trim(out)
-end
-
-local function make_git_repo(prefix)
-  local dir = make_temp_dir(prefix)
-  git(dir, "init", "-b", "main")
-  git(dir, "config", "user.email", "test@pide.local")
-  git(dir, "config", "user.name", "Pide Test")
-  vim.fn.writefile(
-    { "local a = 1", "local b = 2", "local c = 3", "return a + b + c" },
-    dir .. "/app.lua"
-  )
-  vim.fn.writefile(
-    { "local M = {}", "function M.double(x)", "  return x * 2", "end", "return M" },
-    dir .. "/helper.lua"
-  )
-  git(dir, "add", "app.lua", "helper.lua")
-  git(dir, "commit", "-m", "init")
-  return dir
-end
-
-local function write_reply_rules(repo, rules_table)
-  local path = repo .. "/.mock-reply-rules.json"
-  vim.fn.writefile({ vim.json.encode(rules_table) }, path)
-  return path
-end
-
-local function reset_all_modules()
-  require("pide.comment_dock").reset()
-  require("pide.comment_dispatch").reset()
-  require("pide.comment_float").reset()
-  require("pide.comment_anchors").reset()
-  require("pide.comments").reset()
-  require("pide.keys").reset()
-  require("pide.menus").reset()
-  require("pide.nav").reset()
-  require("pide.floats").reset()
-  require("pide.views").reset()
-  require("pide.tabline").reset()
-  require("pide.thread_actions").reset()
-  require("pide.buffers").reset()
-  require("pide.thread").reset()
-  require("pide.agent").stop_all({ grace_ms = 50, term_ms = 100 })
-  require("pide.workspace").reset()
-  require("pide.storage").close_all()
-  require("pide.buffer_guard").reset()
-  vim.cmd("silent! tabonly!")
-  vim.cmd("silent! only!")
-  vim.cmd("silent! enew!")
-  for _, b in ipairs(vim.api.nvim_list_bufs()) do
-    if vim.api.nvim_buf_is_valid(b) and vim.api.nvim_buf_get_name(b) ~= "" then
-      pcall(vim.api.nvim_buf_delete, b, { force = true })
-    end
-  end
-end
+local tests_dir = vim.fn.fnamemodify(debug.getinfo(1, "S").source:gsub("^@", ""), ":p:h")
+local helpers = dofile(tests_dir .. "/helpers.lua")
+local wait_for = helpers.wait_for
 
 local function with_workspace(prefix, rules, fn)
   if type(rules) == "function" then
     fn = rules
     rules = nil
   end
-  local workspace = require("pide.workspace")
-  local orig_cwd = vim.fn.getcwd()
-  local repo = make_git_repo(prefix)
-  local cmd = { "python3", "-u", MOCK_PI }
-  local rules_path = nil
-  if rules then
-    rules_path = write_reply_rules(repo, rules)
-    table.insert(cmd, "--reply-rules")
-    table.insert(cmd, rules_path)
-  end
 
-  vim.g.mapleader = " "
-  pide.setup({ agent = { command = cmd } })
+  local orig_cwd = vim.fn.getcwd()
+  local orig_cols = vim.o.columns
+  local orig_diffopt = vim.o.diffopt
+  local orig_showtabline = vim.o.showtabline
+  local orig_tabline = vim.o.tabline
+  local orig_mapleader = vim.g.mapleader
+  local run_dir = nil
+
   local ok, err = pcall(function()
-    local ws = assert(workspace.open_default(repo, { silent = true }))
-    fn(ws, repo, rules_path)
+    run_dir = helpers.make_temp_dir(prefix)
+    local repo = helpers.make_git_repo(run_dir, "repo")
+    local cmd = { "python3", "-u", helpers.MOCK_PI }
+    local rules_path = nil
+    if rules then
+      rules_path = run_dir .. "/.mock-reply-rules.json"
+      vim.fn.writefile({ vim.json.encode(rules) }, rules_path)
+      table.insert(cmd, "--reply-rules")
+      table.insert(cmd, rules_path)
+    end
+
+    vim.g.mapleader = " "
+    pide.setup({ agent = { command = cmd } })
+    local ws = assert(require("pide.workspace").open_default(repo, { silent = true }))
+    fn(ws, repo, { run_dir = run_dir, rules_path = rules_path })
   end)
 
-  reset_all_modules()
-  vim.cmd("silent! cd " .. vim.fn.fnameescape(orig_cwd))
-  vim.fn.delete(repo, "rf")
-  if not ok then
-    error(err)
+  local cleanup_errs = {}
+  local function cleanup_step(label, step_fn)
+    local c_ok, c_err = pcall(step_fn)
+    if not c_ok then
+      table.insert(cleanup_errs, string.format("%s: %s", label, tostring(c_err)))
+    end
   end
-end
 
-local function wait_for(pred, timeout_ms, msg)
-  local ok = vim.wait(timeout_ms or 5000, pred, 20)
-  assert(ok, msg or "timed out waiting for condition")
+  cleanup_step("reset_all_modules", helpers.reset_all_modules)
+  cleanup_step("restore_options", function()
+    vim.o.columns = orig_cols
+    vim.o.diffopt = orig_diffopt
+    vim.o.showtabline = orig_showtabline
+    vim.o.tabline = orig_tabline
+    vim.g.mapleader = orig_mapleader
+  end)
+  cleanup_step("cleanup_nvim", function()
+    helpers.cleanup_nvim(orig_cwd)
+    assert(vim.fn.getcwd() == orig_cwd, "failed to restore cwd to " .. orig_cwd)
+  end)
+  if run_dir then
+    cleanup_step("delete_temp_dir", function()
+      assert(vim.fn.delete(run_dir, "rf") == 0, "failed to delete temp dir: " .. run_dir)
+    end)
+  end
+
+  if not ok then
+    if #cleanup_errs > 0 then
+      error(
+        string.format(
+          "%s\ncleanup failed:\n  %s",
+          tostring(err),
+          table.concat(cleanup_errs, "\n  ")
+        ),
+        0
+      )
+    end
+    error(err, 0)
+  end
+  if #cleanup_errs > 0 then
+    error("cleanup failed:\n  " .. table.concat(cleanup_errs, "\n  "), 0)
+  end
 end
 
 local tests = {}
@@ -1145,21 +1115,14 @@ end)
 test(
   "cross-workspace send_comments resolves target inside ws2 and rejects ws1 target_thread_id",
   function()
-    local comments = require("pide.comments")
-    local dispatch = require("pide.comment_dispatch")
-    local tabline = require("pide.tabline")
-    local thread = require("pide.thread")
-    local workspace = require("pide.workspace")
+    with_workspace("dock-xws", function(ws1, _, ctx)
+      local comments = require("pide.comments")
+      local dispatch = require("pide.comment_dispatch")
+      local tabline = require("pide.tabline")
+      local thread = require("pide.thread")
+      local workspace = require("pide.workspace")
 
-    local orig_cwd = vim.fn.getcwd()
-    local repo1 = make_git_repo("dock-xws-1")
-    local repo2 = make_git_repo("dock-xws-2")
-
-    local ok, err = pcall(function()
-      vim.g.mapleader = " "
-      pide.setup({ agent = { command = { "python3", "-u", MOCK_PI } } })
-
-      local ws1 = assert(workspace.open_default(repo1, { silent = true }))
+      local repo2 = helpers.make_git_repo(ctx.run_dir, "repo-2")
       local ws2 = assert(workspace.open_default(repo2, { silent = true }))
 
       -- Make ws1 active and show th1 in views so views.active_thread_id() == th1.id.
@@ -1216,14 +1179,6 @@ test(
         return c_ws2_b.confirmation == "pending"
       end, 5000, "waiting for second ws2 comment reply")
     end)
-
-    reset_all_modules()
-    vim.cmd("silent! cd " .. vim.fn.fnameescape(orig_cwd))
-    vim.fn.delete(repo1, "rf")
-    vim.fn.delete(repo2, "rf")
-    if not ok then
-      error(err)
-    end
   end
 )
 
@@ -1280,7 +1235,6 @@ for _, t in ipairs(tests) do
   end
 end
 
-vim.fn.delete(SCRATCH_BASE, "rf")
 if not ok_all then
   vim.cmd("cquit 1")
 end
