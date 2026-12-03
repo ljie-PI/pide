@@ -24,33 +24,49 @@ local function collect_signatures(content)
   return out
 end
 
-local function infer_state_scope(name)
-  if name:find("_by_tab", 1, true) or name:find("tabpage", 1, true) or name == "tab_augroup_id" then
+local function infer_state_scope(name, is_table, content)
+  if
+    not is_table
+    or name:find("augroup", 1, true)
+    or name:find("unsub", 1, true)
+    or name:match("_seq$")
+    or name:match("_provider$")
+    or name:match("_opener$")
+  then
+    return "global"
+  end
+  if name:find("_by_tab", 1, true) then
     return "tabpage"
   end
-  if
-    name:find("_by_ws", 1, true)
-    or name:find("^ws_")
-    or name:find("workspace", 1, true)
-    or name == "ws_store_order"
-  then
+  if name:find("_by_ws", 1, true) then
+    return "workspace"
+  end
+  if name:find("_by_thread", 1, true) then
+    return "thread"
+  end
+  if name:find("_by_buf", 1, true) then
+    return "buffer"
+  end
+  if content:match(name .. "%[%s*[%w_]*tab[%w_]*%s*%]") then
+    return "tabpage"
+  end
+  if content:match(name .. "%[%s*ws[%w_.]*%s*%]") then
     return "workspace"
   end
   if
-    name:find("stack", 1, true)
-    or name:find("review", 1, true)
-    or name:find("dock", 1, true)
-    or name:find("nav", 1, true)
-    or name:find("float", 1, true)
-    or name:find("tab", 1, true)
+    content:match(name .. "%[%s*thread[%w_.]*%s*%]")
+    or content:match(name .. "%[%s*th%.[%w_]+%s*%]")
   then
-    return "tabpage"
-  end
-  if name:find("thread", 1, true) or name:find("in_flight", 1, true) then
     return "thread"
   end
-  if name:find("buf", 1, true) or name:find("anchor", 1, true) then
+  if content:match(name .. "%[%s*buf[%w_]*%s*%]") then
     return "buffer"
+  end
+  if name:find("workspace", 1, true) or name:match("^ws_") then
+    return "workspace"
+  end
+  if name:find("in_flight", 1, true) or name:find("thread", 1, true) then
+    return "thread"
   end
   return "global"
 end
@@ -60,14 +76,13 @@ local function collect_state_ownership(content)
   local vars = {}
   local seen = {}
   for name, rhs in src:gmatch("\nlocal%s+([%w_]+)%s*=%s*([^\n]+)") do
+    local expr = rhs:gsub("%-%-.*$", ""):match("^%s*(.-)%s*$")
     local is_proto_or_const = name == "M" or name:match("^[A-Z]") or name == "defaults"
-    local is_state_init = rhs:match("^%{")
-      or rhs:match("^nil%s*$")
-      or rhs:match("^false%s*$")
-      or rhs:match("^0%s*$")
-    if not is_proto_or_const and is_state_init and not seen[name] then
+    local is_table = expr:match("^%{") ~= nil
+    local is_scalar_state = expr == "nil" or expr == "false" or expr == "0"
+    if not is_proto_or_const and (is_table or is_scalar_state) and not seen[name] then
       seen[name] = true
-      table.insert(vars, string.format("%s(%s)", name, infer_state_scope(name)))
+      table.insert(vars, string.format("%s(%s)", name, infer_state_scope(name, is_table, content)))
     end
   end
   if src:find("\nM%.config%s*=") then
@@ -77,7 +92,7 @@ local function collect_state_ownership(content)
   return vars, has_tab_closed
 end
 
-local function record_member_call(tokens, dot_idx, dst, line, calls_by_domain)
+local function record_member_access(tokens, dot_idx, dst, line, calls_by_domain)
   local dot, fn = tokens[dot_idx], tokens[dot_idx + 1]
   if dot and dot.kind == "punct" and dot.val == "." and fn and fn.kind == "ident" then
     table.insert(calls_by_domain[dst.domain], string.format("%s.%s:%d", dst.module, fn.val, line))
@@ -95,13 +110,13 @@ local function collect_ext_calls(tokens, src_domain, calls_by_domain)
         if eq and eq.kind == "punct" and eq.val == "=" and var and var.kind == "ident" then
           alias_to_info[var.val] = dst
         end
-        record_member_call(tokens, end_idx + 1, dst, tok.line, calls_by_domain)
+        record_member_access(tokens, end_idx + 1, dst, tok.line, calls_by_domain)
       end
     elseif tok.kind == "ident" and alias_to_info[tok.val] then
       local prev = tokens[idx - 1]
       local is_member = prev and prev.kind == "punct" and (prev.val == "." or prev.val == ":")
       if not is_member then
-        record_member_call(tokens, idx + 1, alias_to_info[tok.val], tok.line, calls_by_domain)
+        record_member_access(tokens, idx + 1, alias_to_info[tok.val], tok.line, calls_by_domain)
       end
     end
   end
