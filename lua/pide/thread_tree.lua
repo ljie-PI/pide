@@ -1,7 +1,6 @@
 --- Minimal read-only Thread Tree view (`<leader>at`, `pide://tree/<id>`) over `view_stack`.
 local tabline = require("pide.tabline")
 local thread = require("pide.thread")
-local thread_fork = require("pide.thread_fork")
 local ui_actions = require("pide.ui_actions")
 local util = require("pide.util")
 local view_stack = require("pide.view_stack")
@@ -232,7 +231,7 @@ local function append_thread_subtree(ctx, th, prefix, child_indent)
     key = key,
     kind = "thread",
     thread_id = th.id,
-    entry_id = thread_fork.resolve_fork_entry_id(th),
+    entry_id = thread.resolve_fork_entry_id(th),
     is_current = is_current,
     thread = th,
   }
@@ -440,7 +439,7 @@ local function bind_tree_keys(st, tab)
       return
     end
     if not node.is_current then
-      util.notify(thread_fork.PHASE1_HISTORY_FORK_ERR, vim.log.levels.WARN)
+      util.notify(thread.PHASE1_HISTORY_FORK_ERR, vim.log.levels.WARN)
       return
     end
     tabline.fork_and_open(node.thread_id)

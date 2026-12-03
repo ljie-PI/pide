@@ -7,12 +7,26 @@ local thread_queue = require("pide.thread_queue")
 local thread_runtime = require("pide.thread_runtime")
 local thread_store = require("pide.thread_store")
 local transcript = require("pide.transcript")
+local transcript_format = require("pide.transcript_format")
 local util = require("pide.util")
 local workspace = require("pide.workspace")
 
 local M = {}
 
 M.THINKING_LEVELS = { "off", "minimal", "low", "medium", "high", "xhigh" }
+M.PHASE1_HISTORY_FORK_ERR = thread_fork.PHASE1_HISTORY_FORK_ERR
+M.resolve_fork_entry_id = thread_fork.resolve_fork_entry_id
+M.run_ephemeral = thread_runtime.run_ephemeral
+M.transcript_format = {
+  render_thread_lines = transcript_format.render_thread_lines,
+  format_assistant_block = transcript_format.format_assistant_block,
+  format_live_tools = transcript_format.format_live_tools,
+  summarize_tool_result = transcript_format.summarize_tool_result,
+}
+
+local function non_empty(val)
+  return type(val) == "string" and val ~= "" and val or nil
+end
 
 local threads = {}
 local thread_order = {}
@@ -94,28 +108,25 @@ local function require_writable_thread(thread_id)
   return th, runtime_for(th), nil
 end
 
+local function rollback_queued_items(th, items)
+  local result = thread_queue.rollback_items(th, items, comment_rollback_listeners)
+  if result.count > 0 then
+    persist_workspace(th.ws_id)
+  end
+  return result
+end
+
 local function stop_and_drain(th, rt)
   th.pending_ui_request = nil
   rt:abort(true)
   local drained = thread_queue.drain_user_queues(th)
-  local rolled = M.rollback_queued_items(th, drained)
+  local rolled = rollback_queued_items(th, drained)
   rt:set_status("idle")
   if #drained > 0 then
     emit_event({ type = "queue_changed", thread_id = th.id })
   end
   emit_event({ type = "aborted", thread_id = th.id })
   return rolled
-end
-
----@param th table
----@param items table[]
----@return { count: integer, comment_ids: string[], comment_dispatches: table[] }
-function M.rollback_queued_items(th, items)
-  local result = thread_queue.rollback_items(th, items, comment_rollback_listeners)
-  if result.count > 0 then
-    persist_workspace(th.ws_id)
-  end
-  return result
 end
 
 local function register_thread(ws, spec, before_emit)
@@ -156,9 +167,6 @@ function M.create(opts)
     return nil, "read_only"
   end
 
-  local function non_empty(val)
-    return type(val) == "string" and val ~= "" and val or nil
-  end
   local cfg = config.get().agent or {}
   local opt_model = non_empty(opts.model)
   local opt_provider = non_empty(opts.provider)
@@ -221,8 +229,6 @@ function M.fork(thread_id, opts)
     source_running = source_running,
   })
 end
-
-M.fork_thread = M.fork
 
 ---@param thread_id string
 ---@param input string|table
@@ -296,7 +302,7 @@ function M.withdraw_queue_item(thread_id, lane, index_or_id)
   if th.status == "running" and rt.pi_streaming and rt.client and rt.client:is_alive() then
     thread_queue.resync_client(th, rt)
   end
-  local rolled = M.rollback_queued_items(th, { removed })
+  local rolled = rollback_queued_items(th, { removed })
   emit_event({ type = "queue_changed", thread_id = th.id })
   return rolled, nil
 end
@@ -342,7 +348,7 @@ function M.compact(thread_id)
     rt.client:call_sync("clear_queue", 1000)
   end
   local drained = thread_queue.drain_user_queues(th)
-  local rolled = M.rollback_queued_items(th, drained)
+  local rolled = rollback_queued_items(th, drained)
   if #drained > 0 then
     emit_event({ type = "queue_changed", thread_id = th.id })
   end
@@ -579,51 +585,25 @@ end
 
 ---@param thread_id string
 ---@param viewed boolean
-function M.set_viewed(thread_id, viewed)
-  if viewed then
-    M.mark_read(thread_id)
-    return
-  end
-  local th = threads[thread_id]
-  if th then
-    runtime_for(th).viewed = false
-  end
-end
-
----@param thread_id string
-function M.detach_ui(thread_id)
-  local th = threads[thread_id]
-  if not th then
-    return
-  end
-  th.tbuf = nil
-  th.cbuf = nil
-  runtime_for(th).viewed = false
-end
-
----@param thread_id string
 ---@return boolean, string|nil
-function M.mark_read(thread_id)
+function M.set_viewed(thread_id, viewed)
   local th = threads[thread_id]
   if not th then
     return false, "unknown thread: " .. tostring(thread_id)
   end
   local rt = runtime_for(th)
+  if not viewed then
+    rt.viewed = false
+    return true, nil
+  end
+  if th.status == "unread" and thread_store.is_workspace_read_only(th.ws_id) then
+    return false, "read_only"
+  end
   rt.viewed = true
   if th.status == "unread" then
-    if thread_store.is_workspace_read_only(th.ws_id) then
-      return false, "read_only"
-    end
     rt:set_status("idle")
   end
   return true, nil
-end
-
----@param thread_id string
----@return table|nil
-function M.get_client(thread_id)
-  local rt = thread_runtime.get(thread_id)
-  return rt and rt.client or nil
 end
 
 ---@param thread_id string

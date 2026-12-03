@@ -1,6 +1,8 @@
 --- Listed scratch dual-buffer registry, lazy transcript windowing, and throttled tail streaming.
 local thread = require("pide.thread")
-local transcript_format = require("pide.transcript_format")
+local util = require("pide.util")
+
+local transcript_format = thread.transcript_format
 
 local M = {}
 
@@ -440,7 +442,7 @@ function M.set_composer_text(thread_id, text)
   if not entry or not vim.api.nvim_buf_is_valid(entry.cbuf) then
     return
   end
-  local lines = (text == nil or text == "") and { "" } or transcript_format.split_lines(text)
+  local lines = (text == nil or text == "") and { "" } or util.split_lines(text)
   entry.syncing_composer = true
   vim.api.nvim_buf_set_lines(entry.cbuf, 0, -1, false, lines)
   entry.syncing_composer = false
@@ -455,7 +457,7 @@ function M.sync_composer_from_thread(thread_id)
     return
   end
   local draft = th.composer_draft or ""
-  local lines = draft == "" and { "" } or transcript_format.split_lines(draft)
+  local lines = draft == "" and { "" } or util.split_lines(draft)
   entry.syncing_composer = true
   vim.api.nvim_buf_set_lines(entry.cbuf, 0, -1, false, lines)
   entry.syncing_composer = false
