@@ -59,5 +59,25 @@ assert(has_nvim, "health check must verify Neovim 0.12+")
 assert(has_git, "health check must verify git")
 assert(has_pi, "health check must verify pi")
 
+-- Verify user docs stay synced with Phase 1 commands and omit deleted legacy commands.
+local legacy_commands = {
+  ":PideAsk",
+  ":PideSendSelection",
+  ":PideClose",
+  "*:Pide*",
+  "`:Pide`",
+}
+for _, doc_path in ipairs({ "README.md", "doc/pide.txt" }) do
+  local raw = table.concat(vim.fn.readfile(doc_path), "\n")
+  assert(raw:find(":PideSend", 1, true), doc_path .. " must document :PideSend")
+  assert(raw:find(":PideReview", 1, true), doc_path .. " must document :PideReview")
+  for _, legacy in ipairs(legacy_commands) do
+    assert(
+      not raw:find(legacy, 1, true),
+      doc_path .. " must not document removed legacy command " .. legacy
+    )
+  end
+end
+
 print("pide.nvim smoke tests passed")
 vim.cmd("qall!")
