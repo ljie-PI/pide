@@ -308,14 +308,23 @@ test(
       local nav = require("pide.nav")
       local tabline = require("pide.tabline")
       local thread = require("pide.thread")
+      local ui = require("pide.ui")
       local views = require("pide.views")
 
       local th1 = assert(thread.create({ ws_id = ws.id, title = "FirstLongTitle" }))
       local th2 = assert(thread.create({ ws_id = ws.id, title = "SecondLongTitle" }))
       th2.model = "keep-other-model"
-      views.set_comments_winbar_provider(function()
-        return "Comments(2)"
-      end)
+      ui.configure_actions({
+        open_more_menu = function(thread_id)
+          return menus.open_more_menu(thread_id)
+        end,
+        open_model_picker = function(thread_id)
+          return menus.open_model_picker(thread_id)
+        end,
+        format_comments_badge = function()
+          return "Comments(2)"
+        end,
+      })
       assert(tabline.open_thread(th1.id))
 
       local layout = assert(views.current_thread_windows())
@@ -388,7 +397,6 @@ test(
       assert(#floats.active_floats() == 0 and vim.api.nvim_get_current_win() == tab1_win)
 
       -- Verify ui.configure_actions idempotent overwrite, safe missing-action fallback, and reset.
-      local ui = require("pide.ui")
       local calls = 0
       ui.configure_actions({
         open_more_menu = function()

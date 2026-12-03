@@ -229,7 +229,7 @@ local function ensure_enabled()
     return
   end
   vim.o.showtabline = 2
-  vim.o.tabline = "%!v:lua.require'pide.tabline'.render()"
+  vim.o.tabline = "%!v:lua.require'pide.ui'._render_tabline()"
   tabline_augroup = vim.api.nvim_create_augroup("PideTabline", { clear = true })
   vim.api.nvim_create_autocmd("BufLeave", {
     group = tabline_augroup,
@@ -619,7 +619,7 @@ function M.render()
     local label = util.escape_statusline(handler and handler.format_label(tab) or (tab.label or ""))
     table.insert(
       left_parts,
-      string.format("%s%%%d@v:lua.require'pide.tabline'._click_tab@ %s %%X", hl, idx, label)
+      string.format("%s%%%d@v:lua.require'pide.ui'._click_tab@ %s %%X", hl, idx, label)
     )
   end
 

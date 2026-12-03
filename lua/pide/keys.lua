@@ -1,17 +1,13 @@
 --- Strict `<leader>a` 9-entry key boundary and no-timeout which-key guide state machine.
-local floats = require("pide.floats")
 local menus = require("pide.menus")
-local nav = require("pide.nav")
-local selection_ask = require("pide.selection_ask")
-local send_keys = require("pide.send_keys")
-local tabline = require("pide.tabline")
+local ui = require("pide.ui")
 local util = require("pide.util")
 
 local M = {}
 
 local function open_selection(steer)
   return function(ctx)
-    selection_ask.open({
+    ui.open_selection_ask({
       steer = steer,
       origin_win = ctx.origin_win,
       buf = ctx.buf,
@@ -26,7 +22,7 @@ M.LEADER_ITEMS = {
     key = "a",
     label = "Open / switch active Thread",
     run = function()
-      tabline.open_thread()
+      ui.open_thread()
     end,
   },
   {
@@ -49,21 +45,21 @@ M.LEADER_ITEMS = {
     key = "l",
     label = "Toggle Left Thread Nav",
     run = function()
-      nav.toggle_nav()
+      ui.toggle_nav()
     end,
   },
   {
     key = "q",
     label = "Toggle Queue Shelf",
     run = function()
-      nav.toggle_queue_shelf()
+      ui.toggle_queue_shelf()
     end,
   },
   {
     key = "t",
     label = "Toggle Thread Tree",
     run = function()
-      require("pide.thread_tree").toggle()
+      ui.toggle_thread_tree()
     end,
   },
   {
@@ -240,7 +236,7 @@ function M.arm_leader_seq(opts)
 
   -- Never attach an auto-dismiss timer; closes only on key, Esc, WinLeave, or tab switch.
   local handle
-  handle = floats.open({
+  handle = ui.floats.open({
     relative = "editor",
     lines = lines,
     width = width,
@@ -321,7 +317,7 @@ end
 function M.setup(opts)
   opts = opts or {}
   local prefix = opts.prefix or "<leader>a"
-  local banned, err = send_keys.is_banned(prefix)
+  local banned, err = ui.send_keys.is_banned(prefix)
   if banned or type(prefix) ~= "string" or prefix == "" then
     util.notify(
       "Invalid leader prefix (" .. tostring(err or prefix) .. "), falling back to <leader>a",

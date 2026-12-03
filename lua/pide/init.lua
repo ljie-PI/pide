@@ -60,20 +60,12 @@ local function ensure_registered()
 
   register_module("workspace", "pide.workspace")
   register_module("thread", "pide.thread")
-  register_module("tab_session", "pide.tab_session")
-  register_module("buffers", "pide.buffers")
-  register_module("thread_actions", "pide.thread_actions")
-  register_module("tabline", "pide.tabline", {
+  register_module("ui", "pide.ui", {
     enable = function(m)
       m.enable()
+      configure_ui_actions()
     end,
   })
-  register_module("views", "pide.views")
-  register_module("floats", "pide.floats")
-  register_module("nav", "pide.nav")
-  register_module("view_stack", "pide.view_stack")
-  register_module("thread_tree", "pide.thread_tree")
-  register_module("ui_actions", "pide.ui", { enable = configure_ui_actions })
   register_module("comments", "pide.comments", {
     enable = function(m)
       m.enable()

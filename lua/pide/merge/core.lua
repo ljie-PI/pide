@@ -3,8 +3,8 @@ local config = require("pide.config")
 local merge_collect = require("pide.merge.collect")
 local merge_format = require("pide.merge.format")
 local synthesizer = require("pide.merge.synthesizer")
-local tabline = require("pide.tabline")
 local thread = require("pide.thread")
+local ui = require("pide.ui")
 local util = require("pide.util")
 local workspace = require("pide.workspace")
 
@@ -343,7 +343,7 @@ function M.open_merged_thread(child)
       return false, switch_err
     end
   end
-  local _, open_err = tabline.open_thread(child.id)
+  local _, open_err = ui.open_thread(child.id)
   if open_err then
     return false, open_err
   end
