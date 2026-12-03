@@ -1,4 +1,4 @@
-*pide.txt*  An agentic IDE experience inside Neovim
+*pide.txt*  Native agentic IDE inside Neovim 0.12+
 
 Author: Jie Liu
 License: MIT
@@ -6,51 +6,236 @@ License: MIT
 ==============================================================================
 CONTENTS                                                       *pide-contents*
 
-1. Introduction ............................................... |pide-intro|
-2. Commands ................................................... |pide-commands|
-3. Configuration .............................................. |pide-config|
+1. Introduction ................................................. |pide-intro|
+2. Quick Start ............................................. |pide-quickstart|
+3. Commands .................................................. |pide-commands|
+4. Keymaps .................................................... |pide-keymaps|
+5. Configuration ............................................... |pide-config|
+6. Storage & Workspaces ....................................... |pide-storage|
+7. Health Check ............................................... |pide-health|
 
 ==============================================================================
 INTRODUCTION                                                     *pide-intro*
 
-Pide embeds an interactive coding-agent CLI in a Neovim terminal. The default
-agent is `claude`. Install and authenticate the agent CLI before using Pide.
+Pide (`pide.nvim`) is a native agentic IDE plugin for Neovim 0.12+ powered by
+`pi --mode rpc`. It provides per-Workspace peer tabs, Dual-Buffer Threads
+(`pide://thread/<id>` + `pide://composer/<id>`), multi-turn `[C-<id>]` code
+and diff comments with ADR-0003 relocation, `:PideReview` wide/narrow diff
+review, current-node Fork (`pide://tree/<id>`), and same-Project Handoff
+Merge (`pide://merge`).
+
+Platform matrix & requirements (ADR-0005):
+- Tier 1 (Verified): macOS / APFS, Neovim 0.12.6, kitty-protocol terminals
+  (Ghostty), and tmux 3.8.
+- Tier 2 (Expected, unverified): Linux with a local filesystem (unverified;
+  promote only after local measurement).
+- Unsupported in Phase 1: Windows; network filesystems for `.pide/` and Pi
+  sessions (degrades read-only on detection).
+- Version locks: Neovim >= 0.12 and `pi` 1.4.0 (re-verify affected ADRs on
+  upgrade).
+- External tools in PATH: `git` and `pi` (`pi --mode rpc`).
+
+==============================================================================
+QUICK START                                                 *pide-quickstart*
+
+Commands and keymaps (`<leader>aa`, `<leader>ac`, `:PideReview`, etc.)
+operate on the active Workspace. After `require("pide").setup(...)`, open a
+Workspace for your Git repository: >lua
+
+    require("pide").setup()
+
+    local workspace = require("pide.workspace")
+    local ws = workspace.open_default(vim.fn.getcwd())
+
+    -- Or create an isolated Managed Workspace (git worktree) and switch:
+    local managed = workspace.create_managed({
+      source_root = vim.fn.getcwd(),
+      name = "feature-spike",
+      branch = "feat/feature-spike",
+    })
+    workspace.switch(managed.id)
+    workspace.switch(ws.id)
+<
 
 ==============================================================================
 COMMANDS                                                      *pide-commands*
 
-:Pide                                                                  *:Pide*
-    Toggle the agent window. The process remains alive when hidden.
+:PideSend[!] [--steer|--interrupt] [text]                         *:PideSend*
+    Send the active composer draft (or inline [text]) to the active Thread.
+    With `!` or `--interrupt`, abort the running turn, roll queued user
+    prompts back into the composer draft, and send immediately. With
+    `--steer`, steer a running Thread. When focus is inside an open Comment
+    or Merge summary editor float, `:PideSend` saves that editor instead.
 
-:PideAsk [prompt]                                                  *:PideAsk*
-    Send a prompt to the agent. If omitted, ask for input interactively.
+:PideReview [file]                                              *:PideReview*
+    Open uncommitted Git diff review for the active Workspace. Uses a wide
+    side-by-side `Base | Modified` layout (`indent-heuristic`, `inline:char`)
+    when effective code width is >= 78 columns, and a narrow single-column
+    `Base ⇄ Modified` layout below 78 columns.
 
-:'<,'>PideSendSelection [instruction]                    *:PideSendSelection*
-    Send the selected lines with their relative file path, line range, and
-    filetype. The optional instruction defaults to a general help request.
+:PideReviewToggleSide                                 *:PideReviewToggleSide*
+    Toggle between `Base` and `Modified` sides in the active `:PideReview`.
 
-:PideClose                                                        *:PideClose*
-    Stop the agent process and close its window.
+:PideReviewClose                                           *:PideReviewClose*
+    Close the active `:PideReview` and restore the pre-entry view and
+    `diffopt`.
+
+:PideTabNext                                                   *:PideTabNext*
+    Switch to the next peer tab in the current Workspace.
+
+:PideTabPrev                                                   *:PideTabPrev*
+    Switch to the previous peer tab in the current Workspace.
+
+:PideTab {n}                                                       *:PideTab*
+    Switch to peer tab {n} (1-based) in the current Workspace.
+
+==============================================================================
+KEYMAPS                                                        *pide-keymaps*
+
+GLOBAL PREFIX ~
+                                                              *pide-leader-a*
+Pressing `<leader>a` (Normal or Visual mode) opens a no-timeout floating
+guide. Native Vim keys (`c`, `C`, `r`, `gd`, `gt`, `gT`, `gq`, `gw`,
+`<C-w>h/j/k/l`) are never overridden in code buffers.
+
+    <leader>aa      Open or switch to active Thread
+    <leader>ac      Add or inspect `[C-<id>]` Comment at cursor/selection
+    <leader>as      Selection quick-ask (Follow-up, keeps editor focus)
+    <leader>aS      Selection quick-ask (Steer, keeps editor focus)
+    <leader>ar      Toggle right Comment Dock (`pide://comments`)
+    <leader>al      Toggle left Thread Nav (`pide://nav/<tab>`)
+    <leader>aq      Toggle bottom Queue Shelf (`pide://queue/<tab>`)
+    <leader>at      Toggle Thread Tree (`pide://tree/<id>`)
+    <leader>am      Open 3-step Handoff Merge wizard (`pide://merge`)
+    <leader>aM      Open Thread-scoped Model & Thinking picker
+
+COMPOSER & EDITOR SEND KEYS (ADR-0004) ~
+                                                             *pide-send-keys*
+Insert-mode `<CR>` always remains a native newline. All three send paths are
+bound unconditionally without terminal detection:
+
+    <C-CR>          Default `keys.send_key` (Normal & Insert)
+    <C-x><CR>       Unconditional `keys.composer_send_fallback`
+    :PideSend       Ex command fallback
+
+Banned keys rejected by `keys.send_key`, `keys.composer_send_fallback`, and
+`keys.prefix`: `<D-...>` (Cmd), `<C-s>` (XOFF), and bare `<CR>` / `<Enter>` /
+`<Return>` (Insert-mode `<CR>` stays a native newline).
+
+Composer and editor winbar hints never claim `<C-CR>` capability when
+terminal support is unknown; they display guaranteed fallback hints (such as
+`<C-x><CR> / :PideSend`).
+
+LOCAL BUFFER KEYMAPS ~
+
+Thread transcript (`pide://thread/<id>`, does not bind `q`):
+    i               Focus Composer and enter Insert mode
+    <Tab>/<S-Tab>   Cycle next / previous Thread in Workspace
+    n               Create new Thread
+    r               Withdraw head queued user prompt into Composer
+    f               Fork from current node
+    .               Open Thread Actions (`⋯`) menu
+    <CR> / gf       Jump to `file:line` citation under cursor
+
+Left Thread Nav (`pide://nav/<tab>`):
+    j / k           Move across Threads
+    <CR>            Open selected Thread
+    q / <Esc>       Close panel and restore focus
+
+Queue Shelf (`pide://queue/<tab>`):
+    j / k           Move across queued `steering` / `follow_up` prompts
+    r               Withdraw selected item back to Composer / comment draft
+    q / <Esc>       Close shelf and restore focus
+
+Comment Dock (`pide://comments`):
+    j / k           Move multi-line selection (never jumps code windows)
+    <Space>         Toggle selection for batch send
+    e               Edit draft or write multi-line follow-up
+    T               Switch target Thread
+    s / S           Batch-send selected comments (Follow-up / Steer)
+    <CR>            Locate anchor (auto-opens `:PideReview` for Base) & view
+    t               Open target Thread
+    r / R           Mark Resolved / Reopen back to Pending
+    d               Dismiss comment (clears extmark & Dock; keeps Thread)
+    q / <Esc>       Close Dock and restore focus
+
+Anchored Comment conversation float:
+    e               Edit draft or write multi-line follow-up
+    r               Mark Resolved (excluded from future sends)
+    R               Reopen Resolved comment back to Pending
+    t               Open comment's target Thread
+    q / <Esc>       Close conversation float and restore focus
+
+`:PideReview` read-only Base pane (Modified buffer stays clean):
+    <Tab>           Toggle Base / Modified side
+    ]f / [f         Next / previous changed file
+    q               Close `:PideReview`
+
+Thread Tree (`pide://tree/<id>`):
+    j / k           Move across Thread and history nodes
+    p               Toggle node summary preview
+    f               Fork from current (`★`) node
+    m               Open Handoff Merge wizard
+    q / <Esc>       Pop view stack back to previous view
+
+Handoff Merge wizard (`pide://merge`):
+    j / k           Move cursor / source row
+    <Space>         Toggle source Thread (Step 1)
+    w               Select target Workspace or create Managed Workspace
+    M / T           Select Model / Thinking level (Step 2)
+    e               Edit Handoff summary in float (Step 3)
+    b / <BS>        Previous wizard step
+    <CR>            Advance step / confirm Merge
+    q / <Esc>       Cancel and pop view stack
 
 ==============================================================================
 CONFIGURATION                                                    *pide-config*
 
-Call setup only to override the defaults: >lua
+Call `setup()` to initialize keymaps, hooks, and optional overrides: >lua
 
     require("pide").setup({
       agent = {
-        command = { "claude" },
-        cwd = nil,
+        command = { "pi" },
+        provider = nil,
+        model = nil,
+        thinking = nil,
+        models = nil,
       },
-      ui = {
-        position = "right",
-        width = 0.35,
-        height = 0.30,
+      keys = {
+        prefix = "<leader>a",
+        send_key = "<C-CR>",
+        composer_send_fallback = "<C-x><CR>",
       },
     })
 <
-`agent.command` may be a string or list. `agent.cwd` may be a string, function,
-or nil. `position` accepts "right", "left", "bottom", or "top". Width and
-height values <= 1 are fractions; larger values are absolute sizes.
+`agent.command` accepts a string or string list (`--mode rpc` is added
+automatically). `agent.thinking` accepts `"off"`, `"minimal"`, `"low"`,
+`"medium"`, `"high"`, or `"xhigh"`. `agent.models` provides optional offline
+`{ provider = "...", id = "..." }` choices for the model picker.
+
+==============================================================================
+STORAGE & WORKSPACES                                            *pide-storage*
+
+Each Workspace stores state atomically under `<workspace>/.pide/`:
+
+    .pide/threads.json    Persisted Thread metadata, queues, and lineage
+    .pide/comments.json   Persisted `[C-<id>]` comments and relocation basis
+    .pide/lock            Single-writer PID/PGID lockfile (ADR-0002)
+    .pide/sessions/       Pi JSONL session files
+    .pide/artifacts/      Workspace metadata (e.g. Managed worktree info)
+    .pide/plans/          Reserved plan storage directory
+
+`.pide/` is automatically added to Git's local `info/exclude` so it never
+pollutes `git status`. Opening a Workspace already locked by another live
+Neovim process (or mounted on a network filesystem) degrades cleanly to
+read-only mode with a warning.
+
+==============================================================================
+HEALTH CHECK                                                     *pide-health*
+
+Run `:checkhealth pide` to verify:
+- Neovim 0.12 or newer
+- `git` executable availability
+- Configured `agent.command` (`pi`) executable availability
 
 vim:tw=78:ts=8:noet:ft=help:norl:
