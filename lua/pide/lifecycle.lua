@@ -21,6 +21,8 @@ function M.new()
   ---@param entry PideLifecycleEntry
   function runner.register(entry)
     assert(type(entry) == "table" and type(entry.name) == "string" and entry.name ~= "")
+    assert(entry.enable == nil or type(entry.enable) == "function", "enable must be a function")
+    assert(entry.reset == nil or type(entry.reset) == "function", "reset must be a function")
     local existing_idx = index_by_name[entry.name]
     local spec = {
       name = entry.name,
