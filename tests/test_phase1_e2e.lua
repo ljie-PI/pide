@@ -4,11 +4,11 @@ local helpers = dofile(tests_dir .. "/helpers.lua")
 
 -- Prefix failures with [loop/stage] so multi-step E2E breaks pinpoint the failing seam.
 local function run_stage(stage_name, fn)
-  local ok, a, b, c = pcall(fn)
-  if not ok then
-    error(string.format("[%s] %s", stage_name, tostring(a)), 0)
+  local res = { pcall(fn) }
+  if not res[1] then
+    error(string.format("[%s] %s", stage_name, tostring(res[2])), 0)
   end
-  return a, b, c
+  return unpack(res, 2, table.maxn(res))
 end
 
 local function assert_no_virt_lines(buf)
@@ -35,9 +35,9 @@ local function find_line_matching(buf, needle)
   return nil
 end
 
-local function wait_idle(th, min_msgs, msg)
+local function wait_idle(th, exact_msgs, msg)
   helpers.wait_for(function()
-    return th.status == "idle" and #th.messages >= min_msgs
+    return th.status == "idle" and #th.messages == exact_msgs
   end, 4000, msg)
 end
 
