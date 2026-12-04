@@ -93,13 +93,12 @@ function M.clear_panel_window_opts(win, saved_fold)
   vim.wo[win].winfixheight = false
   vim.wo[win].winfixwidth = false
   vim.wo[win].winbar = ""
+  local fm, fe = vim.go.foldmethod, vim.go.foldenable
   if saved_fold then
-    vim.wo[win].foldmethod = saved_fold.foldmethod
-    vim.wo[win].foldenable = saved_fold.foldenable
-  else
-    vim.wo[win].foldmethod = vim.go.foldmethod
-    vim.wo[win].foldenable = vim.go.foldenable
+    fm, fe = saved_fold.foldmethod, saved_fold.foldenable
   end
+  vim.api.nvim_set_option_value("foldmethod", fm, { scope = "local", win = win })
+  vim.api.nvim_set_option_value("foldenable", fe, { scope = "local", win = win })
 end
 
 ---@param text string|nil

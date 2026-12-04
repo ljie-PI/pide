@@ -46,11 +46,20 @@ local function apply_fold_state(st, win, degraded)
         foldenable = vim.wo[win].foldenable,
       }
     end
-    vim.wo[win].foldmethod = "manual"
-    vim.wo[win].foldenable = false
+    -- Use local scope so degrading a >2k transcript window never mutates `vim.go.foldenable`.
+    vim.api.nvim_set_option_value("foldmethod", "manual", { scope = "local", win = win })
+    vim.api.nvim_set_option_value("foldenable", false, { scope = "local", win = win })
   elseif st.saved_fold then
-    vim.wo[win].foldmethod = st.saved_fold.foldmethod
-    vim.wo[win].foldenable = st.saved_fold.foldenable
+    vim.api.nvim_set_option_value(
+      "foldmethod",
+      st.saved_fold.foldmethod,
+      { scope = "local", win = win }
+    )
+    vim.api.nvim_set_option_value(
+      "foldenable",
+      st.saved_fold.foldenable,
+      { scope = "local", win = win }
+    )
     st.saved_fold = nil
   end
 end
