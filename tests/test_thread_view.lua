@@ -347,6 +347,8 @@ test("tool evidence rendering and degraded-thread focus/folding transitions", fu
     assert(ui.open_thread(th.id))
     local tbuf = assert(ui.buffers.get_buffers(th.id)).tbuf
     -- Enter >2k TS-degraded state (lazy-load/prepend/TS-stop/stream live in test_perf_transcript).
+    local first_prepended = ui.buffers.prepend_history(th.id, 500)
+    assert(first_prepended == 500, "prepend_history must return number of prepended lines")
     while vim.api.nvim_buf_line_count(tbuf) <= 2000 do
       if ui.buffers.prepend_history(th.id, 500) == 0 then
         break
@@ -376,7 +378,9 @@ test("tool evidence rendering and degraded-thread focus/folding transitions", fu
       "Composer focus must survive Thread -> File -> Thread switch"
     )
 
-    -- Citation split from a >2k degraded Thread must not inherit foldenable=false.
+    -- Citation split from a >2k degraded transcript window must not inherit foldenable=false.
+    vim.api.nvim_set_current_win(restored_layout.twin)
+    assert(vim.wo[restored_layout.twin].foldenable == false)
     local split_res = assert(require("pide.workspace").open_file_safely(ws.root .. "/other.lua", 1))
     assert(vim.wo[split_res.win].foldenable == true, "citation split must restore foldenable")
     assert(vim.wo[split_res.win].winbar == "")
