@@ -314,135 +314,87 @@ test(
   end
 )
 
-test(
-  "long transcript uses 500-line lazy load, prepend, throttled tail writes, and 2000-line TS stop",
-  function()
-    with_workspace("tv-perf", function(ws)
-      local thread = require("pide.thread")
-      local ui = require("pide.ui")
+test("tool evidence rendering and degraded-thread focus/folding transitions", function()
+  with_workspace("tv-degraded", function(ws)
+    local thread = require("pide.thread")
+    local ui = require("pide.ui")
 
-      local ev_lines = thread.transcript_format.render_thread_lines({
-        messages = {
-          {
-            role = "toolResult",
-            tool_name = "edit",
-            text = "ok",
-            details = {
-              files = { { status = "M", path = "app.lua" } },
-              diff_summary = "1 file changed, 2 insertions(+)",
-            },
+    local ev_lines = thread.transcript_format.render_thread_lines({
+      messages = {
+        {
+          role = "toolResult",
+          tool_name = "edit",
+          text = "ok",
+          details = {
+            files = { { status = "M", path = "app.lua" } },
+            diff_summary = "1 file changed, 2 insertions(+)",
           },
         },
-      })
-      local ev_joined = table.concat(ev_lines, "\n")
-      assert(ev_joined:find("M app.lua", 1, true) and ev_joined:find("1 file changed", 1, true))
+      },
+    })
+    local ev_joined = table.concat(ev_lines, "\n")
+    assert(ev_joined:find("M app.lua", 1, true) and ev_joined:find("1 file changed", 1, true))
 
-      local big_lines = {}
-      for i = 1, 2600 do
-        table.insert(big_lines, string.format("evidence line %d", i))
+    local big_lines = {}
+    for i = 1, 2600 do
+      table.insert(big_lines, string.format("evidence line %d", i))
+    end
+    local th = assert(thread.create({
+      ws_id = ws.id,
+      title = "Degraded",
+      messages = { { role = "assistant", text = table.concat(big_lines, "\n") } },
+    }))
+    assert(ui.open_thread(th.id))
+    local tbuf = assert(ui.buffers.get_buffers(th.id)).tbuf
+    -- Enter >2k TS-degraded state (lazy-load/prepend/TS-stop/stream live in test_perf_transcript).
+    while vim.api.nvim_buf_line_count(tbuf) <= 2000 do
+      if ui.buffers.prepend_history(th.id, 500) == 0 then
+        break
       end
-      local th = assert(thread.create({
-        ws_id = ws.id,
-        title = "Perf",
-        messages = { { role = "assistant", text = table.concat(big_lines, "\n") } },
-      }))
-      assert(ui.open_thread(th.id))
-      local tbuf = assert(ui.buffers.get_buffers(th.id)).tbuf
+    end
+    assert(ui.buffers.get_stats(th.id).ts_degraded == true, "setup must enter >2k degraded state")
 
-      local loaded_count = vim.api.nvim_buf_line_count(tbuf)
-      assert(loaded_count == 500, "initial lazy load must cap at 500 lines, got " .. loaded_count)
-      assert(ui.buffers.get_stats(th.id).ts_degraded == false)
+    -- Switching away from a >2k degraded Thread and back must preserve row and composer focus.
+    local app_buf = vim.fn.bufadd(ws.root .. "/app.lua")
+    vim.fn.bufload(app_buf)
+    local app_tab_idx = ui.register_file_tab(ws.id, app_buf)
+    assert(ui.open_thread(th.id))
+    local layout_deg = assert(ui.current_thread_windows())
+    vim.api.nvim_win_set_cursor(layout_deg.twin, { 120, 0 })
+    vim.api.nvim_set_current_win(layout_deg.cwin)
+    assert(ui.activate_tab(app_tab_idx))
+    assert(vim.api.nvim_get_current_buf() == app_buf)
+    assert(vim.wo[0].foldenable == true, "returning to file from >2k thread must restore folding")
+    assert(ui.open_thread(th.id))
+    local restored_layout = assert(ui.current_thread_windows())
+    assert(
+      vim.api.nvim_win_get_cursor(restored_layout.twin)[1] == 120,
+      "Thread transcript cursor row must survive Thread -> File -> Thread switch"
+    )
+    assert(
+      vim.api.nvim_get_current_win() == restored_layout.cwin,
+      "Composer focus must survive Thread -> File -> Thread switch"
+    )
 
-      local twin = ui.current_thread_windows().twin
-      vim.api.nvim_set_current_win(twin)
-      assert(
-        vim.api.nvim_win_get_cursor(twin)[1] == 500,
-        "lazy-loaded transcript must start at latest line so initial move does not auto-prepend"
-      )
-      vim.api.nvim_win_set_cursor(twin, { 1, 0 })
-      local line_before = vim.api.nvim_buf_get_lines(tbuf, 0, 1, false)[1]
-      local view_before = vim.api.nvim_win_call(twin, vim.fn.winsaveview)
-      local prepended = ui.buffers.prepend_history(th.id, 500)
-      assert(prepended == 500)
-      local view_after = vim.api.nvim_win_call(twin, vim.fn.winsaveview)
-      assert(
-        view_after.topline == view_before.topline + 500,
-        "prepend must shift topline to prevent viewport jump"
-      )
-      assert(
-        vim.api.nvim_buf_get_lines(tbuf, view_after.lnum - 1, view_after.lnum, false)[1]
-          == line_before,
-        "prepend must keep cursor anchored on the same logical line"
-      )
+    -- Citation split from a >2k degraded Thread must not inherit foldenable=false.
+    local split_res = assert(require("pide.workspace").open_file_safely(ws.root .. "/other.lua", 1))
+    assert(vim.wo[split_res.win].foldenable == true, "citation split must restore foldenable")
+    assert(vim.wo[split_res.win].winbar == "")
 
-      while vim.api.nvim_buf_line_count(tbuf) <= 2000 do
-        if ui.buffers.prepend_history(th.id, 500) == 0 then
-          break
-        end
-      end
-      assert(vim.api.nvim_buf_line_count(tbuf) > 2000)
-      assert(ui.buffers.get_stats(th.id).ts_degraded == true)
-      assert(vim.wo[twin].foldenable == false)
-      assert(
-        vim.wo[twin].winbar:find("[TS off >2k]", 1, true),
-        "winbar must refresh immediately on >2000-line TS degradation"
-      )
-
-      -- Switching away from a >500-line Thread and back must preserve row and composer focus.
-      local app_buf = vim.fn.bufadd(ws.root .. "/app.lua")
-      vim.fn.bufload(app_buf)
-      local app_tab_idx = ui.register_file_tab(ws.id, app_buf)
-      assert(ui.open_thread(th.id))
-      local layout_perf = assert(ui.current_thread_windows())
-      vim.api.nvim_win_set_cursor(layout_perf.twin, { 120, 0 })
-      vim.api.nvim_set_current_win(layout_perf.cwin)
-      assert(ui.activate_tab(app_tab_idx))
-      assert(vim.api.nvim_get_current_buf() == app_buf)
-      assert(vim.wo[0].foldenable == true, "returning to file from >2k thread must restore folding")
-      assert(ui.open_thread(th.id))
-      local restored_layout = assert(ui.current_thread_windows())
-      assert(
-        vim.api.nvim_win_get_cursor(restored_layout.twin)[1] == 120,
-        "Thread transcript cursor row must survive Thread -> File -> Thread switch"
-      )
-      assert(
-        vim.api.nvim_get_current_win() == restored_layout.cwin,
-        "Composer focus must survive Thread -> File -> Thread switch"
-      )
-
-      -- Citation split from a >2k degraded Thread must not inherit foldenable=false.
-      local split_res =
-        assert(require("pide.workspace").open_file_safely(ws.root .. "/other.lua", 1))
-      assert(vim.wo[split_res.win].foldenable == true, "citation split must restore foldenable")
-      assert(vim.wo[split_res.win].winbar == "")
-
-      -- Switching to a non-degraded Thread restores window foldenable.
-      assert(ui.open_thread(th.id))
-      twin = assert(ui.current_thread_windows()).twin
-      local short_th = assert(thread.create({
-        ws_id = ws.id,
-        title = "Short",
-        messages = { { role = "assistant", text = "short" } },
-      }))
-      assert(ui.open_thread(short_th.id))
-      assert(vim.wo[twin].foldenable == true, "foldenable must restore on non-degraded thread")
-      assert(ui.open_thread(th.id))
-      assert(vim.wo[twin].foldenable == false, "foldenable must disable again on >2k thread")
-
-      local full_before = ui.buffers.get_stats(th.id).full_renders
-      local tail_before = ui.buffers.get_stats(th.id).tail_updates
-      for i = 1, 20 do
-        ui.buffers.append_stream_delta(th.id, "text_delta", string.format("chunk%d ", i))
-      end
-      helpers.wait_for(function()
-        return ui.buffers.get_stats(th.id).tail_updates > tail_before
-      end, 300)
-      local stats = ui.buffers.get_stats(th.id)
-      assert(stats.full_renders == full_before, "streaming must never trigger full re-render")
-      assert(stats.tail_updates < tail_before + 20, "rapid chunks must coalesce via throttle timer")
-    end)
-  end
-)
+    -- Switching to a non-degraded Thread restores window foldenable.
+    assert(ui.open_thread(th.id))
+    local twin = assert(ui.current_thread_windows()).twin
+    local short_th = assert(thread.create({
+      ws_id = ws.id,
+      title = "Short",
+      messages = { { role = "assistant", text = "short" } },
+    }))
+    assert(ui.open_thread(short_th.id))
+    assert(vim.wo[twin].foldenable == true, "foldenable must restore on non-degraded thread")
+    assert(ui.open_thread(th.id))
+    assert(vim.wo[twin].foldenable == false, "foldenable must disable again on >2k thread")
+  end)
+end)
 
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)
