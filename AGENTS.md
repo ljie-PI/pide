@@ -1,3 +1,9 @@
+## General Guidelines
+
+- Keep code clean and concise. Do not introduce unrequested changes or features; if an extra change seems warranted, confirm it with the author during planning first.
+- During planning, proceed directly when requirements are unambiguous, but raise the bar for unilateral design decisions: always discuss before introducing complex mechanisms.
+- Never decide unilaterally on **security, permissions, fault tolerance, or compatibility**—always discuss options with the author first, especially when the implementation is complex.
+
 ## Issue tracker: GitHub
 
 Issues and specs for this repo live as GitHub issues. Use the `gh` CLI for all operations; the repo is inferred from `git remote -v`.
