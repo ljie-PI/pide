@@ -12,7 +12,7 @@ local function test(name, fn)
   table.insert(tests, { name = name, fn = fn })
 end
 
-test("code buffer preserves native Vim keys and rejects banned leader prefixes", function()
+test("code buffer preserves native Vim keys and validates leader prefix", function()
   with_workspace("knf-boundary", function(_, repo)
     local keys = require("pide.keys")
 
@@ -35,10 +35,10 @@ test("code buffer preserves native Vim keys and rejects banned leader prefixes",
     end
     assert(#keys.LEADER_ITEMS == 10)
 
+    keys.setup({ prefix = "" })
+    assert(next(vim.fn.maparg("<leader>a", "n", false, true)) ~= nil, "empty prefix falls back")
     keys.setup({ prefix = "<C-s>" })
-    assert(next(vim.fn.maparg("<C-s>", "n", false, true)) == nil, "banned <C-s> must not bind")
-    keys.setup({ prefix = "<D-a>" })
-    assert(next(vim.fn.maparg("<D-a>", "n", false, true)) == nil, "banned <D-a> must not bind")
+    assert(next(vim.fn.maparg("<C-s>", "n", false, true)) ~= nil, "custom <C-s> prefix binds")
   end)
 end)
 

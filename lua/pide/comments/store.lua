@@ -1,4 +1,4 @@
---- Comment snapshot assembly and `.pide/comments.json` serialization (ADR-0003).
+--- Comment snapshot assembly and `.pide/comments.json` serialization.
 local util = require("pide.util")
 local workspace = require("pide.workspace")
 
@@ -54,7 +54,7 @@ local function read_source_lines(ws, rel_path, side, base_ref, explicit_buf)
     end
     return { "" }
   end
-  -- Dirty buffer lines always beat disk content (ADR-0003).
+  -- Dirty buffer lines always beat disk content.
   local abs_path = ws.root .. "/" .. rel_path
   local loaded_buf = workspace.find_loaded_file_buf(abs_path)
   if loaded_buf then

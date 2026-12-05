@@ -1,4 +1,4 @@
---- Pi `get_entries` transcript parsing and `(session_file, entry_id)` deduplication (ADR-0001).
+--- Pi `get_entries` transcript parsing and `(session_file, entry_id)` deduplication.
 local M = {}
 
 local function entry_key(session_file, entry_id)
@@ -52,7 +52,7 @@ local function normalize_entry_message(entry, session_file)
   local raw = entry.message
   local role = raw.role
   if role == "bashExecution" then
-    -- Pi bashExecution entries carry command/output/exitCode rather than content blocks (ADR-0001).
+    -- Pi bashExecution entries carry command/output/exitCode rather than content blocks.
     local cmd = type(raw.command) == "string" and raw.command or ""
     local output = type(raw.output) == "string" and raw.output or M.extract_text(raw.content)
     local text = cmd ~= "" and string.format("$ %s\n%s", cmd, output) or output

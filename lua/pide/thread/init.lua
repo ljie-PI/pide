@@ -1,4 +1,4 @@
---- Thread lifecycle, run control, unified queue rollback, and workspace recovery (ADR-0001/0002).
+--- Thread lifecycle, run control, unified queue rollback, and workspace recovery.
 local agent = require("pide.thread.transport_pi")
 local config = require("pide.config")
 local process = require("pide.process")
@@ -278,7 +278,7 @@ function M.send(thread_id, input, opts)
     return { queued = true, lane = lane, item = item }, nil
   end
 
-  -- Idle/unread/interrupted/failed: always use `prompt`, never idle `steer`/`follow_up` (ADR-0001).
+  -- Idle/unread/interrupted/failed: always use `prompt`, never idle `steer`/`follow_up`.
   local ok_p, p_err = rt:start_prompt(payload)
   if not ok_p then
     return nil, p_err
@@ -325,7 +325,7 @@ function M.interrupt(thread_id, new_input)
   if not th then
     return nil, err
   end
-  -- Pi has no native interrupt; drain queues, abort active run, then re-prompt (ADR-0001).
+  -- Pi has no native interrupt; drain queues, abort active run, then re-prompt.
   local rolled = stop_and_drain(th, rt)
   local sent, send_err = M.send(thread_id, new_input)
   if not sent then
@@ -343,7 +343,7 @@ function M.compact(thread_id)
   end
 
   th.pending_ui_request = nil
-  -- Compact aborts active turns without draining Pi queues; clear & rollback first (ADR-0001).
+  -- Compact aborts active turns without draining Pi queues; clear & rollback first.
   if rt.client and rt.client:is_alive() then
     rt.client:call_sync("clear_queue", 1000)
   end
@@ -492,7 +492,7 @@ function M.restore_workspace(ws)
 
   for _, raw in ipairs(saved.threads or {}) do
     if type(raw) == "table" and type(raw.id) == "string" then
-      -- Never kill live processes or spawn Pi in read-only instances (ADR-0001/0002).
+      -- Never kill live processes or spawn Pi in read-only instances.
       if not read_only and raw.running_process then
         process.kill_verified_orphan(raw.running_process)
       end
@@ -531,7 +531,7 @@ function M.restore_workspace(ws)
         th.leaf_entry_id = raw.leaf_entry_id
       end
 
-      -- Hanging user turns restore as interrupted and are never auto-resent (ADR-0001).
+      -- Hanging user turns restore as interrupted and are never auto-resent.
       if not read_only and (was_active or transcript.has_hanging_user_turn(th)) then
         th.status = "interrupted"
       end

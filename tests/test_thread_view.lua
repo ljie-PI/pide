@@ -20,40 +20,37 @@ local function test(name, fn)
   table.insert(tests, { name = name, fn = fn })
 end
 
-test("send_keys enforces ADR-0004 contract, rejects banned keys, and parses :PideSend", function()
+test("send_keys resolves defaults/overrides, formats hints, and parses :PideSend", function()
   local send_keys = require("pide.ui").send_keys
   assert(vim.fn.exists(":PideSend") == 2, ":PideSend command must be registered")
   assert(vim.fn.exists(":PideTabNext") == 2, ":PideTabNext command must be registered")
   assert(vim.fn.exists(":PideTabPrev") == 2, ":PideTabPrev command must be registered")
   assert(vim.fn.exists(":PideTab") == 2, ":PideTab command must be registered")
 
-  local resolved = assert(send_keys.resolve({
+  local defaults = assert(send_keys.resolve({}))
+  assert(defaults.send_key == "<C-CR>" and defaults.fallback_key == "<C-x><CR>")
+  assert(send_keys.format_hint(defaults) == "<C-CR> / <C-x><CR> / :PideSend")
+
+  local no_fallback = assert(send_keys.resolve({
     send_key = "<C-CR>",
     composer_send_fallback = false,
   }))
-  assert(resolved.send_key == "<C-CR>" and resolved.fallback_key == "<C-x><CR>")
+  assert(no_fallback.send_key == "<C-CR>" and no_fallback.fallback_key == nil)
+  assert(send_keys.format_hint(no_fallback) == "<C-CR> / :PideSend")
 
-  local hint = send_keys.format_hint(resolved)
-  assert(not hint:find("<C-CR>", 1, true), "hint must not claim Ctrl+Enter capability")
-  assert(hint:find("<C-x><CR>", 1, true) and hint:find(":PideSend", 1, true))
-
-  local ctrl_fallback_hint =
-    send_keys.format_hint({ send_key = "<C-kEnter>", fallback_key = "<C-CR>" })
-  assert(ctrl_fallback_hint == ":PideSend", "Ctrl+Enter/kEnter must never appear in hint")
-
-  local custom = assert(send_keys.resolve({ send_key = "<M-CR>" }))
-  assert(send_keys.format_hint(custom):find("<M-CR>", 1, true))
+  local custom = assert(send_keys.resolve({
+    send_key = "<D-CR>",
+    composer_send_fallback = "<C-s>",
+  }))
+  assert(custom.send_key == "<D-CR>" and custom.fallback_key == "<C-s>")
+  assert(send_keys.format_hint(custom) == "<D-CR> / <C-s> / :PideSend")
 
   local bad_empty, empty_err = send_keys.resolve({ send_key = "" })
   assert(bad_empty == nil and empty_err:find("invalid", 1, true))
   local bad_false, false_err = send_keys.resolve({ send_key = false })
   assert(bad_false == nil and false_err:find("invalid", 1, true))
-
-  local bad_cmd, cmd_err = send_keys.resolve({ send_key = "<D-CR>" })
-  assert(bad_cmd == nil and cmd_err:find("banned", 1, true))
-
-  local bad_xoff, xoff_err = send_keys.resolve({ send_key = "<C-s>" })
-  assert(bad_xoff == nil and xoff_err:find("banned", 1, true))
+  local bad_fallback, fb_err = send_keys.resolve({ composer_send_fallback = "" })
+  assert(bad_fallback == nil and fb_err:find("invalid", 1, true))
 
   local p1 = send_keys.parse_command_args("--steer focus on tests", false)
   assert(p1.mode == "steer" and p1.text == "focus on tests")

@@ -1,4 +1,4 @@
---- Pi JSONL RPC transport over detached `vim.system()` process groups (ADR-0001, ADR-0002).
+--- Pi JSONL RPC transport over detached `vim.system()` process groups.
 local config = require("pide.config")
 local process = require("pide.process")
 
@@ -16,7 +16,7 @@ local function ensure_leave_autocmd()
   leave_autocmd_id = vim.api.nvim_create_autocmd("VimLeavePre", {
     group = group,
     callback = function()
-      -- One unhandled throw in VimLeavePre cancels later handlers and VimLeave (ADR-0002).
+      -- One unhandled throw in VimLeavePre cancels later handlers and VimLeave.
       pcall(M.stop_all)
     end,
   })
@@ -226,7 +226,7 @@ function Client:get_entries(since_id, cb)
     req.since = since_id
   end
   self:request(req, function(ok, data, err)
-    -- Unknown `since` cursor triggers a full get_entries repull (ADR-0001).
+    -- Unknown `since` cursor triggers a full get_entries repull.
     if not ok and since_id then
       self:request({ type = "get_entries" }, cb)
       return
@@ -292,7 +292,7 @@ end
 ---@param level string
 ---@param cb? fun(ok: boolean, state: table|nil, err: string|nil)
 function Client:set_thinking_level(level, cb)
-  -- Pi silently rewrites invalid thinking levels; always resync from get_state (ADR-0001).
+  -- Pi silently rewrites invalid thinking levels; always resync from get_state.
   request_and_sync_state(self, { type = "set_thinking_level", level = level }, cb)
 end
 
@@ -311,7 +311,7 @@ function Client:fork(entry_id, cb)
       end
       return
     end
-    -- Fork response omits the new session id/file; immediately fetch get_state (ADR-0001).
+    -- Fork response omits the new session id/file; immediately fetch get_state.
     self:get_state(function(st_ok, state, st_err)
       if cb then
         cb(st_ok, st_ok and { fork = fork_data, state = state } or nil, st_err)

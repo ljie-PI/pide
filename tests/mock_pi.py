@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic mock Pi JSONL RPC server matching ADR-0001 (pi 1.4.0 wire contract)."""
+"""Deterministic mock Pi JSONL RPC server."""
 
 import json
 import os
@@ -266,7 +266,7 @@ class MockPi:
         self.emit({"type": "message_end", "message": {"role": "user", "content": message}})
 
         if message.startswith("SPAWN_CHILD:"):
-            # Grandchild inherits stdout pipe to verify ADR-0002 group-kill-then-wait.
+            # Grandchild inherits stdout pipe to verify group-kill-then-wait.
             child = subprocess.Popen(["sleep", "30"], stdout=sys.stdout, stderr=sys.stderr)
             self.children.append(child)
             self.emit({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "delta": f"spawned:{child.pid}"}})
@@ -481,7 +481,7 @@ class MockPi:
 
         with self.lock:
             self._append_entry("assistant", reply_text)
-        # Matches real Pi: message_end carries message/usage without entryId (ADR-0001).
+        # Matches real Pi: message_end carries message/usage without entryId.
         self.emit(
             {
                 "type": "message_end",
@@ -567,7 +567,7 @@ class MockPi:
                 self.queue_follow_up.clear()
             self.respond(req_id, cmd, True, {"steering": st, "followUp": fu})
         elif cmd == "compact":
-            # Matches ADR-0001: compact aborts active run and does NOT drain queues.
+            # Matches real Pi: compact aborts active run and does NOT drain queues.
             self.abort_event.set()
             with self.lock:
                 self.is_streaming = False
@@ -589,7 +589,7 @@ class MockPi:
             self.respond(req_id, cmd, True)
         elif cmd == "set_thinking_level":
             level = req.get("level")
-            # Matches ADR-0001: silently clamps illegal thinking values to "minimal".
+            # Matches real Pi: silently clamps illegal thinking values to "minimal".
             with self.lock:
                 self.thinking = level if level in self.VALID_THINKING else "minimal"
             self.respond(req_id, cmd, True)
@@ -625,7 +625,7 @@ class MockPi:
                 fork_text = content
             else:
                 fork_text = last_msg.get("command") or last_msg.get("output") or ""
-            # Matches ADR-0001: fork response omits new sessionId/sessionFile.
+            # Matches real Pi: fork response omits new sessionId/sessionFile.
             self.respond(req_id, cmd, True, {"text": fork_text})
         else:
             self.respond(req_id, cmd, False, error=f"Unknown command: {cmd}")

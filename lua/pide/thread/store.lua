@@ -1,4 +1,4 @@
---- Thread schema construction and atomic `.pide/threads.json` persistence (ADR-0002).
+--- Thread schema construction and atomic `.pide/threads.json` persistence.
 local workspace = require("pide.workspace")
 
 local M = {}

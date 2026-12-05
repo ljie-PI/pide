@@ -21,20 +21,16 @@ INTRODUCTION                                                     *pide-intro*
 Pide (`pide.nvim`) is a native agentic IDE plugin for Neovim 0.12+ powered by
 `pi --mode rpc`. It provides per-Workspace peer tabs, Dual-Buffer Threads
 (`pide://thread/<id>` + `pide://composer/<id>`), multi-turn `[C-<id>]` code
-and diff comments with ADR-0003 relocation, `:PideReview` wide/narrow diff
+and diff comments with automatic relocation, `:PideReview` wide/narrow diff
 review, current-node Fork (`pide://tree/<id>`), and same-Project Handoff
 Merge (`pide://merge`).
 
-Platform matrix & requirements (ADR-0005):
-- Tier 1 (Verified): macOS / APFS, Neovim 0.12.6, kitty-protocol terminals
-  (Ghostty), and tmux 3.8.
-- Tier 2 (Expected, unverified): Linux with a local filesystem (unverified;
-  promote only after local measurement).
-- Unsupported in Phase 1: Windows; network filesystems for `.pide/` and Pi
-  sessions (degrades read-only on detection).
-- Version locks: Neovim >= 0.12 and `pi` 1.4.0 (re-verify affected ADRs on
-  upgrade).
-- External tools in PATH: `git` and `pi` (`pi --mode rpc`).
+Requirements & platform support:
+- Neovim >= 0.12, plus `git` and `pi` (`pi --mode rpc`) in PATH.
+- OS: POSIX systems (macOS / Linux). Windows is not supported.
+- Terminals: works in any terminal, with or without `tmux`. `<C-CR>` works
+  when the terminal forwards enhanced key sequences; `<C-x><CR>` and
+  `:PideSend` work in every terminal.
 
 ==============================================================================
 QUICK START                                                 *pide-quickstart*
@@ -110,22 +106,14 @@ guide. Native Vim keys (`c`, `C`, `r`, `gd`, `gt`, `gT`, `gq`, `gw`,
     <leader>am      Open 3-step Handoff Merge wizard (`pide://merge`)
     <leader>aM      Open Thread-scoped Model & Thinking picker
 
-COMPOSER & EDITOR SEND KEYS (ADR-0004) ~
+COMPOSER & EDITOR SEND KEYS ~
                                                              *pide-send-keys*
-Insert-mode `<CR>` always remains a native newline. All three send paths are
-bound unconditionally without terminal detection:
+Insert-mode `<CR>` remains a native newline by default. All three send paths
+work out of the box:
 
     <C-CR>          Default `keys.send_key` (Normal & Insert)
-    <C-x><CR>       Unconditional `keys.composer_send_fallback`
+    <C-x><CR>       Fallback `keys.composer_send_fallback` (`false` disables)
     :PideSend       Ex command fallback
-
-Banned keys rejected by `keys.send_key`, `keys.composer_send_fallback`, and
-`keys.prefix`: `<D-...>` (Cmd), `<C-s>` (XOFF), and bare `<CR>` / `<Enter>` /
-`<Return>` (Insert-mode `<CR>` stays a native newline).
-
-Composer and editor winbar hints never claim `<C-CR>` capability when
-terminal support is unknown; they display guaranteed fallback hints (such as
-`<C-x><CR> / :PideSend`).
 
 LOCAL BUFFER KEYMAPS ~
 
@@ -221,15 +209,14 @@ Each Workspace stores state atomically under `<workspace>/.pide/`:
 
     .pide/threads.json    Persisted Thread metadata, queues, and lineage
     .pide/comments.json   Persisted `[C-<id>]` comments and relocation basis
-    .pide/lock            Single-writer PID/PGID lockfile (ADR-0002)
+    .pide/lock            Single-writer PID/PGID lockfile
     .pide/sessions/       Pi JSONL session files
     .pide/artifacts/      Workspace metadata (e.g. Managed worktree info)
     .pide/plans/          Reserved plan storage directory
 
 `.pide/` is automatically added to Git's local `info/exclude` so it never
 pollutes `git status`. Opening a Workspace already locked by another live
-Neovim process (or mounted on a network filesystem) degrades cleanly to
-read-only mode with a warning.
+Neovim process degrades cleanly to read-only mode with a warning.
 
 ==============================================================================
 ARCHITECTURE                                               *pide-architecture*
@@ -245,8 +232,7 @@ ARCHITECTURE                                               *pide-architecture*
 
 All cross-domain callers use public `<domain>/init.lua` facades only.
 Headless tests use `tests/mock_pi.py` and do not replace manual verification
-of real terminal send-key protocols (ADR-0004) or live Pi CLI auth/models
-(ADR-0005).
+of real terminal send keys or live Pi CLI auth/models.
 
 ==============================================================================
 HEALTH CHECK                                                     *pide-health*

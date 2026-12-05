@@ -1,4 +1,4 @@
---- Current-node explicit Thread Fork over dedicated Pi sessions (ADR-0001).
+--- Current-node explicit Thread Fork over dedicated Pi sessions.
 local agent = require("pide.thread.transport_pi")
 local config = require("pide.config")
 local thread_store = require("pide.thread.store")
@@ -195,7 +195,7 @@ function M.execute(source, opts, hooks)
   local source_materialized = is_non_empty_string(source.session_file)
     or is_non_empty_string(source.backend_session_id)
 
-  -- Enforce ADR-0001 single-writer: refuse forking a materialized session mid-turn.
+  -- Refuse forking a materialized session mid-turn while Pi is writing to it.
   if source_materialized and source_running then
     return nil, M.RUNNING_FORK_ERR
   end

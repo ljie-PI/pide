@@ -1,4 +1,4 @@
---- Two-stage conservative comment relocation engine (ADR-0003).
+--- Two-stage conservative comment relocation engine.
 local comment_state = require("pide.comments.state")
 local util = require("pide.util")
 local workspace = require("pide.workspace")
@@ -62,8 +62,7 @@ local function find_quote_matches(current_lines, quote)
   return hits
 end
 
--- Map `[start_line, end_line]` from `basis` to `current_text` via Neovim 0.12 `vim.text.diff`.
--- Never use deprecated `vim.diff`, `linematch`, or negative `on_hunk` returns (ADR-0003).
+-- Map `[start_line, end_line]` from `basis` to `current_text` via `vim.text.diff`.
 local function map_range_via_hunks(basis, current_text, range)
   local hunks = vim.text.diff(basis, current_text, { result_type = "indices" })
   if type(hunks) ~= "table" then
@@ -149,7 +148,7 @@ local function relocate_via_hunks(c, current_lines, current_text, snap_quote, sn
   if same_range(mapped, c.range) then
     return make_result(c, mapped, anchor, current_text)
   end
-  -- ADR-0003 guard: moved + non-unique quote -> outdated (xdiff aligns duplicate blocks).
+  -- Guard: moved + non-unique quote -> outdated (xdiff aligns duplicate blocks).
   local hits = find_quote_matches(current_lines, snap_quote)
   if #hits == 1 then
     return make_result(c, mapped, anchor, current_text)
@@ -207,7 +206,7 @@ function M.relocate_comment(c, current_lines_or_nil, opts)
   local current_text = workspace.build_basis(current_lines)
   local snap_quote, snap_hash, snap_range = snapshot_fields(c)
 
-  -- Fast path: unchanged file stays `anchored` even on duplicated lines (ADR-0003).
+  -- Fast path: unchanged file stays `anchored` even on duplicated lines.
   if current_text == c.basis then
     local slice = slice_lines(current_lines, c.range.start_line, c.range.end_line)
     if slice ~= nil and vim.fn.sha256(slice) == snap_hash then

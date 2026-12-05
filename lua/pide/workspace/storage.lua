@@ -1,7 +1,6 @@
---- Atomic `.pide/` workspace persistence and Git local exclude management (ADR-0002).
+--- Atomic `.pide/` workspace persistence and Git local exclude management.
 local fs = require("pide.workspace.fs")
 local lock = require("pide.workspace.lock")
-local mount = require("pide.workspace.mount")
 local util = require("pide.util")
 
 local M = {}
@@ -45,7 +44,7 @@ local function ensure_leave_autocmd()
   leave_autocmd_id = vim.api.nvim_create_autocmd("VimLeavePre", {
     group = group,
     callback = function()
-      -- One unhandled throw in VimLeavePre cancels later handlers and VimLeave (ADR-0002).
+      -- One unhandled throw in VimLeavePre cancels later handlers and VimLeave.
       pcall(function()
         for _, store in pairs(active_stores) do
           pcall(store.close, store)
@@ -188,7 +187,7 @@ function Store:write_json_debounced(rel_path, value, delay_ms)
       end
       cancel_pending(self, rel_path)
       if not self.closed and not self.read_only then
-        -- Debounced streaming writes omit fsync to avoid ~10ms APFS stalls (ADR-0002).
+        -- Debounced streaming writes omit fsync to avoid ~10ms APFS stalls.
         self:write_json(rel_path, entry.value, { sync = false })
       end
     end)
@@ -262,24 +261,6 @@ local function open_read_only(real_root, owner, reason, silent)
   })
 end
 
-local function detect_network_fs_path(real_root, pide_dir)
-  local candidates = { real_root }
-  if uv.fs_stat(pide_dir) then
-    table.insert(candidates, pide_dir)
-  end
-  local sessions_dir = pide_dir .. "/sessions"
-  if uv.fs_stat(sessions_dir) then
-    table.insert(candidates, sessions_dir)
-  end
-  for _, candidate in ipairs(candidates) do
-    local fs_type = mount.detect_type(candidate)
-    if mount.is_network_type(fs_type) then
-      return fs_type, candidate
-    end
-  end
-  return nil, nil
-end
-
 ---@param root string
 ---@param opts? { silent?: boolean }
 ---@return table
@@ -290,16 +271,6 @@ function M.open(root, opts)
 
   if active_stores[pide_dir] and not active_stores[pide_dir].closed then
     return active_stores[pide_dir]
-  end
-
-  local net_fs, net_path = detect_network_fs_path(real_root, pide_dir)
-  if net_fs then
-    return open_read_only(
-      real_root,
-      nil,
-      string.format("network filesystem (%s at %s) is unsupported for writes", net_fs, net_path),
-      opts.silent
-    )
   end
 
   local acquired = lock.acquire(pide_dir)

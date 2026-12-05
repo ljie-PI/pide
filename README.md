@@ -6,14 +6,11 @@ A native agentic IDE experience inside Neovim 0.12+, powered by `pi --mode rpc`.
 
 ## Requirements & Platform Support
 
-- **Neovim**: `>= 0.12` (verified on `0.12.6`)
-- **`git`**: Required for project/worktree workspaces and `:PideReview`
-- **`pi` CLI**: Required in `PATH` (`pi --mode rpc`, locked to `pi 1.4.0`)
-- **Platform matrix (ADR-0005)**:
-  - **Tier 1 (Verified)**: macOS / APFS, Neovim `0.12.6`, kitty-protocol terminals (Ghostty), and `tmux 3.8`
-  - **Tier 2 (Expected, unverified)**: Linux with a local filesystem (unverified; promote only after local measurement)
-  - **Unsupported in Phase 1**: Windows; network filesystems for `.pide/` and Pi sessions (degrades to read-only on detection)
-  - **Version locks**: Neovim `>= 0.12` and `pi 1.4.0` — re-verify affected ADRs on upgrade
+- **Neovim**: `>= 0.12`
+- **`git`**: Required in `PATH` for workspaces and `:PideReview`
+- **`pi` CLI**: Required in `PATH` (`pi --mode rpc`)
+- **Operating Systems**: POSIX systems (macOS / Linux). Windows is not supported (relies on POSIX process groups/signals and file locks).
+- **Terminals**: Works in **any terminal**, with or without `tmux`. `<C-CR>` sends directly when the terminal forwards enhanced key sequences; `<C-x><CR>` and `:PideSend` work in any terminal.
 - **Single-writer lock**: A second live Neovim instance opening the same workspace degrades to read-only with a warning rather than corrupting `.pide/` state.
 
 ## Installation
@@ -69,7 +66,7 @@ workspace.switch(ws.id)
 - **Workspaces & `.pide/` Storage**: Each Git repository opens as a **Default Workspace** or an isolated **Managed Workspace** (git worktree). Each workspace binds to its own Neovim Tabpage (`:tcd` isolated; switch across workspaces with native `gt` / `gT`). Workspace state lives in `<workspace>/.pide/` (`threads.json`, `comments.json`, `lock`, `artifacts/`, `plans/`, `sessions/`) with atomic writes and is automatically hidden from `git status` via `git info/exclude`.
 - **Flat Per-Workspace Peer Tabs**: Code files, Thread tabs, and `:PideReview` Diff tabs share one flat per-workspace tabline (`:PideTabNext`, `:PideTabPrev`, `:PideTab <n>`), switching cleanly without re-rendering threads or clobbering unsaved `[+]` edits.
 - **Dual-Buffer Thread**: Each Thread renders as two listed `nofile` scratch buffers—a read-only Markdown transcript (`pide://thread/<id>`) stacked above an editable Composer (`pide://composer/<id>`), both protected by `winfixbuf = true`. Long transcripts lazy-load the latest 500 lines, prepend history on upward scroll, degrade Tree-sitter/folds past 2,000 lines (`[TS off >2k]`), and coalesce live streaming updates to the tail without full buffer rewrites.
-- **Multi-Turn `[C-<id>]` Comments**: Anchor comments to ordinary files or `:PideReview` `Base`/`Modified` diffs via sign + underline extmarks (never `virt_lines`). Pre-send relocation (ADR-0003) updates shifted ranges automatically (`anchored` / `moved` / `outdated`) while keeping `Base` comments pinned to a resolved commit SHA. Comments support batch dispatch, `[C-<id>]` reply ingestion, multi-turn follow-ups, `Resolved` exclusion, `Reopen`, and `Dismissed` cleanup.
+- **Multi-Turn `[C-<id>]` Comments**: Anchor comments to ordinary files or `:PideReview` `Base`/`Modified` diffs via sign + underline extmarks (never `virt_lines`). Pre-send relocation updates shifted ranges automatically (`anchored` / `moved` / `outdated`) while keeping `Base` comments pinned to a resolved commit SHA. Comments support batch dispatch, `[C-<id>]` reply ingestion, multi-turn follow-ups, `Resolved` exclusion, `Reopen`, and `Dismissed` cleanup.
 - **`:PideReview` Diff**: Uncommitted diff review with `indent-heuristic` and `inline:char`. Uses a side-by-side `Base | Modified` wide layout when effective code width is `>= 78` columns (capped at 3 columns total with Comment Dock), and automatically switches to a single-column `Base ⇄ Modified` narrow layout below `78` columns.
 - **Current-Node Fork & Thread Tree**: Fork from a Thread's current leaf into an independent Pi session (`--fork`) while keeping source history immutable. Inspect lineage and previews in `<leader>at` (`pide://tree/<id>`).
 - **Same-Project Handoff Merge**: Synthesize 2+ Threads within the same Git project (same workspace, existing target workspace, or a newly created Managed Workspace) via `<leader>am` (`pide://merge`). Generates a 7-section Handoff summary (with deterministic template fallback on Pi failure/timeout), opens the merged Thread as `idle` (no auto-run), injects handoff context once on the first prompt, and never mutates source Thread histories or source repository files.
@@ -106,18 +103,15 @@ Pressing `<leader>a` in Normal or Visual mode opens a **no-timeout** floating gu
 | `<leader>am` | Open the 3-step Handoff Merge wizard (`pide://merge`) |
 | `<leader>aM` | Open the Thread-scoped Model & Thinking picker |
 
-### Composer & Editor Send Keys (ADR-0004)
+### Composer & Editor Send Keys
 
-`pide.nvim` does not guess terminal protocol support. All three send paths are always bound, and Insert-mode `<CR>` always remains a native newline:
+Insert-mode `<CR>` remains a native newline by default. All three send paths work out of the box:
 
 | Key / Command | Behavior |
 | --- | --- |
 | `<C-CR>` | Default send / save key (`keys.send_key`, Normal & Insert) |
-| `<C-x><CR>` | Unconditional fallback send / save key (`keys.composer_send_fallback`, Normal & Insert) |
+| `<C-x><CR>` | Fallback send / save key (`keys.composer_send_fallback`, Normal & Insert; set `false` to disable) |
 | `:PideSend` | Ex command send / save fallback (works in every terminal) |
-
-- **Banned keys**: `keys.send_key`, `keys.composer_send_fallback`, and `keys.prefix` reject `<D-...>` (macOS Cmd), `<C-s>` (XOFF flow control), and bare `<CR>` / `<Enter>` / `<Return>` (Insert-mode `<CR>` stays a native newline).
-- **Winbar hints**: Composer and editor hints never claim `<C-CR>` capability when terminal support is unknown; they display guaranteed fallback hints (such as `<C-x><CR> / :PideSend`).
 
 ### Buffer-Local Keymaps
 
@@ -231,7 +225,7 @@ require("pide").setup({
 - `agent.provider` / `agent.model` / `agent.thinking`: Optional defaults for newly created Threads (`thinking`: `"off"`, `"minimal"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`).
 - `agent.models`: Optional static list of `{ provider = "...", id = "..." }` fallback entries for the model picker when Pi is offline.
 - `keys.prefix`: Global prefix key (default `"<leader>a"`).
-- `keys.send_key` / `keys.composer_send_fallback`: Primary and unconditional fallback send/save keys for Composer and editor floats.
+- `keys.send_key` / `keys.composer_send_fallback`: Primary and fallback send/save keys for Composer and editor floats (`composer_send_fallback = false` disables the fallback binding).
 
 ## Architecture
 
@@ -254,7 +248,7 @@ make format  # Format all Lua files with stylua
 nvim --headless -u tests/minimal_init.lua -l tests/audit_arch.lua  # Print architecture audit
 ```
 
-> **Verification boundary**: Automated suites run headless Neovim against the offline `tests/mock_pi.py` RPC stub. Passing `make test` does **not** substitute for manual real-terminal key-protocol verification (ADR-0004) or live Pi model/OAuth end-to-end verification (ADR-0005).
+> **Verification boundary**: Automated suites run headless Neovim against the offline `tests/mock_pi.py` RPC stub. Passing `make test` does **not** substitute for manual real-terminal key verification or live Pi model/OAuth end-to-end verification.
 
 ## License
 

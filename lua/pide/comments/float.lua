@@ -416,7 +416,6 @@ function M.open_editor(opts)
     close_pair({ restore_focus = true })
   end
 
-  -- ADR-0004: bind default send key + unconditional fallback; insert <CR> stays a native newline.
   local _, key_err = ui.send_keys.bind_composer(editor_handle.buf, config.get().keys, save)
   if key_err then
     util.notify(key_err .. " (using safe defaults)", vim.log.levels.WARN)

@@ -9,11 +9,10 @@ local ALLOWED_VLUA_FACADES = {
   ["pide.comments"] = true,
 }
 
--- Bounded white-box allowlist for low-level ADR-0001/0002/0005 protocol & FS tests.
+-- Bounded white-box allowlist for low-level protocol & storage tests.
 local WHITEBOX_TEST_ALLOWLIST = {
   ["tests/test_workspace.lua"] = {
     ["pide.workspace.storage"] = true,
-    ["pide.workspace.mount"] = true,
     ["pide.workspace.lock"] = true,
     ["pide.workspace.buffer_guard"] = true,
   },
@@ -52,7 +51,6 @@ local FLAT_ALIASES = {
   ["pide.storage"] = entry("workspace", "storage", true),
   ["pide.lock"] = entry("workspace", "lock", true),
   ["pide.fs"] = entry("workspace", "fs", true),
-  ["pide.mount"] = entry("workspace", "mount", true),
   ["pide.buffer_guard"] = entry("workspace", "buffer_guard", true),
   ["pide.thread"] = entry("thread", "init", false),
   ["pide.thread_runtime"] = entry("thread", "runtime", true),
@@ -113,9 +111,8 @@ end
 local ALLOWED_INTRA_EDGES = {
   workspace = {
     init = set_of({ "storage", "buffer_guard", "source" }),
-    storage = set_of({ "lock", "mount", "fs" }),
+    storage = set_of({ "lock", "fs" }),
     lock = set_of({ "fs" }),
-    mount = set_of({ "fs" }),
     buffer_guard = set_of({ "fs" }),
     source = set_of({ "fs" }),
     fs = {},
@@ -834,7 +831,7 @@ function M.run_self_tests()
     ["lua/pide/thread/transport_pi.lua"] = "return {}\n",
     ["lua/pide/review.lua"] = 'local fs = require("pide.workspace.fs")\n'
       .. "local bad_cb = \"%0@v:lua.require'pide.workspace'.x@x%X\"\n",
-    ["tests/test_workspace.lua"] = 'local m = require("pide.workspace.mount")\n',
+    ["tests/test_workspace.lua"] = 'local m = require("pide.workspace.lock")\n',
     ["tests/test_agent.lua"] = 'local t = require("pide.thread.transport_pi")\n',
     ["tests/test_merge.lua"] = 'local fs = require("pide.workspace.fs")\n',
   }, empty_opts)
