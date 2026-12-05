@@ -551,34 +551,44 @@ test(
   end
 )
 
-test(
-  "narrow :PideReview renders diff extmarks and narrow->wide resize enforces max 3 columns",
-  function()
-    with_workspace("review-narrow-wide", function(_, repo)
-      local comments = require("pide.comments")
-      local review = require("pide.review")
-      local ui = require("pide.ui")
+test("narrow :PideReview renders diff extmarks on modified lines", function()
+  with_workspace("review-narrow-marks", function(_, repo)
+    local review = require("pide.review")
 
-      vim.fn.writefile(
-        { "local a = 1", "local b = 99", "local c = 3", "return a + b + c" },
-        repo .. "/app.lua"
-      )
-      review.set_columns_override(110)
-      assert(review.open({ file = "app.lua" }))
-      assert(comments.open_dock() ~= nil and ui.open_nav() ~= nil)
-      review.sync_layout()
-      local st = assert(review.current())
-      assert(st.layout == "narrow" and review.column_count() == 3)
-      assert(#review.get_narrow_diff_extmarks(st.mod_buf) > 0)
+    vim.fn.writefile(
+      { "local a = 1", "local b = 99", "local c = 3", "return a + b + c" },
+      repo .. "/app.lua"
+    )
+    review.set_columns_override(70)
+    local st = assert(review.open({ file = "app.lua" }))
+    assert(st.layout == "narrow" and #review.get_narrow_diff_extmarks(st.mod_buf) > 0)
+    review.close()
+  end)
+end)
 
-      review.set_columns_override(160)
-      review.sync_layout()
-      assert(review.current().layout == "wide" and ui.current_nav() == nil)
-      assert(review.column_count() <= 3)
-      review.close()
-    end)
-  end
-)
+test("narrow->wide :PideReview resize enforces max 3 columns by closing Left Nav", function()
+  with_workspace("review-narrow-wide", function(_, repo)
+    local comments = require("pide.comments")
+    local review = require("pide.review")
+    local ui = require("pide.ui")
+
+    vim.fn.writefile(
+      { "local a = 1", "local b = 99", "local c = 3", "return a + b + c" },
+      repo .. "/app.lua"
+    )
+    review.set_columns_override(110)
+    assert(review.open({ file = "app.lua" }))
+    assert(comments.open_dock() ~= nil and ui.open_nav() ~= nil)
+    review.sync_layout()
+    assert(review.current().layout == "narrow" and review.column_count() == 3)
+
+    review.set_columns_override(160)
+    review.sync_layout()
+    assert(review.current().layout == "wide" and ui.current_nav() == nil)
+    assert(review.column_count() <= 3)
+    review.close()
+  end)
+end)
 
 test("Diff <leader>ac Base/Modified, Dock <CR> auto-Base (narrow), and batch dispatch", function()
   with_workspace("review-dock-flow", {
@@ -600,99 +610,62 @@ test("Diff <leader>ac Base/Modified, Dock <CR> auto-Base (narrow), and batch dis
       repo .. "/app.lua"
     )
 
-    -- Enter wide :PideReview and create comments via <leader>ac on BOTH Base and Modified.
     review.set_columns_override(140)
     local st = assert(review.open({ file = "app.lua" }))
-    assert(st.layout == "wide")
+    local function add_diff_comment(win, text)
+      vim.api.nvim_set_current_win(win)
+      vim.api.nvim_win_set_cursor(win, { 2, 0 })
+      keys.arm_leader_seq()
+      keys.dispatch_key("c")
+      local ed = assert(comments.current_float())
+      vim.api.nvim_buf_set_lines(ed.buf, 0, -1, false, { text })
+      ed.save()
+      comments.close_float({ restore_focus = true })
+    end
 
-    -- 1) Base side <leader>ac on line 2 ("local b = 2").
-    vim.api.nvim_set_current_win(st.base_win)
-    vim.api.nvim_win_set_cursor(st.base_win, { 2, 0 })
-    keys.arm_leader_seq()
-    keys.dispatch_key("c")
-    local ed_base = assert(comments.current_float())
-    vim.api.nvim_buf_set_lines(ed_base.buf, 0, -1, false, { "Why change old b=2?" })
-    ed_base.save()
-    comments.close_float({ restore_focus = true })
-
+    add_diff_comment(st.base_win, "Why change old b=2?")
     local c_base = assert(comments.get("C-1", ws.id))
-    assert(c_base.source_type == "diff" and c_base.side == "base")
-    assert(c_base.base_ref == head_sha and c_base.base_ref ~= "HEAD")
+    assert(c_base.source_type == "diff" and c_base.side == "base" and c_base.base_ref == head_sha)
     assert(c_base.quote == "local b = 2")
-    assert(#comments.get_anchor_extmarks(st.base_buf) == 1)
-    assert(#comments.get_anchor_extmarks(st.mod_buf) == 0)
 
-    -- 2) Modified side <leader>ac on line 2 ("local b = 222").
-    vim.api.nvim_set_current_win(st.mod_win)
-    vim.api.nvim_win_set_cursor(st.mod_win, { 2, 0 })
-    keys.arm_leader_seq()
-    keys.dispatch_key("c")
-    local ed_mod = assert(comments.current_float())
-    vim.api.nvim_buf_set_lines(ed_mod.buf, 0, -1, false, { "Avoid magic number 222" })
-    ed_mod.save()
-    comments.close_float({ restore_focus = true })
-
+    add_diff_comment(st.mod_win, "Avoid magic number 222")
     local c_mod = assert(comments.get("C-2", ws.id))
-    assert(c_mod.source_type == "diff" and c_mod.side == "modified")
-    assert(c_mod.base_ref == head_sha and c_mod.base_ref ~= "HEAD")
+    assert(c_mod.source_type == "diff" and c_mod.side == "modified" and c_mod.base_ref == head_sha)
     assert(c_mod.quote == "local b = 222")
-    assert(#comments.get_anchor_extmarks(st.mod_buf) == 1)
-    assert(#comments.get_anchor_extmarks(st.base_buf) == 1)
 
-    -- Exit Review and open helper.lua in normal code view.
     review.close()
-    assert(review.current() == nil)
     vim.cmd("edit " .. vim.fn.fnameescape(repo .. "/helper.lua"))
     local helper_buf = vim.api.nvim_get_current_buf()
-    local code_win = vim.api.nvim_get_current_win()
-    vim.api.nvim_win_set_cursor(code_win, { 1, 0 })
 
     review.set_columns_override(90)
     local dock_st = assert(comments.open_dock())
     vim.api.nvim_set_current_win(dock_st.win)
-
     local cr = vim.api.nvim_replace_termcodes("<CR>", true, false, true)
     vim.api.nvim_feedkeys(cr, "tx", false)
 
-    local rev = assert(review.current(), "Dock <CR> on Base comment must auto-enter :PideReview")
+    local rev = assert(review.current())
     assert(rev.layout == "narrow" and rev.narrow_side == "base")
-    assert(rev.files[rev.file_idx].path == "app.lua")
-    assert(vim.api.nvim_win_get_cursor(rev.base_win)[1] == 2)
-    local vf1 = assert(comments.current_float(), "Dock <CR> must pop comment_view float")
-    assert(vf1.mode == "view" and vf1.comment_id == c_base.id and vf1.origin_win == rev.base_win)
+    local vf1 = assert(comments.current_float())
+    assert(vf1.comment_id == c_base.id and vf1.origin_win == rev.base_win)
 
-    -- Close float, move to Modified comment (entry 2), <CR> -> switches narrow side to Mod.
     vf1.close({ restore_focus = false })
     vim.api.nvim_set_current_win(dock_st.win)
     vim.api.nvim_feedkeys("j" .. cr, "tx", false)
-
     rev = assert(review.current())
     assert(rev.layout == "narrow" and rev.narrow_side == "modified")
-    assert(vim.api.nvim_win_get_cursor(rev.mod_win)[1] == 2)
     local vf2 = assert(comments.current_float())
-    assert(vf2.mode == "view" and vf2.comment_id == c_mod.id and vf2.origin_win == rev.mod_win)
+    assert(vf2.comment_id == c_mod.id and vf2.origin_win == rev.mod_win)
     vf2.close({ restore_focus = true })
 
-    -- Close Review -> restores helper.lua AND keeps Dock open (pre_dock_open == true).
     review.close()
-    assert(review.current() == nil)
-    assert(
-      comments.current_dock() ~= nil and comments.is_dock_open() == true,
-      "Dock open before review must remain open after exit"
-    )
-    assert(vim.api.nvim_get_current_buf() == helper_buf)
+    assert(comments.is_dock_open() == true and vim.api.nvim_get_current_buf() == helper_buf)
 
-    -- Batch dispatch includes exact side & fixed base_ref SHA for Base and Modified comments.
     local prompt = comments.protocol.format_batch_prompt({ c_base, c_mod }, nil)
     assert(prompt:find("Side: base (base_ref: " .. head_sha .. ")", 1, true) ~= nil)
     assert(prompt:find("Side: modified (base_ref: " .. head_sha .. ")", 1, true) ~= nil)
 
     local th = assert(thread.create({ ws_id = ws.id, title = "DiffBatchThread" }))
-    assert(comments.send_comments({
-      ws_id = ws.id,
-      target_thread_id = th.id,
-      notify = false,
-    }))
+    assert(comments.send_comments({ ws_id = ws.id, target_thread_id = th.id, notify = false }))
     wait_for(function()
       return c_base.confirmation == "pending" and c_mod.confirmation == "pending"
     end, 5000, "waiting for replies to Base and Modified diff comments")

@@ -135,129 +135,141 @@ test("multi-Tabpage Workspaces isolate Thread windows without hijacking Tabpage 
   end)
 end)
 
-test(
-  ":PideSend dispatches, interrupt preserves rolled-back draft, and citation jump works",
-  function()
-    with_workspace("tv-send-jump", function(_, repo)
-      local thread = require("pide.thread")
-      local ui = require("pide.ui")
-
-      vim.fn.writefile({ "all:", "\techo ok" }, repo .. "/Makefile")
-      local p_ext, l_ext = ui.extract_citations("see Makefile:2 and other.lua:1", 5, repo)
-      assert(p_ext == "Makefile" and l_ext == 2, "must match extensionless file under cursor")
-      local p_second, l_second = ui.extract_citations("see Makefile:2 and other.lua:1", 22, repo)
-      assert(p_second == "other.lua" and l_second == 1, "must prefer citation under cursor col")
-
-      vim.cmd("edit " .. vim.fn.fnameescape(repo .. "/app.lua"))
-
-      local th = assert(ui.open_thread())
-      local renders_before_send = ui.buffers.get_stats(th.id).full_renders
-      ui.buffers.set_composer_text(th.id, "check other.lua:2")
-      vim.cmd("PideSend")
-      helpers.wait_for(function()
-        return th.status == "idle"
-      end, 3000)
-      assert(ui.buffers.composer_text(th.id) == "", "composer should clear after successful send")
-      assert(#th.messages == 2 and th.messages[2].text == "echo:check other.lua:2")
-      assert(
-        ui.buffers.get_stats(th.id).full_renders == renders_before_send + 1,
-        "turn completion must trigger exactly one full re-render"
-      )
-
-      -- Jumping citation from Thread opens clean code split with no leaked winbar.
-      local twin = assert(ui.current_thread_windows()).twin
-      vim.api.nvim_set_current_win(twin)
-      local tbuf = assert(ui.buffers.get_buffers(th.id)).tbuf
-      local tlines = vim.api.nvim_buf_get_lines(tbuf, 0, -1, false)
-      local cite_row = nil
-      for i, line in ipairs(tlines) do
-        if line:find("other.lua:2", 1, true) then
-          cite_row = i
-          break
-        end
-      end
-      assert(cite_row ~= nil, "transcript must contain cited file:line")
-      vim.api.nvim_win_set_cursor(twin, { cite_row, 0 })
-      vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<CR>", true, false, true), "x", false)
-      assert(vim.api.nvim_buf_get_name(0):find("other.lua", 1, true))
-      assert(ui.activate_tab(1))
-
-      vim.cmd("PideSend ping from file")
-      helpers.wait_for(function()
-        return th.status == "unread" and #th.messages >= 4
-      end, 3000)
-      assert(ui.open_thread(th.id))
-
-      assert(thread.send(th.id, "HOLD:2"))
-      assert(thread.send(th.id, "queued followup"))
-      ui.buffers.set_composer_text(th.id, "urgent interrupt")
-      vim.cmd("PideSend!")
-      assert(ui.buffers.composer_text(th.id) == "queued followup")
-      helpers.wait_for(function()
-        local last = th.messages[#th.messages]
-        return th.status == "idle" and last and last.text == "echo:urgent interrupt"
-      end, 3000)
-    end)
-  end
-)
-
-test("tool evidence rendering and degraded-thread folding transitions", function()
-  with_workspace("tv-degraded", function(ws)
+test("citations resolve file:line under cursor and <CR> jumps from transcript", function()
+  with_workspace("tv-citations", function(ws, repo)
     local thread = require("pide.thread")
     local ui = require("pide.ui")
 
-    local ev_lines = thread.transcript_format.render_thread_lines({
-      messages = {
-        {
-          role = "toolResult",
-          tool_name = "edit",
-          text = "ok",
-          details = {
-            files = { { status = "M", path = "app.lua" } },
-            diff_summary = "1 file changed, 2 insertions(+)",
-          },
-        },
-      },
-    })
-    local ev_joined = table.concat(ev_lines, "\n")
-    assert(ev_joined:find("M app.lua", 1, true) and ev_joined:find("1 file changed", 1, true))
+    vim.fn.writefile({ "all:", "\techo ok" }, repo .. "/Makefile")
+    local p_ext, l_ext = ui.extract_citations("see Makefile:2 and other.lua:1", 5, repo)
+    assert(p_ext == "Makefile" and l_ext == 2)
+    local p_second, l_second = ui.extract_citations("see Makefile:2 and other.lua:1", 22, repo)
+    assert(p_second == "other.lua" and l_second == 1)
 
-    local big_lines = {}
-    for i = 1, 2600 do
-      table.insert(big_lines, string.format("evidence line %d", i))
-    end
     local th = assert(thread.create({
       ws_id = ws.id,
-      title = "Degraded",
-      messages = { { role = "assistant", text = table.concat(big_lines, "\n") } },
+      title = "Citations",
+      messages = { { role = "assistant", text = "check other.lua:2" } },
     }))
     assert(ui.open_thread(th.id))
+    local twin = assert(ui.current_thread_windows()).twin
     local tbuf = assert(ui.buffers.get_buffers(th.id)).tbuf
-    while vim.api.nvim_buf_line_count(tbuf) <= 2000 do
-      if ui.buffers.prepend_history(th.id, 500) == 0 then
+    local cite_row = nil
+    for i, line in ipairs(vim.api.nvim_buf_get_lines(tbuf, 0, -1, false)) do
+      if line:find("other.lua:2", 1, true) then
+        cite_row = i
         break
       end
     end
-    assert(ui.buffers.get_stats(th.id).ts_degraded == true)
-
-    local twin = assert(ui.current_thread_windows()).twin
+    assert(cite_row ~= nil)
     vim.api.nvim_set_current_win(twin)
-    local split_res = assert(require("pide.workspace").open_file_safely(ws.root .. "/other.lua", 1))
-    assert(vim.wo[split_res.win].foldenable == true)
-
-    assert(ui.open_thread(th.id))
-    twin = assert(ui.current_thread_windows()).twin
-    local short_th = assert(thread.create({
-      ws_id = ws.id,
-      title = "Short",
-      messages = { { role = "assistant", text = "short" } },
-    }))
-    assert(ui.open_thread(short_th.id))
-    assert(vim.wo[twin].foldenable == true)
-    assert(ui.open_thread(th.id))
-    assert(vim.wo[twin].foldenable == false)
+    vim.api.nvim_win_set_cursor(twin, { cite_row, 0 })
+    vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<CR>", true, false, true), "x", false)
+    assert(vim.api.nvim_buf_get_name(0):find("other.lua", 1, true))
+    assert(vim.api.nvim_win_get_cursor(0)[1] == 2)
   end)
 end)
+
+test(":PideSend dispatches from Thread/file and :PideSend! rolls back queued draft", function()
+  with_workspace("tv-send", function(_, repo)
+    local thread = require("pide.thread")
+    local ui = require("pide.ui")
+
+    vim.cmd("edit " .. vim.fn.fnameescape(repo .. "/app.lua"))
+    local th = assert(ui.open_thread())
+    local renders_before_send = ui.buffers.get_stats(th.id).full_renders
+    ui.buffers.set_composer_text(th.id, "hello composer")
+    vim.cmd("PideSend")
+    helpers.wait_for(function()
+      return th.status == "idle"
+    end, 3000)
+    assert(ui.buffers.composer_text(th.id) == "")
+    assert(#th.messages == 2 and th.messages[2].text == "echo:hello composer")
+    assert(ui.buffers.get_stats(th.id).full_renders == renders_before_send + 1)
+
+    assert(ui.activate_tab(1))
+    vim.cmd("PideSend ping from file")
+    helpers.wait_for(function()
+      return th.status == "unread" and #th.messages >= 4
+    end, 3000)
+    assert(ui.open_thread(th.id))
+
+    assert(thread.send(th.id, "HOLD:2"))
+    assert(thread.send(th.id, "queued followup"))
+    ui.buffers.set_composer_text(th.id, "urgent interrupt")
+    vim.cmd("PideSend!")
+    assert(ui.buffers.composer_text(th.id) == "queued followup")
+    helpers.wait_for(function()
+      local last = th.messages[#th.messages]
+      return th.status == "idle" and last and last.text == "echo:urgent interrupt"
+    end, 3000)
+  end)
+end)
+
+test("transcript_format renders tool evidence files and diff summary", function()
+  local thread = require("pide.thread")
+  local ev_lines = thread.transcript_format.render_thread_lines({
+    messages = {
+      {
+        role = "toolResult",
+        tool_name = "edit",
+        text = "ok",
+        details = {
+          files = { { status = "M", path = "app.lua" } },
+          diff_summary = "1 file changed, 2 insertions(+)",
+        },
+      },
+    },
+  })
+  local ev_joined = table.concat(ev_lines, "\n")
+  assert(ev_joined:find("M app.lua", 1, true) and ev_joined:find("1 file changed", 1, true))
+end)
+
+test(
+  "degraded >2k thread disables folding and restores folding on splits and short threads",
+  function()
+    with_workspace("tv-degraded", function(ws)
+      local thread = require("pide.thread")
+      local ui = require("pide.ui")
+
+      local big_lines = {}
+      for i = 1, 2600 do
+        table.insert(big_lines, string.format("evidence line %d", i))
+      end
+      local th = assert(thread.create({
+        ws_id = ws.id,
+        title = "Degraded",
+        messages = { { role = "assistant", text = table.concat(big_lines, "\n") } },
+      }))
+      assert(ui.open_thread(th.id))
+      local tbuf = assert(ui.buffers.get_buffers(th.id)).tbuf
+      while vim.api.nvim_buf_line_count(tbuf) <= 2000 do
+        if ui.buffers.prepend_history(th.id, 500) == 0 then
+          break
+        end
+      end
+      assert(ui.buffers.get_stats(th.id).ts_degraded == true)
+
+      local twin = assert(ui.current_thread_windows()).twin
+      vim.api.nvim_set_current_win(twin)
+      local split_res =
+        assert(require("pide.workspace").open_file_safely(ws.root .. "/other.lua", 1))
+      assert(vim.wo[split_res.win].foldenable == true)
+
+      assert(ui.open_thread(th.id))
+      twin = assert(ui.current_thread_windows()).twin
+      local short_th = assert(thread.create({
+        ws_id = ws.id,
+        title = "Short",
+        messages = { { role = "assistant", text = "short" } },
+      }))
+      assert(ui.open_thread(short_th.id))
+      assert(vim.wo[twin].foldenable == true)
+      assert(ui.open_thread(th.id))
+      assert(vim.wo[twin].foldenable == false)
+    end)
+  end
+)
 
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)

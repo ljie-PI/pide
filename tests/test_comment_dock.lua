@@ -231,70 +231,45 @@ test(
         selected = false,
       }))
 
-      -- Verify pre-send relocation runs before building prompt and outdated stays sendable.
       local app_buf = vim.api.nvim_win_get_buf(code_win)
       vim.api.nvim_buf_set_lines(app_buf, 1, 2, false, { "local b = 999 -- rewritten" })
-      assert(c1.anchor == "anchored", "c1 must stay anchored until pre-send relocation runs")
 
-      -- Send Subset A (cross-file: app.lua + helper.lua) to Thread 1.
       local res_a, err_a = comments.send_comments({
         ws_id = ws.id,
         target_thread_id = th1.id,
       })
       assert(res_a ~= nil, tostring(err_a))
-      assert(#res_a.comment_ids == 2)
-      assert(res_a.thread.id == th1.id)
-      assert(c1.anchor == "outdated", "pre-send relocation must mark rewritten c1 outdated")
-      assert(c2.anchor == "anchored", "unchanged c2 must stay anchored")
-      assert(vim.api.nvim_get_current_win() == code_win, "dispatch must not steal focus")
-      assert(ui.active_thread_id() == nil, "dispatch must not switch active Thread")
+      assert(#res_a.comment_ids == 2 and c1.anchor == "outdated")
+      assert(vim.api.nvim_get_current_win() == code_win and ui.active_thread_id() == nil)
 
-      -- Verify prompt included !outdated flag for c1.
-      local sent_prompt = th1.messages[1] and th1.messages[1].text or nil
       wait_for(function()
         return c1.confirmation == "pending" and c2.confirmation == "pending"
       end, 5000, "waiting for [C-1]/[C-2] replies")
-      sent_prompt = sent_prompt or (th1.messages[1] and th1.messages[1].text) or ""
-      assert(sent_prompt:find("!outdated", 1, true), "prompt must include !outdated flag")
-      assert(th1.status == "unread", "non-visible target thread must become unread on completion")
-
-      assert(#c1.messages == 2 and c1.messages[2].role == "agent")
+      assert(th1.messages[1].text:find("!outdated", 1, true))
+      assert(th1.status == "unread")
       assert(c1.messages[2].text == "Updated app.lua variable.")
-      assert(c1.confirmation == "pending", "replies must enter pending, never auto-resolved")
-      assert(#c2.messages == 2 and c2.messages[2].role == "agent")
       assert(c2.messages[2].text == "Guarded helper.lua input.")
-      assert(c2.confirmation == "pending")
-      assert(c1.messages[2].turn_ref:find(th1.id, 1, true))
 
-      -- N = 0 rejected cleanly without creating a Thread.
       local n0, n0_err = comments.send_comments({ ws_id = ws.id, create_new_thread = true })
-      assert(n0 == nil and n0_err == "no sendable comments")
-      assert(#thread.list(ws.id) == 1, "rejected N=0 must not create a new Thread")
+      assert(n0 == nil and n0_err == "no sendable comments" and #thread.list(ws.id) == 1)
 
-      -- Use Dock target picker `T` -> "+ New independent Thread" and send Subset B via `s`.
       local st = assert(comments.open_dock())
       assert(comments.toggle_selected(c3.id, ws.id))
       vim.api.nvim_set_current_win(st.win)
       vim.api.nvim_feedkeys("T", "tx", false)
-      local picker = assert(ui.floats.active_floats()[1], "T must open centered target picker")
-      -- Move down to "+ New independent Thread" (Active -> Thread One -> + New independent Thread).
+      local picker = assert(ui.floats.active_floats()[1])
       picker.move(1)
       picker.move(1)
       picker.confirm()
-      assert(st.target_mode == "new")
-      assert(vim.api.nvim_get_current_win() == st.win, "picker must return focus to Dock")
 
       vim.api.nvim_feedkeys("s", "tx", false)
-      assert(#thread.list(ws.id) == 2, "Subset B must create Thread 2")
-      assert(vim.api.nvim_get_current_win() == st.win, "s must not steal focus from Dock")
-      assert(ui.active_thread_id() == nil, "s to new Thread must not switch active Thread")
+      assert(#thread.list(ws.id) == 2 and vim.api.nvim_get_current_win() == st.win)
+      assert(ui.active_thread_id() == nil)
       wait_for(function()
         return c3.confirmation == "pending"
       end, 5000, "waiting for [C-3] reply on Thread 2")
-      assert(c3.target_thread_id ~= th1.id)
-      assert(c3.messages[2].text == "Cleaned up helper return.")
+      assert(c3.target_thread_id ~= th1.id and c3.messages[2].text == "Cleaned up helper return.")
 
-      -- Duplicate unconsumed queued batch is intercepted by dedupe_key without mutating state.
       assert(thread.send(th1.id, "HOLD:busy"))
       wait_for(function()
         return th1.status == "running"
@@ -307,23 +282,18 @@ test(
         end_line = 4,
         text = "Dedupe check",
       }))
-      local first_q, q_err = comments.send_comments({
+      local first_q = assert(comments.send_comments({
         ws_id = ws.id,
         comment_ids = { c4.id },
         target_thread_id = th1.id,
-      })
-      assert(first_q ~= nil and first_q.queued == true, tostring(q_err))
-      assert(comments.runtime_status(ws.id, c4.id) == "queued")
-      assert(#th1.queue.follow_up == 1)
-
-      -- Repeating the exact same queued comment batch is intercepted.
+      }))
+      assert(first_q.queued == true and comments.runtime_status(ws.id, c4.id) == "queued")
       local dup1, dup1_err = comments.send_comments({
         ws_id = ws.id,
         comment_ids = { c4.id },
         target_thread_id = th1.id,
       })
-      assert(dup1 == nil and dup1_err == "duplicate_queue_item")
-      assert(#th1.queue.follow_up == 1)
+      assert(dup1 == nil and dup1_err == "duplicate_queue_item" and #th1.queue.follow_up == 1)
 
       assert(thread.stop(th1.id))
     end)

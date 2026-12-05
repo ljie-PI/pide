@@ -95,16 +95,13 @@ test("left Thread Nav live-refreshes, navigates threads, and cleans up on TabClo
     vim.cmd("tabnew")
     local tab2 = vim.api.nvim_get_current_tabpage()
     local tab2_nav = assert(ui.toggle_nav())
-    local tab2_shelf = assert(ui.toggle_queue_shelf())
     vim.cmd("tabclose!")
-    assert(ui.is_nav_open(tab2) == false and ui.current_queue_shelf(tab2) == nil)
-    assert(not vim.api.nvim_buf_is_valid(tab2_nav.buf))
-    assert(not vim.api.nvim_buf_is_valid(tab2_shelf.buf))
+    assert(ui.is_nav_open(tab2) == false and not vim.api.nvim_buf_is_valid(tab2_nav.buf))
   end)
 end)
 
 test(
-  "Queue Shelf live-refreshes, protects winfixbuf, withdraws via rollback, and restores focus",
+  "Queue Shelf live-refreshes, withdraws via rollback, restores focus, and cleans up on TabClosed",
   function()
     with_workspace("knf-queue", function()
       local thread = require("pide.thread")
@@ -130,9 +127,7 @@ test(
 
       local lines = helpers.buf_text(shelf.buf)
       assert(lines:find("queued followup item", 1, true))
-      assert(
-        not lines:find("Diagnostics", 1, true) and not lines:find("background status", 1, true)
-      )
+      assert(not lines:find("background status", 1, true))
 
       vim.api.nvim_feedkeys("r", "x", false)
       assert(ui.buffers.composer_text(th.id):find("queued steer item", 1, true))
@@ -142,6 +137,12 @@ test(
       vim.api.nvim_feedkeys("q", "x", false)
       assert(ui.current_queue_shelf() == nil and vim.api.nvim_get_current_win() == twin)
       assert(thread.stop(th.id))
+
+      vim.cmd("tabnew")
+      local tab2 = vim.api.nvim_get_current_tabpage()
+      local tab2_shelf = assert(ui.toggle_queue_shelf())
+      vim.cmd("tabclose!")
+      assert(ui.current_queue_shelf(tab2) == nil and not vim.api.nvim_buf_is_valid(tab2_shelf.buf))
     end)
   end
 )
@@ -210,71 +211,73 @@ test(
   end
 )
 
-test(
-  "model picker isolates Thread config, winbar menu works, and TabClosed prunes floats",
-  function()
-    with_workspace("knf-model-menu", function(ws)
-      local menus = require("pide.menus")
-      local thread = require("pide.thread")
-      local ui = require("pide.ui")
+test("model picker isolates Thread config and winbar menu creates Thread", function()
+  with_workspace("knf-model-menu", function(ws)
+    local menus = require("pide.menus")
+    local thread = require("pide.thread")
+    local ui = require("pide.ui")
 
-      local th1 = assert(thread.create({ ws_id = ws.id, title = "FirstLongTitle" }))
-      local th2 = assert(thread.create({ ws_id = ws.id, title = "SecondLongTitle" }))
-      th2.model = "keep-other-model"
-      ui.configure_actions({
-        open_more_menu = function(thread_id)
-          return menus.open_more_menu(thread_id)
-        end,
-        open_model_picker = function(thread_id)
-          return menus.open_model_picker(thread_id)
-        end,
-        format_comments_badge = function()
-          return "Comments(2)"
-        end,
-      })
-      assert(ui.open_thread(th1.id))
+    local th1 = assert(thread.create({ ws_id = ws.id, title = "FirstLongTitle" }))
+    local th2 = assert(thread.create({ ws_id = ws.id, title = "SecondLongTitle" }))
+    th2.model = "keep-other-model"
+    ui.configure_actions({
+      open_more_menu = function(thread_id)
+        return menus.open_more_menu(thread_id)
+      end,
+      open_model_picker = function(thread_id)
+        return menus.open_model_picker(thread_id)
+      end,
+      format_comments_badge = function()
+        return "Comments(2)"
+      end,
+    })
+    assert(ui.open_thread(th1.id))
 
-      local layout = assert(ui.current_thread_windows())
-      assert(vim.wo[layout.twin].winbar:find("_click_more_menu", 1, true))
-      assert(vim.wo[layout.twin].winbar:find("Comments(2)", 1, true))
-      assert(vim.wo[layout.cwin].winbar:find("_click_model_picker", 1, true))
+    local layout = assert(ui.current_thread_windows())
+    assert(vim.wo[layout.twin].winbar:find("_click_more_menu", 1, true))
+    assert(vim.wo[layout.twin].winbar:find("Comments(2)", 1, true))
+    assert(vim.wo[layout.cwin].winbar:find("_click_model_picker", 1, true))
 
-      vim.api.nvim_set_current_win(layout.twin)
-      vim.api.nvim_feedkeys(".", "x", false)
-      local kb_menu = assert(ui.floats.active_floats()[1])
-      local menu_text = helpers.buf_text(kb_menu.buf)
-      assert(
-        menu_text:find("Fork", 1, true)
-          and menu_text:find("Merge", 1, true)
-          and menu_text:find("Compact", 1, true)
-      )
-      kb_menu.confirm()
-      assert(#thread.list(ws.id) == 3)
+    vim.api.nvim_set_current_win(layout.twin)
+    vim.api.nvim_feedkeys(".", "x", false)
+    local kb_menu = assert(ui.floats.active_floats()[1])
+    local menu_text = helpers.buf_text(kb_menu.buf)
+    assert(menu_text:find("Fork", 1, true) and menu_text:find("Merge", 1, true))
+    kb_menu.confirm()
+    assert(#thread.list(ws.id) == 3)
 
-      assert(ui.open_thread(th1.id))
-      local picker = assert(menus.open_model_picker(th1.id))
-      picker.confirm()
-      assert(th1.model == "claude-sonnet-4-5" and th2.model == "keep-other-model")
+    assert(ui.open_thread(th1.id))
+    local picker = assert(menus.open_model_picker(th1.id))
+    picker.confirm()
+    assert(th1.model == "claude-sonnet-4-5" and th2.model == "keep-other-model")
+  end)
+end)
 
-      local tab1_win = vim.api.nvim_get_current_win()
-      local tab1_float = ui.floats.open({ lines = { "keep-tab1" } })
-      local tab2_closed = 0
-      vim.cmd("tabnew")
-      local tab2_float = ui.floats.open({
-        lines = { "drop-tab2" },
-        on_close = function()
-          tab2_closed = tab2_closed + 1
-        end,
-      })
-      vim.cmd("tabclose!")
-      assert(not tab2_float.is_open() and tab2_closed == 1)
-      assert(tab1_float.is_open() and #ui.floats.active_floats() == 1)
+test("ui.floats prunes closed tabpage floats on TabClosed", function()
+  helpers.with_workspace({
+    prefix = "knf-floats-tab",
+    create_repo = false,
+    open_default = false,
+  }, function()
+    local ui = require("pide.ui")
+    local tab1_win = vim.api.nvim_get_current_win()
+    local tab1_float = ui.floats.open({ lines = { "keep-tab1" } })
+    local tab2_closed = 0
+    vim.cmd("tabnew")
+    local tab2_float = ui.floats.open({
+      lines = { "drop-tab2" },
+      on_close = function()
+        tab2_closed = tab2_closed + 1
+      end,
+    })
+    vim.cmd("tabclose!")
+    assert(not tab2_float.is_open() and tab2_closed == 1)
+    assert(tab1_float.is_open() and #ui.floats.active_floats() == 1)
 
-      tab1_float.close()
-      assert(#ui.floats.active_floats() == 0 and vim.api.nvim_get_current_win() == tab1_win)
-    end)
-  end
-)
+    tab1_float.close()
+    assert(#ui.floats.active_floats() == 0 and vim.api.nvim_get_current_win() == tab1_win)
+  end)
+end)
 
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)

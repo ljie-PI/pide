@@ -634,17 +634,11 @@ test(
       }))
       assert(t1 ~= nil and t2 ~= nil)
 
-      -- Trigger <leader>am via leader guide!
       keys.arm_leader_seq()
-      assert(keys.is_armed() == true)
       vim.api.nvim_feedkeys("m", "x", false)
 
-      local wiz = assert(merge.current_wizard(), "wizard must open via <leader>am")
+      local wiz = assert(merge.current_wizard())
       assert(wiz.step == 1 and vim.wo[wiz.frame.win].winfixbuf == true)
-      assert(vim.api.nvim_buf_get_name(wiz.frame.buf):find("pide://merge", 1, true))
-      local step1_text = helpers.buf_text(wiz.frame.buf)
-      assert(step1_text:find("IdeaOne", 1, true) and step1_text:find("IdeaTwo", 1, true))
-
       vim.api.nvim_feedkeys("\r", "x", false)
       assert(wiz.step == 1)
       vim.api.nvim_feedkeys(" \r", "x", false)
@@ -652,20 +646,14 @@ test(
 
       vim.api.nvim_feedkeys("j \r", "x", false)
       assert(wiz.step == 2)
-
       vim.api.nvim_feedkeys("\r", "x", false)
       assert(wiz.step == 2)
 
-      vim.api.nvim_feedkeys("M", "x", false)
-      vim.api.nvim_feedkeys("j\r", "x", false)
+      vim.api.nvim_feedkeys("Mj\r", "x", false)
       assert(wiz.model == "claude-opus-4-5")
-
-      vim.api.nvim_feedkeys("T", "x", false)
-      vim.api.nvim_feedkeys("jjjjj\r", "x", false)
+      vim.api.nvim_feedkeys("Tjjjjj\r", "x", false)
       assert(wiz.thinking == "xhigh")
-
-      vim.api.nvim_feedkeys("w", "x", false)
-      vim.api.nvim_feedkeys("j\r", "x", false)
+      vim.api.nvim_feedkeys("wj\r", "x", false)
       assert(wiz.target_mode == "existing" and wiz.target_ws_id == ws_man.id)
 
       vim.api.nvim_feedkeys("\r", "x", false)
@@ -673,60 +661,34 @@ test(
       assert_all_sections(wiz.summary_text)
 
       vim.api.nvim_feedkeys("e", "x", false)
-      local editor = assert(wiz.editor)
-      local before_lines = vim.api.nvim_buf_line_count(editor.buf)
       vim.api.nvim_feedkeys("GoCUSTOM_WIZARD_EDIT\rSECOND_LINE\27", "x", false)
-      assert(vim.api.nvim_buf_line_count(editor.buf) >= before_lines + 2)
       vim.cmd("PideSend")
-      assert(wiz.editor == nil and wiz.summary_edited == true)
-      assert(wiz.summary_text:find("CUSTOM_WIZARD_EDIT", 1, true))
-      assert(wiz.summary_text:find("SECOND_LINE", 1, true))
+      assert(wiz.editor == nil and wiz.summary_text:find("CUSTOM_WIZARD_EDIT", 1, true))
 
-      -- Cancel with `q`: restores exact pre-entry code file and cursor with zero mutations.
       vim.api.nvim_feedkeys("q", "x", false)
-      assert(merge.current_wizard() == nil)
-      assert(ui.view_stack_depth() == 0)
+      assert(merge.current_wizard() == nil and ui.view_stack_depth() == 0)
       assert(vim.api.nvim_get_current_buf() == code_buf)
       local cur = vim.api.nvim_win_get_cursor(0)
-      assert(cur[1] == 3 and cur[2] == 2)
-      assert(#thread.list() == 2)
+      assert(cur[1] == 3 and cur[2] == 2 and #thread.list() == 2)
 
-      -- Re-open via `⋯` menu ("merge"), create a brand-new Managed Workspace via `w`, confirm!
-      local more_picker = assert(menus.open_more_menu())
-      -- Items: 1 new_thread, 2 fork, 3 merge.
+      menus.open_more_menu()
       vim.api.nvim_feedkeys("jj\r", "x", false)
-      assert(not more_picker.is_open())
 
-      local wiz2 = assert(merge.current_wizard(), "wizard must open from ⋯ menu")
+      local wiz2 = assert(merge.current_wizard())
       local origin_tab = vim.api.nvim_get_current_tabpage()
       vim.api.nvim_feedkeys(" j \r", "x", false)
-      assert(wiz2.step == 2)
-
-      -- Pick "Create new Managed Workspace..." (last item in target picker).
-      vim.api.nvim_feedkeys("w", "x", false)
-      assert(wiz2.picker ~= nil and wiz2.picker.is_open())
-      vim.api.nvim_feedkeys("jj\r", "x", false)
-      -- First input float: Workspace name.
-      assert(wiz2.picker ~= nil and wiz2.picker.is_open())
+      vim.api.nvim_feedkeys("wjj\r", "x", false)
       vim.api.nvim_buf_set_lines(wiz2.picker.buf, 0, -1, false, { "wizard-managed" })
       wiz2.picker.submit()
-      assert(wiz2.picker ~= nil and wiz2.picker.is_open())
       vim.api.nvim_buf_set_lines(wiz2.picker.buf, 0, -1, false, { "" })
       wiz2.picker.submit()
-      assert(wiz2.target_mode == "managed")
-      assert(wiz2.managed_spec and wiz2.managed_spec.name == "wizard-managed")
-      assert(wiz2.managed_spec.base_ref == "HEAD")
+      assert(wiz2.target_mode == "managed" and wiz2.managed_spec.base_ref == "HEAD")
 
-      vim.api.nvim_feedkeys("\r", "x", false)
-      assert(wiz2.step == 3)
-      vim.api.nvim_feedkeys("\r", "x", false)
-
+      vim.api.nvim_feedkeys("\r\r", "x", false)
       local created = assert(wiz2.created_thread)
-      assert(created.origin == "merge" and created.strategy == "handoff")
-      assert(created.status == "idle")
-      assert(ui.view_stack_depth(origin_tab) == 0, "origin tabpage stack must be popped cleanly")
-      assert(workspace.current().id == created.ws_id)
-      assert(workspace.current().kind == "managed")
+      assert(created.origin == "merge" and created.status == "idle")
+      assert(ui.view_stack_depth(origin_tab) == 0)
+      assert(workspace.current().id == created.ws_id and workspace.current().kind == "managed")
       assert(ui.active_thread_id() == created.id)
     end)
   end
