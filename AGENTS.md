@@ -16,7 +16,11 @@ Issues and specs for this repo live as GitHub issues. Use the `gh` CLI for all o
 
 ### Comments
 
-Comment sparingly; explain *why*, never *what*; always in **English**. Comment for: non-obvious trade-offs or caveats, Lua LSP annotations (`---@param`, `---@class`, …), one-line contract docstrings on public modules. Never to restate code or explain idioms. If a block needs a comment to be clear, extract a named function or rename instead.
+Do not add comments casually; always write them in **English**. Aside from public module/function interface docs and Lua LSP annotations (`---@param`, `---@class`, …), add comments **only** for counter-intuitive behavior or deliberate trade-off decisions—never to restate code or explain idioms. If a block needs a comment to be clear, extract a named function or rename instead.
+
+### Tests
+
+Do not add tests casually or chase coverage with redundant cases. When modifying existing behavior—especially when extending an existing branch or feature—update the existing test cases instead of adding new ones. Before adding any new test case, always check whether an existing test can be updated instead. Assert key outcomes only, rather than exhaustively checking every detail.
 
 ### Plans
 
