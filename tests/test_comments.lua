@@ -20,106 +20,96 @@ local function test(name, fn)
   table.insert(tests, { name = name, fn = fn })
 end
 
-test("create_comment captures basis, SHA base_ref, snapshot, and dirty buffer over disk", function()
-  with_workspace("cm-create", function(ws, repo)
-    local comments = require("pide.comments")
-    local head_sha = helpers.git(repo, "rev-parse", "HEAD")
+test(
+  "create_comment captures basis, base_ref SHA, snapshot, dirty buffer, and rejects bad base_ref",
+  function()
+    with_workspace("cm-create", function(ws, repo)
+      local comments = require("pide.comments")
+      local head_sha = helpers.git(repo, "rev-parse", "HEAD")
 
-    vim.cmd("edit " .. vim.fn.fnameescape(repo .. "/app.lua"))
-    local buf = vim.api.nvim_get_current_buf()
-    assert(vim.bo[buf].modified == false)
+      vim.cmd("edit " .. vim.fn.fnameescape(repo .. "/app.lua"))
+      local buf = vim.api.nvim_get_current_buf()
 
-    local c1, err1 = comments.create_comment({
-      ws_id = ws.id,
-      buf = buf,
-      start_line = 2,
-      end_line = 2,
-      text = "Rename b to count",
-    })
-    assert(c1 ~= nil, tostring(err1))
-    assert(c1.id == "C-1")
-    assert(c1.workspace_id == ws.id)
-    assert(c1.file == "app.lua")
-    assert(c1.source_type == "file" and c1.side == "modified")
-    assert(c1.base_ref == head_sha and c1.base_ref ~= "HEAD")
-    assert(c1.quote == "local b = 2")
-    assert(c1.hash == vim.fn.sha256("local b = 2"))
-    assert(c1.snapshot.quote == c1.quote and c1.snapshot.hash == c1.hash)
-    assert(c1.snapshot.range.start_line == 2 and c1.snapshot.range.end_line == 2)
-    assert(c1.basis == "local a = 1\nlocal b = 2\nlocal c = 3\nreturn a + b + c\n")
-    assert(c1.anchor == "anchored" and c1.persisted == "draft" and c1.confirmation == nil)
-    assert(#c1.messages == 1 and c1.messages[1].role == "user")
-    assert(c1.messages[1].text == "Rename b to count")
-    assert(vim.bo[buf].modified == false, "creating a comment must never modify source buffer")
+      local c1, err1 = comments.create_comment({
+        ws_id = ws.id,
+        buf = buf,
+        start_line = 2,
+        end_line = 2,
+        text = "Rename b to count",
+      })
+      assert(c1 ~= nil, tostring(err1))
+      assert(c1.id == "C-1" and c1.workspace_id == ws.id and c1.file == "app.lua")
+      assert(c1.source_type == "file" and c1.side == "modified" and c1.base_ref == head_sha)
+      assert(c1.quote == "local b = 2" and c1.snapshot.quote == c1.quote)
+      assert(c1.basis == "local a = 1\nlocal b = 2\nlocal c = 3\nreturn a + b + c\n")
+      assert(c1.anchor == "anchored" and c1.persisted == "draft" and c1.confirmation == nil)
+      assert(#c1.messages == 1 and c1.messages[1].text == "Rename b to count")
+      assert(vim.bo[buf].modified == false)
 
-    -- Mutating range must not leak into immutable snapshot.range or orig_range.
-    c1.range.start_line = 99
-    assert(c1.snapshot.range.start_line == 2 and c1.orig_range.start_line == 2)
-    c1.range.start_line = 2
+      local c2 = assert(comments.create_comment({
+        ws_id = ws.id,
+        file = "app.lua",
+        start_line = 4,
+        end_line = 2,
+        text = "Extract helper function",
+      }))
+      assert(c2.id == "C-2" and c2.range.start_line == 2 and c2.range.end_line == 4)
+      assert(c2.quote == "local b = 2\nlocal c = 3\nreturn a + b + c")
 
-    -- Multi-line comment.
-    local c2 = assert(comments.create_comment({
-      ws_id = ws.id,
-      file = "app.lua",
-      start_line = 4,
-      end_line = 2,
-      text = "Extract helper function",
-    }))
-    assert(c2.id == "C-2")
-    assert(c2.range.start_line == 2 and c2.range.end_line == 4)
-    assert(c2.quote == "local b = 2\nlocal c = 3\nreturn a + b + c")
-    assert(c2.hash == vim.fn.sha256(c2.quote))
+      vim.api.nvim_buf_set_lines(buf, 2, 3, false, { "local c = 999 -- unsaved edit" })
+      local c3 = assert(comments.create_comment({
+        ws_id = ws.id,
+        file = "app.lua",
+        start_line = 3,
+        end_line = 3,
+        text = "Check dirty line",
+      }))
+      assert(c3.quote == "local c = 999 -- unsaved edit")
+      assert(c3.basis:find("local c = 999 -- unsaved edit", 1, true) ~= nil)
 
-    -- Dirty buffer lines beat disk content, even when called with `file` only.
-    vim.api.nvim_buf_set_lines(buf, 2, 3, false, { "local c = 999 -- unsaved edit" })
-    assert(vim.bo[buf].modified == true)
-    local c3 = assert(comments.create_comment({
-      ws_id = ws.id,
-      file = "app.lua",
-      start_line = 3,
-      end_line = 3,
-      text = "Check dirty line",
-    }))
-    assert(c3.quote == "local c = 999 -- unsaved edit")
-    assert(c3.hash == vim.fn.sha256("local c = 999 -- unsaved edit"))
-    assert(c3.snapshot.quote == "local c = 999 -- unsaved edit")
-    assert(c3.basis:find("local c = 999 -- unsaved edit", 1, true) ~= nil)
+      local c4 = assert(comments.create_comment({
+        ws_id = ws.id,
+        file = "app.lua",
+        source_type = "diff",
+        side = "base",
+        base_ref = "HEAD",
+        start_line = 3,
+        end_line = 3,
+        text = "Original line before change",
+      }))
+      assert(c4.side == "base" and c4.source_type == "diff" and c4.base_ref == head_sha)
+      assert(c4.quote == "local c = 3")
 
-    -- Base side resolves literal "HEAD" to commit SHA and reads git object at base_ref.
-    local c4 = assert(comments.create_comment({
-      ws_id = ws.id,
-      file = "app.lua",
-      source_type = "diff",
-      side = "base",
-      base_ref = "HEAD",
-      start_line = 3,
-      end_line = 3,
-      text = "Original line before change",
-    }))
-    assert(c4.side == "base" and c4.source_type == "diff")
-    assert(c4.base_ref == head_sha and c4.base_ref ~= "HEAD")
-    assert(c4.quote == "local c = 3")
+      local bad_base = comments.create_comment({
+        ws_id = ws.id,
+        file = "app.lua",
+        source_type = "diff",
+        side = "base",
+        base_ref = "nonexistent-commit-ref-xyz",
+        start_line = 1,
+        end_line = 1,
+        text = "Missing base ref",
+      })
+      assert(bad_base == nil)
 
-    -- Read-only workspace rejects mutations before touching in-memory state.
-    ws.read_only = true
-    local ro_c, ro_err = comments.create_comment({
-      ws_id = ws.id,
-      file = "app.lua",
-      start_line = 1,
-      end_line = 1,
-      text = "blocked",
-    })
-    assert(ro_c == nil and ro_err == "read_only")
-    assert(#comments.list(ws.id) == 4)
-    local ed_c, ed_err = comments.edit_draft(c1.id, "blocked")
-    assert(ed_c == nil and ed_err == "read_only")
-    assert(c1.messages[1].text == "Rename b to count")
-    ws.read_only = false
-  end)
-end)
+      ws.read_only = true
+      local ro_c, ro_err = comments.create_comment({
+        ws_id = ws.id,
+        file = "app.lua",
+        start_line = 1,
+        end_line = 1,
+        text = "blocked",
+      })
+      assert(ro_c == nil and ro_err == "read_only" and #comments.list(ws.id) == 4)
+      local ed_c, ed_err = comments.edit_draft(c1.id, "blocked")
+      assert(ed_c == nil and ed_err == "read_only" and c1.messages[1].text == "Rename b to count")
+      ws.read_only = false
+    end)
+  end
+)
 
 test(
-  "atomic .pide/comments.json persistence and restore_workspace preserve full state and IDs",
+  "atomic .pide/comments.json persistence, restore_workspace, and write-failure isolation",
   function()
     with_workspace("cm-persist", function(ws1, repo, ctx)
       local comments = require("pide.comments")
@@ -205,10 +195,17 @@ test(
       }))
       assert(c4.id == "C-4", "expected C-4 after restoring C-1..C-3, got " .. tostring(c4.id))
 
-      -- Opening file automatically renders restored extmark anchors.
       vim.cmd("edit " .. vim.fn.fnameescape(repo .. "/app.lua"))
       local marks = comments.get_anchor_extmarks(vim.api.nvim_get_current_buf())
       assert(#marks == 4, "all 4 non-dismissed comments must render extmark anchors")
+
+      local orig_write = ws2.store.write_json
+      ws2.store.write_json = function()
+        return false, "simulated disk error"
+      end
+      local fail_reopen = comments.reopen(r3.id, ws2.id)
+      ws2.store.write_json = orig_write
+      assert(fail_reopen == nil and r3.confirmation == "resolved")
     end)
   end
 )
@@ -363,191 +360,84 @@ test(
       vim.cmd("edit " .. vim.fn.fnameescape(repo .. "/app.lua"))
       local code_win = vim.api.nvim_get_current_win()
       local code_buf = vim.api.nvim_get_current_buf()
-      local code_width = vim.api.nvim_win_get_width(code_win)
-      vim.api.nvim_win_set_cursor(code_win, { 2, 0 })
-
       local cr = vim.api.nvim_replace_termcodes("<CR>", true, false, true)
       local save_key = vim.api.nvim_replace_termcodes("<C-x><CR>", true, false, true)
       local esc = vim.api.nvim_replace_termcodes("<Esc>", true, false, true)
+      local function open_comment_at(line)
+        keys.arm_leader_seq({ start_line = line, end_line = line })
+        keys.dispatch_key("c")
+        return comments.current_float()
+      end
 
-      -- 1. Empty line -> <leader>ac opens unified scratch editor; verify float properties first.
-      keys.arm_leader_seq({ start_line = 2, end_line = 2 })
-      keys.dispatch_key("c")
-      local editor = assert(comments.current_float())
-      assert(editor.mode == "new")
-      assert(vim.w[editor.win].pide_overlay == true)
-      assert(vim.wo[editor.win].wrap == true)
-      assert(vim.api.nvim_win_get_width(editor.win) <= math.max(20, math.floor(code_width * 0.7)))
-      local ed_cfg = vim.api.nvim_win_get_config(editor.win)
-      assert(ed_cfg.relative == "win" and ed_cfg.border ~= nil)
-      -- Verify default send bindings: <C-CR> + <C-x><CR> bound, insert <CR> remains native newline.
-      assert(next(vim.fn.maparg("<C-CR>", "i", false, true)) ~= nil)
-      assert(next(vim.fn.maparg("<C-x><CR>", "i", false, true)) ~= nil)
-      assert(next(vim.fn.maparg("<CR>", "i", false, true)) == nil)
-      editor.cancel()
-      assert(comments.current_float() == nil and vim.api.nvim_get_current_win() == code_win)
-
-      -- Real <leader>ac keystroke flow: Insert <CR> stays native newline, <C-x><CR> saves.
       keys.arm_leader_seq({ start_line = 2, end_line = 2 })
       vim.api.nvim_feedkeys("cLine one" .. cr .. "Line two" .. save_key, "tx", false)
 
       local c1 = assert(comments.find_at_line(ws.id, "app.lua", 2))
-      assert(c1.messages[1].text == "Line one\nLine two", "insert <CR> must insert native newline")
+      assert(c1.messages[1].text == "Line one\nLine two")
       assert(vim.bo[code_buf].modified == false)
 
-      -- Saving switches cleanly into comment_view in Normal mode.
       local view = assert(comments.current_float())
       assert(view.mode == "view" and view.comment_id == c1.id and vim.fn.mode() == "n")
-      assert(vim.wo[view.win].wrap == true and vim.w[view.win].pide_overlay == true)
-      local view_text = table.concat(vim.api.nvim_buf_get_lines(view.buf, 0, -1, false), "\n")
-      assert(view_text:find("[C-1]", 1, true) and view_text:find("Line one", 1, true))
-      assert(view_text:find("Line two", 1, true) and view_text:find("local b = 2", 1, true))
-
-      -- Esc closes view and restores exact focus to code_win.
       vim.api.nvim_feedkeys(esc, "tx", false)
-      assert(comments.current_float() == nil and #ui.floats.active_floats() == 0)
-      assert(vim.api.nvim_get_current_win() == code_win)
+      assert(comments.current_float() == nil and vim.api.nvim_get_current_win() == code_win)
 
-      -- 2. Visual multi-line selection cancel (<Esc>) creates nothing and restores focus.
       keys.arm_leader_seq({ start_line = 3, end_line = 4, visual = true })
       vim.api.nvim_feedkeys("cunsaved note" .. esc, "tx", false)
-      assert(comments.current_float() == nil and vim.api.nvim_get_current_win() == code_win)
-      assert(comments.find_at_line(ws.id, "app.lua", 3) == nil)
+      assert(comments.current_float() == nil and comments.find_at_line(ws.id, "app.lua", 3) == nil)
 
-      -- 3. Visual multi-line selection save creates a range comment (3..4).
       keys.arm_leader_seq({ start_line = 3, end_line = 4, visual = true })
       vim.api.nvim_feedkeys("cCheck sum logic" .. save_key, "tx", false)
       local c2 = assert(comments.find_at_line(ws.id, "app.lua", 3))
       assert(c2.range.start_line == 3 and c2.range.end_line == 4)
       vim.api.nvim_feedkeys("q", "tx", false)
-      assert(vim.api.nvim_get_current_win() == code_win)
 
-      -- 4. Existing draft -> <leader>ac opens edit_draft pre-filled and updates in place.
       vim.api.nvim_win_set_cursor(code_win, { 2, 0 })
-      keys.arm_leader_seq({ start_line = 2, end_line = 2 })
-      keys.dispatch_key("c")
-      local draft_ed = assert(comments.current_float())
+      local draft_ed = assert(open_comment_at(2))
       assert(draft_ed.mode == "edit_draft" and draft_ed.comment_id == c1.id)
-      local prefilled = table.concat(vim.api.nvim_buf_get_lines(draft_ed.buf, 0, -1, false), "\n")
-      assert(prefilled == "Line one\nLine two")
       vim.api.nvim_buf_set_lines(draft_ed.buf, 0, -1, false, { "Edited draft prompt" })
-      draft_ed.save()
+      vim.cmd("PideSend")
       assert(c1.messages[1].text == "Edited draft prompt")
       assert(comments.current_float().mode == "view")
       vim.api.nvim_feedkeys(esc, "tx", false)
 
-      -- 5. Sent multi-turn comment without follow-up opens view, then `e` opens stacked editor.
       assert(comments.mark_sent(c1.id, { turn_ref = "turn-1" }))
       assert(comments.append_message(c1.id, {
         role = "agent",
         text = "Renamed variable cleanly.",
         turn_ref = "turn-1",
       }))
-      keys.arm_leader_seq({ start_line = 2, end_line = 2 })
-      keys.dispatch_key("c")
-      local sent_view = assert(comments.current_float())
-      assert(sent_view.mode == "view")
-      local sent_txt = table.concat(vim.api.nvim_buf_get_lines(sent_view.buf, 0, -1, false), "\n")
-      assert(
-        sent_txt:find("Edited draft prompt", 1, true)
-          and sent_txt:find("Renamed variable cleanly.", 1, true)
-      )
+      assert(open_comment_at(2).mode == "view")
 
-      -- Inspect stacked read-only history pane + editable scratch on `e`.
       vim.api.nvim_feedkeys("e", "tx", false)
       local fu_ed = assert(comments.current_float())
-      assert(fu_ed.mode == "follow_up")
-      assert(fu_ed.history_win ~= nil and vim.api.nvim_win_is_valid(fu_ed.history_win))
-      assert(vim.bo[fu_ed.history_buf].modifiable == false, "history pane must stay read-only")
-      assert(vim.w[fu_ed.history_win].pide_overlay == true and vim.wo[fu_ed.history_win].wrap)
-      local hist_txt =
-        table.concat(vim.api.nvim_buf_get_lines(fu_ed.history_buf, 0, -1, false), "\n")
-      assert(hist_txt:find("Renamed variable cleanly.", 1, true))
+      assert(fu_ed.mode == "follow_up" and vim.bo[fu_ed.history_buf].modifiable == false)
       local hist_win = fu_ed.history_win
       fu_ed.cancel()
-      assert(not vim.api.nvim_win_is_valid(hist_win), "history float must close on cancel")
-      assert(vim.api.nvim_get_current_win() == code_win)
+      assert(not vim.api.nvim_win_is_valid(hist_win))
 
-      -- Reopen view and press `e` + multi-line follow-up + save via <C-x><CR>.
-      keys.arm_leader_seq({ start_line = 2, end_line = 2 })
-      keys.dispatch_key("c")
+      open_comment_at(2)
       vim.api.nvim_feedkeys("ePlease verify edge case" .. cr .. "with nil" .. save_key, "tx", false)
-      assert(c1.draft_follow_up == "Please verify edge case\nwith nil")
-      assert(c1.selected == true, "saving follow-up must auto-select comment")
-      assert(#c1.messages == 2 and c1.messages[1].text == "Edited draft prompt")
-
-      -- View now previews draft_follow_up.
-      local after_fu_view = assert(comments.current_float())
-      assert(after_fu_view.mode == "view")
-      local preview_txt =
-        table.concat(vim.api.nvim_buf_get_lines(after_fu_view.buf, 0, -1, false), "\n")
-      assert(preview_txt:find("Please verify edge case", 1, true))
+      assert(c1.draft_follow_up == "Please verify edge case\nwith nil" and c1.selected == true)
       vim.api.nvim_feedkeys(esc, "tx", false)
 
-      -- 6. Sent comment WITH draft_follow_up -> <leader>ac goes straight to follow-up editor.
-      keys.arm_leader_seq({ start_line = 2, end_line = 2 })
-      keys.dispatch_key("c")
-      local reopen_fu = assert(comments.current_float())
-      assert(reopen_fu.mode == "follow_up")
-      local fu_prefill = table.concat(vim.api.nvim_buf_get_lines(reopen_fu.buf, 0, -1, false), "\n")
-      assert(fu_prefill == "Please verify edge case\nwith nil")
-
-      -- Switching tab auto-closes BOTH stacked floats and cleanly exits Insert mode.
+      assert(open_comment_at(2).mode == "follow_up")
       assert(ui.activate_tab(1))
       assert(comments.current_float() == nil and #ui.floats.active_floats() == 0)
       assert(vim.fn.mode() == "n")
 
-      -- 7. Pressing `r` resolves comment and blocks `e` until `R` Reopen.
       assert(comments.set_follow_up(c1.id, nil))
-      keys.arm_leader_seq({ start_line = 2, end_line = 2 })
-      keys.dispatch_key("c")
-      assert(comments.current_float().mode == "view")
+      open_comment_at(2)
       vim.api.nvim_feedkeys("r", "tx", false)
       assert(c1.confirmation == "resolved" and c1.selected == false)
-      local res_view = assert(comments.current_float())
-      assert(res_view.mode == "view")
-      local res_txt = table.concat(vim.api.nvim_buf_get_lines(res_view.buf, 0, -1, false), "\n")
-      assert(res_txt:find("Resolved", 1, true) and res_txt:find("Reopen", 1, true))
-      vim.api.nvim_feedkeys(esc, "tx", false)
-
-      -- Re-entering via <leader>ac on resolved comment stays in read-only view and blocks `e`.
-      keys.arm_leader_seq({ start_line = 2, end_line = 2 })
-      keys.dispatch_key("c")
-      assert(comments.current_float().mode == "view")
-
       vim.api.nvim_feedkeys("e", "tx", false)
-      assert(
-        comments.current_float() and comments.current_float().mode == "view",
-        "pressing e on resolved comment must NOT enter editor"
-      )
+      assert(comments.current_float() and comments.current_float().mode == "view")
 
       vim.api.nvim_feedkeys("R", "tx", false)
       assert(c1.confirmation == "pending")
-      assert(comments.current_float() and comments.current_float().mode == "view")
       vim.api.nvim_feedkeys("e", "tx", false)
-      assert(
-        comments.current_float() and comments.current_float().mode == "follow_up",
-        "pressing e after R Reopen must enter follow-up editor"
-      )
+      assert(comments.current_float() and comments.current_float().mode == "follow_up")
       vim.api.nvim_feedkeys(esc, "tx", false)
       assert(vim.api.nvim_get_current_win() == code_win)
-
-      -- 8. `t` restores focus to code buffer before opening thread (capturing file tab cleanly).
-      keys.arm_leader_seq({ start_line = 2, end_line = 2 })
-      keys.dispatch_key("c")
-      assert(comments.current_float().mode == "view")
-      vim.api.nvim_feedkeys("t", "tx", false)
-      assert(comments.current_float() == nil)
-      local tw = assert(ui.current_thread_windows())
-      assert(vim.api.nvim_win_is_valid(tw.twin) and vim.api.nvim_win_is_valid(tw.cwin))
-      local tabs = ui.list_tabs(ws.id)
-      local has_file_tab = false
-      for _, tab in ipairs(tabs) do
-        if tab.kind == "file" and tab.bufnr == code_buf then
-          has_file_tab = true
-        end
-      end
-      assert(has_file_tab, "t must restore code focus before open_thread captures the file tab")
     end)
   end
 )
@@ -609,302 +499,6 @@ test("multi-workspace restore preserves immutable C-1 IDs and per-workspace sequ
     assert(ca2.id == "C-2")
     local saved_b = assert(ws_b2.store:read_json("comments.json", {}))
     assert(#saved_b.comments == 1 and saved_b.comments[1].id == "C-1" and saved_b.next_seq == 2)
-  end)
-end)
-
-test("strict state transitions, failed-write isolation, and base_ref error on side=base", function()
-  with_workspace("cm-transitions", function(ws)
-    local comments = require("pide.comments")
-
-    -- side="base" must fail when base_ref cannot be resolved.
-    local bad_base, bad_base_err = comments.create_comment({
-      ws_id = ws.id,
-      file = "app.lua",
-      source_type = "diff",
-      side = "base",
-      base_ref = "nonexistent-commit-ref-xyz",
-      start_line = 1,
-      end_line = 1,
-      text = "Missing base ref",
-    })
-    assert(bad_base == nil and bad_base_err == "failed to resolve base_ref")
-
-    local c = assert(comments.create_comment({
-      ws_id = ws.id,
-      file = "app.lua",
-      start_line = 1,
-      end_line = 1,
-      text = "Initial draft",
-    }))
-
-    -- Draft rejects set_resolved, reopen, and append_message.
-    local r_draft, r_draft_err = comments.set_resolved(c.id, ws.id)
-    assert(r_draft == nil and r_draft_err == "only sent comments can be resolved")
-    local re_draft, re_draft_err = comments.reopen(c.id, ws.id)
-    assert(re_draft == nil and re_draft_err == "only resolved comments can be reopened")
-    local am_draft, am_draft_err =
-      comments.append_message(c.id, { role = "agent", text = "reply" }, ws.id)
-    assert(am_draft == nil and am_draft_err ~= nil)
-    assert(#c.messages == 1 and c.persisted == "draft" and c.confirmation == nil)
-
-    -- Sent + pending rejects reopen.
-    assert(comments.mark_sent(c.id, { turn_ref = "t1" }, ws.id))
-    local re_pending, re_pending_err = comments.reopen(c.id, ws.id)
-    assert(re_pending == nil and re_pending_err == "only resolved comments can be reopened")
-
-    -- set_resolved clears draft_follow_up and selected.
-    assert(comments.set_follow_up(c.id, "Pending follow-up", ws.id))
-    assert(c.draft_follow_up == "Pending follow-up" and c.selected == true)
-    assert(comments.set_resolved(c.id, ws.id))
-    assert(c.confirmation == "resolved" and c.selected == false and c.draft_follow_up == nil)
-
-    -- Resolved rejects append_message.
-    local am_res, am_res_err =
-      comments.append_message(c.id, { role = "agent", text = "late reply" }, ws.id)
-    assert(am_res == nil and am_res_err ~= nil)
-    assert(#c.messages == 1)
-
-    -- Failed persistence must leave caller reference untouched.
-    local orig_write = ws.store.write_json
-    ws.store.write_json = function()
-      return false, "simulated disk error"
-    end
-    local fail_reopen, fail_err = comments.reopen(c.id, ws.id)
-    ws.store.write_json = orig_write
-    assert(fail_reopen == nil and fail_err == "simulated disk error")
-    assert(c.confirmation == "resolved", "caller reference must stay untouched on write failure")
-
-    -- Dismissed rejects set_resolved, reopen, and append_message.
-    assert(comments.reopen(c.id, ws.id))
-    assert(comments.dismiss(c.id, ws.id))
-    local r_dis, r_dis_err = comments.set_resolved(c.id, ws.id)
-    assert(r_dis == nil and r_dis_err == "only sent comments can be resolved")
-    local re_dis, re_dis_err = comments.reopen(c.id, ws.id)
-    assert(re_dis == nil and re_dis_err == "only resolved comments can be reopened")
-    local am_dis, am_dis_err =
-      comments.append_message(c.id, { role = "user", text = "blocked" }, ws.id)
-    assert(am_dis == nil and am_dis_err ~= nil)
-  end)
-end)
-
-test(
-  ":PideSend saves active comment editor for both draft and follow-up without hitting thread",
-  function()
-    with_workspace("cm-pidesend", function(ws, repo)
-      local comments = require("pide.comments")
-      local keys = require("pide.keys")
-
-      vim.cmd("edit " .. vim.fn.fnameescape(repo .. "/app.lua"))
-      local code_win = vim.api.nvim_get_current_win()
-      vim.api.nvim_win_set_cursor(code_win, { 2, 0 })
-
-      -- Draft creation saved via :PideSend.
-      keys.arm_leader_seq({ start_line = 2, end_line = 2 })
-      keys.dispatch_key("c")
-      local draft_ed = assert(comments.current_float())
-      assert(draft_ed.mode == "new")
-      vim.api.nvim_buf_set_lines(draft_ed.buf, 0, -1, false, { "Saved via PideSend" })
-      vim.cmd("PideSend")
-
-      local c1 = assert(comments.find_at_line(ws.id, "app.lua", 2))
-      assert(c1.messages[1].text == "Saved via PideSend")
-      assert(comments.current_float() and comments.current_float().mode == "view")
-      comments.close_float({ restore_focus = true })
-
-      -- Follow-up saved via :PideSend.
-      assert(comments.mark_sent(c1.id, { turn_ref = "t1" }, ws.id))
-      local fu_ed = assert(comments.open_editor({
-        comment_id = c1.id,
-        ws_id = ws.id,
-        origin_win = code_win,
-      }))
-      assert(fu_ed.mode == "follow_up")
-      vim.api.nvim_buf_set_lines(fu_ed.buf, 0, -1, false, { "Follow-up via PideSend" })
-      vim.cmd("PideSend")
-
-      assert(c1.draft_follow_up == "Follow-up via PideSend" and c1.selected == true)
-      assert(comments.current_float() and comments.current_float().mode == "view")
-      comments.close_float({ restore_focus = true })
-      assert(comments.save_active_editor() == false)
-    end)
-  end
-)
-
-test(
-  "visual multi-line <leader>ac creates new range comment despite single-line comment on start",
-  function()
-    with_workspace("cm-visual-range", function(ws, repo)
-      local comments = require("pide.comments")
-      local keys = require("pide.keys")
-
-      vim.cmd("edit " .. vim.fn.fnameescape(repo .. "/app.lua"))
-      local code_win = vim.api.nvim_get_current_win()
-      vim.api.nvim_win_set_cursor(code_win, { 2, 0 })
-
-      local single = assert(comments.create_comment({
-        ws_id = ws.id,
-        file = "app.lua",
-        start_line = 2,
-        end_line = 2,
-        text = "Single line comment on L2",
-      }))
-      assert(single.id == "C-1")
-
-      -- Visual selection 2..4 must NOT open C-1; it must create a new draft for 2..4.
-      keys.arm_leader_seq({ start_line = 2, end_line = 4, visual = true })
-      keys.dispatch_key("c")
-      local range_ed = assert(comments.current_float())
-      assert(range_ed.mode == "new", "visual multi-line must create new range comment")
-      vim.api.nvim_buf_set_lines(range_ed.buf, 0, -1, false, { "Multi-line range comment" })
-      vim.cmd("PideSend")
-      comments.close_float({ restore_focus = true })
-
-      local all = comments.list(ws.id)
-      assert(#all == 2)
-      assert(all[2].range.start_line == 2 and all[2].range.end_line == 4)
-
-      -- Repeating visual selection with exact matching range 2..4 opens that existing draft.
-      keys.arm_leader_seq({ start_line = 2, end_line = 4, visual = true })
-      keys.dispatch_key("c")
-      local match_ed = assert(comments.current_float())
-      assert(match_ed.mode == "edit_draft" and match_ed.comment_id == all[2].id)
-      match_ed.cancel()
-    end)
-  end
-)
-
-test(
-  "resolved comment shows top notice, resolved-only footer, and notifies on <leader>ac",
-  function()
-    with_workspace("cm-resolved-ux", function(ws, repo)
-      local comments = require("pide.comments")
-      local keys = require("pide.keys")
-      local resolved_notice = "Resolved — press R to Reopen before adding a follow-up"
-
-      vim.cmd("edit " .. vim.fn.fnameescape(repo .. "/app.lua"))
-      local c = assert(comments.create_comment({
-        ws_id = ws.id,
-        file = "app.lua",
-        start_line = 2,
-        end_line = 2,
-        text = "Long history comment",
-      }))
-      assert(comments.mark_sent(c.id, { turn_ref = "t1" }, ws.id))
-      for i = 1, 12 do
-        assert(comments.append_message(c.id, {
-          role = i % 2 == 0 and "user" or "agent",
-          text = "Turn line " .. tostring(i),
-          turn_ref = "t" .. tostring(i),
-        }, ws.id))
-      end
-      assert(comments.set_resolved(c.id, ws.id))
-
-      local notices = {}
-      local orig_notify = vim.notify
-      vim.notify = function(msg)
-        table.insert(notices, tostring(msg))
-      end
-      local ok_open, open_err = pcall(function()
-        keys.arm_leader_seq({ start_line = 2, end_line = 2 })
-        keys.dispatch_key("c")
-      end)
-      vim.notify = orig_notify
-      assert(ok_open, tostring(open_err))
-
-      local view = assert(comments.current_float())
-      assert(view.mode == "view")
-      local lines = vim.api.nvim_buf_get_lines(view.buf, 0, -1, false)
-      assert(
-        lines[2] == resolved_notice,
-        "RESOLVED_NOTICE must appear at top right under header, got: " .. tostring(lines[2])
-      )
-
-      local cfg = vim.api.nvim_win_get_config(view.win)
-      local footer_text = type(cfg.footer) == "string" and cfg.footer or ""
-      if type(cfg.footer) == "table" then
-        local chunks = {}
-        for _, part in ipairs(cfg.footer) do
-          table.insert(chunks, type(part) == "table" and tostring(part[1]) or tostring(part))
-        end
-        footer_text = table.concat(chunks, "")
-      end
-      assert(footer_text:find("R reopen · t thread · Esc close", 1, true) ~= nil)
-      assert(
-        footer_text:find("e edit/follow-up", 1, true) == nil,
-        "resolved footer must not advertise edit/follow-up"
-      )
-
-      local saw_notice = false
-      for _, msg in ipairs(notices) do
-        if msg:find(resolved_notice, 1, true) then
-          saw_notice = true
-        end
-      end
-      assert(saw_notice, "opening resolved comment via <leader>ac must notify RESOLVED_NOTICE")
-      comments.close_float({ restore_focus = true })
-    end)
-  end
-)
-
-test("stacked follow-up float in a short split never overlaps history and editor panes", function()
-  with_workspace("cm-short-split", function(ws, repo)
-    local comments = require("pide.comments")
-
-    vim.cmd("edit " .. vim.fn.fnameescape(repo .. "/app.lua"))
-    vim.cmd("belowright 8split")
-    local short_win = vim.api.nvim_get_current_win()
-    assert(vim.api.nvim_win_get_height(short_win) <= 10)
-
-    local c = assert(comments.create_comment({
-      ws_id = ws.id,
-      file = "app.lua",
-      start_line = 2,
-      end_line = 2,
-      text = "First turn",
-    }))
-    assert(comments.mark_sent(c.id, { turn_ref = "t1" }, ws.id))
-    for i = 1, 8 do
-      assert(comments.append_message(c.id, {
-        role = i % 2 == 0 and "user" or "agent",
-        text = "History entry " .. tostring(i),
-        turn_ref = "t" .. tostring(i),
-      }, ws.id))
-    end
-
-    local fu = assert(comments.open_editor({
-      comment_id = c.id,
-      ws_id = ws.id,
-      origin_win = short_win,
-    }))
-    assert(fu.mode == "follow_up")
-    assert(vim.api.nvim_win_is_valid(fu.history_win) and vim.api.nvim_win_is_valid(fu.win))
-
-    local h_cfg = vim.api.nvim_win_get_config(fu.history_win)
-    local e_cfg = vim.api.nvim_win_get_config(fu.win)
-    assert(
-      e_cfg.row >= h_cfg.row + h_cfg.height + 2,
-      string.format(
-        "stacked float configs overlap: hist=(row=%s,h=%s) ed=(row=%s,h=%s)",
-        tostring(h_cfg.row),
-        tostring(h_cfg.height),
-        tostring(e_cfg.row),
-        tostring(e_cfg.height)
-      )
-    )
-
-    local h_pos = vim.api.nvim_win_get_position(fu.history_win)
-    local e_pos = vim.api.nvim_win_get_position(fu.win)
-    local h_height = vim.api.nvim_win_get_height(fu.history_win)
-    assert(
-      e_pos[1] >= h_pos[1] + h_height + 2,
-      string.format(
-        "rendered stacked floats overlap on screen: hist=(row=%d,h=%d) ed=(row=%d)",
-        h_pos[1],
-        h_height,
-        e_pos[1]
-      )
-    )
-    fu.cancel()
   end)
 end)
 

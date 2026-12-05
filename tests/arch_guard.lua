@@ -32,71 +32,26 @@ local DOMAIN_RANK = {
   L4 = 40,
 }
 
-local function entry(domain, role, is_internal)
-  return { domain = domain, role = role, is_internal = is_internal }
+local function entry(domain, role)
+  return { domain = domain, role = role }
 end
 
-local FLAT_ALIASES = {
-  ["pide.config"] = entry("L0", "config", false),
-  ["pide.lifecycle"] = entry("L0", "lifecycle", false),
-  ["pide.process"] = entry("L0", "process", false),
-  ["pide.util"] = entry("L0", "util", false),
-  ["pide"] = entry("L4", "init", false),
-  ["pide.keys"] = entry("L4", "keys", false),
-  ["pide.menus"] = entry("L4", "menus", false),
-  ["pide.health"] = entry("L4", "health", false),
-  ["plugin.pide"] = entry("L4", "plugin", false),
-  ["pide.workspace"] = entry("workspace", "init", false),
-  ["pide.workspace_source"] = entry("workspace", "source", true),
-  ["pide.storage"] = entry("workspace", "storage", true),
-  ["pide.lock"] = entry("workspace", "lock", true),
-  ["pide.fs"] = entry("workspace", "fs", true),
-  ["pide.buffer_guard"] = entry("workspace", "buffer_guard", true),
-  ["pide.thread"] = entry("thread", "init", false),
-  ["pide.thread_runtime"] = entry("thread", "runtime", true),
-  ["pide.thread_store"] = entry("thread", "store", true),
-  ["pide.thread_queue"] = entry("thread", "queue", true),
-  ["pide.thread_fork"] = entry("thread", "fork", true),
-  ["pide.transcript"] = entry("thread", "transcript", true),
-  ["pide.transcript_format"] = entry("thread", "transcript_format", true),
-  ["pide.agent"] = entry("thread", "transport_pi", true),
-  ["pide.ui"] = entry("ui", "init", false),
-  ["pide.ui_actions"] = entry("ui", "actions", true),
-  ["pide.tab_session"] = entry("ui", "tab_session", true),
-  ["pide.tabline"] = entry("ui", "tabline", true),
-  ["pide.views"] = entry("ui", "views", true),
-  ["pide.view_stack"] = entry("ui", "view_stack", true),
-  ["pide.buffers"] = entry("ui", "buffers", true),
-  ["pide.nav"] = entry("ui", "nav", true),
-  ["pide.floats"] = entry("ui", "floats", true),
-  ["pide.send_keys"] = entry("ui", "send_keys", true),
-  ["pide.selection_ask"] = entry("ui", "selection_ask", true),
-  ["pide.thread_actions"] = entry("ui", "thread_actions", true),
-  ["pide.thread_tree"] = entry("ui", "thread_tree", true),
-  ["pide.citations"] = entry("ui", "citations", true),
-  ["pide.comments"] = entry("comments", "init", false),
-  ["pide.comment_state"] = entry("comments", "state", true),
-  ["pide.comment_store"] = entry("comments", "store", true),
-  ["pide.comment_relocate"] = entry("comments", "relocate", true),
-  ["pide.comment_dispatch"] = entry("comments", "dispatch", true),
-  ["pide.comment_protocol"] = entry("comments", "protocol", true),
-  ["pide.comment_anchors"] = entry("comments", "anchors", true),
-  ["pide.comment_dock"] = entry("comments", "dock", true),
-  ["pide.comment_dock_format"] = entry("comments", "dock_format", true),
-  ["pide.comment_float"] = entry("comments", "float", true),
-  ["pide.comment_format"] = entry("comments", "format", true),
-  ["pide.review"] = entry("review", "init", false),
-  ["pide.review_session"] = entry("review", "session", true),
-  ["pide.review_layout"] = entry("review", "layout", true),
-  ["pide.review_diff"] = entry("review", "diff", true),
-  ["pide.review_format"] = entry("review", "format", true),
-  ["pide.merge"] = entry("merge", "init", false),
-  ["pide.merge_core"] = entry("merge", "core", true),
-  ["pide.merge_collect"] = entry("merge", "collect", true),
-  ["pide.merge_format"] = entry("merge", "format", true),
-  ["pide.merge_summary"] = entry("merge", "synthesizer", true),
-  ["pide.merge_wizard"] = entry("merge", "wizard", true),
-  ["pide.merge_wizard_format"] = entry("merge", "wizard_format", true),
+local KNOWN_MODULES = {
+  ["pide.config"] = entry("L0", "config"),
+  ["pide.lifecycle"] = entry("L0", "lifecycle"),
+  ["pide.process"] = entry("L0", "process"),
+  ["pide.util"] = entry("L0", "util"),
+  ["pide"] = entry("L4", "init"),
+  ["pide.keys"] = entry("L4", "keys"),
+  ["pide.menus"] = entry("L4", "menus"),
+  ["pide.health"] = entry("L4", "health"),
+  ["plugin.pide"] = entry("L4", "plugin"),
+  ["pide.workspace"] = entry("workspace", "init"),
+  ["pide.thread"] = entry("thread", "init"),
+  ["pide.ui"] = entry("ui", "init"),
+  ["pide.comments"] = entry("comments", "init"),
+  ["pide.review"] = entry("review", "init"),
+  ["pide.merge"] = entry("merge", "init"),
 }
 
 local function set_of(list)
@@ -195,25 +150,6 @@ local ALLOWED_INTRA_EDGES = {
   },
 }
 
-local DOMAIN_RULE_4B_SENTINELS = {
-  workspace = { "lua/pide/workspace_source.lua", "lua/pide/workspace/init.lua" },
-  thread = { "lua/pide/thread/init.lua" },
-  ui = { "lua/pide/ui/init.lua" },
-  comments = { "lua/pide/comment_state.lua", "lua/pide/comments/init.lua" },
-  review = { "lua/pide/review_session.lua", "lua/pide/review/init.lua" },
-  merge = { "lua/pide/merge_core.lua", "lua/pide/merge/init.lua" },
-}
-
--- Exact pre-deepening flat sub -> init edges; auto-revoked once domain Rule 4b activates (#47/#48).
-local PRE_DEEPEN_SUB_TO_INIT = {
-  ["pide.comment_anchors->pide.comments"] = true,
-  ["pide.comment_dispatch->pide.comments"] = true,
-  ["pide.comment_dock->pide.comments"] = true,
-  ["pide.comment_float->pide.comments"] = true,
-  ["pide.comment_relocate->pide.comments"] = true,
-  ["pide.merge_wizard->pide.merge"] = true,
-}
-
 ---@class PideArchModule
 ---@field module string
 ---@field domain string
@@ -222,9 +158,7 @@ local PRE_DEEPEN_SUB_TO_INIT = {
 ---@field rank integer
 
 ---@class PideArchCheckOpts
----@field assert_all_closed? boolean
----@field layer_allowlist? table<string, boolean>
----@field intra_cycle_allowlist? table<string, boolean>
+---@field skip_closed_check? boolean
 
 local function canonicalize_module(mod)
   if mod == "pide.init" then
@@ -233,9 +167,7 @@ local function canonicalize_module(mod)
   return mod:match("^(pide%.[a-z_]+)%.init$") or mod
 end
 
----@param tbl table
----@return string[]
-function M.sorted_keys(tbl)
+local function sorted_keys(tbl)
   local keys = {}
   for k in pairs(tbl) do
     table.insert(keys, k)
@@ -246,19 +178,19 @@ end
 
 ---@param mod string|nil
 ---@return PideArchModule|nil
-function M.classify_module(mod)
+local function classify_module(mod)
   if type(mod) ~= "string" then
     return nil
   end
   local canon = canonicalize_module(mod)
-  local flat = FLAT_ALIASES[canon]
-  if flat then
+  local known = KNOWN_MODULES[canon]
+  if known then
     return {
       module = canon,
-      domain = flat.domain,
-      role = flat.role,
-      is_internal = flat.is_internal,
-      rank = DOMAIN_RANK[flat.domain],
+      domain = known.domain,
+      role = known.role,
+      is_internal = false,
+      rank = DOMAIN_RANK[known.domain],
     }
   end
   local domain, sub = canon:match("^pide%.([a-z_]+)%.([a-z0-9_.]+)$")
@@ -276,7 +208,7 @@ end
 
 ---@param rel_path string
 ---@return string|nil
-function M.path_to_module(rel_path)
+local function path_to_module(rel_path)
   if rel_path == "plugin/pide.lua" then
     return "plugin.pide"
   end
@@ -298,7 +230,7 @@ end
 -- Tokenizes Lua while skipping comments so string interiors never false-positive as require().
 ---@param src string
 ---@return table[]
-function M.tokenize_lua(src)
+local function tokenize_lua(src)
   local tokens = {}
   local len = #src
   local i = 1
@@ -369,7 +301,7 @@ end
 ---@param tokens table[]
 ---@param idx integer
 ---@return string|nil target, integer|nil end_idx
-function M.parse_require_at(tokens, idx)
+local function parse_require_at(tokens, idx)
   local tok = tokens[idx]
   if not tok or tok.kind ~= "ident" or tok.val ~= "require" then
     return nil, nil
@@ -405,16 +337,15 @@ local CALLBACK_HELPER_DELIMS = {
 }
 
 ---@param content string
----@param pretokenized? table[]
 ---@return { lua_require: table[], vlua_callback: table[] }
-function M.extract_refs(content, pretokenized)
-  local tokens = pretokenized or M.tokenize_lua(content)
+local function extract_refs(content)
+  local tokens = tokenize_lua(content)
   local lua_reqs = {}
   local vlua_cbs = {}
   local has_vlua_template = false
 
   for idx, tok in ipairs(tokens) do
-    local target = M.parse_require_at(tokens, idx)
+    local target = parse_require_at(tokens, idx)
     if target then
       table.insert(lua_reqs, { target = target, line = tok.line })
     elseif tok.kind == "str" and tok.val:find("v:lua.require", 1, true) then
@@ -452,7 +383,7 @@ end
 
 ---@param repo_root string
 ---@return table<string, string>
-function M.list_repo_files(repo_root)
+local function list_repo_files(repo_root)
   local root = repo_root:gsub("/+$", "")
   local files = {}
   local function add_glob(pattern)
@@ -472,7 +403,6 @@ function M.list_repo_files(repo_root)
 end
 
 local function add_err(ctx, rule, fmt, ...)
-  ctx.rule_counts[rule] = (ctx.rule_counts[rule] or 0) + 1
   table.insert(ctx.errs, string.format("[%s] " .. fmt, rule, ...))
 end
 
@@ -521,20 +451,8 @@ local function detect_cycles(nodes, edges_by_src)
   return #cyclic > 0 and cyclic or nil
 end
 
-local function check_vlua_target(ctx, rel, src, dst, line, allow_key)
+local function check_vlua_target(ctx, rel, dst, line)
   if ALLOWED_VLUA_FACADES[dst.module] then
-    return
-  end
-  if ctx.layer_allow[allow_key] then
-    ctx.seen_layer_allow[allow_key] = true
-    return
-  end
-  -- Before a domain closes, its own internal flat callbacks remain temporarily allowed.
-  if
-    src.domain == dst.domain
-    and ALLOWED_VLUA_FACADES["pide." .. dst.domain]
-    and not ctx.closed_domains[dst.domain]
-  then
     return
   end
   add_err(
@@ -548,12 +466,9 @@ local function check_vlua_target(ctx, rel, src, dst, line, allow_key)
 end
 
 local function check_cross_domain_ref(ctx, rel, src, dst, kind, line)
-  local allow_key = string.format("%s:%s->%s", kind, src.module, dst.module)
   local violates_layer = src.domain ~= "L4" and (dst.domain == "L4" or src.rank <= dst.rank)
   if violates_layer then
-    if ctx.layer_allow[allow_key] then
-      ctx.seen_layer_allow[allow_key] = true
-    elseif dst.domain == "L4" then
+    if dst.domain == "L4" then
       add_err(
         ctx,
         "rule1",
@@ -579,7 +494,7 @@ local function check_cross_domain_ref(ctx, rel, src, dst, kind, line)
       )
     end
   end
-  if ctx.closed_domains[dst.domain] and dst.is_internal then
+  if dst.is_internal then
     add_err(
       ctx,
       "rule2",
@@ -592,42 +507,31 @@ local function check_cross_domain_ref(ctx, rel, src, dst, kind, line)
     )
   end
   if kind == "vlua_callback" and not violates_layer then
-    check_vlua_target(ctx, rel, src, dst, line, allow_key)
+    check_vlua_target(ctx, rel, dst, line)
   end
 end
 
 local function check_intra_domain_ref(ctx, rel, src, dst, kind, line)
   if kind == "vlua_callback" then
-    local allow_key = string.format("%s:%s->%s", kind, src.module, dst.module)
-    check_vlua_target(ctx, rel, src, dst, line, allow_key)
+    check_vlua_target(ctx, rel, dst, line)
     return
   end
   if src.module == dst.module then
     return
   end
-  local edge_key = src.module .. "->" .. dst.module
   if src.is_internal and dst.role == "init" then
-    local pre_deepen_ok = not ctx.rule4b_active[src.domain]
-      and not ctx.closed_domains[src.domain]
-      and PRE_DEEPEN_SUB_TO_INIT[edge_key]
-    if not pre_deepen_ok then
-      add_err(
-        ctx,
-        "rule4a",
-        "%s:%d internal %s must not lua_require facade %s",
-        rel,
-        line,
-        src.module,
-        dst.module
-      )
-    end
+    add_err(
+      ctx,
+      "rule4a",
+      "%s:%d internal %s must not lua_require facade %s",
+      rel,
+      line,
+      src.module,
+      dst.module
+    )
   end
-  if ctx.cycle_allow[edge_key] then
-    ctx.seen_cycle_allow[edge_key] = true
-  else
-    ctx.intra_edges[src.domain][src.module][dst.module] = true
-  end
-  if ctx.rule4b_active[src.domain] and ALLOWED_INTRA_EDGES[src.domain] then
+  ctx.intra_edges[src.domain][src.module][dst.module] = true
+  if ALLOWED_INTRA_EDGES[src.domain] then
     local allowed = ALLOWED_INTRA_EDGES[src.domain][src.role] or {}
     if not allowed[dst.role] then
       add_err(
@@ -645,12 +549,12 @@ local function check_intra_domain_ref(ctx, rel, src, dst, kind, line)
 end
 
 local function check_prod_file(ctx, rel, content)
-  local src = M.classify_module(M.path_to_module(rel))
+  local src = classify_module(path_to_module(rel))
   if not src then
     add_err(ctx, "classify", "unclassified prod file %s", rel)
     return
   end
-  if ctx.closed_domains[src.domain] and rel:match("^lua/pide/[^/]+%.lua$") then
+  if src.domain ~= "L0" and src.domain ~= "L4" and rel:match("^lua/pide/[^/]+%.lua$") then
     add_err(ctx, "rule2", "leftover flat file %s for closed domain %s", rel, src.domain)
   end
   ctx.intra_nodes[src.domain] = ctx.intra_nodes[src.domain] or {}
@@ -658,10 +562,10 @@ local function check_prod_file(ctx, rel, content)
   ctx.intra_edges[src.domain] = ctx.intra_edges[src.domain] or {}
   ctx.intra_edges[src.domain][src.module] = ctx.intra_edges[src.domain][src.module] or {}
 
-  local refs = M.extract_refs(content)
+  local refs = extract_refs(content)
   for _, kind in ipairs({ "lua_require", "vlua_callback" }) do
     for _, ref in ipairs(refs[kind]) do
-      local dst = M.classify_module(ref.target)
+      local dst = classify_module(ref.target)
       if not dst then
         add_err(ctx, "classify", "%s:%d unknown target %s", rel, ref.line, ref.target)
       elseif src.domain ~= dst.domain then
@@ -674,12 +578,12 @@ local function check_prod_file(ctx, rel, content)
 end
 
 local function check_test_file(ctx, rel, content)
-  local refs = M.extract_refs(content)
+  local refs = extract_refs(content)
   local wb = WHITEBOX_TEST_ALLOWLIST[rel] or {}
   for _, kind in ipairs({ "lua_require", "vlua_callback" }) do
     for _, ref in ipairs(refs[kind]) do
-      local dst = M.classify_module(ref.target)
-      if dst and ctx.closed_domains[dst.domain] and dst.is_internal and not wb[dst.module] then
+      local dst = classify_module(ref.target)
+      if dst and dst.is_internal and not wb[dst.module] then
         add_err(
           ctx,
           "rule2-test",
@@ -696,49 +600,24 @@ end
 
 ---@param files table<string, string>
 ---@param opts? PideArchCheckOpts
----@return string[] errors, table<string, integer> rule_counts
-function M.check_snapshot(files, opts)
+---@return string[] errors
+local function check_snapshot(files, opts)
   opts = opts or {}
   local ctx = {
     errs = {},
-    rule_counts = {},
-    closed_domains = {},
-    rule4b_active = {},
-    layer_allow = opts.layer_allowlist or {},
-    cycle_allow = opts.intra_cycle_allowlist or {},
-    seen_layer_allow = {},
-    seen_cycle_allow = {},
     intra_nodes = {},
     intra_edges = {},
   }
 
-  for _, d in ipairs(DOMAINS) do
-    if files["lua/pide/" .. d .. "/init.lua"] ~= nil then
-      ctx.closed_domains[d] = true
-    end
-    for _, sentinel in ipairs(DOMAIN_RULE_4B_SENTINELS[d]) do
-      if files[sentinel] ~= nil then
-        ctx.rule4b_active[d] = true
-        break
-      end
-    end
-  end
-
-  if opts.assert_all_closed then
+  if not opts.skip_closed_check then
     for _, d in ipairs(DOMAINS) do
-      if not ctx.closed_domains[d] then
+      if files["lua/pide/" .. d .. "/init.lua"] == nil then
         add_err(ctx, "closed", "missing lua/pide/%s/init.lua", d)
       end
     end
-    for _, k in ipairs(M.sorted_keys(ctx.layer_allow)) do
-      add_err(ctx, "ratchet", "LEGACY_LAYER_ALLOWLIST must be empty: %s", k)
-    end
-    for _, k in ipairs(M.sorted_keys(ctx.cycle_allow)) do
-      add_err(ctx, "ratchet", "LEGACY_INTRA_CYCLE_ALLOWLIST must be empty: %s", k)
-    end
   end
 
-  for _, rel in ipairs(M.sorted_keys(files)) do
+  for _, rel in ipairs(sorted_keys(files)) do
     if vim.startswith(rel, "lua/") or vim.startswith(rel, "plugin/") then
       check_prod_file(ctx, rel, files[rel])
     elseif vim.startswith(rel, "tests/") and rel ~= "tests/arch_guard.lua" then
@@ -746,31 +625,19 @@ function M.check_snapshot(files, opts)
     end
   end
 
-  for _, d in ipairs(M.sorted_keys(ctx.intra_nodes)) do
-    local cyclic = detect_cycles(M.sorted_keys(ctx.intra_nodes[d]), ctx.intra_edges[d] or {})
+  for _, d in ipairs(sorted_keys(ctx.intra_nodes)) do
+    local cyclic = detect_cycles(sorted_keys(ctx.intra_nodes[d]), ctx.intra_edges[d] or {})
     if cyclic then
       add_err(ctx, "rule4a", "intra-domain cycle in %s: %s", d, table.concat(cyclic, ", "))
     end
   end
 
-  for _, key in ipairs(M.sorted_keys(ctx.layer_allow)) do
-    if not ctx.seen_layer_allow[key] then
-      add_err(ctx, "ratchet", "stale entry in LEGACY_LAYER_ALLOWLIST: %s", key)
-    end
-  end
-  for _, key in ipairs(M.sorted_keys(ctx.cycle_allow)) do
-    if not ctx.seen_cycle_allow[key] then
-      add_err(ctx, "ratchet", "stale entry in LEGACY_INTRA_CYCLE_ALLOWLIST: %s", key)
-    end
-  end
-
-  return ctx.errs, ctx.rule_counts
+  return ctx.errs
 end
 
 ---@param repo_root string
----@param opts? PideArchCheckOpts
-function M.run_guard(repo_root, opts)
-  local errs = M.check_snapshot(M.list_repo_files(repo_root), opts)
+function M.run_guard(repo_root)
+  local errs = check_snapshot(list_repo_files(repo_root))
   if #errs > 0 then
     error("Architecture guard failed:\n  " .. table.concat(errs, "\n  "))
   end
@@ -784,7 +651,7 @@ function M.run_self_tests()
     'local a = require("pide")',
     "local b = require 'pide.util'",
     'local cat = "x" .. require("pide.merge").id',
-    'local function delayed() return require("pide.tabline") end',
+    'local function delayed() return require("pide.ui.tabline") end',
     "local s = \"%!v:lua.require'pide.ui'._render_tabline()\"",
     'local esc = "%0@v:lua.require(\\"pide.menus\\").go@x%X"',
     "local bad_prefix = \"%0@v:lua.require'pide_extra'.go@x%X\"",
@@ -794,7 +661,7 @@ function M.run_self_tests()
     ")",
     'local h = { module = "pide.review" }',
   }, "\n")
-  local refs = M.extract_refs(sample)
+  local refs = extract_refs(sample)
   local req_set, cb_set = {}, {}
   for _, r in ipairs(refs.lua_require) do
     req_set[r.target] = true
@@ -805,7 +672,7 @@ function M.run_self_tests()
   assert(req_set["pide"], "must detect single-segment require('pide')")
   assert(req_set["pide.util"], "must detect parenless single-quoted require")
   assert(req_set["pide.merge"], "must detect require immediately after .. concat operator")
-  assert(req_set["pide.tabline"], "must detect delayed function-local require")
+  assert(req_set["pide.ui.tabline"], "must detect delayed function-local require")
   assert(not req_set["pide.menus"], "must ignore line-commented require")
   assert(not req_set["pide.keys"], "must ignore block-commented require")
   assert(not req_set["pide.health"], "must ignore require inside string literal")
@@ -815,77 +682,75 @@ function M.run_self_tests()
   assert(cb_set["pide.review"], "must detect handlers.module callback target")
   assert(not cb_set["pide_extra"], "must ignore non-pide module prefix")
 
-  local empty_opts = { assert_all_closed = false, layer_allowlist = {}, intra_cycle_allowlist = {} }
+  local partial = { skip_closed_check = true }
 
-  local r1_errs = M.check_snapshot({
-    ["lua/pide/views.lua"] = 'local m = require("pide.menus")\n'
+  local r1_errs = check_snapshot({
+    ["lua/pide/ui/views.lua"] = 'local m = require("pide.menus")\n'
       .. 'local s = "%0@v:lua.require(\\"pide.keys\\").go@x%X"\n',
-  }, empty_opts)
+  }, partial)
   assert(#r1_errs == 2, "rule1 must catch lua_require and escaped vlua_callback to L4")
 
-  local r2_errs = M.check_snapshot({
+  local r2_errs = check_snapshot({
     ["lua/pide/workspace/init.lua"] = 'local s = require("pide.workspace.source")\n',
     ["lua/pide/workspace/source.lua"] = 'local fs = require("pide.workspace.fs")\n',
     ["lua/pide/workspace/fs.lua"] = "return {}\n",
     ["lua/pide/thread/init.lua"] = 'local t = require("pide.thread.transport_pi")\n',
     ["lua/pide/thread/transport_pi.lua"] = "return {}\n",
-    ["lua/pide/review.lua"] = 'local fs = require("pide.workspace.fs")\n'
+    ["lua/pide/review/init.lua"] = 'local fs = require("pide.workspace.fs")\n'
       .. "local bad_cb = \"%0@v:lua.require'pide.workspace'.x@x%X\"\n",
     ["tests/test_workspace.lua"] = 'local m = require("pide.workspace.lock")\n',
     ["tests/test_agent.lua"] = 'local t = require("pide.thread.transport_pi")\n',
     ["tests/test_merge.lua"] = 'local fs = require("pide.workspace.fs")\n',
-  }, empty_opts)
+  }, partial)
   assert(
     #r2_errs == 3,
     "rule2 must block closed penetration, non-facade vlua, and non-whitebox test"
   )
 
-  local r3_errs = M.check_snapshot({
-    ["lua/pide/review.lua"] = 'local m = require("pide.merge")\n',
-    ["lua/pide/workspace.lua"] = 'local t = require("pide.thread")\n',
-  }, empty_opts)
+  local r3_errs = check_snapshot({
+    ["lua/pide/review/init.lua"] = 'local m = require("pide.merge")\n',
+    ["lua/pide/workspace/init.lua"] = 'local t = require("pide.thread")\n',
+  }, partial)
   assert(#r3_errs == 2, "rule3 must block review->merge and workspace->thread")
 
-  local r4a_cycle = M.check_snapshot({
-    ["lua/pide/tabline.lua"] = 'local a = require("pide.thread_actions")\n',
-    ["lua/pide/thread_actions.lua"] = 'local v = require("pide.views")\n'
-      .. 'local function f() return require("pide.tabline") end\n',
-    ["lua/pide/views.lua"] = "return {}\n",
-  }, empty_opts)
+  local r4a_cycle = check_snapshot({
+    ["lua/pide/ui/tabline.lua"] = 'local a = require("pide.ui.thread_actions")\n',
+    ["lua/pide/ui/thread_actions.lua"] = 'local v = require("pide.ui.views")\n'
+      .. 'local function f() return require("pide.ui.tabline") end\n',
+    ["lua/pide/ui/views.lua"] = "return {}\n",
+  }, partial)
   assert(
-    #r4a_cycle == 1
-      and r4a_cycle[1]:find("pide.tabline, pide.thread_actions", 1, true)
-      and not r4a_cycle[1]:find("pide.views", 1, true),
+    #r4a_cycle == 2
+      and vim.startswith(r4a_cycle[1], "[rule4b]")
+      and vim.startswith(r4a_cycle[2], "[rule4a]")
+      and r4a_cycle[2]:find("pide.ui.tabline, pide.ui.thread_actions", 1, true)
+      and not r4a_cycle[2]:find("pide.ui.views", 1, true),
     "rule4a must report only true cycle members without downstream leaves"
   )
 
-  local r4a_sub_init = M.check_snapshot({
-    ["lua/pide/transcript_format.lua"] = 'local t = require("pide.thread.init")\n',
-    ["lua/pide/views.lua"] = 'local u = require("pide.ui")\n',
-    ["lua/pide/comment_format.lua"] = 'local c = require("pide.comments")\n',
-  }, empty_opts)
-  assert(#r4a_sub_init == 3, "rule4a must block any non-baseline sub -> own facade edge")
+  local r4a_sub_init = check_snapshot({
+    ["lua/pide/ui/views.lua"] = 'local u = require("pide.ui")\n',
+  }, partial)
+  assert(
+    #r4a_sub_init == 2
+      and vim.startswith(r4a_sub_init[1], "[rule4a]")
+      and vim.startswith(r4a_sub_init[2], "[rule4b]"),
+    "rule4a must block sub -> own facade edges"
+  )
 
-  local r4a_vlua_ok = M.check_snapshot({
+  local r4a_vlua_ok = check_snapshot({
     ["lua/pide/ui/init.lua"] = 'local v = require("pide.ui.views")\n',
     ["lua/pide/ui/views.lua"] = "local s = \"%0@v:lua.require'pide.ui'._click_more@x%X\"\n",
-  }, empty_opts)
+  }, partial)
   assert(#r4a_vlua_ok == 0, "own-domain vlua_callback to public facade must not count as cycle")
 
-  local r4b_errs = M.check_snapshot({
-    ["lua/pide/workspace.lua"] = 'local s = require("pide.workspace_source")\n',
-    ["lua/pide/workspace_source.lua"] = 'local w = require("pide.workspace")\n',
-    ["lua/pide/comment_state.lua"] = "return {}\n",
-    ["lua/pide/comment_relocate.lua"] = 'local d = require("pide.comment_dispatch")\n',
-  }, empty_opts)
-  assert(#r4b_errs >= 2, "rule4b must catch workspace source->init and comment relocate->dispatch")
+  local r4b_errs = check_snapshot({
+    ["lua/pide/comments/relocate.lua"] = 'local d = require("pide.comments.dispatch")\n',
+  }, partial)
+  assert(#r4b_errs == 1, "rule4b must catch disallowed intra-domain edge")
 
-  local closed_errs = M.check_snapshot({}, {
-    assert_all_closed = true,
-    layer_allowlist = { ["lua_require:pide.views->pide"] = true },
-    intra_cycle_allowlist = {},
-  })
-  assert(#closed_errs >= 7, "assert_all_closed must reject missing domains and non-empty allowlist")
+  local closed_errs = check_snapshot({})
+  assert(#closed_errs == #DOMAINS, "default check must require all closed domains")
 end
 
 return M

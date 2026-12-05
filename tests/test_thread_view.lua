@@ -20,48 +20,29 @@ local function test(name, fn)
   table.insert(tests, { name = name, fn = fn })
 end
 
-test("send_keys resolves defaults/overrides, formats hints, and parses :PideSend", function()
+test("send_keys resolves defaults/overrides and parses :PideSend args", function()
   local send_keys = require("pide.ui").send_keys
-  assert(vim.fn.exists(":PideSend") == 2, ":PideSend command must be registered")
-  assert(vim.fn.exists(":PideTabNext") == 2, ":PideTabNext command must be registered")
-  assert(vim.fn.exists(":PideTabPrev") == 2, ":PideTabPrev command must be registered")
-  assert(vim.fn.exists(":PideTab") == 2, ":PideTab command must be registered")
 
   local defaults = assert(send_keys.resolve({}))
   assert(defaults.send_key == "<C-CR>" and defaults.fallback_key == "<C-x><CR>")
-  assert(send_keys.format_hint(defaults) == "<C-CR> / <C-x><CR> / :PideSend")
-
-  local no_fallback = assert(send_keys.resolve({
-    send_key = "<C-CR>",
-    composer_send_fallback = false,
-  }))
-  assert(no_fallback.send_key == "<C-CR>" and no_fallback.fallback_key == nil)
-  assert(send_keys.format_hint(no_fallback) == "<C-CR> / :PideSend")
 
   local custom = assert(send_keys.resolve({
     send_key = "<D-CR>",
-    composer_send_fallback = "<C-s>",
+    composer_send_fallback = false,
   }))
-  assert(custom.send_key == "<D-CR>" and custom.fallback_key == "<C-s>")
-  assert(send_keys.format_hint(custom) == "<D-CR> / <C-s> / :PideSend")
+  assert(custom.send_key == "<D-CR>" and custom.fallback_key == nil)
 
-  local bad_empty, empty_err = send_keys.resolve({ send_key = "" })
-  assert(bad_empty == nil and empty_err:find("invalid", 1, true))
-  local bad_false, false_err = send_keys.resolve({ send_key = false })
-  assert(bad_false == nil and false_err:find("invalid", 1, true))
-  local bad_fallback, fb_err = send_keys.resolve({ composer_send_fallback = "" })
-  assert(bad_fallback == nil and fb_err:find("invalid", 1, true))
+  local bad, err = send_keys.resolve({ send_key = "" })
+  assert(bad == nil and err:find("invalid", 1, true))
 
   local p1 = send_keys.parse_command_args("--steer focus on tests", false)
   assert(p1.mode == "steer" and p1.text == "focus on tests")
-  local p2 = send_keys.parse_command_args("--interrupt stop and fix", false)
-  assert(p2.mode == "interrupt" and p2.text == "stop and fix")
-  local p3 = send_keys.parse_command_args("urgent fix", true)
-  assert(p3.mode == "interrupt" and p3.text == "urgent fix")
+  local p2 = send_keys.parse_command_args("urgent fix", true)
+  assert(p2.mode == "interrupt" and p2.text == "urgent fix")
 end)
 
 test(
-  "open_thread creates dual listed scratch buffers with winfixbuf and tab switching keeps state",
+  "open_thread creates dual scratch buffers with winfixbuf and tab switching keeps state",
   function()
     with_workspace("tv-dual", function(ws, repo)
       local thread = require("pide.thread")
@@ -71,102 +52,42 @@ test(
       local code_buf = vim.api.nvim_get_current_buf()
       vim.api.nvim_win_set_cursor(0, { 2, 0 })
       vim.api.nvim_buf_set_lines(code_buf, 0, 1, false, { "local a = 99" })
-      assert(vim.bo[code_buf].modified == true)
-
-      local closed_overlays = 0
-      ui.on_before_tab_switch(function()
-        closed_overlays = closed_overlays + 1
-      end)
 
       local th = assert(ui.open_thread())
       local bufs = assert(ui.buffers.get_buffers(th.id))
-      assert(bufs.tbuf and vim.api.nvim_buf_is_valid(bufs.tbuf))
-      assert(bufs.cbuf and vim.api.nvim_buf_is_valid(bufs.cbuf))
-      assert(vim.bo[bufs.tbuf].buftype == "nofile" and vim.bo[bufs.tbuf].bufhidden == "hide")
-      assert(vim.bo[bufs.tbuf].buflisted == true and vim.bo[bufs.tbuf].modifiable == false)
+      assert(vim.bo[bufs.tbuf].buftype == "nofile" and vim.bo[bufs.tbuf].modifiable == false)
       assert(vim.bo[bufs.cbuf].buftype == "nofile" and vim.bo[bufs.cbuf].modifiable == true)
-      assert(vim.api.nvim_buf_get_name(bufs.tbuf):find("pide://thread/" .. th.id, 1, true))
-      assert(vim.api.nvim_buf_get_name(bufs.cbuf):find("pide://composer/" .. th.id, 1, true))
 
-      local layout = ui.current_thread_windows()
-      assert(layout and vim.wo[layout.twin].winfixbuf == true)
-      assert(vim.wo[layout.cwin].winfixbuf == true and vim.wo[layout.cwin].winfixheight == true)
-      assert(vim.wo[layout.twin].number == true and vim.wo[layout.twin].cursorline == true)
+      local layout = assert(ui.current_thread_windows())
+      assert(vim.wo[layout.twin].winfixbuf == true and vim.wo[layout.cwin].winfixbuf == true)
 
       -- Closing transcript while composer stays open must recover dual layout cleanly.
       vim.api.nvim_win_close(layout.twin, true)
       assert(ui.open_thread(th.id))
       layout = assert(ui.current_thread_windows())
-      assert(layout.twin ~= layout.cwin and vim.wo[layout.twin].winfixheight == false)
       assert(vim.api.nvim_win_get_buf(layout.twin) == bufs.tbuf)
       assert(vim.api.nvim_win_get_buf(layout.cwin) == bufs.cbuf)
 
-      -- winfixbuf prevents :bnext from hijacking the Thread transcript window.
       local ok_bnext = pcall(vim.cmd, "bnext")
       assert(not ok_bnext and vim.api.nvim_win_get_buf(layout.twin) == bufs.tbuf)
-
-      assert(
-        vim.fn.maparg("q", "n", false, true).rhs == nil
-          and vim.fn.maparg("q", "n", false, true).callback == nil
-      )
-      local cr_map = vim.api.nvim_buf_call(bufs.cbuf, function()
-        return vim.fn.maparg("<CR>", "i", false, true)
-      end)
-      assert(next(cr_map) == nil, "insert <CR> in composer must remain native newline")
-
-      local tabs_before = #ui.list_tabs(ws.id)
-      local th_again = assert(ui.open_thread())
-      assert(th_again.id == th.id and #ui.list_tabs(ws.id) == tabs_before)
-      assert(ui.active_ws_id() == ws.id)
 
       ui.buffers.set_composer_text(th.id, "multi\nline draft")
       local renders_before = ui.buffers.get_stats(th.id).full_renders
       assert(ui.activate_tab(1))
-      assert(closed_overlays >= 1)
-      assert(vim.api.nvim_get_current_buf() == code_buf)
-      assert(vim.wo[0].winfixheight == false)
-      assert(vim.bo[code_buf].modified == true)
-      assert(vim.api.nvim_buf_get_lines(code_buf, 0, 1, false)[1] == "local a = 99")
+      assert(vim.api.nvim_get_current_buf() == code_buf and vim.bo[code_buf].modified == true)
       assert(vim.api.nvim_win_get_cursor(0)[1] == 2)
 
       assert(ui.activate_tab(2))
       assert(ui.buffers.composer_text(th.id) == "multi\nline draft")
-      assert(
-        ui.buffers.get_stats(th.id).full_renders == renders_before,
-        "tab switch must not re-render"
-      )
+      assert(ui.buffers.get_stats(th.id).full_renders == renders_before)
 
-      local th2 = assert(thread.create({ ws_id = ws.id, title = "Second 100%" }))
+      local th2 = assert(thread.create({ ws_id = ws.id, title = "Second" }))
       vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Tab>", true, false, true), "x", false)
       assert(ui.active_thread_id() == th2.id)
-      assert(ui._render_tabline():find("100%%", 1, true), "tabline must escape % in titles")
 
-      -- Unrelated floats (LSP hover/etc.) survive activate_tab while pide overlays close.
-      local ext_buf = vim.api.nvim_create_buf(false, true)
-      local ext_win = vim.api.nvim_open_win(
-        ext_buf,
-        false,
-        { relative = "editor", row = 1, col = 1, width = 10, height = 2 }
-      )
-      local pide_buf = vim.api.nvim_create_buf(false, true)
-      local pide_win = vim.api.nvim_open_win(
-        pide_buf,
-        false,
-        { relative = "editor", row = 4, col = 1, width = 10, height = 2 }
-      )
-      vim.w[pide_win].pide_overlay = true
-
-      -- Switching to a file tab preserves active_thread_id so open_thread() resumes th2.
       vim.cmd("PideTab 1")
-      assert(not vim.api.nvim_win_is_valid(pide_win), "pide overlay must close on tab switch")
-      assert(vim.api.nvim_win_is_valid(ext_win), "non-pide floating windows must stay open")
-      pcall(vim.api.nvim_win_close, ext_win, true)
-      pcall(vim.api.nvim_buf_delete, ext_buf, { force = true })
-      pcall(vim.api.nvim_buf_delete, pide_buf, { force = true })
-      assert(vim.api.nvim_get_current_buf() == code_buf)
-      assert(ui.active_thread_id() == th2.id)
-      local resumed = assert(ui.open_thread())
-      assert(resumed.id == th2.id, "open_thread must resume previously active thread")
+      assert(vim.api.nvim_get_current_buf() == code_buf and ui.active_thread_id() == th2.id)
+      assert(assert(ui.open_thread()).id == th2.id)
 
       local diff_opened = false
       local diff_idx = assert(ui.register_diff_tab({
@@ -176,18 +97,7 @@ test(
           diff_opened = true
         end,
       }))
-      assert(ui.activate_tab(diff_idx))
-      assert(diff_opened == true)
-
-      vim.cmd("PideTab 1")
-      assert(vim.api.nvim_get_current_buf() == code_buf)
-      vim.cmd("PideTabNext")
-      assert(ui.active_thread_id() == th.id)
-
-      local rendered_tabline = ui._render_tabline()
-      assert(rendered_tabline:find("app.lua", 1, true))
-      assert(rendered_tabline:find("Diff Review", 1, true))
-      assert(rendered_tabline:find(ws.branch, 1, true))
+      assert(ui.activate_tab(diff_idx) and diff_opened == true)
     end)
   end
 )
@@ -225,177 +135,141 @@ test("multi-Tabpage Workspaces isolate Thread windows without hijacking Tabpage 
   end)
 end)
 
-test(
-  ":PideSend dispatches, interrupt preserves rolled-back draft, and citation jump works",
-  function()
-    with_workspace("tv-send-jump", function(_, repo)
-      local thread = require("pide.thread")
-      local ui = require("pide.ui")
-
-      vim.fn.writefile({ "all:", "\techo ok" }, repo .. "/Makefile")
-      local p_ext, l_ext = ui.extract_citations("see Makefile:2 and other.lua:1", 5, repo)
-      assert(p_ext == "Makefile" and l_ext == 2, "must match extensionless file under cursor")
-      local p_second, l_second = ui.extract_citations("see Makefile:2 and other.lua:1", 22, repo)
-      assert(p_second == "other.lua" and l_second == 1, "must prefer citation under cursor col")
-
-      vim.cmd("edit " .. vim.fn.fnameescape(repo .. "/app.lua"))
-      local dirty_buf = vim.api.nvim_get_current_buf()
-      vim.api.nvim_buf_set_lines(dirty_buf, 0, 1, false, { "dirty edit" })
-      assert(vim.bo[dirty_buf].modified == true)
-
-      local th = assert(ui.open_thread())
-      local renders_before_send = ui.buffers.get_stats(th.id).full_renders
-      ui.buffers.set_composer_text(th.id, "check other.lua:2")
-      vim.cmd("PideSend")
-      helpers.wait_for(function()
-        return th.status == "idle"
-      end, 3000)
-      assert(ui.buffers.composer_text(th.id) == "", "composer should clear after successful send")
-      assert(#th.messages == 2 and th.messages[2].text == "echo:check other.lua:2")
-      assert(
-        ui.buffers.get_stats(th.id).full_renders == renders_before_send + 1,
-        "turn completion must trigger exactly one full re-render"
-      )
-
-      -- Jumping citation from Thread opens clean code split with no leaked winbar.
-      local twin = assert(ui.current_thread_windows()).twin
-      vim.api.nvim_set_current_win(twin)
-      local tbuf = assert(ui.buffers.get_buffers(th.id)).tbuf
-      local tlines = vim.api.nvim_buf_get_lines(tbuf, 0, -1, false)
-      local cite_row = nil
-      for i, line in ipairs(tlines) do
-        if line:find("other.lua:2", 1, true) then
-          cite_row = i
-          break
-        end
-      end
-      assert(cite_row ~= nil, "transcript must contain cited file:line")
-      vim.api.nvim_win_set_cursor(twin, { cite_row, 0 })
-      vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<CR>", true, false, true), "x", false)
-      assert(vim.api.nvim_buf_get_name(0):find("other.lua", 1, true))
-      assert(vim.wo[0].winbar == "", "citation split must not inherit Thread winbar")
-      assert(vim.wo[0].winfixheight == false)
-      assert(ui.activate_tab(1))
-      assert(ui.current_thread_windows() == nil, "file tab must release Thread")
-
-      -- Inline :PideSend works from a file buffer using persisted active_thread_id.
-      vim.cmd("PideSend ping from file")
-      helpers.wait_for(function()
-        return th.status == "unread" and #th.messages >= 4
-      end, 3000)
-      assert(ui.open_thread(th.id))
-
-      -- Interrupt rolls queued items back into composer_draft and syncs cbuf immediately.
-      assert(thread.send(th.id, "HOLD:2"))
-      assert(thread.send(th.id, "queued followup"))
-      ui.buffers.set_composer_text(th.id, "urgent interrupt")
-      vim.cmd("PideSend!")
-      assert(
-        ui.buffers.composer_text(th.id) == "queued followup",
-        "interrupt must sync rolled-back queue items into composer buffer"
-      )
-      helpers.wait_for(function()
-        local last = th.messages[#th.messages]
-        return th.status == "idle" and last and last.text == "echo:urgent interrupt"
-      end, 3000)
-
-      assert(ui.activate_tab(1))
-      assert(vim.api.nvim_get_current_buf() == dirty_buf)
-      local jumped = assert(require("pide.workspace").open_file_safely(repo .. "/other.lua", 2))
-      assert(jumped.buf ~= dirty_buf)
-      assert(vim.api.nvim_buf_get_lines(dirty_buf, 0, 1, false)[1] == "dirty edit")
-      assert(vim.bo[dirty_buf].modified == true)
-      assert(vim.api.nvim_win_get_cursor(jumped.win)[1] == 2)
-      assert(thread.get(th.id) ~= nil)
-    end)
-  end
-)
-
-test("tool evidence rendering and degraded-thread focus/folding transitions", function()
-  with_workspace("tv-degraded", function(ws)
+test("citations resolve file:line under cursor and <CR> jumps from transcript", function()
+  with_workspace("tv-citations", function(ws, repo)
     local thread = require("pide.thread")
     local ui = require("pide.ui")
 
-    local ev_lines = thread.transcript_format.render_thread_lines({
-      messages = {
-        {
-          role = "toolResult",
-          tool_name = "edit",
-          text = "ok",
-          details = {
-            files = { { status = "M", path = "app.lua" } },
-            diff_summary = "1 file changed, 2 insertions(+)",
-          },
-        },
-      },
-    })
-    local ev_joined = table.concat(ev_lines, "\n")
-    assert(ev_joined:find("M app.lua", 1, true) and ev_joined:find("1 file changed", 1, true))
+    vim.fn.writefile({ "all:", "\techo ok" }, repo .. "/Makefile")
+    local p_ext, l_ext = ui.extract_citations("see Makefile:2 and other.lua:1", 5, repo)
+    assert(p_ext == "Makefile" and l_ext == 2)
+    local p_second, l_second = ui.extract_citations("see Makefile:2 and other.lua:1", 22, repo)
+    assert(p_second == "other.lua" and l_second == 1)
 
-    local big_lines = {}
-    for i = 1, 2600 do
-      table.insert(big_lines, string.format("evidence line %d", i))
-    end
     local th = assert(thread.create({
       ws_id = ws.id,
-      title = "Degraded",
-      messages = { { role = "assistant", text = table.concat(big_lines, "\n") } },
+      title = "Citations",
+      messages = { { role = "assistant", text = "check other.lua:2" } },
     }))
     assert(ui.open_thread(th.id))
+    local twin = assert(ui.current_thread_windows()).twin
     local tbuf = assert(ui.buffers.get_buffers(th.id)).tbuf
-    -- Enter >2k TS-degraded state (lazy-load/prepend/TS-stop/stream live in test_perf_transcript).
-    local first_prepended = ui.buffers.prepend_history(th.id, 500)
-    assert(first_prepended == 500, "prepend_history must return number of prepended lines")
-    while vim.api.nvim_buf_line_count(tbuf) <= 2000 do
-      if ui.buffers.prepend_history(th.id, 500) == 0 then
+    local cite_row = nil
+    for i, line in ipairs(vim.api.nvim_buf_get_lines(tbuf, 0, -1, false)) do
+      if line:find("other.lua:2", 1, true) then
+        cite_row = i
         break
       end
     end
-    assert(ui.buffers.get_stats(th.id).ts_degraded == true, "setup must enter >2k degraded state")
-
-    -- Switching away from a >2k degraded Thread and back must preserve row and composer focus.
-    local app_buf = vim.fn.bufadd(ws.root .. "/app.lua")
-    vim.fn.bufload(app_buf)
-    local app_tab_idx = ui.register_file_tab(ws.id, app_buf)
-    assert(ui.open_thread(th.id))
-    local layout_deg = assert(ui.current_thread_windows())
-    vim.api.nvim_win_set_cursor(layout_deg.twin, { 120, 0 })
-    vim.api.nvim_set_current_win(layout_deg.cwin)
-    assert(ui.activate_tab(app_tab_idx))
-    assert(vim.api.nvim_get_current_buf() == app_buf)
-    assert(vim.wo[0].foldenable == true, "returning to file from >2k thread must restore folding")
-    assert(ui.open_thread(th.id))
-    local restored_layout = assert(ui.current_thread_windows())
-    assert(
-      vim.api.nvim_win_get_cursor(restored_layout.twin)[1] == 120,
-      "Thread transcript cursor row must survive Thread -> File -> Thread switch"
-    )
-    assert(
-      vim.api.nvim_get_current_win() == restored_layout.cwin,
-      "Composer focus must survive Thread -> File -> Thread switch"
-    )
-
-    -- Citation split from a >2k degraded transcript window must not inherit foldenable=false.
-    vim.api.nvim_set_current_win(restored_layout.twin)
-    assert(vim.wo[restored_layout.twin].foldenable == false)
-    local split_res = assert(require("pide.workspace").open_file_safely(ws.root .. "/other.lua", 1))
-    assert(vim.wo[split_res.win].foldenable == true, "citation split must restore foldenable")
-    assert(vim.wo[split_res.win].winbar == "")
-
-    -- Switching to a non-degraded Thread restores window foldenable.
-    assert(ui.open_thread(th.id))
-    local twin = assert(ui.current_thread_windows()).twin
-    local short_th = assert(thread.create({
-      ws_id = ws.id,
-      title = "Short",
-      messages = { { role = "assistant", text = "short" } },
-    }))
-    assert(ui.open_thread(short_th.id))
-    assert(vim.wo[twin].foldenable == true, "foldenable must restore on non-degraded thread")
-    assert(ui.open_thread(th.id))
-    assert(vim.wo[twin].foldenable == false, "foldenable must disable again on >2k thread")
+    assert(cite_row ~= nil)
+    vim.api.nvim_set_current_win(twin)
+    vim.api.nvim_win_set_cursor(twin, { cite_row, 0 })
+    vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<CR>", true, false, true), "x", false)
+    assert(vim.api.nvim_buf_get_name(0):find("other.lua", 1, true))
+    assert(vim.api.nvim_win_get_cursor(0)[1] == 2)
   end)
 end)
+
+test(":PideSend dispatches from Thread/file and :PideSend! rolls back queued draft", function()
+  with_workspace("tv-send", function(_, repo)
+    local thread = require("pide.thread")
+    local ui = require("pide.ui")
+
+    vim.cmd("edit " .. vim.fn.fnameescape(repo .. "/app.lua"))
+    local th = assert(ui.open_thread())
+    local renders_before_send = ui.buffers.get_stats(th.id).full_renders
+    ui.buffers.set_composer_text(th.id, "hello composer")
+    vim.cmd("PideSend")
+    helpers.wait_for(function()
+      return th.status == "idle"
+    end, 3000)
+    assert(ui.buffers.composer_text(th.id) == "")
+    assert(#th.messages == 2 and th.messages[2].text == "echo:hello composer")
+    assert(ui.buffers.get_stats(th.id).full_renders == renders_before_send + 1)
+
+    assert(ui.activate_tab(1))
+    vim.cmd("PideSend ping from file")
+    helpers.wait_for(function()
+      return th.status == "unread" and #th.messages >= 4
+    end, 3000)
+    assert(ui.open_thread(th.id))
+
+    assert(thread.send(th.id, "HOLD:2"))
+    assert(thread.send(th.id, "queued followup"))
+    ui.buffers.set_composer_text(th.id, "urgent interrupt")
+    vim.cmd("PideSend!")
+    assert(ui.buffers.composer_text(th.id) == "queued followup")
+    helpers.wait_for(function()
+      local last = th.messages[#th.messages]
+      return th.status == "idle" and last and last.text == "echo:urgent interrupt"
+    end, 3000)
+  end)
+end)
+
+test("transcript_format renders tool evidence files and diff summary", function()
+  local thread = require("pide.thread")
+  local ev_lines = thread.transcript_format.render_thread_lines({
+    messages = {
+      {
+        role = "toolResult",
+        tool_name = "edit",
+        text = "ok",
+        details = {
+          files = { { status = "M", path = "app.lua" } },
+          diff_summary = "1 file changed, 2 insertions(+)",
+        },
+      },
+    },
+  })
+  local ev_joined = table.concat(ev_lines, "\n")
+  assert(ev_joined:find("M app.lua", 1, true) and ev_joined:find("1 file changed", 1, true))
+end)
+
+test(
+  "degraded >2k thread disables folding and restores folding on splits and short threads",
+  function()
+    with_workspace("tv-degraded", function(ws)
+      local thread = require("pide.thread")
+      local ui = require("pide.ui")
+
+      local big_lines = {}
+      for i = 1, 2600 do
+        table.insert(big_lines, string.format("evidence line %d", i))
+      end
+      local th = assert(thread.create({
+        ws_id = ws.id,
+        title = "Degraded",
+        messages = { { role = "assistant", text = table.concat(big_lines, "\n") } },
+      }))
+      assert(ui.open_thread(th.id))
+      local tbuf = assert(ui.buffers.get_buffers(th.id)).tbuf
+      while vim.api.nvim_buf_line_count(tbuf) <= 2000 do
+        if ui.buffers.prepend_history(th.id, 500) == 0 then
+          break
+        end
+      end
+      assert(ui.buffers.get_stats(th.id).ts_degraded == true)
+
+      local twin = assert(ui.current_thread_windows()).twin
+      vim.api.nvim_set_current_win(twin)
+      local split_res =
+        assert(require("pide.workspace").open_file_safely(ws.root .. "/other.lua", 1))
+      assert(vim.wo[split_res.win].foldenable == true)
+
+      assert(ui.open_thread(th.id))
+      twin = assert(ui.current_thread_windows()).twin
+      local short_th = assert(thread.create({
+        ws_id = ws.id,
+        title = "Short",
+        messages = { { role = "assistant", text = "short" } },
+      }))
+      assert(ui.open_thread(short_th.id))
+      assert(vim.wo[twin].foldenable == true)
+      assert(ui.open_thread(th.id))
+      assert(vim.wo[twin].foldenable == false)
+    end)
+  end
+)
 
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)

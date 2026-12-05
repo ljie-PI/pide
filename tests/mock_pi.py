@@ -593,40 +593,6 @@ class MockPi:
             with self.lock:
                 self.thinking = level if level in self.VALID_THINKING else "minimal"
             self.respond(req_id, cmd, True)
-        elif cmd == "fork":
-            entry_id = req.get("entryId")
-            with self.lock:
-                idx = next((i for i, e in enumerate(self.entries) if e["id"] == entry_id), None)
-                if idx is None:
-                    self.respond(req_id, cmd, False, error="Invalid entry ID for forking")
-                    return
-                parent_file = self.session_file
-                kept = list(self.entries[: idx + 1])
-                self.session_id = str(uuid.uuid4())
-                self.session_file = os.path.join(
-                    self.session_dir, f"mock_{self.session_id}.jsonl"
-                )
-                header = {
-                    "type": "session",
-                    "id": self.session_id,
-                    "parentSession": parent_file,
-                    "cwd": os.getcwd(),
-                }
-                with open(self.session_file, "w", encoding="utf-8") as f:
-                    f.write(json.dumps(header) + "\n")
-                    for e in kept:
-                        f.write(json.dumps(e) + "\n")
-                self.entries = kept
-            last_msg = kept[-1].get("message", {}) if kept else {}
-            content = last_msg.get("content")
-            if isinstance(content, list) and content and isinstance(content[0], dict):
-                fork_text = content[0].get("text", "")
-            elif isinstance(content, str):
-                fork_text = content
-            else:
-                fork_text = last_msg.get("command") or last_msg.get("output") or ""
-            # Matches real Pi: fork response omits new sessionId/sessionFile.
-            self.respond(req_id, cmd, True, {"text": fork_text})
         else:
             self.respond(req_id, cmd, False, error=f"Unknown command: {cmd}")
 

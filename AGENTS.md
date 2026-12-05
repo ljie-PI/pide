@@ -30,7 +30,7 @@ Do not add comments casually; write all comments in **English**. Aside from publ
 
 ### Tests
 
-Do not add tests casually or chase coverage with redundant cases. When modifying existing behavior—especially when extending an existing branch or feature—update existing test cases rather than adding new ones; always check whether an existing test can be updated before adding a new case. Assert key outcomes only. Tests call `<domain>/init.lua` only, except the white-box allowlist (`tests/test_workspace.lua`, `tests/test_agent.lua`) for low-level storage and protocol internals.
+Keep tests concise and focused; never add redundant cases to chase coverage, and assert key outcomes only. Update existing test cases when modifying existing behavior, and add a separate test case for a new feature, distinct branch, or logically separate module—do not merge unrelated behaviors into a single test. Tests call `<domain>/init.lua` only, except the white-box allowlist (`tests/test_workspace.lua`, `tests/test_agent.lua`) for low-level storage and protocol internals.
 
 ### Documentation
 

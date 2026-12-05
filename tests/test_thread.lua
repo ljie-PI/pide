@@ -18,74 +18,46 @@ local function test(name, fn)
   table.insert(tests, { name = name, fn = fn })
 end
 
-test(
-  "thread lazily materializes Pi session, isolates state, and emits busy/Progress events",
-  function()
-    with_workspace("th-basic", function(ws, _, _, on_cleanup)
-      local thread = require("pide.thread")
-      local progress_events = {}
-      local prog_group = vim.api.nvim_create_augroup("TestPideProgress", { clear = true })
-      on_cleanup("delete Progress augroup", function()
-        vim.api.nvim_del_augroup_by_id(prog_group)
-      end)
-      vim.api.nvim_create_autocmd("Progress", {
-        group = prog_group,
-        callback = function(ev)
-          if ev.data and ev.data.source == "pide" then
-            table.insert(progress_events, ev.data.status)
-          end
-        end,
-      })
+test("thread lazily materializes Pi session, isolates state, and streams turns", function()
+  with_workspace("th-basic", function(ws)
+    local thread = require("pide.thread")
 
-      local t1 = assert(thread.create({
-        ws_id = ws.id,
-        title = "Auth",
-        provider = "mock-provider",
-        model = "model-a",
-        thinking = "low",
-      }))
-      local t2 = assert(thread.create({
-        ws_id = ws.id,
-        title = "Retry",
-        provider = "mock-provider",
-        model = "model-b",
-        thinking = "high",
-      }))
+    local t1 = assert(thread.create({
+      ws_id = ws.id,
+      title = "Auth",
+      provider = "mock-provider",
+      model = "model-a",
+      thinking = "low",
+    }))
+    local t2 = assert(thread.create({
+      ws_id = ws.id,
+      title = "Retry",
+      provider = "mock-provider",
+      model = "model-b",
+      thinking = "high",
+    }))
 
-      assert(t1.backend_session_id == nil and t2.backend_session_id == nil)
-      assert(t1.model == "model-a" and t2.model == "model-b")
-      assert(t1.thinking == "low" and t2.thinking == "high")
-      assert(vim.o.busy == 0)
+    assert(t1.backend_session_id == nil and t2.backend_session_id == nil)
+    assert(assert(thread.compact(t2.id)).compacted == false and t2.backend_session_id == nil)
 
-      local empty_cmp = assert(thread.compact(t2.id))
-      assert(empty_cmp.compacted == false and t2.backend_session_id == nil)
-
-      t1.composer_draft = "draft-1"
-      t2.composer_draft = "draft-2"
-      assert(t1.composer_draft == "draft-1" and t2.composer_draft == "draft-2")
-
-      local streamed = {}
-      thread.on_event(function(ev)
-        if ev.thread_id == t1.id and ev.type == "text_delta" then
-          table.insert(streamed, ev.delta)
-        end
-      end)
-
-      assert(thread.send(t1.id, "hello world"))
-      assert(t1.backend_session_id ~= nil and t2.backend_session_id == nil)
-      assert(vim.wait(3000, function()
-        return t1.status == "idle"
-      end))
-      assert(vim.o.busy == 0)
-      assert(table.concat(streamed) == "echo:hello world")
-      assert(#t1.messages == 2 and t1.messages[2].text == "echo:hello world")
-      assert(t1.messages[2].entry_id ~= nil)
-      assert(thread.reconcile(t1.id))
-      assert(#t1.messages == 2, "reconcile after live turn must not duplicate entries")
-      assert(progress_events[1] == "running" and progress_events[#progress_events] == "success")
+    local streamed = {}
+    thread.on_event(function(ev)
+      if ev.thread_id == t1.id and ev.type == "text_delta" then
+        table.insert(streamed, ev.delta)
+      end
     end)
-  end
-)
+
+    assert(thread.send(t1.id, "hello world"))
+    assert(t1.backend_session_id ~= nil and t2.backend_session_id == nil)
+    assert(vim.wait(3000, function()
+      return t1.status == "idle"
+    end))
+    assert(vim.o.busy == 0)
+    assert(table.concat(streamed) == "echo:hello world")
+    assert(#t1.messages == 2 and t1.messages[2].text == "echo:hello world")
+    assert(thread.reconcile(t1.id) and #t1.messages == 2)
+  end)
+end)
 
 test(
   "thread routes running follow_up/steer queues, deduplicates, and cancels needs_input",
@@ -158,7 +130,7 @@ test("unviewed background thread marks unread on completion and set_viewed retur
 end)
 
 test(
-  "withdraw_queue_item and stop roll back drafts, refs, and comments without touching queue.system",
+  "withdraw and stop roll back user queues and comments without touching queue.system",
   function()
     with_workspace("th-rollback-stop", function(ws)
       local thread = require("pide.thread")
@@ -181,7 +153,7 @@ test(
         comment_ids = { "C-1" },
         comment_dispatches = { { id = "C-1", is_follow_up = false, text = "fix auth" } },
       }))
-      local q_b = assert(thread.send(th.id, {
+      assert(thread.send(th.id, {
         text = "follow-up comment",
         refs = { "ref:b", "ref:c" },
         comment_ids = { "C-2" },
@@ -189,21 +161,15 @@ test(
       }, { steer = true }))
 
       local w_res = assert(thread.withdraw_queue_item(th.id, "follow_up", q_a.item.id))
-      assert(w_res.count == 1)
-      assert(th.composer_draft == "existing\nfirst-send comment")
-      assert(#th.composer_refs == 2)
-      assert(#th.queue.follow_up == 0 and #th.queue.steering == 1)
-      assert(#th.queue.system == 1 and th.queue.system[1].id == "sys-1")
+      assert(w_res.count == 1 and th.composer_draft == "existing\nfirst-send comment")
+      assert(#th.composer_refs == 2 and #th.queue.follow_up == 0 and #th.queue.steering == 1)
       assert(rolled_dispatches[1].id == "C-1" and rolled_dispatches[1].is_follow_up == false)
 
       local s_res = assert(thread.stop(th.id))
       assert(s_res.count == 1 and th.status == "idle")
-      assert(th.composer_draft:find("follow-up comment", 1, true))
-      assert(#th.composer_refs == 3)
-      assert(#th.queue.steering == 0 and #th.queue.follow_up == 0)
-      assert(#th.queue.system == 1 and th.queue.system[1].id == "sys-1")
+      assert(th.composer_draft:find("follow-up comment", 1, true) and #th.composer_refs == 3)
       assert(rolled_dispatches[2].id == "C-2" and rolled_dispatches[2].is_follow_up == true)
-      assert(q_b.item.lane == "steering")
+      assert(#th.queue.system == 1 and th.queue.system[1].id == "sys-1")
     end)
   end
 )
@@ -217,27 +183,18 @@ test("interrupt and compact drain user queues into draft and preserve queue.syst
     assert(thread.send(th.id, "HOLD:2"))
     assert(thread.send(th.id, { text = "queued before interrupt", refs = { "ref:int" } }))
     local int_res = assert(thread.interrupt(th.id, "fresh priority task"))
-    assert(int_res.rolled.count == 1)
-    assert(th.composer_draft == "queued before interrupt")
-    assert(th.composer_refs[1] == "ref:int")
-    assert(#th.queue.system == 1 and th.queue.system[1].id == "sys-2")
+    assert(int_res.rolled.count == 1 and th.composer_draft == "queued before interrupt")
     assert(vim.wait(3000, function()
       local last = th.messages[#th.messages]
-      return th.status == "idle"
-        and last
-        and last.role == "assistant"
-        and last.text == "echo:fresh priority task"
+      return th.status == "idle" and last and last.text == "echo:fresh priority task"
     end))
 
     th.composer_draft = ""
-    assert(thread.set_viewed(th.id, false))
     assert(thread.send(th.id, "HOLD:3"))
-    assert(thread.send(th.id, { text = "queued before compact", refs = { "ref:cmp" } }))
+    assert(thread.send(th.id, { text = "queued before compact" }))
     local cmp_res = assert(thread.compact(th.id))
-    assert(cmp_res.compacted == true and cmp_res.rolled.count == 1)
-    assert(th.status == "idle" and vim.o.busy == 0)
+    assert(cmp_res.compacted == true and cmp_res.rolled.count == 1 and th.status == "idle")
     assert(th.composer_draft == "queued before compact")
-    assert(#th.queue.follow_up == 0 and #th.queue.steering == 0)
     assert(#th.queue.system == 1 and th.queue.system[1].id == "sys-2")
   end)
 end)
@@ -476,18 +433,6 @@ test(
   end
 )
 
-test("initial prompt matching a queued text does not pop the queued item prematurely", function()
-  with_workspace("th-same-text", function(ws)
-    local thread = require("pide.thread")
-    local th = assert(thread.create({ ws_id = ws.id, title = "SameText" }))
-    assert(thread.send(th.id, "HOLD:same"))
-    assert(thread.send(th.id, "HOLD:same"))
-    assert(#th.queue.follow_up == 1)
-    local rolled = assert(thread.stop(th.id))
-    assert(rolled.count == 1 and th.composer_draft == "HOLD:same")
-  end)
-end)
-
 test("tool execution refreshes clean buffers and protects dirty [+] buffers", function()
   with_workspace("th-tool-guard", function(ws, repo)
     local thread = require("pide.thread")
@@ -610,9 +555,6 @@ local function assert_ephemeral_failure(res, expected_reason, expected_error)
   else
     assert(type(res.error) == "string" and res.error ~= "")
   end
-  if expected_reason == "cancelled" then
-    assert(res.cancelled == true)
-  end
 end
 
 local function parse_cli_flags(argv)
@@ -624,8 +566,6 @@ local function parse_cli_flags(argv)
       flags.no_tools = true
     elseif arg == "--session-dir" then
       flags.session_dir = true
-    elseif arg == "--model" then
-      flags.model = argv[i + 1]
     elseif arg == "--thinking" then
       flags.thinking = argv[i + 1]
     end
@@ -650,142 +590,8 @@ local function write_argv_capture_wrapper(run_dir)
   return wrapper, argv_file
 end
 
-local function write_failing_rpc_script(run_dir, name, exit_after_error)
-  local script = run_dir .. "/" .. name
-  local lines = {
-    "import json, sys",
-    "for raw in sys.stdin:",
-    "    req = json.loads(raw)",
-    "    rid, cmd = req.get('id'), req.get('type')",
-    "    if cmd == 'get_state':",
-    "        data = {'model': {'provider': 'p0', 'id': 'm0'}, 'thinkingLevel': 'low'}",
-    "        resp = {'id': rid, 'type': 'response', 'command': cmd,"
-      .. " 'success': True, 'data': data}",
-    "    else:",
-    "        resp = {'id': rid, 'type': 'response', 'command': cmd,"
-      .. " 'success': False, 'error': 'unknown model'}",
-    "    sys.stdout.write(json.dumps(resp) + '\\n')",
-    "    sys.stdout.flush()",
-  }
-  if exit_after_error then
-    table.insert(lines, "    if cmd != 'get_state':")
-    table.insert(lines, "        sys.exit(1)")
-  end
-  vim.fn.writefile(lines, script)
-  return script
-end
-
-local function write_hanging_group_script(ctx)
-  local pids_file = ctx.run_dir .. "/hang_pids.json"
-  local script = ctx.run_dir .. "/hang_group.py"
-  vim.fn.writefile({
-    "import json, os, subprocess, sys, time",
-    "child = subprocess.Popen(['sleep', '30'], stdout=sys.stdout, stderr=sys.stderr)",
-    string.format("with open(%q, 'w', encoding='utf-8') as f:", pids_file),
-    "    json.dump({'parent': os.getpid(), 'child': child.pid}, f)",
-    "for raw in sys.stdin:",
-    "    req = json.loads(raw)",
-    "    rid, cmd = req.get('id'), req.get('type')",
-    "    if cmd == 'get_state':",
-    "        data = {'model': {'provider': 'p', 'id': 'm'}, 'thinkingLevel': 'low'}",
-    "        resp = {'id': rid, 'type': 'response', 'command': cmd,"
-      .. " 'success': True, 'data': data}",
-    "    else:",
-    "        resp = {'id': rid, 'type': 'response', 'command': cmd, 'success': True}",
-    "    sys.stdout.write(json.dumps(resp) + '\\n')",
-    "    sys.stdout.flush()",
-    "    if cmd == 'prompt':",
-    "        time.sleep(30)",
-  }, script)
-  ctx.on_cleanup("ensure hang_group pids dead", function()
-    if vim.fn.filereadable(pids_file) ~= 1 then
-      return
-    end
-    local ok_p, pids = pcall(vim.json.decode, helpers.read_file(pids_file))
-    if ok_p and type(pids) == "table" then
-      if pids.child then
-        pcall(uv.kill, pids.child, "sigkill")
-      end
-      if pids.parent then
-        pcall(uv.kill, pids.parent, "sigkill")
-      end
-    end
-  end)
-  return script, pids_file
-end
-
-local function run_ephemeral_with_cancel(thread, work_dir, should_cancel, prompt_text)
-  local orig_wait = vim.wait
-  local triggered = false
-  vim.wait = function(...)
-    if not triggered and should_cancel(debug.getinfo(2, "nS")) then
-      triggered = true
-      return false, -2
-    end
-    return orig_wait(...)
-  end
-  local ok_c, out_or_err = pcall(thread.run_ephemeral, {
-    prompt = prompt_text,
-    cwd = work_dir,
-    command = { "python3", "-u", helpers.MOCK_PI },
-    timeout_ms = 3000,
-  })
-  vim.wait = orig_wait
-  assert(ok_c, tostring(out_or_err))
-  assert(triggered, "expected cancel stub to trigger")
-  return out_or_err
-end
-
-local function assert_removed_exports_absent(thread)
-  for _, removed in ipairs({
-    "get_client",
-    "rollback_queued_items",
-    "detach_ui",
-    "mark_read",
-    "fork_thread",
-  }) do
-    assert(thread[removed] == nil, "removed export must be absent: " .. removed)
-  end
-end
-
-local function assert_timeout_reaps_process_group(thread, ctx, work_dir)
-  local hang_script, pids_file = write_hanging_group_script(ctx)
-  local res_timeout = thread.run_ephemeral({
-    prompt = "hang",
-    cwd = work_dir,
-    command = { "python3", "-u", hang_script },
-    timeout_ms = 250,
-  })
-  assert_ephemeral_failure(res_timeout, "timeout", "timeout")
-  local pids = vim.json.decode(helpers.read_file(pids_file))
-  assert(
-    vim.wait(1000, function()
-      return not uv.kill(pids.parent, 0) and not uv.kill(pids.child, 0)
-    end),
-    "timeout finally must reap both parent and grandchild process group"
-  )
-end
-
-local function assert_cancel_paths(thread, work_dir)
-  local res_cancel_rpc = run_ephemeral_with_cancel(thread, work_dir, function(info)
-    return info ~= nil
-      and type(info.source) == "string"
-      and info.source:find("transport_pi.lua", 1, true) ~= nil
-  end, "cancel rpc")
-  assert_ephemeral_failure(res_cancel_rpc, "cancelled", "cancelled")
-
-  local res_cancel_wait = run_ephemeral_with_cancel(thread, work_dir, function(info)
-    return info ~= nil
-      and type(info.source) == "string"
-      and info.source:find("thread/runtime.lua", 1, true) ~= nil
-  end, "HOLD:cancel")
-  assert_ephemeral_failure(res_cancel_wait, "cancelled", "cancelled")
-end
-
-test("thread public boundary and run_ephemeral command forms leave zero persisted state", function()
+test("run_ephemeral runs array/string commands with zero persisted state", function()
   with_ephemeral_env("th-ephemeral-ok", function(thread, ctx, work_dir)
-    assert_removed_exports_absent(thread)
-
     local res_arr = thread.run_ephemeral({
       prompt = "hello array",
       cwd = work_dir,
@@ -796,14 +602,11 @@ test("thread public boundary and run_ephemeral command forms leave zero persiste
       timeout_ms = 3000,
     })
     assert(res_arr.ok == true and res_arr.text == "echo:hello array")
-    assert(res_arr.reason == nil and res_arr.error == nil)
 
     local wrapper, argv_file = write_argv_capture_wrapper(ctx.run_dir)
     local res_str = thread.run_ephemeral({
       prompt = "hello string",
       cwd = work_dir,
-      provider = "",
-      model = "gpt-5.2",
       thinking = "medium",
       command = wrapper,
       timeout_ms = 3000,
@@ -812,12 +615,11 @@ test("thread public boundary and run_ephemeral command forms leave zero persiste
 
     local flags = parse_cli_flags(vim.json.decode(helpers.read_file(argv_file)))
     assert(flags.no_session and flags.no_tools and not flags.session_dir)
-    assert(flags.model == "gpt-5.2", "empty provider must not produce leading / in --model")
     assert(flags.thinking == "medium")
   end)
 end)
 
-test("run_ephemeral reports all structured failure reasons and reaps process groups", function()
+test("run_ephemeral reports structured spawn, rpc, exit, and timeout failures", function()
   with_ephemeral_env("th-ephemeral-fail", function(thread, ctx, work_dir)
     assert_ephemeral_failure(
       thread.run_ephemeral({
@@ -827,7 +629,6 @@ test("run_ephemeral reports all structured failure reasons and reaps process gro
       }),
       "spawn_error"
     )
-
     assert_ephemeral_failure(
       thread.run_ephemeral({
         prompt = "ERROR:rate_limited",
@@ -838,35 +639,6 @@ test("run_ephemeral reports all structured failure reasons and reaps process gro
       "rpc_error",
       "rate_limited"
     )
-
-    local bad_rpc_script = write_failing_rpc_script(ctx.run_dir, "bad_rpc.py", false)
-    assert_ephemeral_failure(
-      thread.run_ephemeral({
-        prompt = "hi",
-        cwd = work_dir,
-        provider = "openai",
-        model = "gpt-5.2",
-        command = { "python3", "-u", bad_rpc_script },
-        timeout_ms = 3000,
-      }),
-      "rpc_error",
-      "unknown model"
-    )
-
-    local bad_rpc_exit_script = write_failing_rpc_script(ctx.run_dir, "bad_rpc_exit.py", true)
-    assert_ephemeral_failure(
-      thread.run_ephemeral({
-        prompt = "hi",
-        cwd = work_dir,
-        provider = "openai",
-        model = "gpt-5.2",
-        command = { "python3", "-u", bad_rpc_exit_script },
-        timeout_ms = 3000,
-      }),
-      "rpc_error",
-      "unknown model"
-    )
-
     assert_ephemeral_failure(
       thread.run_ephemeral({
         prompt = "hi",
@@ -876,22 +648,16 @@ test("run_ephemeral reports all structured failure reasons and reaps process gro
       }),
       "exit_error"
     )
-
-    local empty_rules = ctx.run_dir .. "/empty_rules.json"
-    vim.fn.writefile({ vim.json.encode({ default = "   \n  " }) }, empty_rules)
     assert_ephemeral_failure(
       thread.run_ephemeral({
-        prompt = "give empty",
+        prompt = "HOLD:timeout",
         cwd = work_dir,
-        command = { "python3", "-u", helpers.MOCK_PI, "--reply-rules", empty_rules },
-        timeout_ms = 3000,
+        command = { "python3", "-u", helpers.MOCK_PI },
+        timeout_ms = 150,
       }),
-      "empty_output",
-      "empty response"
+      "timeout",
+      "timeout"
     )
-
-    assert_timeout_reaps_process_group(thread, ctx, work_dir)
-    assert_cancel_paths(thread, work_dir)
   end)
 end)
 

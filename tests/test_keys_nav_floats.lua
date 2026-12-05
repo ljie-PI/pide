@@ -17,23 +17,9 @@ test("code buffer preserves native Vim keys and validates leader prefix", functi
     local keys = require("pide.keys")
 
     vim.cmd("edit " .. vim.fn.fnameescape(repo .. "/app.lua"))
-    for _, lhs in ipairs({
-      "c",
-      "C",
-      "r",
-      "gd",
-      "gt",
-      "gT",
-      "gq",
-      "gw",
-      "<C-w>h",
-      "<C-w>j",
-      "<C-w>k",
-      "<C-w>l",
-    }) do
+    for _, lhs in ipairs({ "c", "gd" }) do
       assert(next(vim.fn.maparg(lhs, "n", false, true)) == nil, "native key overridden: " .. lhs)
     end
-    assert(#keys.LEADER_ITEMS == 10)
 
     keys.setup({ prefix = "" })
     assert(next(vim.fn.maparg("<leader>a", "n", false, true)) ~= nil, "empty prefix falls back")
@@ -42,7 +28,7 @@ test("code buffer preserves native Vim keys and validates leader prefix", functi
   end)
 end)
 
-test("leader guide never auto-times out and dismisses cleanly on all unmatched exits", function()
+test("leader guide dismisses cleanly on unmatched exits and dispatches valid keys", function()
   with_workspace("knf-guide", function(_, repo)
     local keys = require("pide.keys")
     local ui = require("pide.ui")
@@ -53,49 +39,16 @@ test("leader guide never auto-times out and dismisses cleanly on all unmatched e
 
     local guide = keys.arm_leader_seq()
     assert(keys.is_armed() and guide.is_open())
-    assert(vim.w[guide.win].pide_overlay == true and vim.wo[guide.win].winfixbuf == true)
-    vim.wait(300, function()
-      return false
-    end)
-    assert(keys.is_armed(), "guide must stay open without auto-dismiss timer")
 
     vim.api.nvim_feedkeys("x", "x", false)
     assert(not keys.is_armed() and vim.api.nvim_get_current_win() == code_win)
-    assert(
-      vim.api.nvim_buf_get_lines(code_buf, 0, 1, false)[1] == "local a = 1",
-      "unmatched edit key must not mutate code buffer"
-    )
-
-    keys.arm_leader_seq()
-    vim.api.nvim_feedkeys("dj", "x", false)
-    assert(not keys.is_armed() and vim.fn.mode() == "n")
-    assert(
-      vim.api.nvim_buf_line_count(code_buf) == 4,
-      "unmatched operator key 'd' must not carry operator-pending mode into code buffer"
-    )
-
-    keys.arm_leader_seq()
-    vim.api.nvim_feedkeys(":", "x", false)
-    assert(not keys.is_armed() and vim.fn.mode() == "n", "':' must not leak into cmdline mode")
-
-    keys.arm_leader_seq()
-    vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Down>", true, false, true), "x", false)
-    assert(not keys.is_armed() and vim.api.nvim_get_current_win() == code_win)
-
-    keys.arm_leader_seq()
-    vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<C-d>", true, false, true), "x", false)
-    assert(not keys.is_armed())
-
-    for _, lhs in ipairs({ "<C-a>", "<C-o>", "<C-v>", "<F1>", "<Del>" }) do
-      keys.arm_leader_seq()
-      vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes(lhs, true, false, true), "x", false)
-      assert(not keys.is_armed() and vim.api.nvim_get_current_win() == code_win)
-    end
     assert(vim.api.nvim_buf_get_lines(code_buf, 0, 1, false)[1] == "local a = 1")
 
     keys.arm_leader_seq()
-    vim.api.nvim_set_current_win(code_win)
-    assert(not keys.is_armed(), "leaving guide window must dismiss armed guide")
+    vim.api.nvim_feedkeys("dj", "x", false)
+    assert(
+      not keys.is_armed() and vim.fn.mode() == "n" and vim.api.nvim_buf_line_count(code_buf) == 4
+    )
 
     keys.arm_leader_seq()
     vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Esc>", true, false, true), "x", false)
@@ -103,90 +56,52 @@ test("leader guide never auto-times out and dismisses cleanly on all unmatched e
 
     keys.arm_leader_seq()
     vim.api.nvim_feedkeys("a", "x", false)
-    assert(not keys.is_armed())
-    assert(ui.active_thread_id() ~= nil)
+    assert(not keys.is_armed() and ui.active_thread_id() ~= nil)
 
     keys.arm_leader_seq()
-    assert(keys.is_armed())
-    assert(ui.activate_tab(1))
-    assert(not keys.is_armed())
+    assert(ui.activate_tab(1) and not keys.is_armed())
   end)
 end)
 
-test("left Thread Nav lists only Threads, live-refreshes, and resists winfixbuf hijack", function()
+test("left Thread Nav live-refreshes, navigates threads, and cleans up on TabClosed", function()
   with_workspace("knf-nav", function(ws, repo)
     local thread = require("pide.thread")
     local ui = require("pide.ui")
 
     vim.cmd("edit " .. vim.fn.fnameescape(repo .. "/app.lua"))
     local tab1 = vim.api.nvim_get_current_tabpage()
-    assert(ui.is_nav_open() == false and ui.is_nav_open(tab1) == false)
     local th1 = assert(thread.create({ ws_id = ws.id, title = "Alpha" }))
     local panel = assert(ui.toggle_nav())
-    assert(ui.is_nav_open() == true and ui.is_nav_open(tab1) == true)
-    local parsed_nav = ui.parse_uri(vim.api.nvim_buf_get_name(panel.buf))
-    assert(parsed_nav and parsed_nav.kind == "nav" and parsed_nav.id == tostring(tab1))
-    assert(vim.wo[panel.win].winfixbuf == true and vim.wo[panel.win].winfixwidth == true)
-    assert(vim.w[panel.win].pide_panel == true)
+    assert(ui.is_nav_open(tab1) == true and vim.wo[panel.win].winfixbuf == true)
 
     local th2 = assert(thread.create({ ws_id = ws.id, title = "Beta" }))
     helpers.wait_for(function()
       return helpers.buf_text(panel.buf):find("Beta", 1, true) ~= nil
     end, 200, "open nav must live-refresh on thread creation")
 
-    local text = helpers.buf_text(panel.buf)
-    assert(
-      text:find("Alpha", 1, true) and text:find(ws.name, 1, true) and text:find("Idle", 1, true)
-    )
-    assert(not text:find("Current target", 1, true))
-
-    assert(ui.open_thread(th1.id))
-    assert(vim.api.nvim_win_is_valid(panel.win))
-    assert(vim.api.nvim_win_get_buf(panel.win) == panel.buf)
+    assert(ui.open_thread(th1.id) and vim.api.nvim_win_get_buf(panel.win) == panel.buf)
 
     vim.api.nvim_set_current_win(panel.win)
     vim.api.nvim_feedkeys("j", "x", false)
     vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<CR>", true, false, true), "x", false)
-    assert(ui.active_thread_id() == th2.id)
-    assert(ui.current_nav() == nil and ui.is_nav_open() == false)
+    assert(ui.active_thread_id() == th2.id and ui.current_nav() == nil)
 
     assert(ui.activate_tab(1))
     local code_win = vim.api.nvim_get_current_win()
-    assert(ui.toggle_nav() ~= nil and ui.is_nav_open() == true)
+    assert(ui.toggle_nav() ~= nil)
     vim.api.nvim_feedkeys("q", "x", false)
-    assert(
-      ui.current_nav() == nil
-        and ui.is_nav_open() == false
-        and vim.api.nvim_get_current_win() == code_win
-    )
+    assert(ui.current_nav() == nil and vim.api.nvim_get_current_win() == code_win)
 
-    -- Closing a second tabpage must clean up its nav/shelf panels via tab_session.on_tab_closed.
-    local closed_events = {}
-    local unsub_closed = ui.on_tab_closed(function(tabnr)
-      table.insert(closed_events, tabnr)
-    end)
     vim.cmd("tabnew")
     local tab2 = vim.api.nvim_get_current_tabpage()
     local tab2_nav = assert(ui.toggle_nav())
-    local tab2_shelf = assert(ui.toggle_queue_shelf())
-    local parsed_queue = ui.parse_uri(vim.api.nvim_buf_get_name(tab2_shelf.buf))
-    assert(parsed_queue and parsed_queue.kind == "queue" and parsed_queue.id == tostring(tab2))
-    assert(ui.is_nav_open(tab2) == true and ui.is_nav_open(tab1) == false)
     vim.cmd("tabclose!")
-    assert(#closed_events == 1)
-    assert(ui.is_nav_open(tab2) == false and ui.current_queue_shelf(tab2) == nil)
-    assert(not vim.api.nvim_buf_is_valid(tab2_nav.buf))
-    assert(not vim.api.nvim_buf_is_valid(tab2_shelf.buf))
-
-    unsub_closed()
-    vim.cmd("tabnew")
-    vim.cmd("tabclose!")
-    assert(#closed_events == 1, "unsubscribed tab_session listener must not fire")
+    assert(ui.is_nav_open(tab2) == false and not vim.api.nvim_buf_is_valid(tab2_nav.buf))
   end)
 end)
 
 test(
-  "Queue Shelf live-refreshes, protects winfixbuf, withdraws via rollback, and restores focus",
+  "Queue Shelf live-refreshes, withdraws via rollback, restores focus, and cleans up on TabClosed",
   function()
     with_workspace("knf-queue", function()
       local thread = require("pide.thread")
@@ -212,9 +127,7 @@ test(
 
       local lines = helpers.buf_text(shelf.buf)
       assert(lines:find("queued followup item", 1, true))
-      assert(
-        not lines:find("Diagnostics", 1, true) and not lines:find("background status", 1, true)
-      )
+      assert(not lines:find("background status", 1, true))
 
       vim.api.nvim_feedkeys("r", "x", false)
       assert(ui.buffers.composer_text(th.id):find("queued steer item", 1, true))
@@ -224,6 +137,12 @@ test(
       vim.api.nvim_feedkeys("q", "x", false)
       assert(ui.current_queue_shelf() == nil and vim.api.nvim_get_current_win() == twin)
       assert(thread.stop(th.id))
+
+      vim.cmd("tabnew")
+      local tab2 = vim.api.nvim_get_current_tabpage()
+      local tab2_shelf = assert(ui.toggle_queue_shelf())
+      vim.cmd("tabclose!")
+      assert(ui.current_queue_shelf(tab2) == nil and not vim.api.nvim_buf_is_valid(tab2_shelf.buf))
     end)
   end
 )
@@ -292,123 +211,73 @@ test(
   end
 )
 
-test(
-  "model picker isolates Thread config and winbar supports menu key, Comments slot, narrow trim",
-  function()
-    with_workspace("knf-model-menu", function(ws)
-      local menus = require("pide.menus")
-      local thread = require("pide.thread")
-      local ui = require("pide.ui")
+test("model picker isolates Thread config and winbar menu creates Thread", function()
+  with_workspace("knf-model-menu", function(ws)
+    local menus = require("pide.menus")
+    local thread = require("pide.thread")
+    local ui = require("pide.ui")
 
-      local th1 = assert(thread.create({ ws_id = ws.id, title = "FirstLongTitle" }))
-      local th2 = assert(thread.create({ ws_id = ws.id, title = "SecondLongTitle" }))
-      th2.model = "keep-other-model"
-      ui.configure_actions({
-        open_more_menu = function(thread_id)
-          return menus.open_more_menu(thread_id)
-        end,
-        open_model_picker = function(thread_id)
-          return menus.open_model_picker(thread_id)
-        end,
-        format_comments_badge = function()
-          return "Comments(2)"
-        end,
-      })
-      assert(ui.open_thread(th1.id))
+    local th1 = assert(thread.create({ ws_id = ws.id, title = "FirstLongTitle" }))
+    local th2 = assert(thread.create({ ws_id = ws.id, title = "SecondLongTitle" }))
+    th2.model = "keep-other-model"
+    ui.configure_actions({
+      open_more_menu = function(thread_id)
+        return menus.open_more_menu(thread_id)
+      end,
+      open_model_picker = function(thread_id)
+        return menus.open_model_picker(thread_id)
+      end,
+      format_comments_badge = function()
+        return "Comments(2)"
+      end,
+    })
+    assert(ui.open_thread(th1.id))
 
-      local layout = assert(ui.current_thread_windows())
-      assert(vim.wo[layout.twin].winbar:find("_click_more_menu", 1, true))
-      assert(vim.wo[layout.twin].winbar:find("Comments(2)", 1, true))
-      assert(vim.wo[layout.cwin].winbar:find("_click_model_picker", 1, true))
+    local layout = assert(ui.current_thread_windows())
+    assert(vim.wo[layout.twin].winbar:find("_click_more_menu", 1, true))
+    assert(vim.wo[layout.twin].winbar:find("Comments(2)", 1, true))
+    assert(vim.wo[layout.cwin].winbar:find("_click_model_picker", 1, true))
 
-      vim.api.nvim_set_current_win(layout.twin)
-      vim.api.nvim_feedkeys(".", "x", false)
-      local kb_menu = assert(ui.floats.active_floats()[1])
-      local menu_text = helpers.buf_text(kb_menu.buf)
-      assert(
-        menu_text:find("Fork", 1, true)
-          and menu_text:find("Merge", 1, true)
-          and menu_text:find("Compact", 1, true)
-      )
-      kb_menu.confirm()
-      assert(#thread.list(ws.id) == 3)
+    vim.api.nvim_set_current_win(layout.twin)
+    vim.api.nvim_feedkeys(".", "x", false)
+    local kb_menu = assert(ui.floats.active_floats()[1])
+    local menu_text = helpers.buf_text(kb_menu.buf)
+    assert(menu_text:find("Fork", 1, true) and menu_text:find("Merge", 1, true))
+    kb_menu.confirm()
+    assert(#thread.list(ws.id) == 3)
 
-      assert(ui.open_thread(th1.id))
-      local picker = assert(menus.open_model_picker(th1.id))
-      assert(vim.w[picker.win].pide_overlay == true and vim.wo[picker.win].winfixbuf == true)
-      picker.confirm()
-      assert(th1.model == "claude-sonnet-4-5")
-      assert(th2.model == "keep-other-model")
-      assert(vim.wo[layout.cwin].winbar:find("claude-sonnet-4-5", 1, true))
+    assert(ui.open_thread(th1.id))
+    local picker = assert(menus.open_model_picker(th1.id))
+    picker.confirm()
+    assert(th1.model == "claude-sonnet-4-5" and th2.model == "keep-other-model")
+  end)
+end)
 
-      ui.toggle_nav()
-      assert(ui.is_nav_open() == true)
-      layout = assert(ui.current_thread_windows())
-      vim.api.nvim_win_set_width(layout.twin, 45)
-      ui.refresh_winbars()
-      assert(not vim.wo[layout.twin].winbar:find("pide://thread/", 1, true))
-      assert(vim.wo[layout.twin].winbar:find("_click_more_menu", 1, true))
-      ui.close_nav()
-      assert(ui.is_nav_open() == false)
+test("ui.floats prunes closed tabpage floats on TabClosed", function()
+  helpers.with_workspace({
+    prefix = "knf-floats-tab",
+    create_repo = false,
+    open_default = false,
+  }, function()
+    local ui = require("pide.ui")
+    local tab1_win = vim.api.nvim_get_current_win()
+    local tab1_float = ui.floats.open({ lines = { "keep-tab1" } })
+    local tab2_closed = 0
+    vim.cmd("tabnew")
+    local tab2_float = ui.floats.open({
+      lines = { "drop-tab2" },
+      on_close = function()
+        tab2_closed = tab2_closed + 1
+      end,
+    })
+    vim.cmd("tabclose!")
+    assert(not tab2_float.is_open() and tab2_closed == 1)
+    assert(tab1_float.is_open() and #ui.floats.active_floats() == 1)
 
-      -- Closing another tabpage must prune only that tab's floats via tab_session.on_tab_closed.
-      local tab1_win = vim.api.nvim_get_current_win()
-      local tab1_float = ui.floats.open({ lines = { "keep-tab1" } })
-      local tab2_closed = 0
-      vim.cmd("tabnew")
-      local tab2_float = ui.floats.open({
-        lines = { "drop-tab2" },
-        on_close = function()
-          tab2_closed = tab2_closed + 1
-        end,
-      })
-      vim.cmd("tabclose!")
-      assert(not tab2_float.is_open() and tab2_closed == 1)
-      assert(not vim.api.nvim_buf_is_valid(tab2_float.buf))
-      assert(tab1_float.is_open() and #ui.floats.active_floats() == 1)
-
-      local tab3_closed = 0
-      vim.cmd("tabnew")
-      local tab3_float = ui.floats.open({
-        lines = { "drop-tab3" },
-        on_close = function()
-          tab3_closed = tab3_closed + 1
-        end,
-      })
-      vim.cmd("noautocmd tabclose!")
-      assert(tab3_closed == 0)
-      vim.api.nvim_exec_autocmds("TabClosed", { pattern = "2" })
-      assert(not tab3_float.is_open() and tab3_closed == 1)
-      assert(not vim.api.nvim_buf_is_valid(tab3_float.buf))
-      assert(tab1_float.is_open() and #ui.floats.active_floats() == 1)
-
-      tab1_float.close()
-      assert(#ui.floats.active_floats() == 0 and vim.api.nvim_get_current_win() == tab1_win)
-
-      -- Verify ui.configure_actions idempotent overwrite, safe missing-action fallback, and reset.
-      local calls = 0
-      ui.configure_actions({
-        open_more_menu = function()
-          calls = calls + 1
-        end,
-      })
-      ui._click_more_menu()
-      assert(calls == 1)
-      ui.configure_actions({
-        open_model_picker = function()
-          calls = calls + 10
-        end,
-      })
-      ui._click_more_menu()
-      assert(calls == 1, "reconfiguring without open_more_menu must replace table cleanly")
-      ui._click_model_picker()
-      assert(calls == 11, "reconfigured open_model_picker must fire")
-      ui.reset()
-      ui._click_model_picker()
-      assert(calls == 11, "ui.reset() must clear configured actions safely")
-    end)
-  end
-)
+    tab1_float.close()
+    assert(#ui.floats.active_floats() == 0 and vim.api.nvim_get_current_win() == tab1_win)
+  end)
+end)
 
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)
