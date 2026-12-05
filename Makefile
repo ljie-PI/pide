@@ -1,11 +1,7 @@
 .PHONY: test check format
 
 test:
-	@set -e; \
-	for f in tests/smoke.lua tests/test_*.lua; do \
-		[ -f "$$f" ] || continue; \
-		nvim --headless -u tests/minimal_init.lua -l "$$f"; \
-	done
+	@nvim --headless -u tests/minimal_init.lua -l tests/run.lua
 
 check:
 	luacheck lua plugin tests
