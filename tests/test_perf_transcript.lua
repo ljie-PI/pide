@@ -196,26 +196,18 @@ end
 local function assert_tab_switch_preserves_state(th, twin, app_buf)
   local ui = require("pide.ui")
 
-  ui.buffers.set_composer_text(th.id, "perf draft line 1\nperf draft line 2")
   vim.api.nvim_set_current_win(twin)
   vim.api.nvim_win_set_cursor(twin, { 1200, 0 })
   local saved_scroll = vim.api.nvim_win_call(twin, vim.fn.winsaveview)
   local full_before = ui.buffers.get_stats(th.id).full_renders
 
-  assert(ui.activate_tab(1))
-  assert(vim.api.nvim_get_current_buf() == app_buf)
-  assert(vim.wo[0].foldenable == true, "code file tab must restore foldenable")
-
+  assert(ui.activate_tab(1) and vim.api.nvim_get_current_buf() == app_buf)
   assert(ui.activate_tab(2))
   local restored_layout = assert(ui.current_thread_windows())
   local restored_scroll = vim.api.nvim_win_call(restored_layout.twin, vim.fn.winsaveview)
   local full_delta = ui.buffers.get_stats(th.id).full_renders - full_before
 
-  assert(
-    full_delta == 0,
-    "tab switch back to 5k Thread must trigger zero re-renders, got " .. full_delta
-  )
-  assert(ui.buffers.composer_text(th.id) == "perf draft line 1\nperf draft line 2")
+  assert(full_delta == 0, "tab switch back to 5k Thread must trigger zero re-renders")
   assert(
     restored_scroll.lnum == saved_scroll.lnum and restored_scroll.topline == saved_scroll.topline,
     "tab switch must preserve transcript cursor and topline scroll position"

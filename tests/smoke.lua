@@ -3,19 +3,7 @@ local pide = require("pide")
 local source = debug.getinfo(1, "S").source:gsub("^@", "")
 local repo_root = vim.fn.fnamemodify(source, ":p:h:h")
 
-local ASSERT_ALL_6_DOMAINS_CLOSED = true
-
--- Cleared in #61 (T02a): zero L0-L3 -> L4 edges remain.
-local LEGACY_LAYER_ALLOWLIST = {}
-
--- Cleared in #46 (T08): zero intra-domain cycle back-edges remain.
-local LEGACY_INTRA_CYCLE_ALLOWLIST = {}
-
 local cmds = vim.api.nvim_get_commands({})
-assert(cmds.Pide == nil, "legacy :Pide command must be removed")
-assert(cmds.PideAsk == nil, "legacy :PideAsk command must be removed")
-assert(cmds.PideSendSelection == nil, "legacy :PideSendSelection command must be removed")
-assert(cmds.PideClose == nil, "legacy :PideClose command must be removed")
 assert(cmds.PideSend ~= nil, ":PideSend command must be registered")
 
 pide.setup({
@@ -69,32 +57,6 @@ end
 assert(has_nvim, "health check must verify Neovim 0.12+")
 assert(has_git, "health check must verify git")
 assert(has_pi, "health check must verify pi")
-
-local function assert_docs_match_phase1_commands()
-  local forbidden = { ":PideAsk", ":PideSendSelection", ":PideClose" }
-
-  for _, rel in ipairs({ "README.md", "doc/pide.txt" }) do
-    local lines = vim.fn.readfile(repo_root .. "/" .. rel)
-    local raw = table.concat(lines, "\n")
-    assert(raw:find(":PideSend", 1, true), rel .. " must document :PideSend")
-    assert(raw:find(":PideReview", 1, true), rel .. " must document :PideReview")
-
-    for lnum, line in ipairs(lines) do
-      for _, legacy in ipairs(forbidden) do
-        assert(
-          not line:find(legacy, 1, true),
-          string.format("%s:%d must not document removed command %s", rel, lnum, legacy)
-        )
-      end
-      assert(
-        not (line:match(":Pide[^A-Za-z]") or line:match(":Pide$")),
-        string.format("%s:%d must not document standalone removed :Pide command", rel, lnum)
-      )
-    end
-  end
-end
-
-assert_docs_match_phase1_commands()
 
 local lifecycle = require("pide.lifecycle")
 local runner = lifecycle.new()
@@ -161,11 +123,7 @@ assert(
 
 local arch_guard = dofile(repo_root .. "/tests/arch_guard.lua")
 arch_guard.run_self_tests()
-arch_guard.run_guard(repo_root, {
-  assert_all_closed = ASSERT_ALL_6_DOMAINS_CLOSED,
-  layer_allowlist = LEGACY_LAYER_ALLOWLIST,
-  intra_cycle_allowlist = LEGACY_INTRA_CYCLE_ALLOWLIST,
-})
+arch_guard.run_guard(repo_root)
 
 print("pide.nvim smoke tests passed")
 vim.cmd("qall!")

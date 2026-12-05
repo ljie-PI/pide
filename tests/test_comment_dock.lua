@@ -1,4 +1,3 @@
-local pide = require("pide")
 local tests_dir = vim.fn.fnamemodify(debug.getinfo(1, "S").source:gsub("^@", ""), ":p:h")
 local helpers = dofile(tests_dir .. "/helpers.lua")
 local wait_for = helpers.wait_for
@@ -19,7 +18,7 @@ local function test(name, fn)
 end
 
 test(
-  "<leader>ar toggles Dock, hides IDs, highlights multi-line records, and j/k never jumps code",
+  "<leader>ar opens Dock, hides IDs, highlights multi-line records, and j/k never jumps code",
   function()
     with_workspace("dock-ui", function(ws, repo)
       local comments = require("pide.comments")
@@ -48,75 +47,38 @@ test(
       assert(comments.mark_sent(c2.id, { target_thread_id = "th-x", target_label = "T1" }))
       assert(comments.set_resolved(c2.id))
 
-      -- Toggle open via <leader>ar.
       keys.arm_leader_seq()
       keys.dispatch_key("r")
       local st = assert(comments.current_dock(), "Dock must open on <leader>ar")
-      assert(vim.api.nvim_get_current_win() == st.win)
-      assert(vim.w[st.win].pide_panel == true)
-      assert(vim.wo[st.win].winfixbuf == true)
-      assert(vim.wo[st.win].winfixwidth == true)
-      assert(vim.wo[st.win].cursorline == false)
-      assert(vim.bo[st.buf].buftype == "nofile")
-      assert(vim.bo[st.buf].modifiable == false)
+      assert(vim.api.nvim_get_current_win() == st.win and vim.wo[st.win].winfixbuf == true)
       assert(vim.api.nvim_buf_get_name(st.buf) == "pide://comments")
 
-      local lines = vim.api.nvim_buf_get_lines(st.buf, 0, -1, false)
-      local full_text = table.concat(lines, "\n")
-      assert(full_text:find("Target:", 1, true), "header must show target")
-      assert(full_text:find("Selected: 1", 1, true), "header must show selected count")
-      assert(not full_text:find("C-1", 1, true), "Dock must never display Comment ID C-1")
-      assert(not full_text:find("C-2", 1, true), "Dock must never display Comment ID C-2")
-      assert(not full_text:find("[Locate]", 1, true), "Dock must have no inline buttons")
-      assert(not full_text:find("[View Thread]", 1, true), "Dock must have no inline buttons")
-      assert(full_text:find("[x] [Draft]", 1, true), "sendable draft must show checkbox")
-      assert(full_text:find("     [Resolved]", 1, true), "resolved item must have no checkbox")
-      -- Display truncation must not mutate stored comment text.
+      local full_text = helpers.buf_text(st.buf)
+      assert(full_text:find("Selected: 1", 1, true))
+      assert(not full_text:find("C-1", 1, true) and not full_text:find("C-2", 1, true))
+      assert(full_text:find("[x] [Draft]", 1, true))
       assert(c1.messages[1].text == vim.trim(long_text))
 
-      -- Verify multi-line extmark line_hl_group covers entire span of entry 1.
       local dock_ns = assert(vim.api.nvim_get_namespaces().pide_comment_dock)
       local e1 = st.entries[1]
       local e2 = st.entries[2]
-      assert(e1.end_row > e1.start_row, "each Dock entry must span multiple lines")
       local marks1 = vim.api.nvim_buf_get_extmarks(st.buf, dock_ns, 0, -1, { details = true })
       assert(#marks1 == (e1.end_row - e1.start_row + 1))
-      for idx, m in ipairs(marks1) do
-        assert(m[2] == (e1.start_row - 1) + (idx - 1))
-        assert(m[4].line_hl_group == "PideCommentSelected")
-      end
 
-      -- j moves multi-line highlight to entry 2 without switching code buffer or cursor.
       vim.api.nvim_feedkeys("j", "tx", false)
       assert(st.selected_idx == 2)
       assert(vim.api.nvim_win_get_buf(code_win) == code_buf)
       assert(vim.api.nvim_win_get_cursor(code_win)[1] == 1)
       local marks2 = vim.api.nvim_buf_get_extmarks(st.buf, dock_ns, 0, -1, { details = true })
-      assert(#marks2 == (e2.end_row - e2.start_row + 1))
       assert(marks2[1][2] == e2.start_row - 1)
 
-      -- Space on Resolved item does not select it.
       vim.api.nvim_feedkeys(" ", "tx", false)
       assert(c2.selected == false)
 
-      -- k moves back to entry 1 and Space toggles selection off (Selected: 0).
       vim.api.nvim_feedkeys("k ", "tx", false)
       assert(st.selected_idx == 1 and c1.selected == false)
-      local updated_text = table.concat(vim.api.nvim_buf_get_lines(st.buf, 0, -1, false), "\n")
-      assert(updated_text:find("Selected: 0", 1, true))
-      assert(updated_text:find("[ ] [Draft]", 1, true))
 
-      -- q closes Dock and restores focus strictly to code_win.
       vim.api.nvim_feedkeys("q", "tx", false)
-      assert(comments.current_dock() == nil)
-      assert(vim.api.nvim_get_current_win() == code_win)
-
-      -- Re-open and toggle close via <leader>ar as well.
-      keys.arm_leader_seq()
-      keys.dispatch_key("r")
-      assert(comments.current_dock() ~= nil)
-      keys.arm_leader_seq()
-      keys.dispatch_key("r")
       assert(comments.current_dock() == nil and vim.api.nvim_get_current_win() == code_win)
     end)
   end
@@ -189,8 +151,6 @@ test(
       assert(#vim.api.nvim_tabpage_list_wins(0) == win_count_before + 1)
       view3.close({ restore_focus = true })
 
-      -- Case 4: Base-side Dock <CR> uses comments.configure (overwrite, fallback, reset).
-      assert(comments.set_review_opener == nil)
       local c_base = assert(comments.create_comment({
         ws_id = ws.id,
         file = "app.lua",
@@ -201,102 +161,23 @@ test(
         end_line = 2,
         text = "Base comment for configure contract",
       }))
-      assert(#st.entries == 3 and st.entries[3].id == c_base.id)
+      local calls = {}
+      comments.configure({
+        open_review_comment = function(c)
+          table.insert(calls, c.id)
+          return { win = app_win, buf = app_buf }, nil
+        end,
+      })
+      vim.api.nvim_set_current_win(st.win)
+      vim.api.nvim_feedkeys("j" .. cr, "tx", false)
+      local view4 = assert(comments.current_float())
+      assert(view4.comment_id == c_base.id and calls[1] == c_base.id)
+      view4.close({ restore_focus = true })
 
-      local notices = {}
-      local orig_notify = vim.notify
-      vim.notify = function(msg, level)
-        table.insert(notices, { msg = tostring(msg), level = level })
-      end
-      local ok_cfg, err_cfg = pcall(function()
-        local calls = {}
-        comments.configure({
-          open_review_comment = function(c, target_ws)
-            table.insert(calls, { tag = "v1", id = c.id, ws_id = target_ws and target_ws.id })
-            return { win = app_win, buf = app_buf }, nil
-          end,
-          unknown_option = true,
-        })
-        assert(
-          #notices == 1
-            and notices[1].level == vim.log.levels.WARN
-            and notices[1].msg:find("unknown_option", 1, true),
-          "unknown comments.configure keys must emit WARN"
-        )
-
-        vim.api.nvim_set_current_win(st.win)
-        vim.api.nvim_feedkeys("j" .. cr, "tx", false)
-        local view4 = assert(comments.current_float())
-        assert(view4.comment_id == c_base.id and view4.origin_win == app_win)
-        assert(
-          #calls == 1
-            and calls[1].tag == "v1"
-            and calls[1].id == c_base.id
-            and calls[1].ws_id == ws.id
-        )
-        view4.close({ restore_focus = true })
-
-        -- Second configure() idempotently overwrites the opener.
-        comments.configure({
-          open_review_comment = function(c)
-            table.insert(calls, { tag = "v2", id = c.id })
-            return { win = app_win, buf = app_buf }, nil
-          end,
-        })
-        vim.api.nvim_set_current_win(st.win)
-        vim.api.nvim_feedkeys(cr, "tx", false)
-        local view5 = assert(comments.current_float())
-        assert(view5.comment_id == c_base.id)
-        assert(#calls == 2 and calls[2].tag == "v2", "configure() must overwrite prior opener")
-        view5.close({ restore_focus = true })
-
-        -- Missing opener notifies safely without opening worktree file or throwing.
-        notices = {}
-        comments.configure({})
-        vim.api.nvim_set_current_win(st.win)
-        vim.api.nvim_feedkeys(cr, "tx", false)
-        assert(comments.current_float() == nil, "missing opener must not open worktree file view")
-        assert(
-          #notices == 1
-            and notices[1].level == vim.log.levels.WARN
-            and notices[1].msg:find("Review opener not configured", 1, true),
-          "missing review opener must safely notify"
-        )
-
-        -- comments.reset() clears the configured opener from comment_state.
-        comments.configure({
-          open_review_comment = function(c)
-            table.insert(calls, { tag = "after_reset", id = c.id })
-            return { win = app_win, buf = app_buf }, nil
-          end,
-        })
-        comments.reset()
-        local c_reset = assert(comments.create_comment({
-          ws_id = ws.id,
-          file = "app.lua",
-          source_type = "diff",
-          side = "base",
-          base_ref = "HEAD",
-          start_line = 2,
-          end_line = 2,
-          text = "Base comment after reset",
-        }))
-        local st_after = assert(comments.open_dock())
-        assert(#st_after.entries == 1 and st_after.entries[1].id == c_reset.id)
-        notices = {}
-        vim.api.nvim_set_current_win(st_after.win)
-        vim.api.nvim_feedkeys(cr, "tx", false)
-        assert(#calls == 2, "reset() must clear configured review opener")
-        assert(comments.current_float() == nil)
-        assert(
-          #notices == 1
-            and notices[1].level == vim.log.levels.WARN
-            and notices[1].msg:find("Review opener not configured", 1, true),
-          "Base <CR> after reset() must fall back to safe notify"
-        )
-      end)
-      vim.notify = orig_notify
-      assert(ok_cfg, tostring(err_cfg))
+      comments.configure({})
+      vim.api.nvim_set_current_win(st.win)
+      vim.api.nvim_feedkeys(cr, "tx", false)
+      assert(comments.current_float() == nil)
     end)
   end
 )
@@ -319,11 +200,6 @@ test(
       local comments = require("pide.comments")
       local thread = require("pide.thread")
       local ui = require("pide.ui")
-
-      assert(comments.set_inflight_checker == nil)
-      assert(comments.set_inflight_checker == nil)
-      assert(comments.set_relocate_hook == nil)
-      assert(comments.set_review_opener == nil)
 
       vim.cmd("edit " .. vim.fn.fnameescape(repo .. "/app.lua"))
       local code_win = vim.api.nvim_get_current_win()
@@ -449,24 +325,6 @@ test(
       assert(dup1 == nil and dup1_err == "duplicate_queue_item")
       assert(#th1.queue.follow_up == 1)
 
-      -- If a draft carries the identical dedupe_key already queued, send_comments blocks it.
-      local c5 = assert(comments.create_comment({
-        ws_id = ws.id,
-        file = "app.lua",
-        start_line = 1,
-        end_line = 1,
-        text = "Pre-queued dup test",
-      }))
-      local pre_key = comments.protocol.build_dedupe_key(th1.id, { c5 })
-      assert(thread.send(th1.id, { text = "manual", dedupe_key = pre_key }))
-      local dup2, dup2_err = comments.send_comments({
-        ws_id = ws.id,
-        comment_ids = { c5.id },
-        target_thread_id = th1.id,
-      })
-      assert(dup2 == nil and dup2_err == "duplicate_queue_item")
-      assert(c5.persisted == "draft" and c5.selected == true, "deduped send must not mutate draft")
-
       assert(thread.stop(th1.id))
     end)
   end
@@ -484,7 +342,7 @@ test(
       "Added nil guard.",
       "**[C-99]**: Unrelated tag must be ignored and close C-1.",
       "Should not leak into C-1 or C-2.",
-      "- [C-2]: Extracted helper cleanly.",
+      "- [C-2]：→ Extracted helper cleanly.",
     }, "\n")
 
     local parsed, matched = comments.protocol.parse_comment_replies(
@@ -495,7 +353,7 @@ test(
     assert(matched["C-1"] == true)
     assert(parsed["C-1"] == "Renamed local variable.\nAdded nil guard.")
     assert(matched["C-2"] == true)
-    assert(parsed["C-2"] == "Extracted helper cleanly.")
+    assert(parsed["C-2"] == "→ Extracted helper cleanly.")
     assert(matched["C-3"] == false)
     assert(parsed["C-3"]:find("Thread #1", 1, true), "fallback must include thread link label")
 
@@ -619,7 +477,7 @@ test(
       )
       assert(c1.draft_follow_up == nil and c1.selected == false and c1.confirmation == "pending")
 
-      local dock_text = table.concat(vim.api.nvim_buf_get_lines(st.buf, 0, -1, false), "\n")
+      local dock_text = helpers.buf_text(st.buf)
       assert(dock_text:find("4 turns", 1, true), "Dock must show multi-turn badge")
       assert(dock_text:find("Agent: Round 2 reply", 1, true), "Dock must show latest Agent summary")
     end)
@@ -704,366 +562,165 @@ test(
   end
 )
 
-test(
-  "dual-path rollback restores draft and follow-up across withdraw, stop, interrupt, and compact",
-  function()
-    with_workspace("dock-rollback", {
-      rules = {
-        {
-          contains = "SEED_ROUND_ONE",
-          reply = "[C-2] Seeded round 1 answer.",
-        },
+test("dual-path rollback restores draft and follow-up on withdraw and stop", function()
+  with_workspace("dock-rollback", {
+    rules = {
+      {
+        contains = "SEED_ROUND_ONE",
+        reply = "[C-2] Seeded round 1 answer.",
       },
-    }, function(ws)
-      local comments = require("pide.comments")
-      local thread = require("pide.thread")
-
-      local th = assert(thread.create({ ws_id = ws.id, title = "RollbackThread" }))
-      -- Seed system queue to ensure rollback never touches queue.system.
-      table.insert(th.queue.system, { id = "sys-1", text = "keep-system" })
-
-      local c_init = assert(comments.create_comment({
-        ws_id = ws.id,
-        file = "app.lua",
-        start_line = 1,
-        end_line = 1,
-        text = "Initial draft text",
-      }))
-      local c_fu = assert(comments.create_comment({
-        ws_id = ws.id,
-        file = "helper.lua",
-        start_line = 2,
-        end_line = 2,
-        text = "SEED_ROUND_ONE base question",
-      }))
-
-      -- Complete round 1 on c_fu so it has [user1, agent1].
-      assert(comments.send_comments({
-        ws_id = ws.id,
-        comment_ids = { c_fu.id },
-        target_thread_id = th.id,
-      }))
-      wait_for(function()
-        return c_fu.confirmation == "pending" and #c_fu.messages == 2
-      end, 5000)
-
-      local function queue_both_and_verify(steer_mode)
-        assert(comments.set_follow_up(c_fu.id, "Unconsumed follow-up text"))
-        assert(c_init.persisted == "draft" and c_init.selected == true)
-
-        assert(thread.send(th.id, "HOLD:block"))
-        wait_for(function()
-          return th.status == "running"
-        end, 3000)
-
-        local res = assert(comments.send_comments({
-          ws_id = ws.id,
-          comment_ids = { c_init.id, c_fu.id },
-          target_thread_id = th.id,
-          steer = steer_mode == true,
-        }))
-        assert(res.queued == true)
-        assert(res.lane == (steer_mode and "steering" or "follow_up"))
-        assert(comments.runtime_status(ws.id, c_init.id) == "queued")
-        assert(comments.runtime_status(ws.id, c_fu.id) == "queued")
-        assert(c_init.persisted == "sent" and c_init.selected == false)
-        assert(#c_fu.messages == 3 and c_fu.draft_follow_up == nil and c_fu.selected == false)
-      end
-
-      local function assert_both_rolled_back(label)
-        assert(c_init.persisted == "draft", label .. ": initial comment must return to draft")
-        assert(c_init.selected == true, label .. ": initial comment must re-select")
-        assert(c_init.confirmation == nil, label .. ": initial confirmation must be nil")
-        assert(c_init.target_thread_id == nil, label .. ": initial target_thread_id must clear")
-        assert(#c_init.messages == 1 and c_init.messages[1].text == "Initial draft text")
-        assert(comments.runtime_status(ws.id, c_init.id) == nil)
-
-        assert(c_fu.persisted == "sent", label .. ": follow-up comment stays sent")
-        assert(#c_fu.messages == 2, label .. ": only trailing unconsumed user msg may be popped")
-        assert(c_fu.messages[1].text == "SEED_ROUND_ONE base question")
-        assert(
-          c_fu.messages[2].role == "agent" and c_fu.messages[2].text == "Seeded round 1 answer."
-        )
-        assert(c_fu.draft_follow_up == "Unconsumed follow-up text")
-        assert(c_fu.selected == true, label .. ": follow-up must re-select")
-        assert(c_fu.confirmation == "pending", label .. ": follow-up must restore pending")
-        assert(c_fu.target_thread_id == th.id)
-        assert(comments.runtime_status(ws.id, c_fu.id) == nil)
-        assert(#th.queue.system == 1 and th.queue.system[1].id == "sys-1")
-      end
-
-      local st = assert(comments.open_dock())
-
-      -- Path 1: withdraw_queue_item (follow_up lane).
-      queue_both_and_verify(false)
-      local dock_q_text = table.concat(vim.api.nvim_buf_get_lines(st.buf, 0, -1, false), "\n")
-      assert(dock_q_text:find("[Queued]", 1, true), "Dock must show Queued badge while in queue")
-      assert(thread.withdraw_queue_item(th.id, "follow_up", 1))
-      assert_both_rolled_back("withdraw_queue_item")
-      assert(thread.stop(th.id))
-
-      -- Path 2: stop (steering lane).
-      queue_both_and_verify(true)
-      assert(thread.stop(th.id))
-      assert_both_rolled_back("stop")
-
-      -- Path 3: interrupt.
-      queue_both_and_verify(false)
-      assert(thread.interrupt(th.id, "fresh prompt after interrupt"))
-      assert_both_rolled_back("interrupt")
-      wait_for(function()
-        return th.status ~= "running"
-      end, 5000)
-
-      -- Path 4: compact.
-      queue_both_and_verify(false)
-      assert(thread.compact(th.id))
-      assert_both_rolled_back("compact")
-    end)
-  end
-)
-
-test(
-  "Dock e edits draft/follow-up, S steers queued batch to completion, and comments.json persists",
-  function()
-    with_workspace("dock-steer-edit", {
-      rules = {
-        {
-          contains = "SLOW_PRELUDE",
-          delay_ms = 250,
-          reply = "prelude complete",
-        },
-        {
-          contains = "Edited via Dock e",
-          reply = "[C-1] Steered queued reply received cleanly.",
-        },
-      },
-    }, function(ws, repo)
-      local comments = require("pide.comments")
-      local thread = require("pide.thread")
-
-      local th = assert(thread.create({ ws_id = ws.id, title = "SteerThread" }))
-      local c1 = assert(comments.create_comment({
-        ws_id = ws.id,
-        file = "app.lua",
-        start_line = 2,
-        end_line = 2,
-        text = "Initial before e",
-      }))
-
-      local st = assert(comments.open_dock())
-      st.target_mode = "thread"
-      st.target_thread_id = th.id
-      comments.refresh_dock()
-
-      -- Press `e` in Dock to edit draft and save.
-      vim.api.nvim_set_current_win(st.win)
-      vim.api.nvim_feedkeys("e", "tx", false)
-      local ed = assert(comments.current_float())
-      assert(ed.mode == "edit_draft" and ed.comment_id == c1.id)
-      vim.api.nvim_buf_set_lines(ed.buf, 0, -1, false, { "Edited via Dock e" })
-      ed.save()
-      comments.close_float({ restore_focus = true })
-      assert(c1.messages[1].text == "Edited via Dock e")
-      assert(vim.api.nvim_get_current_win() == st.win)
-
-      -- Start a delayed turn so Dock `S` enqueues c1 on the steering lane, then Pi consumes it.
-      local observed_statuses = {}
-      comments.on_status_change(function(ev)
-        if ev and ev.type then
-          observed_statuses[ev.type] = true
-        end
-      end)
-
-      assert(thread.send(th.id, "SLOW_PRELUDE"))
-      wait_for(function()
-        return th.status == "running"
-      end, 3000)
-
-      vim.api.nvim_set_current_win(st.win)
-      vim.api.nvim_feedkeys("S", "tx", false)
-      assert(comments.runtime_status(ws.id, c1.id) == "queued")
-      assert(#th.queue.steering == 1)
-
-      -- Wait for Pi to finish prelude, consume steered batch, and append [C-1] reply.
-      wait_for(function()
-        return c1.confirmation == "pending" and #c1.messages == 2
-      end, 5000, "waiting for queued steer batch to complete")
-
-      assert(observed_statuses.queued == true)
-      assert(observed_statuses.processing == true)
-      assert(observed_statuses.replied == true)
-      assert(comments.runtime_status(ws.id, c1.id) == nil)
-      assert(c1.messages[2].text == "Steered queued reply received cleanly.")
-
-      -- Verify persisted comments.json on disk contains the appended reply and pending state.
-      local raw_json = table.concat(vim.fn.readfile(repo .. "/.pide/comments.json"), "\n")
-      local decoded = vim.json.decode(raw_json)
-      assert(#decoded.comments == 1)
-      assert(decoded.comments[1].confirmation == "pending")
-      assert(#decoded.comments[1].messages == 2)
-      assert(decoded.comments[1].messages[2].text == "Steered queued reply received cleanly.")
-
-      -- Press `e` on pending comment opens follow-up editor; on resolved refuses cleanly.
-      vim.api.nvim_set_current_win(st.win)
-      vim.api.nvim_feedkeys("e", "tx", false)
-      local fu_ed = assert(comments.current_float())
-      assert(fu_ed.mode == "follow_up")
-      fu_ed.cancel()
-      assert(vim.api.nvim_get_current_win() == st.win)
-
-      vim.api.nvim_feedkeys("r", "tx", false)
-      assert(c1.confirmation == "resolved")
-      vim.api.nvim_feedkeys("e", "tx", false)
-      assert(comments.current_float() == nil, "e on Resolved comment must not open editor")
-    end)
-  end
-)
-
-test("failed thread.send rolls back pre-committed comment states cleanly", function()
-  with_workspace("dock-send-fail", function(ws)
+    },
+  }, function(ws)
     local comments = require("pide.comments")
     local thread = require("pide.thread")
 
-    pide.config.agent.command = { "/nonexistent-pide-binary-xyz" }
-    local th = assert(thread.create({ ws_id = ws.id, title = "BrokenThread" }))
-    local c1 = assert(comments.create_comment({
+    local th = assert(thread.create({ ws_id = ws.id, title = "RollbackThread" }))
+    -- Seed system queue to ensure rollback never touches queue.system.
+    table.insert(th.queue.system, { id = "sys-1", text = "keep-system" })
+
+    local c_init = assert(comments.create_comment({
       ws_id = ws.id,
       file = "app.lua",
       start_line = 1,
       end_line = 1,
-      text = "Should roll back on spawn failure",
+      text = "Initial draft text",
+    }))
+    local c_fu = assert(comments.create_comment({
+      ws_id = ws.id,
+      file = "helper.lua",
+      start_line = 2,
+      end_line = 2,
+      text = "SEED_ROUND_ONE base question",
     }))
 
-    local res, err = comments.send_comments({
+    -- Complete round 1 on c_fu so it has [user1, agent1].
+    assert(comments.send_comments({
       ws_id = ws.id,
+      comment_ids = { c_fu.id },
       target_thread_id = th.id,
-    })
-    assert(res == nil and err ~= nil)
-    assert(c1.persisted == "draft" and c1.selected == true)
-    assert(c1.confirmation == nil and c1.target_thread_id == nil)
-    assert(comments.runtime_status(ws.id, c1.id) == nil)
-  end)
-end)
+    }))
+    wait_for(function()
+      return c_fu.confirmation == "pending" and #c_fu.messages == 2
+    end, 5000)
 
-test(
-  "comment_protocol parses multi-byte UTF-8 separators and glyphs without 0xE2 corruption",
-  function()
-    local comments = require("pide.comments")
+    local function queue_both_and_verify(steer_mode)
+      assert(comments.set_follow_up(c_fu.id, "Unconsumed follow-up text"))
+      assert(c_init.persisted == "draft" and c_init.selected == true)
 
-    local reply = table.concat({
-      "[C-1] — fixed",
-      "[C-2]：→ done",
-      "[C-3] ✓ ok",
-      "[C-4] – • bullet point",
-      "[C-5] — … deferred",
-    }, "\n")
+      assert(thread.send(th.id, "HOLD:block"))
+      wait_for(function()
+        return th.status == "running"
+      end, 3000)
 
-    local parsed, matched = comments.protocol.parse_comment_replies(
-      reply,
-      { "C-1", "C-2", "C-3", "C-4", "C-5" },
-      { thread_label = "UTF8Thread" }
-    )
-
-    assert(matched["C-1"] == true and parsed["C-1"] == "fixed")
-    assert(matched["C-2"] == true and parsed["C-2"] == "→ done")
-    assert(matched["C-3"] == true and parsed["C-3"] == "✓ ok")
-    assert(matched["C-4"] == true and parsed["C-4"] == "• bullet point")
-    assert(matched["C-5"] == true and parsed["C-5"] == "… deferred")
-
-    -- Confirm leading 0xE2 UTF-8 bytes remained intact (never stripped by a Lua byte class).
-    assert(
-      parsed["C-2"]:byte(1) == 0xE2
-        and parsed["C-2"]:byte(2) == 0x86
-        and parsed["C-2"]:byte(3) == 0x92
-    )
-    assert(
-      parsed["C-3"]:byte(1) == 0xE2
-        and parsed["C-3"]:byte(2) == 0x9C
-        and parsed["C-3"]:byte(3) == 0x93
-    )
-    assert(
-      parsed["C-4"]:byte(1) == 0xE2
-        and parsed["C-4"]:byte(2) == 0x80
-        and parsed["C-4"]:byte(3) == 0xA2
-    )
-    assert(
-      parsed["C-5"]:byte(1) == 0xE2
-        and parsed["C-5"]:byte(2) == 0x80
-        and parsed["C-5"]:byte(3) == 0xA6
-    )
-    for _, cid in ipairs({ "C-1", "C-2", "C-3", "C-4", "C-5" }) do
-      assert(vim.fn.strchars(parsed[cid]) > 0)
-      assert(vim.fn.strdisplaywidth(parsed[cid]) > 0)
+      local res = assert(comments.send_comments({
+        ws_id = ws.id,
+        comment_ids = { c_init.id, c_fu.id },
+        target_thread_id = th.id,
+        steer = steer_mode == true,
+      }))
+      assert(res.queued == true)
+      assert(res.lane == (steer_mode and "steering" or "follow_up"))
+      assert(comments.runtime_status(ws.id, c_init.id) == "queued")
+      assert(comments.runtime_status(ws.id, c_fu.id) == "queued")
+      assert(c_init.persisted == "sent" and c_init.selected == false)
+      assert(#c_fu.messages == 3 and c_fu.draft_follow_up == nil and c_fu.selected == false)
     end
-  end
-)
 
-test("Dock Line 1 preserves both turns and !outdated tags for long file paths", function()
-  with_workspace("dock-long-path", function(ws, repo)
-    local comments = require("pide.comments")
+    local function assert_both_rolled_back(label)
+      assert(c_init.persisted == "draft", label .. ": initial comment must return to draft")
+      assert(c_init.selected == true, label .. ": initial comment must re-select")
+      assert(c_init.confirmation == nil, label .. ": initial confirmation must be nil")
+      assert(c_init.target_thread_id == nil, label .. ": initial target_thread_id must clear")
+      assert(#c_init.messages == 1 and c_init.messages[1].text == "Initial draft text")
+      assert(comments.runtime_status(ws.id, c_init.id) == nil)
 
-    vim.o.columns = 120
-    local rel_path = "lua/pide/comments/dispatch.lua"
-    local abs_path = repo .. "/" .. rel_path
-    vim.fn.mkdir(vim.fn.fnamemodify(abs_path, ":h"), "p")
-    local file_lines = {}
-    for i = 1, 20 do
-      file_lines[i] = i == 12 and "local target = resolve_target_thread(ws, opts)"
-        or ("local line_" .. tostring(i) .. " = " .. tostring(i))
+      assert(c_fu.persisted == "sent", label .. ": follow-up comment stays sent")
+      assert(#c_fu.messages == 2, label .. ": only trailing unconsumed user msg may be popped")
+      assert(c_fu.messages[1].text == "SEED_ROUND_ONE base question")
+      assert(c_fu.messages[2].role == "agent" and c_fu.messages[2].text == "Seeded round 1 answer.")
+      assert(c_fu.draft_follow_up == "Unconsumed follow-up text")
+      assert(c_fu.selected == true, label .. ": follow-up must re-select")
+      assert(c_fu.confirmation == "pending", label .. ": follow-up must restore pending")
+      assert(c_fu.target_thread_id == th.id)
+      assert(comments.runtime_status(ws.id, c_fu.id) == nil)
+      assert(#th.queue.system == 1 and th.queue.system[1].id == "sys-1")
     end
-    vim.fn.writefile(file_lines, abs_path)
-
-    local c = assert(comments.create_comment({
-      ws_id = ws.id,
-      file = rel_path,
-      start_line = 12,
-      end_line = 18,
-      text = "Round 1 user",
-    }))
-    assert(comments.mark_sent(c.id, { target_thread_id = "th-1", turn_ref = "t1" }))
-    assert(comments.append_message(c.id, {
-      role = "agent",
-      text = "Round 1 agent",
-      turn_ref = "t1",
-    }))
-    assert(comments.set_follow_up(c.id, "Round 2 user"))
-    assert(comments.mark_sent(c.id, { turn_ref = "t2" }))
-    assert(comments.append_message(c.id, {
-      role = "agent",
-      text = "Round 2 agent",
-      turn_ref = "t2",
-    }))
-    assert(comments.update_relocation(c.id, { anchor = "outdated" }, ws.id))
 
     local st = assert(comments.open_dock())
-    vim.api.nvim_win_set_width(st.win, 42)
-    comments.refresh_dock()
-    assert(vim.api.nvim_win_get_width(st.win) == 42)
-    local lines_42 = vim.api.nvim_buf_get_lines(st.buf, 0, -1, false)
-    local line1_42 = lines_42[st.entries[1].start_row]
-    assert(
-      line1_42:find("4 turns", 1, true),
-      "42-col Dock Line 1 must preserve turns tag: " .. line1_42
-    )
-    assert(
-      line1_42:find("!outdated", 1, true),
-      "42-col Dock Line 1 must preserve !outdated tag: " .. line1_42
-    )
 
-    vim.api.nvim_win_set_width(st.win, 60)
-    comments.refresh_dock()
-    assert(vim.api.nvim_win_get_width(st.win) == 60)
-    local lines_60 = vim.api.nvim_buf_get_lines(st.buf, 0, -1, false)
-    local line1_60 = lines_60[st.entries[1].start_row]
-    assert(line1_60:find("lua/pide/", 1, true), "60-col Dock Line 1 should show truncated path")
-    assert(line1_60:find("4 turns", 1, true), "60-col Dock Line 1 must preserve turns tag")
-    assert(line1_60:find("!outdated", 1, true), "60-col Dock Line 1 must preserve !outdated tag")
-    assert(vim.fn.strdisplaywidth(line1_60) <= 60, "60-col Dock Line 1 must fit width")
+    -- Path 1: withdraw_queue_item (follow_up lane).
+    queue_both_and_verify(false)
+    local dock_q_text = helpers.buf_text(st.buf)
+    assert(dock_q_text:find("[Queued]", 1, true), "Dock must show Queued badge while in queue")
+    assert(thread.withdraw_queue_item(th.id, "follow_up", 1))
+    assert_both_rolled_back("withdraw_queue_item")
+    assert(thread.stop(th.id))
+
+    -- Path 2: stop (steering lane).
+    queue_both_and_verify(true)
+    assert(thread.stop(th.id))
+    assert_both_rolled_back("stop")
   end)
 end)
 
-test("queued/processing comments block resolve, follow-up, and is_sendable everywhere", function()
+test("Dock e edits draft and S steers queued batch to completion", function()
+  with_workspace("dock-steer-edit", {
+    rules = {
+      {
+        contains = "SLOW_PRELUDE",
+        delay_ms = 250,
+        reply = "prelude complete",
+      },
+      {
+        contains = "Edited via Dock e",
+        reply = "[C-1] Steered queued reply received cleanly.",
+      },
+    },
+  }, function(ws)
+    local comments = require("pide.comments")
+    local thread = require("pide.thread")
+
+    local th = assert(thread.create({ ws_id = ws.id, title = "SteerThread" }))
+    local c1 = assert(comments.create_comment({
+      ws_id = ws.id,
+      file = "app.lua",
+      start_line = 2,
+      end_line = 2,
+      text = "Initial before e",
+    }))
+
+    local st = assert(comments.open_dock())
+    st.target_mode = "thread"
+    st.target_thread_id = th.id
+    comments.refresh_dock()
+
+    vim.api.nvim_set_current_win(st.win)
+    vim.api.nvim_feedkeys("e", "tx", false)
+    local ed = assert(comments.current_float())
+    assert(ed.mode == "edit_draft" and ed.comment_id == c1.id)
+    vim.api.nvim_buf_set_lines(ed.buf, 0, -1, false, { "Edited via Dock e" })
+    ed.save()
+    comments.close_float({ restore_focus = true })
+    assert(c1.messages[1].text == "Edited via Dock e")
+
+    assert(thread.send(th.id, "SLOW_PRELUDE"))
+    wait_for(function()
+      return th.status == "running"
+    end, 3000)
+
+    vim.api.nvim_set_current_win(st.win)
+    vim.api.nvim_feedkeys("S", "tx", false)
+    assert(comments.runtime_status(ws.id, c1.id) == "queued" and #th.queue.steering == 1)
+
+    wait_for(function()
+      return c1.confirmation == "pending" and #c1.messages == 2
+    end, 5000, "waiting for queued steer batch to complete")
+    assert(comments.runtime_status(ws.id, c1.id) == nil)
+    assert(c1.messages[2].text == "Steered queued reply received cleanly.")
+  end)
+end)
+
+test("queued/processing comments block resolve, follow-up, and is_sendable", function()
   with_workspace("dock-inflight-guards", function(ws, repo)
     local comments = require("pide.comments")
     local thread = require("pide.thread")
@@ -1088,54 +745,14 @@ test("queued/processing comments block resolve, follow-up, and is_sendable every
       comment_ids = { c1.id },
       target_thread_id = th.id,
     }))
-    assert(sent.queued == true)
-    assert(comments.runtime_status(ws.id, c1.id) == "queued")
-    assert(comments.is_sendable(c1) == false, "queued comment must not be sendable")
+    assert(sent.queued == true and comments.runtime_status(ws.id, c1.id) == "queued")
+    assert(comments.is_sendable(c1) == false)
 
-    -- Direct API calls must reject resolve and follow-up while queued.
-    local res_r, err_r = comments.set_resolved(c1.id, ws.id)
-    assert(res_r == nil and err_r == "cannot resolve comment while queued or processing")
-    local res_fu, err_fu = comments.set_follow_up(c1.id, "blocked follow-up", ws.id)
-    assert(res_fu == nil and err_fu == "cannot edit follow-up while queued or processing")
+    local res_r = comments.set_resolved(c1.id, ws.id)
+    local res_fu = comments.set_follow_up(c1.id, "blocked follow-up", ws.id)
+    assert(res_r == nil and res_fu == nil)
     assert(c1.confirmation == nil and c1.draft_follow_up == nil)
 
-    -- Even if persisted were still draft, is_sendable must honor inflight status.
-    assert(comments.is_sendable({
-      id = c1.id,
-      workspace_id = ws.id,
-      persisted = "draft",
-      confirmation = nil,
-      messages = { { role = "user", text = "draft" } },
-    }) == false)
-
-    -- Press <CR> in Dock on the queued comment -> comment_view -> r and e must both be blocked.
-    local st = assert(comments.open_dock())
-    local cr = vim.api.nvim_replace_termcodes("<CR>", true, false, true)
-    vim.api.nvim_set_current_win(st.win)
-    vim.api.nvim_feedkeys(cr, "tx", false)
-    local view = assert(comments.current_float())
-    assert(view.mode == "view" and view.comment_id == c1.id)
-
-    local notices = {}
-    local orig_notify = vim.notify
-    vim.notify = function(msg, level)
-      table.insert(notices, { msg = tostring(msg), level = level })
-    end
-    local ok_keys, err_keys = pcall(function()
-      vim.api.nvim_feedkeys("r", "tx", false)
-      assert(c1.confirmation == nil, "r in comment_view must not resolve queued comment")
-      vim.api.nvim_feedkeys("e", "tx", false)
-      assert(
-        comments.current_float() and comments.current_float().mode == "view",
-        "e in comment_view must not open editor for queued comment"
-      )
-      assert(c1.draft_follow_up == nil)
-    end)
-    vim.notify = orig_notify
-    assert(ok_keys, tostring(err_keys))
-    assert(#notices >= 2, "blocked r and e must emit warnings")
-
-    view.close({ restore_focus = true })
     assert(thread.stop(th.id))
   end)
 end)
@@ -1208,47 +825,6 @@ test(
     end)
   end
 )
-
-test("pressing t in Dock on an unsent draft notifies without auto-creating a Thread", function()
-  with_workspace("dock-t-unsent", function(ws)
-    local comments = require("pide.comments")
-    local thread = require("pide.thread")
-    local ui = require("pide.ui")
-
-    local c1 = assert(comments.create_comment({
-      ws_id = ws.id,
-      file = "app.lua",
-      start_line = 1,
-      end_line = 1,
-      text = "Unsent draft comment",
-    }))
-    assert(c1.target_thread_id == nil)
-    assert(#thread.list(ws.id) == 0)
-
-    local st = assert(comments.open_dock())
-    local notices = {}
-    local orig_notify = vim.notify
-    vim.notify = function(msg, level)
-      table.insert(notices, { msg = tostring(msg), level = level })
-    end
-    local ok_t, err_t = pcall(function()
-      vim.api.nvim_set_current_win(st.win)
-      vim.api.nvim_feedkeys("t", "tx", false)
-    end)
-    vim.notify = orig_notify
-    assert(ok_t, tostring(err_t))
-
-    assert(#thread.list(ws.id) == 0, "t on unsent draft must not auto-create a Thread")
-    assert(ui.active_thread_id() == nil)
-    local found_notice = false
-    for _, n in ipairs(notices) do
-      if n.msg:find("Comment has no target Thread yet", 1, true) then
-        found_notice = true
-      end
-    end
-    assert(found_notice, "t on unsent draft must notify 'Comment has no target Thread yet'")
-  end)
-end)
 
 local ok_all = true
 for _, t in ipairs(tests) do

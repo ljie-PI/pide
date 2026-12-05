@@ -431,42 +431,4 @@ function M.with_workspace(opts, fn)
   return res_or_err
 end
 
----@class PideTestCommentOpts
----@field ws_id? string
----@field win? integer
----@field start_line? integer
----@field end_line? integer
----@field visual? boolean
----@field text string|string[]
----@field keep_open? boolean
-
----@param opts PideTestCommentOpts
----@return table
-function M.create_comment_via_leader(opts)
-  local comments = require("pide.comments")
-  local keys = require("pide.keys")
-
-  if opts.win then
-    vim.api.nvim_set_current_win(opts.win)
-    vim.api.nvim_win_set_cursor(opts.win, { opts.start_line or 1, 0 })
-  end
-  keys.arm_leader_seq({
-    start_line = opts.start_line,
-    end_line = opts.end_line or opts.start_line,
-    visual = opts.visual == true,
-  })
-  assert(keys.dispatch_key("c"))
-  local editor = assert(comments.current_float(), "expected comment editor float")
-  local lines = type(opts.text) == "table" and opts.text
-    or vim.split(opts.text, "\n", { plain = true })
-  vim.api.nvim_buf_set_lines(editor.buf, 0, -1, false, lines)
-  vim.cmd("PideSend")
-  local view = assert(comments.current_float(), "expected saved comment view float")
-  local created = assert(comments.get(view.comment_id, opts.ws_id))
-  if opts.keep_open ~= true then
-    comments.close_float({ restore_focus = true })
-  end
-  return created
-end
-
 return M

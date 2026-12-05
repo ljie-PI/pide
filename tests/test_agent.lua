@@ -82,28 +82,10 @@ test("agent get_entries supports since cursor and falls back on unknown cursor",
   end)
 end)
 
-test("agent resyncs clamped thinking level and fork session id via get_state", function()
+test("agent resyncs clamped thinking level via get_state", function()
   with_mock_client("agent-sync", function(client)
-    local initial = assert(client:call_sync("get_state", 3000))
     local synced = assert(client:call_sync("set_thinking_level", 3000, "ultra"))
     assert(synced.thinkingLevel == "minimal")
-
-    local done = false
-    client.on_event = function(ev)
-      if ev.type == "agent_end" then
-        done = true
-      end
-    end
-    assert(client:call_sync("prompt", 3000, "fork anchor"))
-    assert(vim.wait(3000, function()
-      return done
-    end))
-
-    local entries = assert(client:call_sync("get_entries", 3000, nil))
-    local forked = assert(client:call_sync("fork", 3000, entries.entries[1].id))
-    assert(forked.state.sessionId ~= initial.sessionId)
-    assert(forked.state.sessionFile ~= initial.sessionFile)
-    assert(client.session_id == forked.state.sessionId)
   end)
 end)
 

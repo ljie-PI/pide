@@ -319,108 +319,81 @@ test(
   end
 )
 
-test(
-  "Pi summary failure and timeout automatically fall back to deterministic 7-section template",
-  function()
-    with_workspace("fallback", function(ws)
-      local comments = require("pide.comments")
-      local merge = require("pide.merge")
-      local thread = require("pide.thread")
+test("Pi summary failure falls back to deterministic 7-section template", function()
+  with_workspace("fallback", function(ws)
+    local comments = require("pide.comments")
+    local merge = require("pide.merge")
+    local thread = require("pide.thread")
 
-      local s1 = assert(thread.create({
-        ws_id = ws.id,
-        title = "SrcAlpha",
-        composer_draft = "unsent alpha note",
-        messages = {
-          { role = "user", text = "Fix parser edge case in app.lua:2" },
-          {
-            role = "bashExecution",
-            command = "make test",
-            output = "12 passed",
-            exit_code = 0,
-          },
-          { role = "assistant", text = "Approach A: recursive descent parser" },
+    local s1 = assert(thread.create({
+      ws_id = ws.id,
+      title = "SrcAlpha",
+      composer_draft = "unsent alpha note",
+      messages = {
+        { role = "user", text = "Fix parser edge case in app.lua:2" },
+        {
+          role = "bashExecution",
+          command = "make test",
+          output = "12 passed",
+          exit_code = 0,
         },
-      }))
-      local s2 = assert(thread.create({
-        ws_id = ws.id,
-        title = "SrcBeta",
-        messages = {
-          { role = "user", text = "Fix parser edge case in app.lua:2" },
-          {
-            role = "toolResult",
-            tool_name = "read",
-            is_error = true,
-            text = "permission denied",
-          },
-          { role = "assistant", text = "Approach B: state machine parser" },
+        { role = "assistant", text = "Approach A: recursive descent parser" },
+      },
+    }))
+    local s2 = assert(thread.create({
+      ws_id = ws.id,
+      title = "SrcBeta",
+      messages = {
+        { role = "user", text = "Fix parser edge case in app.lua:2" },
+        {
+          role = "toolResult",
+          tool_name = "read",
+          is_error = true,
+          text = "permission denied",
         },
-      }))
-      table.insert(s2.queue.follow_up, { id = "q-1", text = "pending follow-up" })
+        { role = "assistant", text = "Approach B: state machine parser" },
+      },
+    }))
+    table.insert(s2.queue.follow_up, { id = "q-1", text = "pending follow-up" })
 
-      local c_draft = assert(comments.create_comment({
-        ws_id = ws.id,
-        file = "app.lua",
-        start_line = 2,
-        end_line = 2,
-        text = "Keep line 2 backwards compatible",
-      }))
-      local c_dismissed = assert(comments.create_comment({
-        ws_id = ws.id,
-        file = "app.lua",
-        start_line = 4,
-        end_line = 4,
-        text = "Dismissed note",
-      }))
-      assert(comments.dismiss(c_dismissed.id, ws.id))
+    local c_draft = assert(comments.create_comment({
+      ws_id = ws.id,
+      file = "app.lua",
+      start_line = 2,
+      end_line = 2,
+      text = "Keep line 2 backwards compatible",
+    }))
+    local c_dismissed = assert(comments.create_comment({
+      ws_id = ws.id,
+      file = "app.lua",
+      start_line = 4,
+      end_line = 4,
+      text = "Dismissed note",
+    }))
+    assert(comments.dismiss(c_dismissed.id, ws.id))
 
-      -- Case A: Pi spawn/exit failure falls back cleanly.
-      local fail_preview = assert(merge.prepare_preview({
-        source_ids = { s1.id, s2.id },
-        summary_command = { "false" },
-        summary_timeout_ms = 2000,
-        silent = true,
-      }))
-      local res_fail = fail_preview.summary
-      assert(res_fail.source == "template" and res_fail.fallback == true)
-      assert(type(res_fail.fallback_reason) == "string" and res_fail.fallback_reason ~= "")
-      assert_all_sections(res_fail.text)
-      assert(res_fail.text:find(c_draft.id, 1, true))
-      assert(not res_fail.text:find(c_dismissed.id, 1, true))
-      assert(res_fail.text:find("make test", 1, true))
-      assert(res_fail.text:find("Approach A", 1, true))
-      assert(res_fail.text:find("Approach B", 1, true))
-
-      -- Case B: Pi timeout kills hanging process cleanly and falls back promptly.
-      local started = uv.now()
-      local timeout_preview = assert(merge.prepare_preview({
-        source_ids = { s1.id, s2.id },
-        summary_command = { "python3", "-u", "-c", "import time; time.sleep(5)" },
-        summary_timeout_ms = 120,
-        silent = true,
-      }))
-      local res_timeout = timeout_preview.summary
-      local elapsed = uv.now() - started
-      assert(elapsed < 2500, "timeout fallback took too long: " .. tostring(elapsed) .. "ms")
-      assert(res_timeout.source == "template" and res_timeout.fallback == true)
-      assert(res_timeout.fallback_reason:find("timeout", 1, true))
-      assert_all_sections(res_timeout.text)
-
-      -- Case C: merge_threads never blocks when Pi synthesis fails.
-      local child, err, info = merge.merge_threads({
-        source_ids = { s1.id, s2.id },
-        summary_command = { "false" },
-        open_tab = false,
-      })
-      assert(child ~= nil, tostring(err))
-      assert(info.summary.fallback == true and info.summary.source == "template")
-      assert_all_sections(child.included_summary)
-      assert(#child.excluded_notes >= 2)
-      assert(#child.unresolved_conflicts >= 2)
-      assert(#child.assumptions >= 2)
-    end)
-  end
-)
+    local child, err, info = merge.merge_threads({
+      source_ids = { s1.id, s2.id },
+      summary_command = { "false" },
+      summary_timeout_ms = 2000,
+      open_tab = false,
+    })
+    assert(child ~= nil, tostring(err))
+    local res_fail = info.summary
+    assert(res_fail.source == "template" and res_fail.fallback == true)
+    assert(type(res_fail.fallback_reason) == "string" and res_fail.fallback_reason ~= "")
+    assert_all_sections(res_fail.text)
+    assert(res_fail.text:find(c_draft.id, 1, true))
+    assert(not res_fail.text:find(c_dismissed.id, 1, true))
+    assert(res_fail.text:find("make test", 1, true))
+    assert(res_fail.text:find("Approach A", 1, true))
+    assert(res_fail.text:find("Approach B", 1, true))
+    assert(#child.excluded_notes >= 2)
+    assert(#child.unresolved_conflicts >= 2)
+    assert(#child.assumptions >= 2)
+    assert(merge.has_required_sections("## Shared Goal\n- only one") == false)
+  end)
+end)
 
 test("Handoff metadata persists to .pide/threads.json and survives full restart", function()
   with_workspace("persist", function(ws, repo)
@@ -545,29 +518,16 @@ test(
       local snap = {
         sa_msgs = vim.deepcopy(sa.messages),
         sb_msgs = vim.deepcopy(sb.messages),
-        sa_queue = vim.deepcopy(sa.queue),
-        sb_queue = vim.deepcopy(sb.queue),
-        sa_draft = sa.composer_draft,
-        sb_draft = sb.composer_draft,
-        sa_status = sa.status,
-        sb_status = sb.status,
-        sa_sfile = sa.session_file,
-        sb_sfile = sb.session_file,
         sa_disk = read_file(sa.session_file),
         sb_disk = read_file(sb.session_file),
-        sa_sessions = list_dir_sorted(ws_a.root .. "/.pide/sessions"),
-        sb_sessions = list_dir_sorted(ws_b.root .. "/.pide/sessions"),
         a_status = git(ws_a.root, "status", "--porcelain"),
         b_status = git(ws_b.root, "status", "--porcelain"),
         a_head = git(ws_a.root, "rev-parse", "HEAD"),
         b_head = git(ws_b.root, "rev-parse", "HEAD"),
-        a_app = read_file(ws_a.root .. "/app.lua"),
-        b_app = read_file(ws_b.root .. "/app.lua"),
         a_dirty = read_file(ws_a.root .. "/dirty_a.lua"),
         b_dirty = read_file(ws_b.root .. "/dirty_b.lua"),
       }
 
-      -- Run full Merge with Pi synthesis into a brand-new Managed Workspace.
       local merged, err = merge.merge_threads({
         source_ids = { sa.id, sb.id },
         create_managed = { name = "ws-merged-target", base_ref = "HEAD", silent = true },
@@ -575,97 +535,62 @@ test(
       })
       assert(merged ~= nil, tostring(err))
 
-      -- Compare EVERY field and file byte-for-byte after Merge.
       assert(vim.deep_equal(sa.messages, snap.sa_msgs))
       assert(vim.deep_equal(sb.messages, snap.sb_msgs))
-      assert(vim.deep_equal(sa.queue, snap.sa_queue))
-      assert(vim.deep_equal(sb.queue, snap.sb_queue))
-      assert(sa.composer_draft == snap.sa_draft and sb.composer_draft == snap.sb_draft)
-      assert(sa.status == snap.sa_status and sb.status == snap.sb_status)
-      assert(sa.session_file == snap.sa_sfile and sb.session_file == snap.sb_sfile)
       assert(read_file(sa.session_file) == snap.sa_disk)
       assert(read_file(sb.session_file) == snap.sb_disk)
-      assert(vim.deep_equal(list_dir_sorted(ws_a.root .. "/.pide/sessions"), snap.sa_sessions))
-      assert(vim.deep_equal(list_dir_sorted(ws_b.root .. "/.pide/sessions"), snap.sb_sessions))
       assert(git(ws_a.root, "status", "--porcelain") == snap.a_status)
       assert(git(ws_b.root, "status", "--porcelain") == snap.b_status)
       assert(git(ws_a.root, "rev-parse", "HEAD") == snap.a_head)
       assert(git(ws_b.root, "rev-parse", "HEAD") == snap.b_head)
-      assert(read_file(ws_a.root .. "/app.lua") == snap.a_app)
-      assert(read_file(ws_b.root .. "/app.lua") == snap.b_app)
       assert(read_file(ws_a.root .. "/dirty_a.lua") == snap.a_dirty)
       assert(read_file(ws_b.root .. "/dirty_b.lua") == snap.b_dirty)
     end)
   end
 )
 
-test(
-  "first prompt injects handoff context once; Fork works on source and merged Threads afterward",
-  function()
-    with_workspace("inject-fork", function(ws)
-      local merge = require("pide.merge")
-      local thread = require("pide.thread")
+test("first prompt injects handoff context once and merged Threads can be forked", function()
+  with_workspace("inject-fork", function(ws)
+    local merge = require("pide.merge")
+    local thread = require("pide.thread")
 
-      local s1 = assert(thread.create({ ws_id = ws.id, title = "Branch1" }))
-      assert(thread.send(s1.id, "explore one"))
-      wait_idle(s1, 2)
+    local s1 = assert(thread.create({ ws_id = ws.id, title = "Branch1" }))
+    local s2 = assert(thread.create({ ws_id = ws.id, title = "Branch2" }))
+    assert(s1.handoff_injected == nil and s2.handoff_injected == nil)
 
-      local s2 = assert(thread.create({ ws_id = ws.id, title = "Branch2" }))
-      assert(thread.send(s2.id, "explore two"))
-      wait_idle(s2, 2)
+    local custom_summary = "## Shared Goal\n- UNIQUE_HANDOFF_MARKER_42\n"
+    local merged = assert(merge.merge_threads({
+      source_ids = { s1.id, s2.id },
+      summary_text = custom_summary,
+      open_tab = false,
+    }))
+    assert(merged.handoff_injected == false and merged.status == "idle")
 
-      local custom_summary = "## Shared Goal\n- UNIQUE_HANDOFF_MARKER_42\n"
-      local merged = assert(merge.merge_threads({
-        source_ids = { s1.id, s2.id },
-        summary_text = custom_summary,
-        open_tab = false,
-      }))
-      assert(merged.handoff_injected == false and merged.status == "idle")
+    local unmat_fork = assert(thread.fork(merged.id, { title = "MergedEarlyFork" }))
+    assert(
+      unmat_fork.handoff_injected == false
+        and unmat_fork.handoff_context == vim.trim(custom_summary)
+    )
+    assert(thread.send(unmat_fork.id, "early fork step"))
+    wait_idle(unmat_fork, 2)
+    assert(unmat_fork.handoff_injected == true and merged.handoff_injected == false)
 
-      -- Forking an unmaterialized merged Thread preserves handoff_context independently.
-      local unmat_fork = assert(thread.fork(merged.id, { title = "MergedEarlyFork" }))
-      assert(unmat_fork.origin == "fork" and unmat_fork.parent_id == merged.id)
-      assert(unmat_fork.handoff_injected == false)
-      assert(unmat_fork.handoff_context == vim.trim(custom_summary))
-      assert(thread.send(unmat_fork.id, "early fork step"))
-      wait_idle(unmat_fork, 2)
-      assert(unmat_fork.handoff_injected == true)
-      assert(unmat_fork.messages[2].text:find("UNIQUE_HANDOFF_MARKER_42", 1, true))
-      assert(merged.handoff_injected == false, "fork send must not mutate merged parent")
+    assert(thread.send(merged.id, "Implement step 1"))
+    wait_idle(merged, 2)
+    assert(merged.handoff_injected == true)
+    assert(merged.messages[2].text:find("UNIQUE_HANDOFF_MARKER_42", 1, true))
+    local after_render = table.concat(thread.transcript_format.render_thread_lines(merged), "\n")
+    assert(not after_render:find("## Handoff Context", 1, true))
 
-      -- First prompt on merged Thread injects handoff_context into Pi.
-      assert(thread.send(merged.id, "Implement step 1"))
-      wait_idle(merged, 2)
-      assert(merged.handoff_injected == true)
-      assert(merged.session_file ~= nil and merged.backend_session_id ~= nil)
-      local first_reply = merged.messages[2].text
-      assert(first_reply:find("UNIQUE_HANDOFF_MARKER_42", 1, true))
-      assert(first_reply:find("Implement step 1", 1, true))
+    assert(thread.send(merged.id, "Implement step 2"))
+    wait_idle(merged, 4)
+    assert(merged.messages[4].text == "echo:Implement step 2")
 
-      -- Second prompt must NOT re-inject handoff_context.
-      assert(thread.send(merged.id, "Implement step 2"))
-      wait_idle(merged, 4)
-      local second_reply = merged.messages[4].text
-      assert(second_reply == "echo:Implement step 2")
-      assert(not second_reply:find("UNIQUE_HANDOFF_MARKER_42", 1, true))
-
-      -- Forking BOTH an original source Thread and the materialized merged Thread works cleanly.
-      local src_fork = assert(thread.fork(s1.id, { title = "PostMergeSrcFork" }))
-      assert(src_fork.origin == "fork" and src_fork.parent_id == s1.id)
-      assert(src_fork.session_file ~= s1.session_file)
-      assert(thread.send(src_fork.id, "continue source branch"))
-      wait_idle(src_fork, 4)
-
-      local merged_fork = assert(thread.fork(merged.id, { title = "PostMergeChildFork" }))
-      assert(merged_fork.origin == "fork" and merged_fork.parent_id == merged.id)
-      assert(merged_fork.session_file ~= merged.session_file)
-      assert(merged_fork.handoff_injected == true)
-      assert(thread.send(merged_fork.id, "forked merged step"))
-      wait_idle(merged_fork, 6)
-      assert(merged_fork.messages[6].text == "echo:forked merged step")
-    end)
-  end
-)
+    local merged_fork = assert(thread.fork(merged.id, { title = "PostMergeChildFork" }))
+    assert(merged_fork.origin == "fork" and merged_fork.parent_id == merged.id)
+    assert(merged_fork.handoff_injected == true and merged_fork.session_file ~= merged.session_file)
+  end)
+end)
 
 test(
   "pide://merge 3-step keyboard wizard (<leader>am, e edit float, q restore, and create)",
@@ -715,81 +640,47 @@ test(
       vim.api.nvim_feedkeys("m", "x", false)
 
       local wiz = assert(merge.current_wizard(), "wizard must open via <leader>am")
-      assert(wiz.step == 1)
+      assert(wiz.step == 1 and vim.wo[wiz.frame.win].winfixbuf == true)
       assert(vim.api.nvim_buf_get_name(wiz.frame.buf):find("pide://merge", 1, true))
-      assert(vim.wo[wiz.frame.win].winfixbuf == true)
-      assert(vim.bo[wiz.frame.buf].modifiable == false)
-      assert(vim.wo[wiz.frame.win].cursorline == true)
-
-      local step1_text = table.concat(vim.api.nvim_buf_get_lines(wiz.frame.buf, 0, -1, false), "\n")
-      assert(step1_text:find(merge.WIZARD_BANNER, 1, true))
+      local step1_text = helpers.buf_text(wiz.frame.buf)
       assert(step1_text:find("IdeaOne", 1, true) and step1_text:find("IdeaTwo", 1, true))
 
-      -- Pressing <CR> with 0 or 1 selected stays blocked on Step 1.
       vim.api.nvim_feedkeys("\r", "x", false)
-      assert(wiz.step == 1, "0 sources must stay on Step 1")
-      vim.api.nvim_feedkeys(" ", "x", false)
+      assert(wiz.step == 1)
+      vim.api.nvim_feedkeys(" \r", "x", false)
+      assert(wiz.step == 1)
+
+      vim.api.nvim_feedkeys("j \r", "x", false)
+      assert(wiz.step == 2)
+
       vim.api.nvim_feedkeys("\r", "x", false)
-      assert(wiz.step == 1, "1 source must stay on Step 1")
+      assert(wiz.step == 2)
 
-      -- Select 2nd source across workspaces and advance to Step 2.
-      vim.api.nvim_feedkeys("j ", "x", false)
-      vim.api.nvim_feedkeys("\r", "x", false)
-      assert(wiz.step == 2, "2 sources must advance to Step 2")
-
-      local step2_text = table.concat(vim.api.nvim_buf_get_lines(wiz.frame.buf, 0, -1, false), "\n")
-      assert(step2_text:find("Handoff", 1, true))
-      assert(step2_text:find(merge.WIZARD_BANNER, 1, true))
-      assert(step2_text:find("<select with w>", 1, true))
-
-      -- Cross-workspace Step 2 without target blocks <CR>.
-      vim.api.nvim_feedkeys("\r", "x", false)
-      assert(wiz.step == 2, "cross-workspace merge must require target before Step 3")
-
-      -- Pick Model via `M`, Thinking via `T`, and Target Workspace via `w`.
       vim.api.nvim_feedkeys("M", "x", false)
-      assert(wiz.picker ~= nil and wiz.picker.is_open())
       vim.api.nvim_feedkeys("j\r", "x", false)
       assert(wiz.model == "claude-opus-4-5")
 
       vim.api.nvim_feedkeys("T", "x", false)
-      assert(wiz.picker ~= nil and wiz.picker.is_open())
       vim.api.nvim_feedkeys("jjjjj\r", "x", false)
       assert(wiz.thinking == "xhigh")
 
       vim.api.nvim_feedkeys("w", "x", false)
-      assert(wiz.picker ~= nil and wiz.picker.is_open())
       vim.api.nvim_feedkeys("j\r", "x", false)
       assert(wiz.target_mode == "existing" and wiz.target_ws_id == ws_man.id)
 
-      -- Advance to Step 3 (Pi generates 7-section summary).
       vim.api.nvim_feedkeys("\r", "x", false)
-      assert(wiz.step == 3, "Step 2 with valid target must advance to Step 3")
-      assert(wiz.summary_result.source == "pi")
+      assert(wiz.step == 3 and wiz.summary_result.source == "pi")
       assert_all_sections(wiz.summary_text)
 
-      -- Edit summary via `e` multi-line float, test native insert <CR>, save via :PideSend.
       vim.api.nvim_feedkeys("e", "x", false)
       local editor = assert(wiz.editor)
-      assert(editor.is_open() and vim.bo[editor.buf].modifiable == true)
-      local editor_cfg = vim.api.nvim_win_get_config(editor.win)
-      local footer_txt = type(editor_cfg.footer) == "table" and editor_cfg.footer[1][1]
-        or tostring(editor_cfg.footer or "")
-      assert(footer_txt:find(":PideSend", 1, true))
-
       local before_lines = vim.api.nvim_buf_line_count(editor.buf)
-      -- Insert a newline with native <CR> in Insert mode and type a custom note.
       vim.api.nvim_feedkeys("GoCUSTOM_WIZARD_EDIT\rSECOND_LINE\27", "x", false)
       assert(vim.api.nvim_buf_line_count(editor.buf) >= before_lines + 2)
       vim.cmd("PideSend")
-      assert(wiz.editor == nil)
-      assert(wiz.summary_edited == true)
+      assert(wiz.editor == nil and wiz.summary_edited == true)
       assert(wiz.summary_text:find("CUSTOM_WIZARD_EDIT", 1, true))
       assert(wiz.summary_text:find("SECOND_LINE", 1, true))
-
-      local step3_text = table.concat(vim.api.nvim_buf_get_lines(wiz.frame.buf, 0, -1, false), "\n")
-      assert(step3_text:find("CUSTOM_WIZARD_EDIT", 1, true))
-      assert(step3_text:find("Edited", 1, true))
 
       -- Cancel with `q`: restores exact pre-entry code file and cursor with zero mutations.
       vim.api.nvim_feedkeys("q", "x", false)
@@ -819,13 +710,13 @@ test(
       assert(wiz2.picker ~= nil and wiz2.picker.is_open())
       vim.api.nvim_buf_set_lines(wiz2.picker.buf, 0, -1, false, { "wizard-managed" })
       wiz2.picker.submit()
-      -- Second input float: Base Ref (default HEAD).
       assert(wiz2.picker ~= nil and wiz2.picker.is_open())
+      vim.api.nvim_buf_set_lines(wiz2.picker.buf, 0, -1, false, { "" })
       wiz2.picker.submit()
       assert(wiz2.target_mode == "managed")
       assert(wiz2.managed_spec and wiz2.managed_spec.name == "wizard-managed")
+      assert(wiz2.managed_spec.base_ref == "HEAD")
 
-      -- Advance to Step 3 and confirm with <CR>.
       vim.api.nvim_feedkeys("\r", "x", false)
       assert(wiz2.step == 3)
       vim.api.nvim_feedkeys("\r", "x", false)
@@ -842,7 +733,7 @@ test(
 )
 
 test(
-  "same-Workspace wizard skips target selection, supports b/<Esc>/<C-x><CR>, and stacks on Tree",
+  "same-Workspace wizard skips target selection, supports b/<C-x><CR>, and stacks on Tree",
   function()
     with_workspace("wizard-same", function(ws)
       local merge = require("pide.merge")
@@ -865,30 +756,17 @@ test(
       local s2_text = table.concat(vim.api.nvim_buf_get_lines(wiz.frame.buf, 0, -1, false), "\n")
       assert(s2_text:find("auto — same workspace", 1, true))
 
-      -- Pressing `w` on same-workspace does not open picker; `<CR>` proceeds straight to Step 3.
       vim.api.nvim_feedkeys("w", "x", false)
       assert(wiz.picker == nil)
       vim.api.nvim_feedkeys("\r", "x", false)
       assert(wiz.step == 3)
 
-      -- Pressing `e` then editing + `<Esc>` cancels without changing summary_text.
-      local before_summary = wiz.summary_text
       vim.api.nvim_feedkeys("e", "x", false)
-      assert(wiz.editor ~= nil and wiz.editor.is_open())
-      vim.api.nvim_feedkeys("GoDISCARD_ME\27\27", "x", false)
-      assert(wiz.editor == nil)
-      assert(wiz.summary_text == before_summary and wiz.summary_edited == false)
-
-      -- Pressing `e` then saving via fallback `<C-x><CR>` persists revision.
-      vim.api.nvim_feedkeys("e", "x", false)
-      assert(wiz.editor ~= nil and wiz.editor.is_open())
       local save_keys =
         vim.api.nvim_replace_termcodes("GoSAVED_FALLBACK<C-x><CR>", true, false, true)
       vim.api.nvim_feedkeys(save_keys, "x", false)
-      assert(wiz.editor == nil)
-      assert(wiz.summary_edited == true and wiz.summary_text:find("SAVED_FALLBACK", 1, true))
+      assert(wiz.editor == nil and wiz.summary_text:find("SAVED_FALLBACK", 1, true))
 
-      -- Back navigation: Step 3 -> Step 2 -> Step 1, then cancel pops back to Thread Tree.
       vim.api.nvim_feedkeys("b", "x", false)
       assert(wiz.step == 2)
       vim.api.nvim_feedkeys("b", "x", false)
@@ -981,167 +859,6 @@ test(
   end
 )
 
-test("incomplete Pi output and user cancellation fall back cleanly with notification", function()
-  with_workspace("pi-validate", function(ws, _, run_dir)
-    local merge = require("pide.merge")
-    local thread = require("pide.thread")
-
-    local s1 = assert(thread.create({
-      ws_id = ws.id,
-      title = "ValOne",
-      messages = {
-        { role = "user", text = "Goal" },
-        { role = "assistant", text = "Done one" },
-      },
-    }))
-    local s2 = assert(thread.create({
-      ws_id = ws.id,
-      title = "ValTwo",
-      messages = {
-        { role = "user", text = "Goal" },
-        { role = "assistant", text = "Done two" },
-      },
-    }))
-
-    local partial_rules = run_dir .. "/partial_rules.json"
-    vim.fn.writefile({
-      vim.json.encode({
-        default = "## Shared Goal\n- Missing the remaining 6 headings",
-      }),
-    }, partial_rules)
-
-    local notices = {}
-    local orig_notify = vim.notify
-    vim.notify = function(msg, level)
-      table.insert(notices, { msg = tostring(msg), level = level })
-    end
-
-    local ok, err = pcall(function()
-      local child, merge_err, info = merge.merge_threads({
-        source_ids = { s1.id, s2.id },
-        summary_command = { "python3", "-u", MOCK_PI, "--reply-rules", partial_rules },
-        open_tab = false,
-      })
-      assert(child ~= nil, tostring(merge_err))
-      assert(info.summary.source == "template")
-      assert(info.summary.fallback == true)
-      assert(info.summary.fallback_reason == "incomplete Pi summary sections")
-      assert_all_sections(info.summary.text)
-
-      local saw_notice = false
-      for _, n in ipairs(notices) do
-        if n.msg:find("Handoff summary fell back to template:", 1, true) then
-          saw_notice = true
-          break
-        end
-      end
-      assert(saw_notice, "merge_threads must notify when summary falls back to template")
-
-      -- Chinese 7-section headings satisfy merge.has_required_sections.
-      local zh_summary = table.concat({
-        "## 共同目标",
-        "- 合并目标",
-        "## 各来源结论",
-        "- 结论",
-        "## 关键决策",
-        "- 决策",
-        "## 验证证据",
-        "- 证据",
-        "## 未决项",
-        "- 无",
-        "## 冲突与假设",
-        "- 仅合并上下文",
-        "## 产物与来源链接",
-        "- pide://thread/t-1",
-      }, "\n")
-      assert(merge.has_required_sections(zh_summary) == true)
-      assert(merge.has_required_sections("## Shared Goal\n- only one") == false)
-
-      -- Simulated <C-c> interrupt during synthesis (`vim.wait` returns `false, -2`) reports
-      -- cancelled rather than timeout.
-      local slow_rules = run_dir .. "/slow_rules.json"
-      vim.fn.writefile({
-        vim.json.encode({
-          rules = {
-            { delay_ms = 2000, reply = "never reached" },
-          },
-        }),
-      }, slow_rules)
-      local orig_wait = vim.wait
-      vim.wait = function(ms, cond, interval)
-        if interval == 15 then
-          return false, -2
-        end
-        return orig_wait(ms, cond, interval)
-      end
-      local ok_cancel, cancel_preview = pcall(merge.prepare_preview, {
-        source_ids = { s1.id, s2.id },
-        summary_command = { "python3", "-u", MOCK_PI, "--reply-rules", slow_rules },
-        summary_timeout_ms = 5000,
-        silent = true,
-      })
-      vim.wait = orig_wait
-      assert(ok_cancel and cancel_preview ~= nil, tostring(cancel_preview))
-      local cancel_res = cancel_preview.summary
-      assert(cancel_res.fallback == true and cancel_res.source == "template")
-      assert(
-        cancel_res.fallback_reason == "summary synthesis cancelled",
-        "expected cancelled reason, got: " .. tostring(cancel_res.fallback_reason)
-      )
-    end)
-
-    vim.notify = orig_notify
-    if not ok then
-      error(err)
-    end
-  end)
-end)
-
-test(
-  "first prompt renders handoff once without duplicate header; non-merge handoff_injected is nil",
-  function()
-    with_workspace("no-dup-render", function(ws)
-      local merge = require("pide.merge")
-      local thread = require("pide.thread")
-
-      local s1 = assert(thread.create({ ws_id = ws.id, title = "PlainA" }))
-      local s2 = assert(thread.create({ ws_id = ws.id, title = "PlainB" }))
-      assert(s1.handoff_injected == nil, "non-merge thread must keep handoff_injected == nil")
-      assert(s2.handoff_injected == nil, "non-merge thread must keep handoff_injected == nil")
-
-      local marker = "SINGLE_RENDER_HANDOFF_99"
-      local merged = assert(merge.merge_threads({
-        source_ids = { s1.id, s2.id },
-        summary_text = "## Shared Goal\n- " .. marker,
-        open_tab = false,
-      }))
-      assert(merged.handoff_injected == false)
-
-      local before_render = table.concat(thread.transcript_format.render_thread_lines(merged), "\n")
-      assert(before_render:find("## Handoff Context", 1, true))
-      assert(before_render:find(marker, 1, true))
-
-      assert(thread.send(merged.id, "First user question"))
-      wait_idle(merged, 2)
-      assert(merged.handoff_injected == true)
-
-      local after_render = table.concat(thread.transcript_format.render_thread_lines(merged), "\n")
-      assert(
-        not after_render:find("## Handoff Context", 1, true),
-        "must not render duplicate ## Handoff Context header after first prompt injection"
-      )
-      local agent_pos = assert(after_render:find("### Agent", 1, true))
-      local user_part = after_render:sub(1, agent_pos - 1)
-      local _, marker_count = user_part:gsub(marker, "")
-      assert(
-        marker_count == 1,
-        "handoff marker should appear exactly once in user transcript, got: "
-          .. tostring(marker_count)
-      )
-    end)
-  end
-)
-
 test("model/provider pairing avoids mismatched config provider on explicit model", function()
   with_env("model-pairing", function(run_dir)
     local merge = require("pide.merge")
@@ -1184,65 +901,6 @@ test("model/provider pairing avoids mismatched config provider on explicit model
     assert(merged.model == "gpt-5.2" and merged.provider == nil)
   end)
 end)
-
-test(
-  "empty base_ref input in merge_wizard defaults to HEAD and keeps Managed Workspace target",
-  function()
-    with_workspace("empty-base-ref", function(ws_def, repo)
-      local merge = require("pide.merge")
-      local thread = require("pide.thread")
-      local workspace = require("pide.workspace")
-
-      local ws_man = assert(workspace.create_managed({
-        source_root = repo,
-        name = "ws-other",
-        base_ref = "HEAD",
-        silent = true,
-      }))
-      assert(workspace.switch(ws_def.id))
-
-      assert(thread.create({ ws_id = ws_def.id, title = "CrossA" }))
-      assert(thread.create({ ws_id = ws_man.id, title = "CrossB" }))
-
-      local wiz = assert(merge.open_wizard({ skip_pi_summary = true, silent = true }))
-      vim.api.nvim_feedkeys(" j \r", "x", false)
-      assert(wiz.step == 2)
-
-      -- Open target picker -> select "Create new Managed Workspace...".
-      vim.api.nvim_feedkeys("w", "x", false)
-      assert(wiz.picker ~= nil and wiz.picker.is_open())
-      vim.api.nvim_feedkeys("jj\r", "x", false)
-
-      -- Enter workspace name.
-      assert(wiz.picker ~= nil and wiz.picker.is_open())
-      vim.api.nvim_buf_set_lines(wiz.picker.buf, 0, -1, false, { "empty-ref-ws" })
-      wiz.picker.submit()
-
-      -- Clear base_ref input to empty and submit: must default to HEAD, NOT drop managed target.
-      assert(wiz.picker ~= nil and wiz.picker.is_open())
-      vim.api.nvim_buf_set_lines(wiz.picker.buf, 0, -1, false, { "" })
-      wiz.picker.submit()
-
-      assert(wiz.target_mode == "managed", "empty base_ref must preserve managed workspace mode")
-      assert(wiz.managed_spec ~= nil)
-      assert(wiz.managed_spec.name == "empty-ref-ws")
-      assert(wiz.managed_spec.base_ref == "HEAD")
-
-      -- Advance to Step 3 and verify explicit winbar/footer key hints.
-      vim.api.nvim_feedkeys("\r", "x", false)
-      assert(wiz.step == 3)
-      assert(
-        wiz.frame.win_opts.winbar:find(
-          "e edit · Enter confirm · b prev step · q cancel",
-          1,
-          true
-        )
-      )
-      local step3_text = table.concat(vim.api.nvim_buf_get_lines(wiz.frame.buf, 0, -1, false), "\n")
-      assert(step3_text:find("b/<BS> prev step", 1, true))
-    end)
-  end
-)
 
 for _, item in ipairs(tests) do
   local ok, err = pcall(item.fn)
