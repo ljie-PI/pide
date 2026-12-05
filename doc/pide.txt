@@ -12,8 +12,7 @@ CONTENTS                                                       *pide-contents*
 4. Keymaps .................................................... |pide-keymaps|
 5. Configuration ............................................... |pide-config|
 6. Storage & Workspaces ....................................... |pide-storage|
-7. Architecture .......................................... |pide-architecture|
-8. Health Check ................................................ |pide-health|
+7. Health Check ................................................ |pide-health|
 
 ==============================================================================
 INTRODUCTION                                                     *pide-intro*
@@ -217,22 +216,6 @@ Each Workspace stores state atomically under `<workspace>/.pide/`:
 `.pide/` is automatically added to Git's local `info/exclude` so it never
 pollutes `git status`. Opening a Workspace already locked by another live
 Neovim process degrades cleanly to read-only mode with a warning.
-
-==============================================================================
-ARCHITECTURE                                               *pide-architecture*
-
-`lua/pide/` enforces a strict 4-layer acyclic module layout via static guard
-(`tests/smoke.lua`):
-
-    L0  config, lifecycle, process, util
-    L1  workspace/ (pide.workspace), thread/ (pide.thread)
-    L2  ui/ (pide.ui), comments/ (pide.comments)
-    L3  review/ (pide.review) || merge/ (pide.merge)
-    L4  plugin/pide.lua, init, keys, menus, health
-
-All cross-domain callers use public `<domain>/init.lua` facades only.
-Headless tests use `tests/mock_pi.py` and do not replace manual verification
-of real terminal send keys or live Pi CLI auth/models.
 
 ==============================================================================
 HEALTH CHECK                                                     *pide-health*
