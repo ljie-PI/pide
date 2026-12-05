@@ -113,7 +113,7 @@ local function resolve_sendable_batch(ws, opts)
   for _, c in ipairs(sendable) do
     table.insert(pre_ids, c.id)
   end
-  -- ADR-0003: recompute line ranges and anchor state before every send.
+  -- Recompute line ranges and anchor state before every send.
   comment_relocate.relocate_workspace(ws.id, pre_ids, { sync = true })
   local refreshed = {}
   for _, cid in ipairs(pre_ids) do

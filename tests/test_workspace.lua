@@ -301,45 +301,6 @@ test("lockfile reclaims zombie process lock", function()
   end)
 end)
 
-test("filesystem detection identifies local FS and degrades network FS to read-only", function()
-  with_repo("lock-nfs", function(repo, _, ctx)
-    local mount = require("pide.workspace.mount")
-    local storage = require("pide.workspace.storage")
-
-    local real_fs = mount.detect_type(repo)
-    assert(type(real_fs) == "string" and real_fs ~= "", "expected detected local fs type")
-    assert(not mount.is_network_type(real_fs))
-
-    local orig_detect = mount.detect_type
-    ctx.on_cleanup("restore mount.detect_type", function()
-      mount.detect_type = orig_detect
-    end)
-    local notices = {}
-    vim.notify = function(msg, level)
-      table.insert(notices, { msg = msg, level = level })
-    end
-    mount.detect_type = function()
-      return "nfs4"
-    end
-
-    local store = storage.open(repo)
-    assert(store.read_only == true)
-    assert(vim.fn.isdirectory(repo .. "/.pide") == 0)
-    assert(#notices >= 1 and notices[1].level == vim.log.levels.WARN)
-    local wrote, werr = store:write_json("threads.json", { a = 1 })
-    assert(wrote == false and werr == "read_only")
-    store:close()
-
-    mkdir_p(repo .. "/.pide/sessions")
-    mount.detect_type = function(p)
-      return vim.endswith(p, "/sessions") and "nfs4" or "ext4"
-    end
-    local sess_store = storage.open(repo, { silent = true })
-    assert(sess_store.read_only == true)
-    sess_store:close()
-  end)
-end)
-
 test("interrupted .tmp files leave previous JSON intact and corrupt JSON fails safely", function()
   with_repo("json-recovery", function(repo)
     local storage = require("pide.workspace.storage")

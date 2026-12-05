@@ -316,11 +316,12 @@ end
 ---@param opts? { prefix?: string }
 function M.setup(opts)
   opts = opts or {}
-  local prefix = opts.prefix or "<leader>a"
-  local banned, err = ui.send_keys.is_banned(prefix)
-  if banned or type(prefix) ~= "string" or prefix == "" then
+  local prefix = opts.prefix
+  if prefix == nil then
+    prefix = "<leader>a"
+  elseif type(prefix) ~= "string" or prefix == "" then
     util.notify(
-      "Invalid leader prefix (" .. tostring(err or prefix) .. "), falling back to <leader>a",
+      "Invalid leader prefix (" .. tostring(prefix) .. "), falling back to <leader>a",
       vim.log.levels.WARN
     )
     prefix = "<leader>a"

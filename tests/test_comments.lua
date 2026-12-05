@@ -20,106 +20,103 @@ local function test(name, fn)
   table.insert(tests, { name = name, fn = fn })
 end
 
-test(
-  "create_comment captures ADR-0003 basis, SHA base_ref, snapshot, and dirty buffer over disk",
-  function()
-    with_workspace("cm-create", function(ws, repo)
-      local comments = require("pide.comments")
-      local head_sha = helpers.git(repo, "rev-parse", "HEAD")
+test("create_comment captures basis, SHA base_ref, snapshot, and dirty buffer over disk", function()
+  with_workspace("cm-create", function(ws, repo)
+    local comments = require("pide.comments")
+    local head_sha = helpers.git(repo, "rev-parse", "HEAD")
 
-      vim.cmd("edit " .. vim.fn.fnameescape(repo .. "/app.lua"))
-      local buf = vim.api.nvim_get_current_buf()
-      assert(vim.bo[buf].modified == false)
+    vim.cmd("edit " .. vim.fn.fnameescape(repo .. "/app.lua"))
+    local buf = vim.api.nvim_get_current_buf()
+    assert(vim.bo[buf].modified == false)
 
-      local c1, err1 = comments.create_comment({
-        ws_id = ws.id,
-        buf = buf,
-        start_line = 2,
-        end_line = 2,
-        text = "Rename b to count",
-      })
-      assert(c1 ~= nil, tostring(err1))
-      assert(c1.id == "C-1")
-      assert(c1.workspace_id == ws.id)
-      assert(c1.file == "app.lua")
-      assert(c1.source_type == "file" and c1.side == "modified")
-      assert(c1.base_ref == head_sha and c1.base_ref ~= "HEAD")
-      assert(c1.quote == "local b = 2")
-      assert(c1.hash == vim.fn.sha256("local b = 2"))
-      assert(c1.snapshot.quote == c1.quote and c1.snapshot.hash == c1.hash)
-      assert(c1.snapshot.range.start_line == 2 and c1.snapshot.range.end_line == 2)
-      assert(c1.basis == "local a = 1\nlocal b = 2\nlocal c = 3\nreturn a + b + c\n")
-      assert(c1.anchor == "anchored" and c1.persisted == "draft" and c1.confirmation == nil)
-      assert(#c1.messages == 1 and c1.messages[1].role == "user")
-      assert(c1.messages[1].text == "Rename b to count")
-      assert(vim.bo[buf].modified == false, "creating a comment must never modify source buffer")
+    local c1, err1 = comments.create_comment({
+      ws_id = ws.id,
+      buf = buf,
+      start_line = 2,
+      end_line = 2,
+      text = "Rename b to count",
+    })
+    assert(c1 ~= nil, tostring(err1))
+    assert(c1.id == "C-1")
+    assert(c1.workspace_id == ws.id)
+    assert(c1.file == "app.lua")
+    assert(c1.source_type == "file" and c1.side == "modified")
+    assert(c1.base_ref == head_sha and c1.base_ref ~= "HEAD")
+    assert(c1.quote == "local b = 2")
+    assert(c1.hash == vim.fn.sha256("local b = 2"))
+    assert(c1.snapshot.quote == c1.quote and c1.snapshot.hash == c1.hash)
+    assert(c1.snapshot.range.start_line == 2 and c1.snapshot.range.end_line == 2)
+    assert(c1.basis == "local a = 1\nlocal b = 2\nlocal c = 3\nreturn a + b + c\n")
+    assert(c1.anchor == "anchored" and c1.persisted == "draft" and c1.confirmation == nil)
+    assert(#c1.messages == 1 and c1.messages[1].role == "user")
+    assert(c1.messages[1].text == "Rename b to count")
+    assert(vim.bo[buf].modified == false, "creating a comment must never modify source buffer")
 
-      -- Mutating range must not leak into immutable snapshot.range or orig_range.
-      c1.range.start_line = 99
-      assert(c1.snapshot.range.start_line == 2 and c1.orig_range.start_line == 2)
-      c1.range.start_line = 2
+    -- Mutating range must not leak into immutable snapshot.range or orig_range.
+    c1.range.start_line = 99
+    assert(c1.snapshot.range.start_line == 2 and c1.orig_range.start_line == 2)
+    c1.range.start_line = 2
 
-      -- Multi-line comment.
-      local c2 = assert(comments.create_comment({
-        ws_id = ws.id,
-        file = "app.lua",
-        start_line = 4,
-        end_line = 2,
-        text = "Extract helper function",
-      }))
-      assert(c2.id == "C-2")
-      assert(c2.range.start_line == 2 and c2.range.end_line == 4)
-      assert(c2.quote == "local b = 2\nlocal c = 3\nreturn a + b + c")
-      assert(c2.hash == vim.fn.sha256(c2.quote))
+    -- Multi-line comment.
+    local c2 = assert(comments.create_comment({
+      ws_id = ws.id,
+      file = "app.lua",
+      start_line = 4,
+      end_line = 2,
+      text = "Extract helper function",
+    }))
+    assert(c2.id == "C-2")
+    assert(c2.range.start_line == 2 and c2.range.end_line == 4)
+    assert(c2.quote == "local b = 2\nlocal c = 3\nreturn a + b + c")
+    assert(c2.hash == vim.fn.sha256(c2.quote))
 
-      -- Dirty buffer lines beat disk content (ADR-0003), even when called with `file` only.
-      vim.api.nvim_buf_set_lines(buf, 2, 3, false, { "local c = 999 -- unsaved edit" })
-      assert(vim.bo[buf].modified == true)
-      local c3 = assert(comments.create_comment({
-        ws_id = ws.id,
-        file = "app.lua",
-        start_line = 3,
-        end_line = 3,
-        text = "Check dirty line",
-      }))
-      assert(c3.quote == "local c = 999 -- unsaved edit")
-      assert(c3.hash == vim.fn.sha256("local c = 999 -- unsaved edit"))
-      assert(c3.snapshot.quote == "local c = 999 -- unsaved edit")
-      assert(c3.basis:find("local c = 999 -- unsaved edit", 1, true) ~= nil)
+    -- Dirty buffer lines beat disk content, even when called with `file` only.
+    vim.api.nvim_buf_set_lines(buf, 2, 3, false, { "local c = 999 -- unsaved edit" })
+    assert(vim.bo[buf].modified == true)
+    local c3 = assert(comments.create_comment({
+      ws_id = ws.id,
+      file = "app.lua",
+      start_line = 3,
+      end_line = 3,
+      text = "Check dirty line",
+    }))
+    assert(c3.quote == "local c = 999 -- unsaved edit")
+    assert(c3.hash == vim.fn.sha256("local c = 999 -- unsaved edit"))
+    assert(c3.snapshot.quote == "local c = 999 -- unsaved edit")
+    assert(c3.basis:find("local c = 999 -- unsaved edit", 1, true) ~= nil)
 
-      -- Base side resolves literal "HEAD" to commit SHA and reads git object at base_ref.
-      local c4 = assert(comments.create_comment({
-        ws_id = ws.id,
-        file = "app.lua",
-        source_type = "diff",
-        side = "base",
-        base_ref = "HEAD",
-        start_line = 3,
-        end_line = 3,
-        text = "Original line before change",
-      }))
-      assert(c4.side == "base" and c4.source_type == "diff")
-      assert(c4.base_ref == head_sha and c4.base_ref ~= "HEAD")
-      assert(c4.quote == "local c = 3")
+    -- Base side resolves literal "HEAD" to commit SHA and reads git object at base_ref.
+    local c4 = assert(comments.create_comment({
+      ws_id = ws.id,
+      file = "app.lua",
+      source_type = "diff",
+      side = "base",
+      base_ref = "HEAD",
+      start_line = 3,
+      end_line = 3,
+      text = "Original line before change",
+    }))
+    assert(c4.side == "base" and c4.source_type == "diff")
+    assert(c4.base_ref == head_sha and c4.base_ref ~= "HEAD")
+    assert(c4.quote == "local c = 3")
 
-      -- Read-only workspace rejects mutations before touching in-memory state.
-      ws.read_only = true
-      local ro_c, ro_err = comments.create_comment({
-        ws_id = ws.id,
-        file = "app.lua",
-        start_line = 1,
-        end_line = 1,
-        text = "blocked",
-      })
-      assert(ro_c == nil and ro_err == "read_only")
-      assert(#comments.list(ws.id) == 4)
-      local ed_c, ed_err = comments.edit_draft(c1.id, "blocked")
-      assert(ed_c == nil and ed_err == "read_only")
-      assert(c1.messages[1].text == "Rename b to count")
-      ws.read_only = false
-    end)
-  end
-)
+    -- Read-only workspace rejects mutations before touching in-memory state.
+    ws.read_only = true
+    local ro_c, ro_err = comments.create_comment({
+      ws_id = ws.id,
+      file = "app.lua",
+      start_line = 1,
+      end_line = 1,
+      text = "blocked",
+    })
+    assert(ro_c == nil and ro_err == "read_only")
+    assert(#comments.list(ws.id) == 4)
+    local ed_c, ed_err = comments.edit_draft(c1.id, "blocked")
+    assert(ed_c == nil and ed_err == "read_only")
+    assert(c1.messages[1].text == "Rename b to count")
+    ws.read_only = false
+  end)
+end)
 
 test(
   "atomic .pide/comments.json persistence and restore_workspace preserve full state and IDs",
@@ -383,7 +380,7 @@ test(
       assert(vim.api.nvim_win_get_width(editor.win) <= math.max(20, math.floor(code_width * 0.7)))
       local ed_cfg = vim.api.nvim_win_get_config(editor.win)
       assert(ed_cfg.relative == "win" and ed_cfg.border ~= nil)
-      -- Verify ADR-0004 bindings: <C-CR> + <C-x><CR> bound, insert <CR> remains native newline.
+      -- Verify default send bindings: <C-CR> + <C-x><CR> bound, insert <CR> remains native newline.
       assert(next(vim.fn.maparg("<C-CR>", "i", false, true)) ~= nil)
       assert(next(vim.fn.maparg("<C-x><CR>", "i", false, true)) ~= nil)
       assert(next(vim.fn.maparg("<CR>", "i", false, true)) == nil)
@@ -580,7 +577,7 @@ test("multi-workspace restore preserves immutable C-1 IDs and per-workspace sequ
     }))
     assert(cb1.id == "C-1", "each workspace must maintain independent C-1..N sequence")
 
-    -- Simulate restart and restore both workspaces; neither C-1 ID may be rewritten (ADR-0003).
+    -- Simulate restart and restore both workspaces; neither C-1 ID may be rewritten.
     ctx.restart()
     local ws_a2 = assert(workspace.open_default(repo_a, { silent = true }))
     local ws_b2 = assert(workspace.open_default(repo_b, { silent = true }))
@@ -701,7 +698,7 @@ test(
       local code_win = vim.api.nvim_get_current_win()
       vim.api.nvim_win_set_cursor(code_win, { 2, 0 })
 
-      -- Draft creation saved via :PideSend (ADR-0004).
+      -- Draft creation saved via :PideSend.
       keys.arm_leader_seq({ start_line = 2, end_line = 2 })
       keys.dispatch_key("c")
       local draft_ed = assert(comments.current_float())

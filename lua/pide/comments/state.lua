@@ -798,7 +798,7 @@ function M.batch_update_relocations(ws_id, patches, opts)
       return nil, err
     end
     if checked.range_changed or checked.anchor_changed or checked.basis_changed then
-      -- ADR-0003: identity (`id`, `snapshot`) is immutable; update only `range`, `anchor`, `basis`.
+      -- Identity (`id`, `snapshot`) is immutable; update only `range`, `anchor`, `basis`.
       local draft = overrides[cur.id] or vim.deepcopy(cur)
       draft.range = checked.range
       draft.anchor = checked.anchor
@@ -819,7 +819,7 @@ function M.batch_update_relocations(ws_id, patches, opts)
   end
 
   local has_changes = #updated_ids > 0
-  -- Skip disk I/O during non-sync typing ticks when only `basis` changed (ADR-0002);
+  -- Skip disk I/O during non-sync typing ticks when only `basis` changed;
   -- flush deferred `basis` updates on the next structural/pre-send `sync = true` save.
   local should_persist = has_structural_change or (sync and (has_changes or ws_store.unflushed))
   if should_persist then
@@ -1037,7 +1037,7 @@ function M.restore_workspace(ws)
       if seq and seq > max_seq then
         max_seq = seq
       end
-      -- Per-workspace stores keep immutable comment IDs intact across workspaces (ADR-0003).
+      -- Per-workspace stores keep immutable comment IDs intact across workspaces.
       if ws_store.by_id[raw.id] then
         table.insert(restored, ws_store.by_id[raw.id])
       else

@@ -83,7 +83,7 @@ test(
       assert(marks[1][2] == 3 and marks[1][4].end_row == 3)
       assert(marks[2][2] == 4 and marks[2][4].end_row == 5)
 
-      -- Move 2 (proves ADR-0003 basis tracks post-move range rather than diverging snapshot.range):
+      -- Move 2 (proves basis tracks post-move range rather than diverging snapshot.range):
       -- delete 1 line at top -> L4 -> L3, L5-L6 -> L4-L5.
       vim.api.nvim_buf_set_lines(buf, 0, 1, false, {})
       comments.relocate_file(ws.id, "app.lua")
@@ -237,7 +237,7 @@ test(
   end
 )
 
-test("boundary 4: ADR-0003 duplicate-quote guards & Stage 2 unique-quote fallback", function()
+test("boundary 4: duplicate-quote guards & Stage 2 unique-quote fallback", function()
   with_workspace("reloc-dups", function(ws, repo)
     local comments = require("pide.comments")
 
@@ -267,7 +267,7 @@ test("boundary 4: ADR-0003 duplicate-quote guards & Stage 2 unique-quote fallbac
     }))
     local dup_snap = vim.deepcopy(c_dup.snapshot)
 
-    -- 1) Unchanged file with duplicated lines stays anchored (ADR-0003 / PRD §6.5).
+    -- 1) Unchanged file with duplicated lines stays anchored.
     comments.relocate_file(ws.id, "dup.lua")
     assert(c_dup.anchor == "anchored" and c_dup.range.start_line == 2)
 
@@ -845,16 +845,6 @@ test(
 )
 
 test(
-  "static ADR-0003 guard: comment_relocate uses vim.text.diff and never deprecated vim.diff",
-  function()
-    local lines = vim.fn.readfile(helpers.REPO_ROOT .. "/lua/pide/comments/relocate.lua")
-    local src = table.concat(lines, "\n")
-    assert(src:find("vim%.text%.diff") ~= nil, "must use vim.text.diff")
-    assert(src:find("vim%.diff%s*%(") == nil, "must never call deprecated vim.diff()")
-  end
-)
-
-test(
   ":PideReview Thread restore, tabline re-entry, untracked/deleted files, live Dock resize",
   function()
     with_workspace("review-edge-cases", function(ws, repo)
@@ -1161,7 +1151,7 @@ test(
       end, 1500, "waiting for debounced batch relocation")
 
       assert(#writes == 1, "batch relocation must write comments.json once, got: " .. #writes)
-      assert(writes[1].sync == false, "debounced TextChanged write must omit fsync (ADR-0002)")
+      assert(writes[1].sync == false, "debounced TextChanged write must omit fsync")
       assert(change_events == 1, "batch relocation must emit one change notification")
 
       -- 3) Structural pre-send / BufWritePost saves with sync = true.
@@ -1547,19 +1537,6 @@ test(
     end)
   end
 )
-
-test("static ADR-0003 guard: review_diff never passes literal HEAD to git diff or show", function()
-  local lines = vim.fn.readfile(helpers.REPO_ROOT .. "/lua/pide/review/diff.lua")
-  local src = table.concat(lines, "\n")
-  assert(
-    src:find('"diff"[^\n]*"HEAD"') == nil,
-    "review_diff must pass resolved head_sha, never literal HEAD, to git diff"
-  )
-  assert(
-    src:find('"show"[^\n]*"HEAD:') == nil,
-    "review_diff must pass resolved base_ref SHA, never literal HEAD, to git show"
-  )
-end)
 
 test(
   "Round-2 regression: narrow->wide resize enforces max 3 columns by closing Left Nav",

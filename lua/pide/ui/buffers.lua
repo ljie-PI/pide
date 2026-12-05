@@ -216,7 +216,7 @@ local function wire_thread_events()
       update_live_tool_end(entry, ev)
       schedule_stream_flush(entry)
     elseif ev.type == "agent_end" or ev.type == "aborted" or ev.type == "error" then
-      -- Reset streaming tail and re-render once from authoritative get_entries (ADR-0001).
+      -- Reset streaming tail and re-render once from authoritative get_entries.
       reset_stream_state(entry)
       M.render_thread(entry.thread_id, { preserve_window = true })
     end

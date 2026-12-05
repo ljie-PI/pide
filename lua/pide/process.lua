@@ -1,4 +1,4 @@
---- POSIX process-group inspection, detached spawn, and group-kill lifecycle (ADR-0002).
+--- POSIX process-group inspection, detached spawn, and group-kill lifecycle.
 local M = {}
 
 local uv = vim.uv
@@ -72,7 +72,7 @@ function M.inspect_live(pid)
   if not info then
     return nil, not M.is_alive(pid)
   end
-  -- Zombies respond to kill(0) as alive on POSIX (ADR-0002).
+  -- Zombies respond to kill(0) as alive on POSIX.
   if info.stat:find("Z", 1, true) then
     return nil, true
   end
@@ -166,14 +166,14 @@ function M.stop_group(handle, opts)
     return handle.exited and not is_group_alive(pgid)
   end
 
-  -- Close stdin first so Pi can abort and exit cleanly (ADR-0001).
+  -- Close stdin first so Pi can abort and exit cleanly.
   pcall(handle.sys.write, handle.sys, nil)
 
   if not vim.wait(grace_ms, group_done, 10) then
     escalate_group_kill(pgid, term_ms, group_done)
   end
 
-  -- wait() runs last so inherited grandchild stdout pipes cannot stall shutdown (ADR-0002).
+  -- wait() runs last so inherited grandchild stdout pipes cannot stall shutdown.
   pcall(handle.sys.wait, handle.sys, wait_ms)
   handle.exited = true
 end

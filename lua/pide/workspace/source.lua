@@ -1,4 +1,4 @@
---- Pure workspace source, path, commit SHA, basis, and citation primitives (ADR-0003).
+--- Pure workspace source, path, commit SHA, basis, and citation primitives.
 local fs = require("pide.workspace.fs")
 local util = require("pide.util")
 
@@ -100,7 +100,7 @@ function M.lines_from_text(raw)
 end
 
 -- Trailing LF on non-empty basis keeps vim.text.diff from treating the last line as modified
--- when lines are appended at EOF (ADR-0003).
+-- when lines are appended at EOF.
 ---@param lines string[]
 ---@return string
 function M.build_basis(lines)
@@ -178,7 +178,7 @@ function M.read_current_lines(ws_or_root, rel_file)
   local abs_path = vim.startswith(rel_file, "/") and rel_file or (ws_root .. "/" .. rel_file)
   local loaded_buf = M.find_loaded_file_buf(abs_path)
   -- Dirty buffer lines beat disk content; clean buffers defer to disk so external edits
-  -- and deletions are detected even before :checktime runs (ADR-0003).
+  -- and deletions are detected even before :checktime runs.
   if loaded_buf and vim.bo[loaded_buf].modified then
     return read_buffer_lines(loaded_buf), "buffer"
   end

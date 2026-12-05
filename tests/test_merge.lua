@@ -879,7 +879,7 @@ test(
       assert(wiz.editor == nil)
       assert(wiz.summary_text == before_summary and wiz.summary_edited == false)
 
-      -- Pressing `e` then saving via ADR-0004 fallback `<C-x><CR>` persists revision.
+      -- Pressing `e` then saving via fallback `<C-x><CR>` persists revision.
       vim.api.nvim_feedkeys("e", "x", false)
       assert(wiz.editor ~= nil and wiz.editor.is_open())
       local save_keys =

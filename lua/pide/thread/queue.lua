@@ -189,7 +189,7 @@ function M.resync_client(th, rt)
     return
   end
   client:call_sync("clear_queue", 1000)
-  -- Re-check streaming state after clear_queue yields; idle steer/follow_up never run (ADR-0001).
+  -- Re-check streaming state after clear_queue yields; idle steer/follow_up never run.
   if th.status ~= "running" or not rt.pi_streaming or not client:is_alive() then
     return
   end

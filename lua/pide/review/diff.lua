@@ -88,7 +88,7 @@ function M.discover_changes(ws, opts)
   end
 
   local by_path = {}
-  -- Always pass resolved commit SHA rather than literal "HEAD" (ADR-0003).
+  -- Always pass resolved commit SHA rather than literal "HEAD".
   local diff_out =
     util.run_git(ws.root, { "diff", "--name-status", "--no-renames", "-z", head_sha })
   for _, item in ipairs(parse_name_status_z(diff_out)) do

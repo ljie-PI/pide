@@ -1,4 +1,4 @@
---- Low-level POSIX file reading and atomic write primitives (ADR-0002).
+--- Low-level POSIX file reading and atomic write primitives.
 local util = require("pide.util")
 
 local M = {}
@@ -13,7 +13,6 @@ function M.read_file(path)
   if not f then
     return nil, err
   end
-  -- Read via stdio rather than stat.size so zero-size virtual files (e.g. /proc/self/mounts) work.
   local data = f:read("*a")
   f:close()
   return data, nil

@@ -190,7 +190,6 @@ M.floats = {
 M.send_keys = {
   resolve = send_keys.resolve,
   resolve_or_default = send_keys.resolve_or_default,
-  is_banned = send_keys.is_banned,
   format_hint = send_keys.format_hint,
   bind_composer = send_keys.bind_composer,
   parse_command_args = send_keys.parse_command_args,
