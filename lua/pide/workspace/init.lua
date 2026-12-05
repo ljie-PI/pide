@@ -525,7 +525,7 @@ function M.resolve_buffer_context(buf)
   local diff_file = vim.b[target_buf].pide_diff_file
   if type(diff_file) == "string" and diff_file ~= "" then
     local ws = explicit_ws
-      or (vim.startswith(diff_file, "/") and M.find_workspace_for_path(diff_file))
+      or (util.is_abs_path(diff_file) and M.find_workspace_for_path(diff_file))
       or M.current()
     if not ws then
       return nil, "no active workspace"

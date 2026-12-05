@@ -81,12 +81,14 @@ local function build_target_matcher(target)
     end
   end
   if type(target) == "table" then
+    local is_win = util.is_windows()
     local path_set = {}
     for _, p in ipairs(target) do
-      path_set[util.normalize_path(p)] = true
+      local norm = util.normalize_path(p)
+      path_set[is_win and norm:lower() or norm] = true
     end
     return function(real_path)
-      return path_set[real_path] == true
+      return path_set[is_win and real_path:lower() or real_path] == true
     end
   end
   return function()

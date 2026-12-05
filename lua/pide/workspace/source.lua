@@ -6,17 +6,23 @@ local M = {}
 
 local uv = vim.uv
 
+-- realpath on Windows returns backslash form; keep outputs in util.normalize_path's canonical
+-- form (an identity on POSIX) because path_eq assumes normalized inputs.
+local function canonical_form(p)
+  return util.is_windows() and util.normalize_path(p) or p
+end
+
 local function normalize_possibly_new_path(path)
   local expanded = util.expand_path(path)
   local real = uv.fs_realpath(expanded)
   if real then
-    return real
+    return canonical_form(real)
   end
   local parent = vim.fn.fnamemodify(expanded, ":h")
   local tail = vim.fn.fnamemodify(expanded, ":t")
   local real_parent = uv.fs_realpath(parent)
   if real_parent and tail ~= "" then
-    return real_parent == "/" and ("/" .. tail) or (real_parent .. "/" .. tail)
+    return canonical_form(real_parent == "/" and ("/" .. tail) or (real_parent .. "/" .. tail))
   end
   return expanded
 end
@@ -30,14 +36,6 @@ local function read_buffer_lines(buf)
   return #out > 0 and out or { "" }
 end
 
-local function resolve_candidate_path(raw_path, base_dir)
-  if raw_path:sub(1, 1) == "/" then
-    return raw_path
-  end
-  local root = base_dir or vim.fn.getcwd()
-  return root .. "/" .. raw_path
-end
-
 local function is_file_candidate(raw_path, base_dir)
   if raw_path == "" or raw_path:find("://", 1, true) then
     return false
@@ -46,7 +44,7 @@ local function is_file_candidate(raw_path, base_dir)
     return true
   end
   -- Accept extensionless root filenames (e.g. Makefile:10, Dockerfile:4) when present on disk.
-  local stat = uv.fs_stat(resolve_candidate_path(raw_path, base_dir))
+  local stat = uv.fs_stat(util.resolve_path(base_dir or vim.fn.getcwd(), raw_path))
   return stat ~= nil and stat.type == "file"
 end
 
@@ -54,9 +52,20 @@ local function scan_citation_line(line, base_dir)
   local matches = {}
   local pos = 1
   while pos <= #line do
-    local s, e, path, lnum_s, col_s = line:find("([%w%._/%-]+):(%d+):?(%d*)", pos)
+    local s, e, path, lnum_s, col_s = line:find("([%w%._/%-\\]+):(%d+):?(%d*)", pos)
     if not s then
       break
+    end
+    -- Absorb a Windows drive prefix ("C:") directly preceding the match, so its ":" neither
+    -- splits the path nor trips the prev-char guard below.
+    if
+      s > 2
+      and line:sub(s - 1, s - 1) == ":"
+      and line:sub(s - 2, s - 2):match("%a")
+      and not line:sub(s - 3, s - 3):match("[%w%._/\\%-]")
+    then
+      path = line:sub(s - 2, s - 1) .. path
+      s = s - 2
     end
     local next_two = line:sub(e + 1, e + 2)
     local prev_char = s > 1 and line:sub(s - 1, s - 1) or ""
@@ -119,16 +128,22 @@ function M.relative_path(ws_root, abs_path)
   end
   local real_root = util.normalize_path(ws_root)
   local candidate = abs_path
-  if not vim.startswith(candidate, "/") then
+  if not util.is_abs_path(candidate) then
     candidate = candidate:gsub("^%./", "")
     candidate = real_root .. "/" .. candidate
   end
   local real_path = normalize_possibly_new_path(candidate)
-  if not util.is_normalized_path_within(real_path, real_root) or real_path == real_root then
+  if
+    not util.is_normalized_path_within(real_path, real_root)
+    or util.path_eq(real_path, real_root)
+  then
     return nil
   end
   if real_root == "/" then
     return real_path:sub(2)
+  end
+  if real_root:match("^%a:/$") then
+    return real_path:sub(#real_root + 1)
   end
   return real_path:sub(#real_root + 2)
 end
@@ -158,7 +173,7 @@ function M.find_loaded_file_buf(abs_path)
     if vim.api.nvim_buf_is_valid(buf) and vim.api.nvim_buf_is_loaded(buf) then
       if vim.bo[buf].buftype == "" and vim.b[buf].pide_diff_side ~= "base" then
         local name = vim.api.nvim_buf_get_name(buf)
-        if name ~= "" and normalize_possibly_new_path(name) == target then
+        if name ~= "" and util.path_eq(normalize_possibly_new_path(name), target) then
           return buf
         end
       end
@@ -175,7 +190,7 @@ function M.read_current_lines(ws_or_root, rel_file)
   if type(ws_root) ~= "string" or ws_root == "" or type(rel_file) ~= "string" or rel_file == "" then
     return nil, "missing"
   end
-  local abs_path = vim.startswith(rel_file, "/") and rel_file or (ws_root .. "/" .. rel_file)
+  local abs_path = util.is_abs_path(rel_file) and rel_file or (ws_root .. "/" .. rel_file)
   local loaded_buf = M.find_loaded_file_buf(abs_path)
   -- Dirty buffer lines beat disk content; clean buffers defer to disk so external edits
   -- and deletions are detected even before :checktime runs.

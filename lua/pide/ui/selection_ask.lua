@@ -25,7 +25,7 @@ local function relative_file_path(bufnr)
   local ws = (ws_id and workspace.get(ws_id)) or workspace.current()
   if ws and util.is_path_within(norm, ws.root) then
     local root = util.normalize_path(ws.root)
-    if vim.startswith(norm, root .. "/") then
+    if util.is_normalized_path_within(norm, root) then
       return norm:sub(#root + 2)
     end
   end

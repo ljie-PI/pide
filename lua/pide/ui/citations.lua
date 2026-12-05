@@ -1,15 +1,8 @@
 --- File:line citation extraction and dirty-window-safe navigation from Thread transcripts.
+local util = require("pide.util")
 local workspace = require("pide.workspace")
 
 local M = {}
-
-local function resolve_candidate_path(raw_path, base_dir)
-  if raw_path:sub(1, 1) == "/" then
-    return raw_path
-  end
-  local root = base_dir or vim.fn.getcwd()
-  return root .. "/" .. raw_path
-end
 
 ---@param line string|nil
 ---@param col? integer 0-based cursor column
@@ -57,7 +50,7 @@ function M.jump_under_cursor(opts)
     pcall(opts.before_jump)
   end
 
-  local full = resolve_candidate_path(raw_path, opts.base_dir)
+  local full = util.resolve_path(opts.base_dir or vim.fn.getcwd(), raw_path)
   if vim.fn.filereadable(full) == 0 then
     return false, "cited file not found: " .. raw_path
   end
