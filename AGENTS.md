@@ -1,8 +1,10 @@
-## General Guidelines
+## Architecture
 
-- Keep code clean and concise. Do not introduce unrequested changes or features; confirm any extra change with the author during planning first.
-- Proceed directly when requirements are unambiguous, but discuss with the author before introducing complex mechanisms or non-obvious design trade-offs.
-- Never make unilateral decisions on **security, permissions, fault tolerance, or compatibility**—always discuss options with the author first.
+`lua/pide/` is an acyclic DAG enforced by `tests/smoke.lua` (`tests/arch_guard.lua`):
+
+- **Layers (higher depends only on lower)**: `L0` (`config`, `lifecycle`, `process`, `util`) < `L1` (`workspace/` < `thread/`) < `L2` (`ui/` < `comments/`) < `L3` (`review/` ∥ `merge/`, no mutual dependency) < `L4` (`plugin/pide.lua`, `init`, `keys`, `menus`, `health`).
+- **Closed domains**: `workspace/`, `thread/`, `ui/`, `comments/`, `review/`, `merge/` expose public APIs only via `<domain>/init.lua`; submodules never `require` their own `<domain>/init.lua` and contain no intra-domain cycles.
+- **Composition root**: `lua/pide/init.lua` registers lifecycle hooks and injects cross-domain callbacks.
 
 ## Development & Verification
 
@@ -10,18 +12,17 @@
 - `make check` — run `luacheck` and `stylua --check` across `lua`, `plugin`, and `tests`.
 - `make format` — format `lua`, `plugin`, and `tests` with `stylua`.
 
-## Architecture
+## Decision Boundaries
 
-`lua/pide/` is an acyclic DAG across layers L0–L4 and 6 closed domains (`workspace/`, `thread/`, `ui/`, `comments/`, `review/`, `merge/`), enforced by `tests/smoke.lua` (`tests/arch_guard.lua`):
+Proceed directly when requirements are clear and the change stays within these boundaries; otherwise, discuss with the author before implementing:
 
-- **L0 (`config`, `lifecycle`, `process`, `util`)**: zero upward dependencies. `config` stores defaults and live settings written only by `pide.setup()`; `lifecycle` provides ordered enable, reverse reset, and error aggregation; `process` handles detached process-group teardown.
-- **L1 (`workspace/`, `thread/`)**: `pide.workspace` owns `.pide/` storage, single-writer locks, buffer guard, and workspace sources; `pide.thread` owns Pi JSONL RPC transport, queue rollback, fork, transcripts, and `run_ephemeral` (`thread/` may depend on `workspace/`).
-- **L2 (`ui/`, `comments/`)**: `pide.ui` owns tabline, dual-buffer views, docks, floats, and tab sessions; `pide.comments` owns `[C-<id>]` state, anchoring/relocation, dispatch, and comment dock/float views (`comments/` may depend on `ui/`).
-- **L3 (`review/` ∥ `merge/`)**: parallel workflow domains with no mutual dependency. `pide.review` owns diff review sessions; `pide.merge` owns thread handoff synthesis via `pide.thread.run_ephemeral`.
-- **L4 (`plugin/pide.lua`, `init`, `keys`, `menus`, `health`)**: `init.lua` is the sole composition root, registering lifecycle hooks and injecting cross-domain callbacks.
-- **Domain boundary**: cross-domain imports call `<domain>/init.lua` only; domain submodules never `require` their own `<domain>/init.lua` and contain no intra-domain cycles.
+- **Scope**: no unrequested changes or features.
+- **Complexity**: no complex mechanisms or non-obvious design trade-offs.
+- **High-risk domains**: no unilateral decisions on **security, permissions, fault tolerance, or compatibility**—present options instead.
 
 ## Conventions
+
+Keep code clean and concise.
 
 ### Comments
 
