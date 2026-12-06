@@ -636,11 +636,13 @@ local function write_argv_capture_wrapper(run_dir)
   local argv_file = run_dir .. "/argv.json"
   local wrapper = run_dir .. "/pi_wrapper.py"
   vim.fn.writefile({
-    "import json, os, sys",
+    "import json, subprocess, sys",
     string.format("with open(%q, 'w', encoding='utf-8') as f:", argv_file),
     "    json.dump(sys.argv[1:], f)",
+    -- Windows has no exec: os.execv starts a new process and exits, which the
+    -- transport sees as Pi exiting. Keep the wrapper alive as the parent.
     string.format(
-      "os.execv(sys.executable, [sys.executable, '-u', %q, *sys.argv[1:]])",
+      "sys.exit(subprocess.call([sys.executable, '-u', %q, *sys.argv[1:]]))",
       helpers.MOCK_PI
     ),
   }, wrapper)
