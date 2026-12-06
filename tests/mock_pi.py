@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Deterministic mock Pi JSONL RPC server."""
 
 import json
@@ -268,7 +267,11 @@ class MockPi:
 
         if message.startswith("SPAWN_CHILD:"):
             # Grandchild inherits stdout pipe to verify group-kill-then-wait.
-            child = subprocess.Popen(["sleep", "30"], stdout=sys.stdout, stderr=sys.stderr)
+            child = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                stdout=sys.stdout,
+                stderr=sys.stderr,
+            )
             self.children.append(child)
             self.emit({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "delta": f"spawned:{child.pid}"}})
             while not self.abort_event.is_set():

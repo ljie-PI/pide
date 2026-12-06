@@ -11,6 +11,7 @@ local tests_dir = vim.fn.fnamemodify(source, ":p:h")
 M.REPO_ROOT = uv.fs_realpath(vim.fn.fnamemodify(tests_dir, ":h"))
   or vim.fn.fnamemodify(tests_dir, ":h")
 M.MOCK_PI = M.REPO_ROOT .. "/tests/mock_pi.py"
+M.PYTHON = vim.fn.executable("python3") == 1 and "python3" or "python"
 
 local tmp_seq = 0
 
@@ -100,8 +101,10 @@ function M.make_external_temp_dir(prefix)
   local dir = string.format("%s-%s-%d", vim.fn.tempname(), prefix or "pide", tmp_seq)
   assert(vim.fn.mkdir(dir, "p") == 1, "failed to create external temp dir: " .. dir)
   local real = uv.fs_realpath(dir) or dir
+  local root = util.normalize_path(M.REPO_ROOT)
+  local real_path = util.normalize_path(real)
   assert(
-    real ~= M.REPO_ROOT and not vim.startswith(real, M.REPO_ROOT .. "/"),
+    not util.path_eq(real_path, root) and not vim.startswith(real_path, root .. "/"),
     "external temp dir must be outside REPO_ROOT: " .. real
   )
   return real
@@ -127,6 +130,7 @@ function M.make_git_repo(parent_or_dir, name_or_opts, maybe_opts)
   M.git(dir, "init", "-b", "main")
   M.git(dir, "config", "user.email", "test@pide.local")
   M.git(dir, "config", "user.name", "Pide Test")
+  M.git(dir, "config", "core.autocrlf", "false")
 
   local files = opts.files
     or {
@@ -264,10 +268,10 @@ function M.cleanup_nvim(orig_cwd)
     end
   end
   vim.cmd("silent! cd " .. vim.fn.fnameescape(orig_cwd))
-  local actual_cwd = uv.fs_realpath(vim.fn.getcwd())
-  local expected_cwd = uv.fs_realpath(orig_cwd) or orig_cwd
+  local actual_cwd = util.normalize_path(vim.fn.getcwd())
+  local expected_cwd = util.normalize_path(orig_cwd)
   assert(
-    actual_cwd == expected_cwd,
+    util.path_eq(actual_cwd, expected_cwd),
     string.format(
       "failed to restore cwd: expected %s, got %s",
       tostring(expected_cwd),
@@ -341,7 +345,7 @@ function M.with_workspace(opts, fn)
     local make_dir = opts.external_temp and M.make_external_temp_dir or M.make_temp_dir
     run_dir = make_dir(opts.prefix or "ws")
 
-    local cmd = { "python3", "-u", M.MOCK_PI }
+    local cmd = { M.PYTHON, "-u", M.MOCK_PI }
     if opts.reply_rules then
       local rules_path = run_dir .. "/.mock-reply-rules.json"
       vim.fn.writefile({ vim.json.encode(opts.reply_rules) }, rules_path)
