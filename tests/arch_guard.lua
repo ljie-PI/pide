@@ -388,14 +388,15 @@ end
 ---@param repo_root string
 ---@return table<string, string>
 local function list_repo_files(repo_root)
-  local root = repo_root:gsub("/+$", "")
+  local root = repo_root:gsub("\\", "/"):gsub("/+$", "")
   local files = {}
   local function add_glob(pattern)
     local found = vim.fn.glob(root .. "/" .. pattern, true, true)
     table.sort(found)
     for _, abs in ipairs(found) do
       if vim.fn.filereadable(abs) == 1 then
-        local rel = abs:sub(#root + 2)
+        -- glob returns backslash separators on Windows; keys must stay "/"-separated.
+        local rel = abs:gsub("\\", "/"):sub(#root + 2)
         files[rel] = table.concat(vim.fn.readfile(abs), "\n")
       end
     end

@@ -200,7 +200,7 @@ test("interrupt and compact drain user queues into draft and preserve queue.syst
 end)
 
 test("detach keeps Pi alive; restart reconciles entries and marks interrupted", function()
-  with_workspace("th-restart", function(ws, repo)
+  with_workspace("th-restart", function(ws, repo, _, on_cleanup)
     local thread = require("pide.thread")
     local workspace = require("pide.workspace")
 
@@ -221,13 +221,22 @@ test("detach keeps Pi alive; restart reconciles entries and marks interrupted", 
     th.composer_draft = "unsent draft"
     th.composer_refs = { "r0" }
 
-    assert(vim.wait(1000, function()
+    assert(vim.wait(5000, function()
       return th.session_file ~= nil
         and vim.fn.filereadable(th.session_file) == 1
         and helpers.read_file(th.session_file):find("HANG:crash-mid-turn", 1, true) ~= nil
     end))
     -- mock_pi records its pid in the session header; process metadata is no longer persisted.
     local orphan_pid = assert(vim.json.decode(vim.fn.readfile(th.session_file)[1]).pid)
+    -- The orphan is leaked on purpose; Windows cannot remove its cwd until it exits.
+    on_cleanup("kill leaked Pi", function()
+      if process.is_pid_alive(orphan_pid) then
+        pcall(uv.kill, orphan_pid, "sigkill")
+        vim.wait(5000, function()
+          return not process.is_pid_alive(orphan_pid)
+        end)
+      end
+    end)
 
     -- Flush persisted thread state before simulating an abrupt restart.
     ws.store:close()
@@ -627,11 +636,13 @@ local function write_argv_capture_wrapper(run_dir)
   local argv_file = run_dir .. "/argv.json"
   local wrapper = run_dir .. "/pi_wrapper.py"
   vim.fn.writefile({
-    "import json, os, sys",
+    "import json, subprocess, sys",
     string.format("with open(%q, 'w', encoding='utf-8') as f:", argv_file),
     "    json.dump(sys.argv[1:], f)",
+    -- Windows has no exec: os.execv starts a new process and exits, which the
+    -- transport sees as Pi exiting. Keep the wrapper alive as the parent.
     string.format(
-      "os.execv(sys.executable, [sys.executable, '-u', %q, *sys.argv[1:]])",
+      "sys.exit(subprocess.call([sys.executable, '-u', %q, *sys.argv[1:]]))",
       helpers.MOCK_PI
     ),
   }, wrapper)

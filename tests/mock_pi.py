@@ -9,6 +9,13 @@ import time
 import uuid
 
 
+def force_utf8_stdio():
+    # Windows pipes default to the ANSI code page; JSONL is UTF-8.
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8")
+
+
 def parse_args(argv):
     opts = {
         "session_dir": None,
@@ -406,7 +413,7 @@ class MockPi:
             self.emit({"type": "tool_execution_start", "toolName": "write", "args": {"path": rel}})
             full = os.path.join(os.getcwd(), rel)
             os.makedirs(os.path.dirname(full), exist_ok=True)
-            with open(full, "w", encoding="utf-8") as f:
+            with open(full, "w", encoding="utf-8", newline="\n") as f:
                 f.write(content + "\n")
             self.emit(
                 {
@@ -614,4 +621,5 @@ class MockPi:
 
 
 if __name__ == "__main__":
+    force_utf8_stdio()
     MockPi(parse_args(sys.argv[1:])).run()
