@@ -99,7 +99,7 @@ local function refresh_clean_buffer(buf)
   return not vim.deep_equal(before_lines, after_lines)
 end
 
-local function detect_unattached_dirty_conflict(buf, real_path)
+local function detect_dirty_conflict(buf, real_path)
   -- BufNewFile triggers a blocking W13 prompt on :checktime; check disk existence directly instead.
   if vim.b[buf].pide_unwritten_new then
     return file_exists(real_path)
@@ -148,7 +148,7 @@ function M.refresh_external_changes(target, opts)
     local real_path = buffer_file_path(buf)
     if real_path and matches_target(real_path) then
       if vim.bo[buf].modified then
-        if detect_unattached_dirty_conflict(buf, real_path) then
+        if detect_dirty_conflict(buf, real_path) then
           table.insert(conflicts, { buf = buf, path = real_path })
         end
       elseif file_exists(real_path) and refresh_clean_buffer(buf) then
