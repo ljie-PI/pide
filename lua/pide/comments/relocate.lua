@@ -1,15 +1,13 @@
---- Two-stage conservative comment relocation engine.
+--- Single-shot comment relocation: hunk-offset mapping plus exact quote verification.
+local anchors = require("pide.comments.anchors")
 local comment_state = require("pide.comments.state")
 local util = require("pide.util")
 local workspace = require("pide.workspace")
 
 local M = {}
 
-local DEBOUNCE_MS = 150
-
 local augroup_id = nil
 local listener_disposables = util.new_disposables()
-local timers_by_buf = {}
 
 local function same_range(a, b)
   return a ~= nil and b ~= nil and a.start_line == b.start_line and a.end_line == b.end_line
@@ -155,23 +153,6 @@ local function relocate_via_hunks(c, current_lines, current_text, snap_quote, sn
   return make_result(c, c.range, "outdated", c.basis)
 end
 
-local function relocate_via_unique_quote(c, current_lines, current_text, snap_quote, snap_range)
-  -- Guard against surviving-duplicate hijack: if `snap_quote` already appeared >= 2 times in
-  -- `c.basis`, rewriting the commented occurrence must NOT re-anchor onto an unrelated twin.
-  if type(c.basis) == "string" and c.basis ~= "" then
-    local basis_lines = workspace.lines_from_text(c.basis)
-    if #find_quote_matches(basis_lines, snap_quote) >= 2 then
-      return make_result(c, c.range, "outdated", c.basis)
-    end
-  end
-
-  local hits = find_quote_matches(current_lines, snap_quote)
-  if #hits == 1 then
-    return make_result(c, hits[1], anchor_for_matched_range(hits[1], snap_range), current_text)
-  end
-  return make_result(c, c.range, "outdated", c.basis)
-end
-
 ---@class PideRelocationResult
 ---@field range PideCommentRange
 ---@field anchor "anchored"|"moved"|"outdated"
@@ -219,7 +200,9 @@ function M.relocate_comment(c, current_lines_or_nil, opts)
     return stage1
   end
 
-  return relocate_via_unique_quote(c, current_lines, current_text, snap_quote, snap_range)
+  -- The quote cannot be verified at its mapped range, so the comment goes outdated
+  -- (its snapshot is still sendable); there is no full-text rescue stage.
+  return make_result(c, c.range, "outdated", c.basis)
 end
 
 local function is_base_ref_readable(ws, base_ref, cache)
@@ -283,7 +266,7 @@ local function collect_file_patches(ws, rel, id_set, base_cache, patches, result
     else
       res = M.relocate_comment(c, current_lines)
     end
-    if res.changed then
+    if res.changed or c.pending_persist then
       results_by_id[c.id] = res
       table.insert(patches, {
         id = c.id,
@@ -306,6 +289,7 @@ local function commit_relocation_batch(ws_id, patches, results_by_id, sync)
   end
   local updated = {}
   for _, saved in ipairs(saved_list) do
+    saved.pending_persist = nil
     table.insert(updated, {
       id = saved.id,
       comment = saved,
@@ -391,20 +375,7 @@ function M.relocate_workspace(ws_id, comment_ids, opts)
   return commit_relocation_batch(ws.id, all_patches, results_by_id, opts.sync == true)
 end
 
-local function cancel_timer(buf)
-  local timer = timers_by_buf[buf]
-  if not timer then
-    return
-  end
-  timers_by_buf[buf] = nil
-  pcall(timer.stop, timer)
-  if not timer:is_closing() then
-    pcall(timer.close, timer)
-  end
-end
-
 local function relocate_buf_now(buf, sync)
-  cancel_timer(buf)
   if not buf or not vim.api.nvim_buf_is_valid(buf) or not vim.api.nvim_buf_is_loaded(buf) then
     return
   end
@@ -415,30 +386,28 @@ local function relocate_buf_now(buf, sync)
   M.relocate_file(ctx.ws.id, ctx.file, { sync = sync == true })
 end
 
-local function schedule_buf_relocate(buf)
-  if not buf or not vim.api.nvim_buf_is_valid(buf) then
+-- TextChanged only syncs the in-memory range from the drifting anchor extmarks;
+-- no diff and no persistence happen per keystroke.
+local function sync_live_ranges(buf)
+  if not buf or not vim.api.nvim_buf_is_valid(buf) or not vim.api.nvim_buf_is_loaded(buf) then
     return
   end
   if vim.bo[buf].buftype ~= "" or vim.b[buf].pide_diff_side == "base" then
     return
   end
-  cancel_timer(buf)
-  local timer = vim.uv.new_timer()
-  if not timer then
-    relocate_buf_now(buf, false)
+  local ctx = workspace.resolve_buffer_context(buf)
+  if not ctx or ctx.side == "base" then
     return
   end
-  timers_by_buf[buf] = timer
-  timer:start(
-    DEBOUNCE_MS,
-    0,
-    vim.schedule_wrap(function()
-      if timers_by_buf[buf] == timer then
-        cancel_timer(buf)
-        relocate_buf_now(buf, false)
-      end
-    end)
-  )
+  local live = anchors.live_ranges(buf)
+  local current_lines = workspace.read_current_lines(ctx.ws, ctx.file)
+  local current_text = workspace.build_basis(current_lines)
+  local comments = comment_state.list(ctx.ws.id, { file = ctx.file, include_dismissed = false })
+  for _, c in ipairs(comments) do
+    if c.side ~= "base" and live[c.id] then
+      comment_state.update_live_range(c.id, live[c.id], current_text, ctx.ws.id)
+    end
+  end
 end
 
 local function handle_external_refresh(target)
@@ -510,7 +479,7 @@ function M.enable()
   vim.api.nvim_create_autocmd({ "TextChanged", "TextChangedI" }, {
     group = augroup_id,
     callback = function(ev)
-      schedule_buf_relocate(ev.buf)
+      sync_live_ranges(ev.buf)
     end,
   })
   vim.api.nvim_create_autocmd({ "BufWritePost", "FileChangedShellPost", "BufReadPost" }, {
@@ -519,20 +488,9 @@ function M.enable()
       relocate_buf_now(ev.buf, true)
     end,
   })
-  vim.api.nvim_create_autocmd("BufWipeout", {
-    group = augroup_id,
-    callback = function(ev)
-      cancel_timer(ev.buf)
-    end,
-  })
 end
 
 function M.reset()
-  for buf in pairs(timers_by_buf) do
-    cancel_timer(buf)
-  end
-  timers_by_buf = {}
-
   if augroup_id then
     pcall(vim.api.nvim_del_augroup_by_id, augroup_id)
     augroup_id = nil
