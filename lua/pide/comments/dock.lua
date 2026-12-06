@@ -90,12 +90,7 @@ local function apply_entry_highlight(st)
   if not entry then
     return
   end
-  for row = entry.start_row, entry.end_row do
-    vim.api.nvim_buf_set_extmark(st.buf, NS, row - 1, 0, {
-      line_hl_group = HL_SELECTED,
-      priority = 60,
-    })
-  end
+  ui.list.highlight_range(st.buf, NS, entry.start_row, entry.end_row, HL_SELECTED)
   if st.win and vim.api.nvim_win_is_valid(st.win) then
     pcall(vim.api.nvim_win_set_cursor, st.win, { entry.start_row, 0 })
   end
@@ -227,9 +222,7 @@ local function move_selection(st, delta)
   if #st.entries == 0 then
     return
   end
-  local next_idx =
-    math.max(1, math.min(#st.entries, (st.selected_idx > 0 and st.selected_idx or 1) + delta))
-  st.selected_idx = next_idx
+  st.selected_idx = ui.list.clamp_index(#st.entries, st.selected_idx, delta)
   apply_entry_highlight(st)
 end
 

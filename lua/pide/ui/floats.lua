@@ -15,6 +15,7 @@
 
 --- Unified `style = "minimal"` floating window engine with exact focus restoration.
 local tab_session = require("pide.ui.tab_session")
+local list = require("pide.ui.list")
 local panel = require("pide.ui.panel")
 local util = require("pide.util")
 
@@ -26,29 +27,29 @@ local listeners_bound = false
 local listener_disposables = util.new_disposables()
 
 -- Handle-registry identity removal (not an event subscription); kept local on purpose.
-local function remove_from_list(list, handle)
-  for i = #list, 1, -1 do
-    if list[i] == handle then
-      table.remove(list, i)
+local function remove_from_list(handles, handle)
+  for i = #handles, 1, -1 do
+    if handles[i] == handle then
+      table.remove(handles, i)
     end
   end
 end
 
 local function track_handle(handle, tab)
   table.insert(active_handles, handle)
-  local list = handles_by_tab[tab]
-  if not list then
-    list = {}
-    handles_by_tab[tab] = list
+  local handles = handles_by_tab[tab]
+  if not handles then
+    handles = {}
+    handles_by_tab[tab] = handles
   end
-  table.insert(list, handle)
+  table.insert(handles, handle)
 end
 
 local function remove_handle(handle, tab)
   remove_from_list(active_handles, handle)
-  local list = tab and handles_by_tab[tab] or nil
-  if list then
-    remove_from_list(list, handle)
+  local handles = tab and handles_by_tab[tab] or nil
+  if handles then
+    remove_from_list(handles, handle)
     if #list == 0 then
       handles_by_tab[tab] = nil
     end
@@ -56,8 +57,8 @@ local function remove_handle(handle, tab)
 end
 
 local function prune_closed_tabs()
-  tab_session.prune_invalid_tabs(handles_by_tab, function(_, list)
-    for _, h in ipairs(vim.list_slice(list)) do
+  tab_session.prune_invalid_tabs(handles_by_tab, function(_, handles)
+    for _, h in ipairs(vim.list_slice(handles)) do
       h.close({ restore_focus = false })
     end
   end)
@@ -245,20 +246,7 @@ function M.open_picker(opts)
     if #selectable == 0 or not handle.is_open() then
       return
     end
-    local cur = vim.api.nvim_win_get_cursor(handle.win)[1]
-    local pos = 1
-    for i, row in ipairs(selectable) do
-      if row == cur then
-        pos = i
-        break
-      elseif row > cur then
-        pos = delta > 0 and i or math.max(1, i - 1)
-        vim.api.nvim_win_set_cursor(handle.win, { selectable[pos], 0 })
-        return
-      end
-    end
-    local next_pos = ((pos - 1 + delta) % #selectable) + 1
-    vim.api.nvim_win_set_cursor(handle.win, { selectable[next_pos], 0 })
+    list.move_cursor(handle.win, selectable, delta)
   end
 
   local function confirm()
@@ -376,8 +364,8 @@ end
 
 ---@param opts? { restore_focus?: boolean }
 function M.close_all(opts)
-  local list = vim.list_slice(active_handles)
-  for _, h in ipairs(list) do
+  local handles = vim.list_slice(active_handles)
+  for _, h in ipairs(handles) do
     h.close(opts)
   end
 end

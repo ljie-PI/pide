@@ -3,6 +3,7 @@ local tabline = require("pide.ui.tabline")
 local thread = require("pide.thread")
 local ui_actions = require("pide.ui.actions")
 local util = require("pide.util")
+local list = require("pide.ui.list")
 local view_stack = require("pide.ui.view_stack")
 local workspace = require("pide.workspace")
 
@@ -298,15 +299,6 @@ local function build_tree_lines(ws, active_id, preview_key)
   return ctx.lines, ctx.nodes_by_row, ctx.row_by_key
 end
 
-local function sorted_rows(nodes_by_row)
-  local rows = {}
-  for r in pairs(nodes_by_row) do
-    table.insert(rows, r)
-  end
-  table.sort(rows)
-  return rows
-end
-
 local function is_tree_win_visible(st)
   return st.frame ~= nil
     and st.frame.win ~= nil
@@ -338,7 +330,7 @@ local function render_state(st, focus_key)
   util.write_readonly_lines(st.frame.buf, lines)
 
   if visible then
-    local target_row = row_by_key[wanted_key] or sorted_rows(nodes_by_row)[1]
+    local target_row = row_by_key[wanted_key] or list.sorted_keys(nodes_by_row)[1]
     if target_row then
       pcall(vim.api.nvim_win_set_cursor, st.frame.win, { target_row, 0 })
     end
@@ -349,23 +341,7 @@ local function move_selection(st, delta)
   if not is_tree_win_visible(st) then
     return
   end
-  local rows = sorted_rows(st.nodes_by_row)
-  if #rows == 0 then
-    return
-  end
-  local cur = vim.api.nvim_win_get_cursor(st.frame.win)[1]
-  local idx = 1
-  for i, r in ipairs(rows) do
-    if r == cur then
-      idx = i
-      break
-    elseif r > cur then
-      vim.api.nvim_win_set_cursor(st.frame.win, { delta > 0 and r or rows[math.max(1, i - 1)], 0 })
-      return
-    end
-  end
-  local next_idx = ((idx - 1 + delta) % #rows) + 1
-  vim.api.nvim_win_set_cursor(st.frame.win, { rows[next_idx], 0 })
+  list.move_cursor(st.frame.win, list.sorted_keys(st.nodes_by_row), delta)
 end
 
 local function focused_node(st)

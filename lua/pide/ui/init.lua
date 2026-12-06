@@ -1,5 +1,6 @@
 --- Public UI facade orchestrating tabs, dual-buffer Thread views, docks, view stack, and floats.
 local buffers = require("pide.ui.buffers")
+local list = require("pide.ui.list")
 local panel = require("pide.ui.panel")
 local citations = require("pide.ui.citations")
 local floats = require("pide.ui.floats")
@@ -208,6 +209,14 @@ M.panel = {
   current = panel.current,
   reset = panel.reset,
   on_toggle = panel.on_toggle,
+}
+
+M.list = {
+  move_cursor = list.move_cursor,
+  move_cursor_line = list.move_cursor_line,
+  clamp_index = list.clamp_index,
+  highlight_range = list.highlight_range,
+  sorted_keys = list.sorted_keys,
 }
 
 return M
