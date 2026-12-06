@@ -1,4 +1,4 @@
---- Cross-file batch comment dispatch, turn reply ingestion, and dual-path queue rollback.
+--- Cross-file batch comment dispatch and turn reply ingestion.
 local comment_protocol = require("pide.comments.protocol")
 local comment_relocate = require("pide.comments.relocate")
 local comment_state = require("pide.comments.state")
@@ -11,7 +11,6 @@ local M = {}
 
 M.runtime_status = comment_state.runtime_status
 
-local batch_seq = 0
 local status_emitter = util.new_emitter()
 local enabled = false
 local listener_disposables = util.new_disposables()
@@ -54,19 +53,16 @@ local function collect_candidates(ws_id, comment_ids)
   return comment_state.list(ws_id, { include_dismissed = false, selected = true })
 end
 
-local function all_explicit_queued(ws_id, candidates, target_thread_id)
+local function all_explicit_queued(candidates, target_thread_id)
   if #candidates == 0 then
     return false
   end
   local queued_count = 0
   for _, c in ipairs(candidates) do
     if c.persisted ~= "dismissed" and c.confirmation ~= "resolved" then
-      local entry = comment_state.get_in_flight(ws_id, c.id)
-      if
-        not entry
-        or entry.status ~= "queued"
-        or (target_thread_id and entry.thread_id ~= target_thread_id)
-      then
+      local still_queued = c.queued
+        and (not target_thread_id or c.target_thread_id == target_thread_id)
+      if not still_queued then
         return false
       end
       queued_count = queued_count + 1
@@ -86,7 +82,7 @@ local function resolve_sendable_batch(ws, opts)
   if #sendable == 0 then
     if
       type(opts.comment_ids) == "table"
-      and all_explicit_queued(ws.id, candidates, opts.target_thread_id)
+      and all_explicit_queued(candidates, opts.target_thread_id)
     then
       return nil, "duplicate_queue_item"
     end
@@ -158,68 +154,35 @@ local function build_dispatch_records(sendable)
   return ids, dispatches
 end
 
-local function rollback_marked(marked, batch_id)
-  for j = #marked, 1, -1 do
-    local prev_d = marked[j]
-    comment_state.clear_in_flight(prev_d.ws_id, prev_d.id, batch_id)
-    comment_state.rollback_dispatch(prev_d)
-  end
-end
-
-local function commit_sent_batch(sendable, dispatches, target, batch_id)
-  local initial_status = target.status == "running" and "queued" or "processing"
-  local marked = {}
-  -- Pre-commit sent state before thread.send so fast turns finishing during call_sync("prompt")
-  -- never race comment_state.mark_sent; roll back atomically if a later mark or thread.send fails.
-  for idx, c in ipairs(sendable) do
-    local updated, mark_err = comment_state.mark_sent(c.id, {
+-- Mark sent only after the RPC succeeded: a failed send leaves the comments in
+-- draft (resendable). Fast turns can finish during the synchronous send, so
+-- replies are ingested from the turn's own comment ids regardless of the
+-- persisted flag.
+local function finalize_sent_batch(sendable, target, queued)
+  for _, c in ipairs(sendable) do
+    comment_state.mark_sent(c.id, {
       ws_id = c.workspace_id,
       target_thread_id = target.id,
       target_label = target.title,
       await_reply = true,
     }, c.workspace_id)
-    if not updated then
-      rollback_marked(marked, batch_id)
-      return nil, mark_err
+    if queued then
+      comment_state.mark_queued(c.id, c.workspace_id)
     end
-    comment_state.set_in_flight(c.workspace_id, c.id, initial_status, target.id, batch_id)
-    table.insert(marked, dispatches[idx])
   end
-  return marked, nil
 end
 
 local function handle_turn_complete(th, turn_info)
   if type(turn_info) ~= "table" then
     return
   end
-  local raw_dispatches = type(turn_info.comment_dispatches) == "table"
-      and turn_info.comment_dispatches
-    or {}
-  local raw_ids = type(turn_info.comment_ids) == "table" and turn_info.comment_ids or {}
-
-  local ids = {}
-  local ws_by_id = {}
-  local seen = {}
-  for _, d in ipairs(raw_dispatches) do
-    if type(d) == "table" and type(d.id) == "string" and not seen[d.id] then
-      seen[d.id] = true
-      table.insert(ids, d.id)
-      ws_by_id[d.id] = d.ws_id or th.ws_id
-    end
-  end
-  for _, cid in ipairs(raw_ids) do
-    if type(cid) == "string" and not seen[cid] then
-      seen[cid] = true
-      table.insert(ids, cid)
-      ws_by_id[cid] = th.ws_id
-    end
-  end
+  local ids, ws_by_id = comment_protocol.parse_turn_comment_ids(turn_info, th.ws_id)
   if #ids == 0 then
     return
   end
 
   for _, cid in ipairs(ids) do
-    comment_state.clear_in_flight(ws_by_id[cid], cid)
+    comment_state.clear_runtime_flags(cid, ws_by_id[cid])
   end
 
   if turn_info.stop_reason == "error" or turn_info.stop_reason == "aborted" then
@@ -231,7 +194,7 @@ local function handle_turn_complete(th, turn_info)
   for _, cid in ipairs(ids) do
     local c = comment_state.get(cid, ws_by_id[cid])
     -- Never modify comments that were already Resolved or dismissed before the turn finished.
-    if c and c.persisted == "sent" and c.confirmation ~= "resolved" then
+    if c and c.persisted ~= "dismissed" and c.confirmation ~= "resolved" then
       table.insert(eligible, cid)
     end
   end
@@ -259,22 +222,21 @@ local function handle_comment_rollback(th, dispatches)
   if type(dispatches) ~= "table" or #dispatches == 0 then
     return
   end
+  local ids, ws_by_id, dispatches_by_id =
+    comment_protocol.parse_turn_comment_ids({ comment_dispatches = dispatches }, th and th.ws_id)
   local rolled_ids = {}
-  for _, d in ipairs(dispatches) do
-    if type(d) == "table" and type(d.id) == "string" then
-      local ws_id = d.ws_id or (th and th.ws_id)
-      comment_state.clear_in_flight(ws_id, d.id)
-      comment_state.rollback_dispatch({
-        id = d.id,
-        ws_id = ws_id,
-        mode = d.mode or "initial",
-        prev_text = d.prev_text,
-        prev_confirmation = d.prev_confirmation,
-        prev_target_thread_id = d.prev_target_thread_id,
-        prev_target_label = d.prev_target_label,
-      })
-      table.insert(rolled_ids, d.id)
-    end
+  for _, cid in ipairs(ids) do
+    local d = dispatches_by_id[cid]
+    comment_state.rollback_dispatch({
+      id = cid,
+      ws_id = ws_by_id[cid],
+      mode = d.mode or "initial",
+      prev_text = d.prev_text,
+      prev_confirmation = d.prev_confirmation,
+      prev_target_thread_id = d.prev_target_thread_id,
+      prev_target_label = d.prev_target_label,
+    })
+    table.insert(rolled_ids, cid)
   end
   status_emitter.emit({ type = "rolled_back", thread_id = th and th.id, comment_ids = rolled_ids })
 end
@@ -305,13 +267,6 @@ function M.enable()
     thread.on_turn_complete(handle_turn_complete),
     thread.on_comment_rollback(handle_comment_rollback),
     thread.on_event(handle_thread_event),
-    comment_state.on_change(function(ev)
-      if ev and ev.comment and (ev.type == "dismissed" or ev.type == "resolved") then
-        if comment_state.clear_in_flight(ev.ws_id, ev.comment.id) then
-          status_emitter.emit({ type = "cleared", comment_ids = { ev.comment.id } })
-        end
-      end
-    end),
   })
   enabled = true
 end
@@ -378,14 +333,6 @@ function M.send_comments(opts)
     thread.set_viewed(target.id, false)
   end
 
-  batch_seq = batch_seq + 1
-  local batch_id = batch_seq
-  local marked, mark_err = commit_sent_batch(sendable, dispatches, target, batch_id)
-  if not marked then
-    warn("Failed to mark comment sent: " .. tostring(mark_err))
-    return nil, mark_err
-  end
-
   local res, send_err = thread.send(target.id, {
     text = prompt_text,
     refs = ids,
@@ -395,8 +342,6 @@ function M.send_comments(opts)
   }, { steer = opts.steer == true })
 
   if not res or res.deduplicated then
-    rollback_marked(marked, batch_id)
-    status_emitter.emit({ type = "rolled_back", thread_id = target.id, comment_ids = ids })
     local err_code = send_err or "duplicate_queue_item"
     warn(
       err_code == "duplicate_queue_item" and "Duplicate comment batch already queued"
@@ -405,10 +350,8 @@ function M.send_comments(opts)
     return nil, err_code
   end
 
+  finalize_sent_batch(sendable, target, res.queued == true)
   local final_status = res.queued and "queued" or "processing"
-  for _, d in ipairs(dispatches) do
-    comment_state.update_in_flight_status(d.ws_id, d.id, batch_id, final_status)
-  end
   status_emitter.emit({
     type = final_status,
     thread_id = target.id,
@@ -437,9 +380,7 @@ end
 
 function M.reset()
   listener_disposables.dispose()
-  comment_state.clear_all_in_flight()
   enabled = false
-  batch_seq = 0
   status_emitter.clear()
 end
 

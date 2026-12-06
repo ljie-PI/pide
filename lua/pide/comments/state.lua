@@ -93,7 +93,6 @@ local ALLOWED_CONFIG_FIELDS = {
 local store_by_ws = {}
 local ws_store_order = {}
 local change_emitter = util.new_emitter()
-local in_flight = {}
 ---@type PideCommentsConfig
 local config = {}
 
@@ -117,95 +116,17 @@ function M.get_review_opener()
   return config.open_review_comment
 end
 
----@param ws_id string|nil
----@param comment_id string|nil
----@param status "queued"|"processing"
----@param thread_id string
----@param batch_id integer
-function M.set_in_flight(ws_id, comment_id, status, thread_id, batch_id)
-  if not ws_id or not comment_id then
-    return
-  end
-  local ws_map = in_flight[ws_id]
-  if not ws_map then
-    ws_map = {}
-    in_flight[ws_id] = ws_map
-  end
-  ws_map[comment_id] = {
-    status = status,
-    thread_id = thread_id,
-    batch_id = batch_id,
-  }
-end
-
----@param ws_id string|nil
----@param comment_id string|nil
----@param expected_batch_id? integer
----@return boolean
-function M.clear_in_flight(ws_id, comment_id, expected_batch_id)
-  if not ws_id or not comment_id then
-    return false
-  end
-  local ws_map = in_flight[ws_id]
-  local entry = ws_map and ws_map[comment_id] or nil
-  if not entry then
-    return false
-  end
-  if expected_batch_id ~= nil and entry.batch_id ~= expected_batch_id then
-    return false
-  end
-  ws_map[comment_id] = nil
-  if next(ws_map) == nil then
-    in_flight[ws_id] = nil
-  end
-  return true
-end
-
----@param ws_id string|nil
----@param comment_id string
----@return table|nil
-function M.get_in_flight(ws_id, comment_id)
-  if ws_id ~= nil then
-    local ws_map = in_flight[ws_id]
-    return ws_map and ws_map[comment_id] or nil
-  end
-  local c = M.get(comment_id)
-  if c then
-    local ws_map = in_flight[c.workspace_id]
-    return ws_map and ws_map[comment_id] or nil
-  end
-  for _, ws_map in pairs(in_flight) do
-    if ws_map[comment_id] then
-      return ws_map[comment_id]
-    end
-  end
-  return nil
-end
-
----@param ws_id string|nil
----@param comment_id string
----@param batch_id integer
----@param status "queued"|"processing"
-function M.update_in_flight_status(ws_id, comment_id, batch_id, status)
-  local ws_map = ws_id and in_flight[ws_id] or nil
-  local entry = ws_map and ws_map[comment_id] or nil
-  if entry and entry.batch_id == batch_id then
-    entry.status = status
-  end
-end
-
 ---@param thread_id string
 ---@param comment_ids string[]
 ---@return boolean
 function M.mark_thread_queued_processing(thread_id, comment_ids)
   local changed = false
   for _, cid in ipairs(comment_ids) do
-    for _, ws_map in pairs(in_flight) do
-      local entry = ws_map[cid]
-      if entry and entry.thread_id == thread_id and entry.status == "queued" then
-        entry.status = "processing"
-        changed = true
-      end
+    local c = M.get(cid)
+    if c and c.target_thread_id == thread_id and c.queued then
+      c.queued = false
+      c.processing = true
+      changed = true
     end
   end
   return changed
@@ -214,32 +135,62 @@ end
 ---@param thread_id string
 ---@return string[]
 function M.clear_thread_processing(thread_id)
-  local matches = {}
-  for ws_id, ws_map in pairs(in_flight) do
-    for cid, entry in pairs(ws_map) do
-      if entry.thread_id == thread_id and entry.status == "processing" then
-        table.insert(matches, { ws_id = ws_id, id = cid })
+  local cleared = {}
+  for _, ws_store in pairs(store_by_ws) do
+    for _, c in pairs(ws_store.by_id) do
+      if c.target_thread_id == thread_id and (c.processing or c.queued) then
+        c.processing = false
+        c.queued = false
+        table.insert(cleared, c.id)
       end
     end
-  end
-  local cleared = {}
-  for _, item in ipairs(matches) do
-    M.clear_in_flight(item.ws_id, item.id)
-    table.insert(cleared, item.id)
   end
   return cleared
 end
 
-function M.clear_all_in_flight()
-  in_flight = {}
+---@param id string
+---@param ws_id? string
+---@return boolean had_flags
+function M.clear_runtime_flags(id, ws_id)
+  local c = M.get(id, ws_id)
+  if not c then
+    return false
+  end
+  local had_flags = c.queued == true or c.processing == true
+  c.queued = false
+  c.processing = false
+  return had_flags
 end
 
 ---@param ws_id string|nil
 ---@param comment_id string
 ---@return "queued"|"processing"|nil
 function M.runtime_status(ws_id, comment_id)
-  local entry = M.get_in_flight(ws_id, comment_id)
-  return entry and entry.status or nil
+  local c = M.get(comment_id, ws_id)
+  if not c then
+    return nil
+  end
+  if c.queued then
+    return "queued"
+  end
+  if c.processing then
+    return "processing"
+  end
+  return nil
+end
+
+-- Runtime flags are memory-only on purpose: a restart loses them, which leaves
+-- the comment sendable (safe to resend) instead of stuck queued.
+---@param id string
+---@param ws_id? string
+---@return boolean
+function M.mark_queued(id, ws_id)
+  local c = M.get(id, ws_id)
+  if not c then
+    return false
+  end
+  c.queued = true
+  return true
 end
 
 ---@param c PideComment|nil
@@ -590,6 +541,8 @@ function M.rollback_dispatch(dispatch)
     if c.persisted == "dismissed" or c.confirmation == "resolved" then
       return false, "cannot roll back closed comment"
     end
+    c.processing = false
+    c.queued = false
     if dispatch.mode == "follow_up" then
       local expected = type(dispatch.prev_text) == "string" and vim.trim(dispatch.prev_text) or ""
       local popped_text = nil
@@ -1085,7 +1038,6 @@ end
 function M.reset()
   store_by_ws = {}
   ws_store_order = {}
-  in_flight = {}
   config = {}
   change_emitter.emit({ type = "reset" })
   change_emitter.clear()
