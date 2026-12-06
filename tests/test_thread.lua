@@ -280,6 +280,59 @@ test("detach keeps Pi alive; restart reconciles entries and marks interrupted", 
   end)
 end)
 
+test("restore silently ignores legacy merge-produced metadata fields", function()
+  with_workspace("th-legacy-meta", function(ws)
+    local thread = require("pide.thread")
+
+    assert(ws.store:write_json("threads.json", {
+      threads = {
+        {
+          id = "t-legacy-meta",
+          title = "Legacy metadata",
+          status = "idle",
+          messages = {},
+          excluded_notes = { "note" },
+          unresolved_conflicts = { "conflict" },
+          assumptions = { "assumption" },
+          evidence_links = { "link" },
+        },
+      },
+    }))
+    local restored = assert(thread.restore_workspace(ws))
+    assert(#restored == 1)
+    assert(
+      restored[1].id == "t-legacy-meta"
+        and restored[1].title == "Legacy metadata"
+        and restored[1].status == "idle",
+      "legacy merge-produced metadata fields must not break restore"
+    )
+  end)
+end)
+
+test("create drops dead merge-produced metadata fields from persisted threads.json", function()
+  with_workspace("th-schema-drop", function(ws, repo)
+    local thread = require("pide.thread")
+
+    assert(thread.create({
+      ws_id = ws.id,
+      title = "Schema",
+      excluded_notes = { "note" },
+      unresolved_conflicts = { "conflict" },
+      assumptions = { "assumption" },
+      evidence_links = { "link" },
+    }))
+    local saved = assert(vim.json.decode(helpers.read_file(repo .. "/.pide/threads.json")))
+    assert(#saved.threads == 1)
+    assert(
+      saved.threads[1].excluded_notes == nil
+        and saved.threads[1].unresolved_conflicts == nil
+        and saved.threads[1].assumptions == nil
+        and saved.threads[1].evidence_links == nil,
+      "threads.json must not persist dead merge-produced metadata fields"
+    )
+  end)
+end)
+
 test("read-only second instance never kills primary Pi process or writes sessions", function()
   with_workspace("th-readonly", function(ws, repo)
     local thread = require("pide.thread")
