@@ -26,9 +26,8 @@ local panels = {
   shelf = {},
 }
 local panel_augroup = nil
-local tab_closed_unsub = nil
-local thread_event_unsub = nil
-local tab_after_unsub = nil
+local listeners_bound = false
+local listener_disposables = util.new_disposables()
 local toggle_emitter = util.new_emitter()
 
 ---@param fn fun(ev: { kind: "nav"|"shelf", open: boolean, tab: integer })
@@ -191,27 +190,26 @@ local function ensure_hooks()
       end,
     })
   end
-  if not tab_closed_unsub then
-    tab_closed_unsub = tab_session.on_tab_closed(prune_closed_tabs)
-  end
-  if not thread_event_unsub then
-    thread_event_unsub = thread.on_event(function(ev)
-      if
-        ev
-        and (
-          ev.type == "status_changed"
-          or ev.type == "queue_changed"
-          or ev.type == "thread_created"
-        )
-      then
+  if not listeners_bound then
+    listener_disposables.add({
+      tab_session.on_tab_closed(prune_closed_tabs),
+      thread.on_event(function(ev)
+        if
+          ev
+          and (
+            ev.type == "status_changed"
+            or ev.type == "queue_changed"
+            or ev.type == "thread_created"
+          )
+        then
+          vim.schedule(refresh_open_panels)
+        end
+      end),
+      tabline.on_after_switch(function()
         vim.schedule(refresh_open_panels)
-      end
-    end)
-  end
-  if not tab_after_unsub then
-    tab_after_unsub = tabline.on_after_switch(function()
-      vim.schedule(refresh_open_panels)
-    end)
+      end),
+    })
+    listeners_bound = true
   end
 end
 
@@ -409,18 +407,8 @@ end
 
 function M.reset()
   toggle_emitter.clear()
-  if tab_closed_unsub then
-    tab_closed_unsub()
-    tab_closed_unsub = nil
-  end
-  if thread_event_unsub then
-    thread_event_unsub()
-    thread_event_unsub = nil
-  end
-  if tab_after_unsub then
-    tab_after_unsub()
-    tab_after_unsub = nil
-  end
+  listener_disposables.dispose()
+  listeners_bound = false
   if panel_augroup then
     pcall(vim.api.nvim_del_augroup_by_id, panel_augroup)
     panel_augroup = nil

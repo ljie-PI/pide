@@ -21,7 +21,8 @@ local M = {}
 
 local active_handles = {}
 local handles_by_tab = {}
-local tab_closed_unsub = nil
+local listeners_bound = false
+local listener_disposables = util.new_disposables()
 
 -- Handle-registry identity removal (not an event subscription); kept local on purpose.
 local function remove_from_list(list, handle)
@@ -67,8 +68,9 @@ local function prune_closed_tabs()
 end
 
 local function ensure_hooks()
-  if not tab_closed_unsub then
-    tab_closed_unsub = tab_session.on_tab_closed(prune_closed_tabs)
+  if not listeners_bound then
+    listener_disposables.add(tab_session.on_tab_closed(prune_closed_tabs))
+    listeners_bound = true
   end
 end
 
@@ -397,10 +399,8 @@ function M.active_floats()
 end
 
 function M.reset()
-  if tab_closed_unsub then
-    tab_closed_unsub()
-    tab_closed_unsub = nil
-  end
+  listener_disposables.dispose()
+  listeners_bound = false
   M.close_all({ restore_focus = false })
   active_handles = {}
   handles_by_tab = {}

@@ -11,9 +11,8 @@ local M = {}
 local stacks = {}
 local discarded_by_tab = {}
 local buf_seq = 0
-local tab_closed_unsub = nil
-local before_switch_unsub = nil
-local after_switch_unsub = nil
+local listeners_bound = false
+local listener_disposables = util.new_disposables()
 local in_transition = false
 
 local function with_transition(fn)
@@ -154,27 +153,26 @@ local function discard_tab_stack(tab)
 end
 
 local function ensure_hooks()
-  if not tab_closed_unsub then
-    tab_closed_unsub = tab_session.on_tab_closed(function()
-      tab_session.prune_invalid_tabs(stacks)
-      tab_session.prune_invalid_tabs(discarded_by_tab)
-    end)
-  end
-  if not before_switch_unsub then
-    before_switch_unsub = tabline.on_before_switch(function()
-      if in_transition then
-        return
-      end
-      discard_tab_stack(vim.api.nvim_get_current_tabpage())
-    end)
-  end
-  if not after_switch_unsub then
-    after_switch_unsub = tabline.on_after_switch(function()
-      if in_transition then
-        return
-      end
-      cleanup_discarded_frame(vim.api.nvim_get_current_tabpage())
-    end)
+  if not listeners_bound then
+    listener_disposables.add({
+      tab_session.on_tab_closed(function()
+        tab_session.prune_invalid_tabs(stacks)
+        tab_session.prune_invalid_tabs(discarded_by_tab)
+      end),
+      tabline.on_before_switch(function()
+        if in_transition then
+          return
+        end
+        discard_tab_stack(vim.api.nvim_get_current_tabpage())
+      end),
+      tabline.on_after_switch(function()
+        if in_transition then
+          return
+        end
+        cleanup_discarded_frame(vim.api.nvim_get_current_tabpage())
+      end),
+    })
+    listeners_bound = true
   end
 end
 
@@ -509,18 +507,8 @@ function M.depth(tabpage)
 end
 
 function M.reset()
-  if before_switch_unsub then
-    before_switch_unsub()
-    before_switch_unsub = nil
-  end
-  if after_switch_unsub then
-    after_switch_unsub()
-    after_switch_unsub = nil
-  end
-  if tab_closed_unsub then
-    tab_closed_unsub()
-    tab_closed_unsub = nil
-  end
+  listener_disposables.dispose()
+  listeners_bound = false
   for tab, stack in pairs(stacks) do
     for i = #stack, 1, -1 do
       teardown_frame(stack[i], tab, { clear_win_opts = true, delete_buf = true, reason = "reset" })
