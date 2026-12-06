@@ -8,8 +8,7 @@ local M = {}
 local DEBOUNCE_MS = 150
 
 local augroup_id = nil
-local comment_unsub = nil
-local refresh_unsub = nil
+local listener_disposables = util.new_disposables()
 local timers_by_buf = {}
 
 local function same_range(a, b)
@@ -496,15 +495,16 @@ end
 function M.enable()
   M.reset()
 
-  comment_unsub = comment_state.on_change(function(ev)
-    if ev and ev.type == "restored" and ev.ws_id and (ev.count or 0) > 0 then
-      M.relocate_workspace(ev.ws_id, nil, { sync = true })
-    end
-  end)
-
-  refresh_unsub = workspace.on_buffer_refresh(function(target)
-    handle_external_refresh(target)
-  end)
+  listener_disposables.add({
+    comment_state.on_change(function(ev)
+      if ev and ev.type == "restored" and ev.ws_id and (ev.count or 0) > 0 then
+        M.relocate_workspace(ev.ws_id, nil, { sync = true })
+      end
+    end),
+    workspace.on_buffer_refresh(function(target)
+      handle_external_refresh(target)
+    end),
+  })
 
   augroup_id = vim.api.nvim_create_augroup("PideCommentRelocate", { clear = true })
   vim.api.nvim_create_autocmd({ "TextChanged", "TextChangedI" }, {
@@ -537,14 +537,7 @@ function M.reset()
     pcall(vim.api.nvim_del_augroup_by_id, augroup_id)
     augroup_id = nil
   end
-  if comment_unsub then
-    comment_unsub()
-    comment_unsub = nil
-  end
-  if refresh_unsub then
-    refresh_unsub()
-    refresh_unsub = nil
-  end
+  listener_disposables.dispose()
 end
 
 return M

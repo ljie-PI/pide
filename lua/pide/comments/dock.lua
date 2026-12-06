@@ -19,37 +19,18 @@ M.HL_SELECTED = HL_SELECTED
 
 local docks = {}
 local dock_augroup = nil
-local comment_unsub = nil
-local dispatch_unsub = nil
-local thread_unsub = nil
-local tab_unsub = nil
-local toggle_listeners = {}
-
-local function emit_toggle(ev)
-  for _, fn in ipairs(vim.list_slice(toggle_listeners)) do
-    pcall(fn, ev)
-  end
-end
+local listeners_bound = false
+local listener_disposables = util.new_disposables()
+local toggle_emitter = util.new_emitter()
 
 ---@param fn fun(ev: { open: boolean, tab: integer })
 ---@return fun() unsubscribe
 function M.on_toggle(fn)
-  table.insert(toggle_listeners, fn)
-  return function()
-    for i = #toggle_listeners, 1, -1 do
-      if toggle_listeners[i] == fn then
-        table.remove(toggle_listeners, i)
-      end
-    end
-  end
+  return toggle_emitter.on(fn)
 end
 
 local function ensure_highlight()
   vim.api.nvim_set_hl(0, HL_SELECTED, { default = true, link = "Visual" })
-end
-
-local function is_valid_win_in_tab(win, tab)
-  return win ~= nil and vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_tabpage(win) == tab
 end
 
 local function resolve_ws_id(tab)
@@ -157,17 +138,14 @@ local function render_dock(st)
       or math.max(1, math.min(st.selected_idx > 0 and st.selected_idx or 1, #entries))
   end
 
-  vim.bo[st.buf].modifiable = true
-  vim.api.nvim_buf_set_lines(st.buf, 0, -1, false, lines)
-  vim.bo[st.buf].modifiable = false
-  vim.bo[st.buf].modified = false
+  util.write_readonly_lines(st.buf, lines)
 
   apply_entry_highlight(st)
 end
 
 local function refresh_open_docks()
   for tab, st in pairs(docks) do
-    if vim.api.nvim_tabpage_is_valid(tab) and is_valid_win_in_tab(st.win, tab) then
+    if vim.api.nvim_tabpage_is_valid(tab) and util.is_valid_win_in_tab(st.win, tab) then
       render_dock(st)
     end
   end
@@ -197,46 +175,29 @@ local function bind_hooks()
     callback = ensure_highlight,
   })
 
-  if comment_unsub then
-    comment_unsub()
-  end
-  comment_unsub = comment_state.on_change(function()
-    refresh_open_docks()
-    ui.refresh_winbars()
-  end)
-
-  if dispatch_unsub then
-    dispatch_unsub()
-  end
-  dispatch_unsub = comment_dispatch.on_status_change(function()
-    refresh_open_docks()
-  end)
-
-  if thread_unsub then
-    thread_unsub()
-  end
-  thread_unsub = thread.on_event(function(ev)
-    if ev and (ev.type == "status_changed" or ev.type == "thread_created") then
+  listener_disposables.dispose()
+  listener_disposables.add({
+    comment_state.on_change(function()
+      refresh_open_docks()
+      ui.refresh_winbars()
+    end),
+    comment_dispatch.on_status_change(function()
+      refresh_open_docks()
+    end),
+    thread.on_event(function(ev)
+      if ev and (ev.type == "status_changed" or ev.type == "thread_created") then
+        vim.schedule(refresh_open_docks)
+      end
+    end),
+    ui.on_after_tab_switch(function()
       vim.schedule(refresh_open_docks)
-    end
-  end)
-
-  if tab_unsub then
-    tab_unsub()
-  end
-  tab_unsub = ui.on_after_tab_switch(function()
-    vim.schedule(refresh_open_docks)
-  end)
+    end),
+  })
+  listeners_bound = true
 end
 
 local function ensure_hooks()
-  if
-    not dock_augroup
-    or not comment_unsub
-    or not dispatch_unsub
-    or not thread_unsub
-    or not tab_unsub
-  then
+  if not dock_augroup or not listeners_bound then
     bind_hooks()
   end
 end
@@ -554,7 +515,7 @@ function M.open()
   ensure_hooks()
   local tab = vim.api.nvim_get_current_tabpage()
   local st = docks[tab]
-  if st and is_valid_win_in_tab(st.win, tab) then
+  if st and util.is_valid_win_in_tab(st.win, tab) then
     render_dock(st)
     vim.api.nvim_set_current_win(st.win)
     return st
@@ -590,7 +551,7 @@ function M.open()
   bind_dock_keys(st)
   render_dock(st)
   ui.refresh_winbars(tab)
-  emit_toggle({ open = true, tab = tab })
+  toggle_emitter.emit({ open = true, tab = tab })
   return st
 end
 
@@ -605,17 +566,17 @@ function M.close(tabpage, opts)
     return false
   end
   local origin = st.origin_win
-  local was_open = is_valid_win_in_tab(st.win, tab)
+  local was_open = util.is_valid_win_in_tab(st.win, tab)
   if was_open and #vim.api.nvim_tabpage_list_wins(tab) > 1 then
     pcall(vim.api.nvim_win_close, st.win, true)
   end
   st.win = nil
-  if opts.restore_focus ~= false and origin and is_valid_win_in_tab(origin, tab) then
+  if opts.restore_focus ~= false and origin and util.is_valid_win_in_tab(origin, tab) then
     pcall(vim.api.nvim_set_current_win, origin)
   end
   ui.refresh_winbars(tab)
   if was_open then
-    emit_toggle({ open = false, tab = tab })
+    toggle_emitter.emit({ open = false, tab = tab })
   end
   return true
 end
@@ -624,7 +585,7 @@ end
 function M.toggle()
   local tab = vim.api.nvim_get_current_tabpage()
   local st = docks[tab]
-  if st and is_valid_win_in_tab(st.win, tab) then
+  if st and util.is_valid_win_in_tab(st.win, tab) then
     M.close(tab)
     return nil
   end
@@ -636,7 +597,7 @@ end
 function M.current(tabpage)
   local tab = tabpage or vim.api.nvim_get_current_tabpage()
   local st = docks[tab]
-  if st and is_valid_win_in_tab(st.win, tab) then
+  if st and util.is_valid_win_in_tab(st.win, tab) then
     return st
   end
   return nil
@@ -660,32 +621,16 @@ function M._click_toggle()
 end
 
 function M.reset()
-  if comment_unsub then
-    comment_unsub()
-    comment_unsub = nil
-  end
-  if dispatch_unsub then
-    dispatch_unsub()
-    dispatch_unsub = nil
-  end
-  if thread_unsub then
-    thread_unsub()
-    thread_unsub = nil
-  end
-  if tab_unsub then
-    tab_unsub()
-    tab_unsub = nil
-  end
+  listener_disposables.dispose()
+  listeners_bound = false
   if dock_augroup then
     pcall(vim.api.nvim_del_augroup_by_id, dock_augroup)
     dock_augroup = nil
   end
-  toggle_listeners = {}
+  toggle_emitter.clear()
   for tab, st in pairs(docks) do
     M.close(tab, { restore_focus = false })
-    if st.buf and vim.api.nvim_buf_is_valid(st.buf) then
-      pcall(vim.api.nvim_buf_delete, st.buf, { force = true })
-    end
+    util.safe_delete_buf(st.buf)
   end
   docks = {}
 end

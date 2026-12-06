@@ -79,10 +79,7 @@ local function render_state(st, focus_thread_id)
     vim.wo[st.frame.win].winbar = rendered.winbar
   end
 
-  vim.bo[st.frame.buf].modifiable = true
-  vim.api.nvim_buf_set_lines(st.frame.buf, 0, -1, false, rendered.lines)
-  vim.bo[st.frame.buf].modifiable = false
-  vim.bo[st.frame.buf].modified = false
+  util.write_readonly_lines(st.frame.buf, rendered.lines)
 
   if visible and step_def.focus_cursor then
     step_def.focus_cursor(st, wanted_tid)

@@ -1,14 +1,11 @@
 --- Handoff summary synthesizer dispatching between Pi ephemeral and minimal template fallback.
 local merge_format = require("pide.merge.format")
 local thread = require("pide.thread")
+local util = require("pide.util")
 
 local M = {}
 
 local DEFAULT_TIMEOUT_MS = 15000
-
-local function non_empty(val)
-  return type(val) == "string" and val ~= "" and val or nil
-end
 
 -- Map structured run_ephemeral reasons back to Merge's legacy fallback strings.
 local function map_ephemeral_failure(res)
@@ -70,9 +67,9 @@ function M.synthesize_with_pi(bundle, opts)
     prompt = merge_format.build_synthesis_prompt(bundle),
     cwd = cwd,
     command = opts.command,
-    provider = non_empty(opts.provider),
-    model = non_empty(opts.model),
-    thinking = non_empty(opts.thinking),
+    provider = util.non_empty(opts.provider),
+    model = util.non_empty(opts.model),
+    thinking = util.non_empty(opts.thinking),
     timeout_ms = opts.timeout_ms or DEFAULT_TIMEOUT_MS,
   })
   if not res or not res.ok then

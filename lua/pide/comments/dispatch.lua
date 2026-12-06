@@ -12,30 +12,14 @@ local M = {}
 M.runtime_status = comment_state.runtime_status
 
 local batch_seq = 0
-local status_listeners = {}
+local status_emitter = util.new_emitter()
 local enabled = false
-local unsub_turn = nil
-local unsub_rollback = nil
-local unsub_thread_event = nil
-local unsub_comment = nil
-
-local function emit_status_change(ev)
-  for _, fn in ipairs(vim.list_slice(status_listeners)) do
-    pcall(fn, ev)
-  end
-end
+local listener_disposables = util.new_disposables()
 
 ---@param fn fun(ev: table)
 ---@return fun() unsubscribe
 function M.on_status_change(fn)
-  table.insert(status_listeners, fn)
-  return function()
-    for i = #status_listeners, 1, -1 do
-      if status_listeners[i] == fn then
-        table.remove(status_listeners, i)
-      end
-    end
-  end
+  return status_emitter.on(fn)
 end
 
 local function resolve_workspace(ws_id)
@@ -239,7 +223,7 @@ local function handle_turn_complete(th, turn_info)
   end
 
   if turn_info.stop_reason == "error" or turn_info.stop_reason == "aborted" then
-    emit_status_change({ type = "cleared", thread_id = th.id, comment_ids = ids })
+    status_emitter.emit({ type = "cleared", thread_id = th.id, comment_ids = ids })
     return
   end
 
@@ -268,7 +252,7 @@ local function handle_turn_complete(th, turn_info)
     end
   end
 
-  emit_status_change({ type = "replied", thread_id = th.id, comment_ids = eligible })
+  status_emitter.emit({ type = "replied", thread_id = th.id, comment_ids = eligible })
 end
 
 local function handle_comment_rollback(th, dispatches)
@@ -292,7 +276,7 @@ local function handle_comment_rollback(th, dispatches)
       table.insert(rolled_ids, d.id)
     end
   end
-  emit_status_change({ type = "rolled_back", thread_id = th and th.id, comment_ids = rolled_ids })
+  status_emitter.emit({ type = "rolled_back", thread_id = th and th.id, comment_ids = rolled_ids })
 end
 
 local function handle_thread_event(ev)
@@ -301,7 +285,7 @@ local function handle_thread_event(ev)
   end
   if ev.type == "queue_changed" and type(ev.consumed_comment_ids) == "table" then
     if comment_state.mark_thread_queued_processing(ev.thread_id, ev.consumed_comment_ids) then
-      emit_status_change({
+      status_emitter.emit({
         type = "processing",
         thread_id = ev.thread_id,
         comment_ids = ev.consumed_comment_ids,
@@ -310,34 +294,25 @@ local function handle_thread_event(ev)
   elseif ev.type == "status_changed" and ev.status ~= "running" and ev.status ~= "needs_input" then
     local cleared = comment_state.clear_thread_processing(ev.thread_id)
     if #cleared > 0 then
-      emit_status_change({ type = "cleared", thread_id = ev.thread_id, comment_ids = cleared })
+      status_emitter.emit({ type = "cleared", thread_id = ev.thread_id, comment_ids = cleared })
     end
   end
 end
 
 function M.enable()
-  if unsub_turn then
-    unsub_turn()
-  end
-  if unsub_rollback then
-    unsub_rollback()
-  end
-  if unsub_thread_event then
-    unsub_thread_event()
-  end
-  if unsub_comment then
-    unsub_comment()
-  end
-  unsub_turn = thread.on_turn_complete(handle_turn_complete)
-  unsub_rollback = thread.on_comment_rollback(handle_comment_rollback)
-  unsub_thread_event = thread.on_event(handle_thread_event)
-  unsub_comment = comment_state.on_change(function(ev)
-    if ev and ev.comment and (ev.type == "dismissed" or ev.type == "resolved") then
-      if comment_state.clear_in_flight(ev.ws_id, ev.comment.id) then
-        emit_status_change({ type = "cleared", comment_ids = { ev.comment.id } })
+  listener_disposables.dispose()
+  listener_disposables.add({
+    thread.on_turn_complete(handle_turn_complete),
+    thread.on_comment_rollback(handle_comment_rollback),
+    thread.on_event(handle_thread_event),
+    comment_state.on_change(function(ev)
+      if ev and ev.comment and (ev.type == "dismissed" or ev.type == "resolved") then
+        if comment_state.clear_in_flight(ev.ws_id, ev.comment.id) then
+          status_emitter.emit({ type = "cleared", comment_ids = { ev.comment.id } })
+        end
       end
-    end
-  end)
+    end),
+  })
   enabled = true
 end
 
@@ -421,7 +396,7 @@ function M.send_comments(opts)
 
   if not res or res.deduplicated then
     rollback_marked(marked, batch_id)
-    emit_status_change({ type = "rolled_back", thread_id = target.id, comment_ids = ids })
+    status_emitter.emit({ type = "rolled_back", thread_id = target.id, comment_ids = ids })
     local err_code = send_err or "duplicate_queue_item"
     warn(
       err_code == "duplicate_queue_item" and "Duplicate comment batch already queued"
@@ -434,7 +409,7 @@ function M.send_comments(opts)
   for _, d in ipairs(dispatches) do
     comment_state.update_in_flight_status(d.ws_id, d.id, batch_id, final_status)
   end
-  emit_status_change({
+  status_emitter.emit({
     type = final_status,
     thread_id = target.id,
     comment_ids = ids,
@@ -461,26 +436,11 @@ function M.send_comments(opts)
 end
 
 function M.reset()
-  if unsub_turn then
-    unsub_turn()
-    unsub_turn = nil
-  end
-  if unsub_rollback then
-    unsub_rollback()
-    unsub_rollback = nil
-  end
-  if unsub_thread_event then
-    unsub_thread_event()
-    unsub_thread_event = nil
-  end
-  if unsub_comment then
-    unsub_comment()
-    unsub_comment = nil
-  end
+  listener_disposables.dispose()
   comment_state.clear_all_in_flight()
   enabled = false
   batch_seq = 0
-  status_listeners = {}
+  status_emitter.clear()
 end
 
 return M

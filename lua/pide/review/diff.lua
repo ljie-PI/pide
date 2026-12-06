@@ -163,6 +163,7 @@ local function create_scratch_diff_buf(name, lines, meta, bind_readonly_keys)
   if existing ~= -1 and vim.api.nvim_buf_is_valid(existing) then
     -- Reuse in-place so deleting an existing buffer never closes a winfixbuf window showing it.
     buf = existing
+    -- Unlock before filetype autocmds fire; write_readonly_lines re-unlocks at write time.
     vim.bo[buf].modifiable = true
   else
     buf = vim.api.nvim_create_buf(false, true)
@@ -178,9 +179,7 @@ local function create_scratch_diff_buf(name, lines, meta, bind_readonly_keys)
     vim.bo[buf].filetype = ft
   end
 
-  vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
-  vim.bo[buf].modifiable = false
-  vim.bo[buf].modified = false
+  util.write_readonly_lines(buf, lines)
 
   vim.b[buf].pide_ws_id = meta.ws_id
   vim.b[buf].pide_diff_file = meta.file
