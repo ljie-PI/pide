@@ -1,4 +1,4 @@
---- Shared path normalization, unique tokens, Git execution, and notification helpers.
+--- Shared path, event/cleanup, window/buffer, and statusline primitives.
 local M = {}
 
 local uv = vim.uv
@@ -189,6 +189,65 @@ function M.is_path_within(path, root)
   )
 end
 
+---@class PideEmitter
+---@field on fun(fn: fun(...)): fun()  -- returns an idempotent unsubscribe that removes every match
+---@field emit fun(...)  -- calls a snapshot of the listeners in order, each wrapped in pcall
+---@field clear fun()  -- removes all listeners
+
+---@return PideEmitter
+function M.new_emitter()
+  local listeners = {}
+  local function on(fn)
+    table.insert(listeners, fn)
+    return function()
+      for i = #listeners, 1, -1 do
+        if listeners[i] == fn then
+          table.remove(listeners, i)
+        end
+      end
+    end
+  end
+  local function emit(...)
+    for _, fn in ipairs(vim.list_slice(listeners)) do
+      pcall(fn, ...)
+    end
+  end
+  return {
+    on = on,
+    emit = emit,
+    clear = function()
+      listeners = {}
+    end,
+  }
+end
+
+---@class PideDisposables
+---@field add fun(fn: fun()|fun()[])  -- appends one cleanup or a list of cleanups
+---@field dispose fun()  -- runs cleanups in reverse order; clears the registry first so an
+--- erroring cleanup cannot break dispose idempotence
+
+---@return PideDisposables
+function M.new_disposables()
+  local items = {}
+  local function add(fn)
+    if type(fn) == "table" then
+      for _, f in ipairs(fn) do
+        table.insert(items, f)
+      end
+    else
+      table.insert(items, fn)
+    end
+  end
+  local function dispose()
+    local pending = items
+    items = {}
+    for i = #pending, 1, -1 do
+      pending[i]()
+    end
+  end
+  return { add = add, dispose = dispose }
+end
+
 ---@param cwd string
 ---@param args string[]
 ---@return string|nil, string|nil
@@ -204,10 +263,33 @@ function M.run_git(cwd, args)
   return res.stdout or "", nil
 end
 
+---@param val any
+---@return string|nil  -- val when it is a non-empty string, otherwise nil
+function M.non_empty(val)
+  return type(val) == "string" and val ~= "" and val or nil
+end
+
+---@param val number
+---@param min_v number
+---@param max_v number
+---@return number
+function M.clamp(val, min_v, max_v)
+  return math.max(min_v, math.min(max_v, val))
+end
+
 ---@param text any
 ---@return string
 function M.escape_statusline(text)
   return (tostring(text or ""):gsub("%%", "%%%%"))
+end
+
+---@param mod string  -- module path reachable from v:lua.require
+---@param fn string  -- exported handler name on mod
+---@param arg integer  -- value passed to the handler when the segment is clicked
+---@param text string  -- displayed label
+---@return string
+function M.click_seg(mod, fn, arg, text)
+  return string.format("%%%d@v:lua.require'%s'.%s@%s%%X", arg, mod, fn, text)
 end
 
 ---@param win integer
@@ -226,6 +308,42 @@ function M.clear_panel_window_opts(win, saved_fold)
   end
   vim.api.nvim_set_option_value("foldmethod", fm, { scope = "local", win = win })
   vim.api.nvim_set_option_value("foldenable", fe, { scope = "local", win = win })
+end
+
+---@param win integer|nil
+---@param tab integer
+---@return boolean
+function M.is_valid_win_in_tab(win, tab)
+  return win ~= nil and vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_tabpage(win) == tab
+end
+
+---@param win integer
+---@return boolean
+function M.is_floating_win(win)
+  return vim.api.nvim_win_get_config(win).relative ~= ""
+end
+
+---@param buf integer
+---@param lines string[]
+function M.write_readonly_lines(buf, lines)
+  vim.bo[buf].modifiable = true
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+  vim.bo[buf].modifiable = false
+  vim.bo[buf].modified = false
+end
+
+---@param win integer|nil
+function M.safe_close_win(win)
+  if win and vim.api.nvim_win_is_valid(win) then
+    pcall(vim.api.nvim_win_close, win, true)
+  end
+end
+
+---@param buf integer|nil
+function M.safe_delete_buf(buf)
+  if buf and vim.api.nvim_buf_is_valid(buf) then
+    pcall(vim.api.nvim_buf_delete, buf, { force = true })
+  end
 end
 
 ---@param text string|nil

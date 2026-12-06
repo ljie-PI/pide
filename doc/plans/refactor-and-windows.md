@@ -270,14 +270,14 @@ flowchart LR
   ---@field dispose fun()                -- 逆序执行并清空，幂等
   function M.new_disposables()
 
-  function M.is_valid_win_in_tab(win: integer, tab: integer): boolean
+  function M.is_valid_win_in_tab(win: integer|nil, tab: integer): boolean
   function M.is_floating_win(win: integer): boolean
-  function M.non_empty(val: any): boolean            -- type(val) == "string" and val ~= ""
+  function M.non_empty(val: any): string|nil          -- 非空字符串 -> val，否则 nil（对齐 4 个迁移目标的 truthy 强转）
   function M.clamp(val: number, min_v: number, max_v: number): number
-  function M.click_seg(mod: string, fn: fun(), arg: any, text: string): string  -- 统一为 4 参（review/session.lua 现为 3 参）
+  function M.click_seg(mod: string, fn_name: string, arg: integer, text: string): string  -- 统一为 4 参（review/session.lua 现为 3 参）
   function M.write_readonly_lines(buf: integer, lines: string[])  -- 置 modifiable=false 后整缓冲写入，不改 buftype/filetype
-  function M.safe_close_win(win: integer)             -- 无效则静默返回；有效则 nvim_win_close(win, true)（保留 pcall）
-  function M.safe_delete_buf(buf: integer)            -- 无效则静默返回；有效则 nvim_buf_delete(buf, { force = true })（保留 pcall）
+  function M.safe_close_win(win: integer|nil)          -- 无效或 nil 则静默返回；有效则 nvim_win_close(win, true)（保留 pcall）
+  function M.safe_delete_buf(buf: integer|nil)        -- 无效或 nil 则静默返回；有效则 nvim_buf_delete(buf, { force = true })（保留 pcall）
   ```
 - **现有重复点（迁移目标清单）**：`is_valid_win_in_tab` 5 处（`review/session.lua:214`、`comments/dock.lua:51`、`ui/views.lua:30`、`ui/view_stack.lua:19`、`ui/nav.lua:53`）；`is_floating_win` 2 处（`review/session.lua:218`、`ui/views.lua:34`）；`non_empty` 4 处（`merge/core.lua:19`、`merge/synthesizer.lua:9`、`thread/runtime.lua:22`、`thread/init.lua:27`）；`clamp`（`ui/floats.lua:25`）；`click_seg` 2 处（`review/session.lua:127`、`ui/views.lua:110`）；`write_readonly_lines` 对应 12 处 `modifiable = false` + 整缓冲写入内联序列（`review/diff.lua:182`、`comments/{float,dock}`、`merge/wizard.lua:84`/`:646`、`ui/{buffers,floats,thread_tree,nav}`、`keys.lua:249`）；`safe_close_win` / `safe_delete_buf` 对应 17 处 `nvim_win_is_valid` / `nvim_buf_is_valid` + 关闭/删除内联序列。
 - **验收**：新增 `util` 原语单测（emitter 退订幂等 + 全部匹配、emit 快照语义、disposables 逆序 + 幂等）；`make check` + `make test` 零修改通过。
