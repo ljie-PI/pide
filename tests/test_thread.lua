@@ -200,7 +200,7 @@ test("interrupt and compact drain user queues into draft and preserve queue.syst
 end)
 
 test("detach keeps Pi alive; restart reconciles entries and marks interrupted", function()
-  with_workspace("th-restart", function(ws, repo)
+  with_workspace("th-restart", function(ws, repo, _, on_cleanup)
     local thread = require("pide.thread")
     local workspace = require("pide.workspace")
 
@@ -228,6 +228,15 @@ test("detach keeps Pi alive; restart reconciles entries and marks interrupted", 
     end))
     -- mock_pi records its pid in the session header; process metadata is no longer persisted.
     local orphan_pid = assert(vim.json.decode(vim.fn.readfile(th.session_file)[1]).pid)
+    -- The orphan is leaked on purpose; Windows cannot remove its cwd until it exits.
+    on_cleanup("kill leaked Pi", function()
+      if process.is_pid_alive(orphan_pid) then
+        pcall(uv.kill, orphan_pid, "sigkill")
+        vim.wait(5000, function()
+          return not process.is_pid_alive(orphan_pid)
+        end)
+      end
+    end)
 
     -- Flush persisted thread state before simulating an abrupt restart.
     ws.store:close()

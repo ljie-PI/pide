@@ -638,7 +638,7 @@ test("Dock e edits draft and S steers queued batch to completion", function()
     rules = {
       {
         contains = "SLOW_PRELUDE",
-        delay_ms = 250,
+        delay_ms = 3000,
         reply = "prelude complete",
       },
       {

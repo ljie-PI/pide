@@ -264,8 +264,8 @@ local function spawn_verbatim(plan, opts)
     handle.exit_code = code
     handle.exit_signal = signal
     close_pipe(stdin_pipe)
-    -- Closing the uv process handle releases libuv's Job Object, whose
-    -- KILL_ON_JOB_CLOSE flag takes any surviving grandchildren down with it.
+    -- libuv closes the Job Object eagerly on child exit; descendants escape it
+    -- because of SILENT_BREAKAWAY_OK, so active stop kills the tree separately.
     if proc_handle and not proc_handle:is_closing() then
       proc_handle:close()
     end
@@ -347,25 +347,30 @@ local function stop_posix(handle, grace_ms, term_ms, wait_ms)
   handle.exited = true
 end
 
-local function stop_windows(handle, grace_ms, term_ms, wait_ms)
+-- libuv's Job Object uses JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK: only the direct
+-- child joins it, so grandchildren (the Node process behind a cmd.exe shim, MCP
+-- children) escape handle:kill(). taskkill /T walks the parent-child links, so
+-- it must run while the direct child still exists.
+local function kill_windows_tree(pid)
+  if not M.is_positive_int(pid) then
+    return
+  end
+  pcall(function()
+    local cmd = { "taskkill", "/T", "/F", "/PID", tostring(pid) }
+    vim.system(cmd, { text = true }):wait(2000)
+  end)
+end
+
+local function stop_windows(handle, _grace_ms, term_ms, wait_ms)
   local function exited()
     return handle.exited
   end
 
-  -- Close stdin first so Pi can abort and exit cleanly.
+  kill_windows_tree(handle.pid)
   pcall(handle.sys.write, handle.sys, nil)
 
-  if not vim.wait(grace_ms, exited, 10) then
-    -- libuv's Job Object is created with SILENT_BREAKAWAY_OK, so grandchildren
-    -- (the Node process behind a cmd.exe shim, MCP children) are not job members;
-    -- killing the job only kills the direct child. Terminate the whole tree.
-    pcall(function()
-      local cmd = { "taskkill", "/T", "/F", "/PID", tostring(handle.pid) }
-      vim.system(cmd, { text = true }):wait(2000)
-    end)
-    if not vim.wait(term_ms, exited, 10) then
-      handle:kill("sigkill")
-    end
+  if not vim.wait(term_ms, exited, 10) then
+    handle:kill("sigkill")
   end
 
   pcall(handle.sys.wait, handle.sys, wait_ms)
