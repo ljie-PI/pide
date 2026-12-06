@@ -11,8 +11,8 @@ local M = {}
 local tabs_by_ws = {}
 local active_idx_by_ws = {}
 local last_file_ws_by_tab = {}
-local before_switch_hooks = {}
-local after_switch_hooks = {}
+local before_switch_emitter = util.new_emitter()
+local after_switch_emitter = util.new_emitter()
 local tabline_augroup = nil
 local tab_closed_unsub = nil
 local thread_event_unsub = nil
@@ -393,9 +393,7 @@ function M.activate_tab(idx, ws_id, opts)
   end
 
   views.close_floating_overlays()
-  for _, hook in ipairs(before_switch_hooks) do
-    pcall(hook, next_tab)
-  end
+  before_switch_emitter.emit(next_tab)
 
   capture_tab_view(target_ws)
 
@@ -415,9 +413,7 @@ function M.activate_tab(idx, ws_id, opts)
 
   active_idx_by_ws[target_ws] = idx
   vim.cmd("redrawtabline")
-  for _, hook in ipairs(after_switch_hooks) do
-    pcall(hook, next_tab)
-  end
+  after_switch_emitter.emit(next_tab)
   return next_tab, nil
 end
 
@@ -645,27 +641,13 @@ end
 ---@param fn fun(next_tab: table)
 ---@return fun() unsubscribe
 function M.on_before_switch(fn)
-  table.insert(before_switch_hooks, fn)
-  return function()
-    for i = #before_switch_hooks, 1, -1 do
-      if before_switch_hooks[i] == fn then
-        table.remove(before_switch_hooks, i)
-      end
-    end
-  end
+  return before_switch_emitter.on(fn)
 end
 
 ---@param fn fun(next_tab: table)
 ---@return fun() unsubscribe
 function M.on_after_switch(fn)
-  table.insert(after_switch_hooks, fn)
-  return function()
-    for i = #after_switch_hooks, 1, -1 do
-      if after_switch_hooks[i] == fn then
-        table.remove(after_switch_hooks, i)
-      end
-    end
-  end
+  return after_switch_emitter.on(fn)
 end
 
 function M.reset()
@@ -684,8 +666,8 @@ function M.reset()
   tabs_by_ws = {}
   active_idx_by_ws = {}
   last_file_ws_by_tab = {}
-  before_switch_hooks = {}
-  after_switch_hooks = {}
+  before_switch_emitter.clear()
+  after_switch_emitter.clear()
   in_switch = false
 end
 

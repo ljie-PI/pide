@@ -29,29 +29,12 @@ local panel_augroup = nil
 local tab_closed_unsub = nil
 local thread_event_unsub = nil
 local tab_after_unsub = nil
-local toggle_listeners = {}
-
-local function emit_toggle(ev)
-  for _, fn in ipairs(vim.list_slice(toggle_listeners)) do
-    pcall(fn, ev)
-  end
-end
+local toggle_emitter = util.new_emitter()
 
 ---@param fn fun(ev: { kind: "nav"|"shelf", open: boolean, tab: integer })
 ---@return fun() unsubscribe
 function M.on_toggle(fn)
-  table.insert(toggle_listeners, fn)
-  return function()
-    for i = #toggle_listeners, 1, -1 do
-      if toggle_listeners[i] == fn then
-        table.remove(toggle_listeners, i)
-      end
-    end
-  end
-end
-
-local function is_valid_win_in_tab(win, tab)
-  return win ~= nil and vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_tabpage(win) == tab
+  return toggle_emitter.on(fn)
 end
 
 local function write_readonly_and_clamp(st, lines, rows)
@@ -59,10 +42,7 @@ local function write_readonly_and_clamp(st, lines, rows)
     return
   end
   st.rows = rows
-  vim.bo[st.buf].modifiable = true
-  vim.api.nvim_buf_set_lines(st.buf, 0, -1, false, lines)
-  vim.bo[st.buf].modifiable = false
-  vim.bo[st.buf].modified = false
+  util.write_readonly_lines(st.buf, lines)
   if st.win and vim.api.nvim_win_is_valid(st.win) then
     local cur = vim.api.nvim_win_get_cursor(st.win)[1]
     if not rows[cur] then
@@ -175,13 +155,13 @@ local SPECS
 local function refresh_open_panels()
   local cur_tab = vim.api.nvim_get_current_tabpage()
   for tab, st in pairs(panels.nav) do
-    if vim.api.nvim_tabpage_is_valid(tab) and is_valid_win_in_tab(st.win, tab) then
+    if vim.api.nvim_tabpage_is_valid(tab) and util.is_valid_win_in_tab(st.win, tab) then
       render_nav(st)
     end
   end
   -- Shelf content depends on the current Tabpage's active Thread; refresh current tab only.
   local shelf_st = panels.shelf[cur_tab]
-  if shelf_st and is_valid_win_in_tab(shelf_st.win, cur_tab) then
+  if shelf_st and util.is_valid_win_in_tab(shelf_st.win, cur_tab) then
     render_shelf(shelf_st)
   end
 end
@@ -242,19 +222,19 @@ local function close_panel(kind, tabpage, restore_focus)
     return false
   end
   local origin = st.origin_win
-  local was_open = is_valid_win_in_tab(st.win, tab)
+  local was_open = util.is_valid_win_in_tab(st.win, tab)
   if was_open and #vim.api.nvim_tabpage_list_wins(tab) > 1 then
     pcall(vim.api.nvim_win_close, st.win, true)
   end
   st.win = nil
-  if restore_focus ~= false and origin and is_valid_win_in_tab(origin, tab) then
+  if restore_focus ~= false and origin and util.is_valid_win_in_tab(origin, tab) then
     pcall(vim.api.nvim_set_current_win, origin)
   end
   if SPECS[kind].refresh_winbars then
     views.refresh_winbars(tab)
   end
   if was_open then
-    emit_toggle({ kind = kind, open = false, tab = tab })
+    toggle_emitter.emit({ kind = kind, open = false, tab = tab })
   end
   return true
 end
@@ -264,7 +244,7 @@ local function open_panel(kind)
   local spec = SPECS[kind]
   local tab = vim.api.nvim_get_current_tabpage()
   local st = panels[kind][tab]
-  if st and is_valid_win_in_tab(st.win, tab) then
+  if st and util.is_valid_win_in_tab(st.win, tab) then
     spec.render(st)
     vim.api.nvim_set_current_win(st.win)
     return st
@@ -306,14 +286,14 @@ local function open_panel(kind)
   if spec.refresh_winbars then
     views.refresh_winbars(tab)
   end
-  emit_toggle({ kind = kind, open = true, tab = tab })
+  toggle_emitter.emit({ kind = kind, open = true, tab = tab })
   return st
 end
 
 local function toggle_panel(kind)
   local tab = vim.api.nvim_get_current_tabpage()
   local st = panels[kind][tab]
-  if st and is_valid_win_in_tab(st.win, tab) then
+  if st and util.is_valid_win_in_tab(st.win, tab) then
     close_panel(kind, tab, true)
     return nil
   end
@@ -323,7 +303,7 @@ end
 local function current_panel(kind, tabpage)
   local tab = tabpage or vim.api.nvim_get_current_tabpage()
   local st = panels[kind][tab]
-  if st and is_valid_win_in_tab(st.win, tab) then
+  if st and util.is_valid_win_in_tab(st.win, tab) then
     return st
   end
   return nil
@@ -428,7 +408,7 @@ function M.current_queue_shelf(tabpage)
 end
 
 function M.reset()
-  toggle_listeners = {}
+  toggle_emitter.clear()
   if tab_closed_unsub then
     tab_closed_unsub()
     tab_closed_unsub = nil
@@ -448,9 +428,7 @@ function M.reset()
   for kind, map in pairs(panels) do
     for tab, st in pairs(map) do
       close_panel(kind, tab, false)
-      if st.buf and vim.api.nvim_buf_is_valid(st.buf) then
-        pcall(vim.api.nvim_buf_delete, st.buf, { force = true })
-      end
+      util.safe_delete_buf(st.buf)
     end
     panels[kind] = {}
   end

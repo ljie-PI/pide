@@ -27,14 +27,6 @@ local function tab_state(tabpage)
   return st, tab
 end
 
-local function is_valid_win_in_tab(win, tab)
-  return win ~= nil and vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_tabpage(win) == tab
-end
-
-local function is_floating_win(win)
-  return vim.api.nvim_win_get_config(win).relative ~= ""
-end
-
 local function apply_fold_state(st, win, degraded)
   if not win or not vim.api.nvim_win_is_valid(win) then
     return
@@ -71,7 +63,7 @@ end
 local function handle_ts_degraded(thread_id, degraded)
   for tab, st in pairs(state_by_tab) do
     if vim.api.nvim_tabpage_is_valid(tab) and st.active_thread_id == thread_id then
-      if is_valid_win_in_tab(st.twin, tab) then
+      if util.is_valid_win_in_tab(st.twin, tab) then
         apply_fold_state(st, st.twin, degraded)
       end
       M.refresh_winbars(tab)
@@ -92,7 +84,9 @@ local function ensure_hooks()
   if not tab_closed_unsub then
     tab_closed_unsub = tab_session.on_tab_closed(prune_closed_tabs)
   end
-  ts_unsub = buffers.on_ts_degraded(handle_ts_degraded)
+  if not ts_unsub then
+    ts_unsub = buffers.on_ts_degraded(handle_ts_degraded)
+  end
   if not thread_event_unsub then
     thread_event_unsub = thread.on_event(function(ev)
       if ev and (ev.type == "queue_changed" or ev.type == "thread_created") then
@@ -107,10 +101,6 @@ end
 local WINBAR_WIDE = 84
 local WINBAR_COMPACT = 52
 
-local function click_seg(mod, fn, arg, text)
-  return string.format("%%%d@v:lua.require'%s'.%s@%s%%X", arg, mod, fn, text)
-end
-
 local function format_thread_winbar(th, width)
   local ws_threads = thread.list(th.ws_id)
   local chips = {}
@@ -120,7 +110,7 @@ local function format_thread_winbar(th, width)
     local marker = item.id == th.id and "*" or ""
     local plain = string.format("#%d%s %s", idx, marker, item.title)
     local label = util.escape_statusline(plain)
-    local seg = click_seg("pide.ui", "_click_thread_chip", idx, label)
+    local seg = util.click_seg("pide.ui", "_click_thread_chip", idx, label)
     table.insert(chips, { seg = seg, plain = plain, active = item.id == th.id })
     if item.id == th.id then
       active_chip = seg
@@ -133,7 +123,7 @@ local function format_thread_winbar(th, width)
   local badge_provider = ui_actions.get("format_comments_badge")
   local comments_seg = type(badge_provider) == "function" and badge_provider(th) or ""
   local right_tail = (comments_seg ~= "" and (comments_seg .. " · ") or "")
-    .. click_seg("pide.ui", "_click_more_menu", 0, " ⋯ ")
+    .. util.click_seg("pide.ui", "_click_more_menu", 0, " ⋯ ")
   local w = width or 120
   local reserved = vim.fn.strdisplaywidth(ts_note) + (comments_seg ~= "" and 16 or 0) + 8
 
@@ -174,10 +164,10 @@ local function format_composer_winbar(th, width)
   local resolved = send_keys.resolve_or_default(config.get().keys)
   local thinking = th.thinking and ("(" .. th.thinking .. ")") or ""
   local model_label = util.escape_statusline((th.model or "pi") .. thinking)
-  local model_seg = click_seg("pide.ui", "_click_model_picker", 0, model_label)
+  local model_seg = util.click_seg("pide.ui", "_click_model_picker", 0, model_label)
   local q_count = thread.user_queue_count(th.id)
   local q_full = q_count > 0
-      and (" · " .. click_seg(
+      and (" · " .. util.click_seg(
         "pide.ui",
         "_click_queue_shelf",
         0,
@@ -185,10 +175,15 @@ local function format_composer_winbar(th, width)
       ))
     or ""
   local q_short = q_count > 0
-      and (" · " .. click_seg("pide.ui", "_click_queue_shelf", 0, string.format("Q:%d", q_count)))
+      and (" · " .. util.click_seg(
+        "pide.ui",
+        "_click_queue_shelf",
+        0,
+        string.format("Q:%d", q_count)
+      ))
     or ""
   local hint = util.escape_statusline(send_keys.format_hint(resolved))
-  local more = click_seg("pide.ui", "_click_more_menu", 0, " ⋯ ")
+  local more = util.click_seg("pide.ui", "_click_more_menu", 0, " ⋯ ")
   local w = width or 120
 
   if w < WINBAR_COMPACT then
@@ -221,15 +216,15 @@ end
 local function pick_main_win(tab)
   local cur = vim.api.nvim_get_current_win()
   if
-    is_valid_win_in_tab(cur, tab)
-    and not is_floating_win(cur)
+    util.is_valid_win_in_tab(cur, tab)
+    and not util.is_floating_win(cur)
     and not is_dock_panel(cur)
     and not vim.wo[cur].winfixbuf
   then
     return cur
   end
   for _, win in ipairs(vim.api.nvim_tabpage_list_wins(tab)) do
-    if not is_floating_win(win) and not is_dock_panel(win) and not vim.wo[win].winfixbuf then
+    if not util.is_floating_win(win) and not is_dock_panel(win) and not vim.wo[win].winfixbuf then
       return win
     end
   end
@@ -241,8 +236,8 @@ local function pick_main_win(tab)
 end
 
 local function ensure_dual_layout(st, tab)
-  local has_twin = is_valid_win_in_tab(st.twin, tab)
-  local has_cwin = is_valid_win_in_tab(st.cwin, tab)
+  local has_twin = util.is_valid_win_in_tab(st.twin, tab)
+  local has_cwin = util.is_valid_win_in_tab(st.cwin, tab)
 
   if not has_twin and has_cwin then
     -- Recover missing transcript pane above the surviving composer instead of collapsing them.
@@ -268,7 +263,7 @@ function M.close_floating_overlays()
   local tab = vim.api.nvim_get_current_tabpage()
   for _, win in ipairs(vim.api.nvim_tabpage_list_wins(tab)) do
     -- Close only Pide-owned overlays so LSP hover/diagnostic/notification floats stay intact.
-    if vim.api.nvim_win_is_valid(win) and is_floating_win(win) and vim.w[win].pide_overlay then
+    if vim.api.nvim_win_is_valid(win) and util.is_floating_win(win) and vim.w[win].pide_overlay then
       pcall(vim.api.nvim_win_close, win, true)
     end
   end
@@ -290,10 +285,10 @@ function M.refresh_winbars(tabpage)
   if not th then
     return
   end
-  if is_valid_win_in_tab(st.twin, tab) then
+  if util.is_valid_win_in_tab(st.twin, tab) then
     vim.wo[st.twin].winbar = format_thread_winbar(th, vim.api.nvim_win_get_width(st.twin))
   end
-  if is_valid_win_in_tab(st.cwin, tab) then
+  if util.is_valid_win_in_tab(st.cwin, tab) then
     vim.wo[st.cwin].winbar = format_composer_winbar(th, vim.api.nvim_win_get_width(st.cwin))
   end
 end
@@ -301,8 +296,8 @@ end
 ---@return { tview: table|nil, cview: table|nil, focused: "thread"|"composer"|nil }|nil
 function M.capture_thread_view_state()
   local st, tab = tab_state()
-  local has_twin = is_valid_win_in_tab(st.twin, tab)
-  local has_cwin = is_valid_win_in_tab(st.cwin, tab)
+  local has_twin = util.is_valid_win_in_tab(st.twin, tab)
+  local has_cwin = util.is_valid_win_in_tab(st.cwin, tab)
   if not has_twin and not has_cwin then
     return nil
   end
@@ -401,7 +396,7 @@ end
 local function find_external_code_win(tab, st, target_buf)
   local fallback = nil
   for _, win in ipairs(vim.api.nvim_tabpage_list_wins(tab)) do
-    if win ~= st.twin and win ~= st.cwin and not is_floating_win(win) then
+    if win ~= st.twin and win ~= st.cwin and not util.is_floating_win(win) then
       local buf = vim.api.nvim_win_get_buf(win)
       if buf == target_buf then
         return win
@@ -419,12 +414,12 @@ local function release_thread_panes(st, tab, keep_win)
   if st.active_thread_id then
     thread.set_viewed(st.active_thread_id, false)
   end
-  if is_valid_win_in_tab(st.cwin, tab) and #vim.api.nvim_tabpage_list_wins(tab) > 1 then
+  if util.is_valid_win_in_tab(st.cwin, tab) and #vim.api.nvim_tabpage_list_wins(tab) > 1 then
     pcall(vim.api.nvim_win_close, st.cwin, true)
   end
-  if keep_win and is_valid_win_in_tab(keep_win, tab) then
+  if keep_win and util.is_valid_win_in_tab(keep_win, tab) then
     if
-      is_valid_win_in_tab(st.twin, tab)
+      util.is_valid_win_in_tab(st.twin, tab)
       and st.twin ~= keep_win
       and #vim.api.nvim_tabpage_list_wins(tab) > 1
     then
@@ -436,8 +431,8 @@ local function release_thread_panes(st, tab, keep_win)
     return keep_win
   end
 
-  local target = is_valid_win_in_tab(st.twin, tab) and st.twin
-    or (is_valid_win_in_tab(st.cwin, tab) and st.cwin or pick_main_win(tab))
+  local target = util.is_valid_win_in_tab(st.twin, tab) and st.twin
+    or (util.is_valid_win_in_tab(st.cwin, tab) and st.cwin or pick_main_win(tab))
   local saved_fold = st.saved_fold
   st.twin = nil
   st.cwin = nil
@@ -493,7 +488,7 @@ end
 function M.acquire_main_window()
   ensure_hooks()
   local st, tab = tab_state()
-  if is_valid_win_in_tab(st.twin, tab) or is_valid_win_in_tab(st.cwin, tab) then
+  if util.is_valid_win_in_tab(st.twin, tab) or util.is_valid_win_in_tab(st.cwin, tab) then
     return release_thread_panes(st, tab, nil)
   end
   return pick_main_win(tab)
@@ -502,7 +497,7 @@ end
 ---@return boolean
 function M.focus_composer()
   local st, tab = tab_state()
-  if is_valid_win_in_tab(st.cwin, tab) then
+  if util.is_valid_win_in_tab(st.cwin, tab) then
     vim.api.nvim_set_current_win(st.cwin)
     return true
   end
@@ -512,7 +507,7 @@ end
 ---@return { twin: integer, cwin: integer, thread_id: string|nil }|nil
 function M.current_thread_windows()
   local st, tab = tab_state()
-  if not is_valid_win_in_tab(st.twin, tab) or not is_valid_win_in_tab(st.cwin, tab) then
+  if not util.is_valid_win_in_tab(st.twin, tab) or not util.is_valid_win_in_tab(st.cwin, tab) then
     return nil
   end
   return {
@@ -541,7 +536,7 @@ function M.is_thread_visible(thread_id, tabpage)
   if st.active_thread_id ~= thread_id then
     return false
   end
-  return is_valid_win_in_tab(st.twin, tab) or is_valid_win_in_tab(st.cwin, tab)
+  return util.is_valid_win_in_tab(st.twin, tab) or util.is_valid_win_in_tab(st.cwin, tab)
 end
 
 function M.reset()
@@ -563,10 +558,10 @@ function M.reset()
   end
   for tab, st in pairs(state_by_tab) do
     if vim.api.nvim_tabpage_is_valid(tab) then
-      if is_valid_win_in_tab(st.cwin, tab) and #vim.api.nvim_tabpage_list_wins(tab) > 1 then
+      if util.is_valid_win_in_tab(st.cwin, tab) and #vim.api.nvim_tabpage_list_wins(tab) > 1 then
         pcall(vim.api.nvim_win_close, st.cwin, true)
       end
-      if is_valid_win_in_tab(st.twin, tab) then
+      if util.is_valid_win_in_tab(st.twin, tab) then
         pcall(util.clear_panel_window_opts, st.twin, st.saved_fold)
       end
     end

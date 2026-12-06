@@ -14,12 +14,10 @@ local STREAM_THROTTLE_MS = 40
 
 local registry = {}
 local unsubscribe_events = nil
-local ts_degraded_hooks = {}
+local ts_degraded_emitter = util.new_emitter()
 
 local function notify_ts_state(thread_id, degraded)
-  for _, fn in ipairs(ts_degraded_hooks) do
-    pcall(fn, thread_id, degraded)
-  end
+  ts_degraded_emitter.emit(thread_id, degraded)
 end
 
 local function apply_ts_degradation(entry)
@@ -466,23 +464,7 @@ end
 ---@param fn fun(thread_id: string, degraded: boolean)
 ---@return fun() unsubscribe
 function M.on_ts_degraded(fn)
-  local found = false
-  for _, existing in ipairs(ts_degraded_hooks) do
-    if existing == fn then
-      found = true
-      break
-    end
-  end
-  if not found then
-    table.insert(ts_degraded_hooks, fn)
-  end
-  return function()
-    for i = #ts_degraded_hooks, 1, -1 do
-      if ts_degraded_hooks[i] == fn then
-        table.remove(ts_degraded_hooks, i)
-      end
-    end
-  end
+  return ts_degraded_emitter.on(fn)
 end
 
 ---@param thread_id string
@@ -509,15 +491,11 @@ function M.reset()
   for thread_id, entry in pairs(registry) do
     stop_stream_timer(entry)
     pcall(vim.api.nvim_del_augroup_by_name, "PideBuffers_" .. thread_id)
-    if entry.tbuf and vim.api.nvim_buf_is_valid(entry.tbuf) then
-      pcall(vim.api.nvim_buf_delete, entry.tbuf, { force = true })
-    end
-    if entry.cbuf and vim.api.nvim_buf_is_valid(entry.cbuf) then
-      pcall(vim.api.nvim_buf_delete, entry.cbuf, { force = true })
-    end
+    util.safe_delete_buf(entry.tbuf)
+    util.safe_delete_buf(entry.cbuf)
   end
   registry = {}
-  ts_degraded_hooks = {}
+  ts_degraded_emitter.clear()
 end
 
 return M

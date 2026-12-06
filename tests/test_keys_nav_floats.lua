@@ -279,6 +279,129 @@ test("ui.floats prunes closed tabpage floats on TabClosed", function()
   end)
 end)
 
+test(
+  "tab switch hooks dispatch over a snapshot so mid-dispatch unsubscribe keeps remaining callbacks",
+  function()
+    with_workspace("knf-switch-snap", function(_, repo)
+      local ui = require("pide.ui")
+
+      vim.cmd("edit " .. vim.fn.fnameescape(repo .. "/app.lua"))
+      assert(ui.open_thread())
+
+      local calls = {}
+      local unsub_before_b
+      local unsub_after_b
+      ui.on_before_tab_switch(function()
+        table.insert(calls, "beforeA")
+        unsub_before_b()
+      end)
+      unsub_before_b = ui.on_before_tab_switch(function()
+        table.insert(calls, "beforeB")
+      end)
+      ui.on_after_tab_switch(function()
+        table.insert(calls, "afterA")
+        unsub_after_b()
+      end)
+      unsub_after_b = ui.on_after_tab_switch(function()
+        table.insert(calls, "afterB")
+      end)
+
+      assert(ui.activate_tab(1))
+      assert(
+        table.concat(calls, ",") == "beforeA,beforeB,afterA,afterB",
+        "snapshot dispatch must still call a listener unsubscribed mid-dispatch, got: "
+          .. table.concat(calls, ",")
+      )
+    end)
+  end
+)
+
+test(
+  "ts degraded hooks snapshot listeners so mid-dispatch unsubscribe keeps remaining callbacks",
+  function()
+    with_workspace("knf-ts-snap", function(ws)
+      local thread = require("pide.thread")
+      local ui = require("pide.ui")
+
+      local text_lines = {}
+      for i = 1, 2600 do
+        text_lines[i] = "history line " .. i
+      end
+      local th = assert(thread.create({
+        ws_id = ws.id,
+        title = "TsSnap",
+        messages = { { role = "user", entry_id = "u-1", text = table.concat(text_lines, "\n") } },
+      }))
+      assert(ui.open_thread(th.id))
+      local bufs = assert(ui.buffers.get_buffers(th.id))
+
+      local calls = {}
+      local unsub_b
+      ui.buffers.on_ts_degraded(function()
+        table.insert(calls, "A")
+        unsub_b()
+      end)
+      unsub_b = ui.buffers.on_ts_degraded(function()
+        table.insert(calls, "B")
+      end)
+
+      while vim.api.nvim_buf_line_count(bufs.tbuf) <= 2000 do
+        assert(
+          ui.buffers.prepend_history(th.id, 500) > 0,
+          "transcript must have enough history to cross 2k lines"
+        )
+      end
+
+      assert(
+        table.concat(calls, ",") == "A,B",
+        "snapshot dispatch must still call a listener unsubscribed mid-dispatch, got: "
+          .. table.concat(calls, ",")
+      )
+    end)
+  end
+)
+
+test(
+  "on_tab_closed skips a mid-dispatch unsubscribed listener but keeps the remaining ones",
+  function()
+    helpers.with_workspace({
+      prefix = "knf-tabclosed-defer",
+      create_repo = false,
+      open_default = false,
+    }, function()
+      local ui = require("pide.ui")
+
+      local calls = {}
+      local unsub_b
+      ui.on_tab_closed(function()
+        table.insert(calls, "A")
+        unsub_b()
+      end)
+      unsub_b = ui.on_tab_closed(function()
+        table.insert(calls, "B")
+      end)
+      ui.on_tab_closed(function()
+        table.insert(calls, "C")
+      end)
+
+      vim.cmd("tabnew")
+      vim.cmd("tabclose!")
+      assert(
+        table.concat(calls, ",") == "A,C",
+        "mid-dispatch unsubscribed listener must be skipped this round, got: "
+          .. table.concat(calls, ",")
+      )
+
+      vim.cmd("tabnew")
+      vim.cmd("tabclose!")
+      assert(
+        table.concat(calls, ",") == "A,C,A,C",
+        "later rounds must not revive the unsubscribed listener, got: " .. table.concat(calls, ",")
+      )
+    end)
+  end
+)
+
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)
   if not ok then
