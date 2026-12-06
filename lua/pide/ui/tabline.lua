@@ -14,8 +14,7 @@ local last_file_ws_by_tab = {}
 local before_switch_emitter = util.new_emitter()
 local after_switch_emitter = util.new_emitter()
 local tabline_augroup = nil
-local tab_closed_unsub = nil
-local thread_event_unsub = nil
+local listener_disposables = util.new_disposables()
 local in_switch = false
 
 local function current_tab()
@@ -291,14 +290,16 @@ local function ensure_enabled()
       prune_wiped_buffer(ev.buf)
     end,
   })
-  tab_closed_unsub = tab_session.on_tab_closed(prune_closed_tabs)
-  thread_event_unsub = thread.on_event(function(ev)
-    if ev and ev.type == "status_changed" then
-      vim.schedule(function()
-        pcall(vim.cmd, "redrawtabline")
-      end)
-    end
-  end)
+  listener_disposables.add({
+    tab_session.on_tab_closed(prune_closed_tabs),
+    thread.on_event(function(ev)
+      if ev and ev.type == "status_changed" then
+        vim.schedule(function()
+          pcall(vim.cmd, "redrawtabline")
+        end)
+      end
+    end),
+  })
 end
 
 ---@param ws_id string
@@ -651,14 +652,7 @@ function M.on_after_switch(fn)
 end
 
 function M.reset()
-  if tab_closed_unsub then
-    tab_closed_unsub()
-    tab_closed_unsub = nil
-  end
-  if thread_event_unsub then
-    thread_event_unsub()
-    thread_event_unsub = nil
-  end
+  listener_disposables.dispose()
   if tabline_augroup then
     pcall(vim.api.nvim_del_augroup_by_id, tabline_augroup)
     tabline_augroup = nil

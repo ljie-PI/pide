@@ -13,9 +13,8 @@ local COMPOSER_HEIGHT = 5
 
 local state_by_tab = {}
 local views_augroup = nil
-local tab_closed_unsub = nil
-local ts_unsub = nil
-local thread_event_unsub = nil
+local listeners_bound = false
+local listener_disposables = util.new_disposables()
 
 local function tab_state(tabpage)
   local tab = tabpage or vim.api.nvim_get_current_tabpage()
@@ -81,20 +80,19 @@ local function ensure_hooks()
       end,
     })
   end
-  if not tab_closed_unsub then
-    tab_closed_unsub = tab_session.on_tab_closed(prune_closed_tabs)
-  end
-  if not ts_unsub then
-    ts_unsub = buffers.on_ts_degraded(handle_ts_degraded)
-  end
-  if not thread_event_unsub then
-    thread_event_unsub = thread.on_event(function(ev)
-      if ev and (ev.type == "queue_changed" or ev.type == "thread_created") then
-        vim.schedule(function()
-          M.refresh_winbars()
-        end)
-      end
-    end)
+  if not listeners_bound then
+    listener_disposables.add({
+      tab_session.on_tab_closed(prune_closed_tabs),
+      buffers.on_ts_degraded(handle_ts_degraded),
+      thread.on_event(function(ev)
+        if ev and (ev.type == "queue_changed" or ev.type == "thread_created") then
+          vim.schedule(function()
+            M.refresh_winbars()
+          end)
+        end
+      end),
+    })
+    listeners_bound = true
   end
 end
 
@@ -540,18 +538,8 @@ function M.is_thread_visible(thread_id, tabpage)
 end
 
 function M.reset()
-  if tab_closed_unsub then
-    tab_closed_unsub()
-    tab_closed_unsub = nil
-  end
-  if thread_event_unsub then
-    thread_event_unsub()
-    thread_event_unsub = nil
-  end
-  if ts_unsub then
-    ts_unsub()
-    ts_unsub = nil
-  end
+  listener_disposables.dispose()
+  listeners_bound = false
   if views_augroup then
     pcall(vim.api.nvim_del_augroup_by_id, views_augroup)
     views_augroup = nil

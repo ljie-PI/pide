@@ -12,7 +12,8 @@ local MAX_HISTORY_ENTRIES = 20
 local MAX_SNIPPET_LEN = 64
 
 local open_trees = {}
-local thread_event_unsub = nil
+local listeners_bound = false
+local listener_disposables = util.new_disposables()
 
 local function snippet(text, max_len)
   local clean = vim.trim((tostring(text or "")):gsub("%s+", " "))
@@ -390,14 +391,15 @@ local function refresh_open_trees()
 end
 
 local function ensure_live_refresh()
-  if thread_event_unsub then
+  if listeners_bound then
     return
   end
-  thread_event_unsub = thread.on_event(function(ev)
+  listener_disposables.add(thread.on_event(function(ev)
     if ev and (ev.type == "status_changed" or ev.type == "thread_created") then
       vim.schedule(refresh_open_trees)
     end
-  end)
+  end))
+  listeners_bound = true
 end
 
 local function bind_tree_keys(st, tab)
@@ -547,10 +549,8 @@ function M.current(tabpage)
 end
 
 function M.reset()
-  if thread_event_unsub then
-    thread_event_unsub()
-    thread_event_unsub = nil
-  end
+  listener_disposables.dispose()
+  listeners_bound = false
   open_trees = {}
 end
 
