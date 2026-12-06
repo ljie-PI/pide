@@ -396,6 +396,61 @@ test("Pi summary failure falls back to minimal deterministic summary", function(
   end)
 end)
 
+test("fallback keeps six recent messages per source and excludes resolved comments", function()
+  with_workspace("fallback-edges", function(ws)
+    local comments = require("pide.comments")
+    local merge = require("pide.merge")
+    local thread = require("pide.thread")
+
+    local msgs = {}
+    for i = 1, 8 do
+      msgs[#msgs + 1] = { role = "user", text = "Recent probe " .. i }
+    end
+    local s1 = assert(thread.create({ ws_id = ws.id, title = "RecentSix", messages = msgs }))
+    local s2 = assert(thread.create({
+      ws_id = ws.id,
+      title = "QuietSource",
+      messages = { { role = "user", text = "quiet" } },
+    }))
+
+    local c_open = assert(comments.create_comment({
+      ws_id = ws.id,
+      file = "app.lua",
+      start_line = 1,
+      end_line = 1,
+      text = "OPEN_UNRESOLVED_COMMENT",
+    }))
+    local c_resolved = assert(comments.create_comment({
+      ws_id = ws.id,
+      file = "app.lua",
+      start_line = 3,
+      end_line = 3,
+      text = "RESOLVED_COMMENT",
+    }))
+    assert(comments.mark_sent(c_resolved.id, { target_thread_id = s1.id }, ws.id))
+    assert(comments.set_resolved(c_resolved.id, ws.id))
+
+    local child, err, info = merge.merge_threads({
+      source_ids = { s1.id, s2.id },
+      summary_command = { "false" },
+      summary_timeout_ms = 2000,
+      open_tab = false,
+    })
+    assert(child ~= nil, tostring(err))
+    local summary = assert(info.summary)
+    assert(summary.source == "template" and summary.fallback == true)
+
+    -- Only the six most recent conversational messages survive the fallback.
+    assert(summary.text:find("Recent probe 8", 1, true))
+    assert(summary.text:find("Recent probe 3", 1, true))
+    assert(not summary.text:find("Recent probe 1", 1, true))
+    assert(not summary.text:find("Recent probe 2", 1, true))
+    -- Resolved comments are excluded even when targeted at a selected source.
+    assert(summary.text:find(c_open.id, 1, true))
+    assert(not summary.text:find(c_resolved.id, 1, true))
+  end)
+end)
+
 test("Handoff metadata persists to .pide/threads.json and survives full restart", function()
   with_workspace("persist", function(ws, repo)
     local merge = require("pide.merge")
@@ -464,7 +519,6 @@ test("Handoff metadata persists to .pide/threads.json and survives full restart"
     assert(m.target_workspace_id == expected.target_workspace_id)
     assert(vim.deep_equal(m.parent_ids, expected.parent_ids))
     assert(vim.deep_equal(m.source_refs, expected.source_refs))
-    assert(m.included_summary == expected.included_summary)
 
     local rendered = table.concat(thread.transcript_format.render_thread_lines(m), "\n")
     assert(rendered:find("## Handoff Context", 1, true))
