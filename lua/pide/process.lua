@@ -356,7 +356,13 @@ local function stop_windows(handle, grace_ms, term_ms, wait_ms)
   pcall(handle.sys.write, handle.sys, nil)
 
   if not vim.wait(grace_ms, exited, 10) then
-    handle:kill("sigterm")
+    -- libuv's Job Object is created with SILENT_BREAKAWAY_OK, so grandchildren
+    -- (the Node process behind a cmd.exe shim, MCP children) are not job members;
+    -- killing the job only kills the direct child. Terminate the whole tree.
+    pcall(function()
+      local cmd = { "taskkill", "/T", "/F", "/PID", tostring(handle.pid) }
+      vim.system(cmd, { text = true }):wait(2000)
+    end)
     if not vim.wait(term_ms, exited, 10) then
       handle:kill("sigkill")
     end
