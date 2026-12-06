@@ -546,8 +546,10 @@ test(
       assert(notices[1].msg:find("created_externally.lua", 1, true))
       assert(not notices[1].msg:find("untouched_dirty.lua", 1, true))
 
+      -- Without snapshots the unsaved-vs-agent-created-file conflict re-reports on every refresh.
       local repeat_res = buffer_guard.refresh_external_changes(repo, { silent = true })
-      assert(#repeat_res.conflicts == 0)
+      assert(#repeat_res.refreshed == 0)
+      assert(#repeat_res.conflicts == 1 and repeat_res.conflicts[1].buf == new_buf)
     end)
   end
 )

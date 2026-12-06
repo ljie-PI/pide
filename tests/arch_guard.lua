@@ -69,7 +69,7 @@ local ALLOWED_INTRA_EDGES = {
     init = set_of({ "storage", "buffer_guard", "source" }),
     storage = set_of({ "lock", "fs" }),
     lock = set_of({ "fs" }),
-    buffer_guard = set_of({ "fs" }),
+    buffer_guard = {},
     source = set_of({ "fs" }),
     fs = {},
   },
