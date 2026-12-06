@@ -14,6 +14,7 @@ local WHITEBOX_TEST_ALLOWLIST = {
   ["tests/test_workspace.lua"] = {
     ["pide.workspace.storage"] = true,
     ["pide.workspace.lock"] = true,
+    ["pide.workspace.fs"] = true,
     ["pide.workspace.buffer_guard"] = true,
   },
   ["tests/test_agent.lua"] = {

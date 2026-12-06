@@ -289,7 +289,6 @@ function M.open(root, opts)
     )
   end
   sweep_tmp_files(pide_dir)
-  lock.sweep_stale_artifacts(pide_dir)
   ensure_leave_autocmd()
 
   return make_store(real_root, {

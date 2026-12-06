@@ -33,6 +33,19 @@ local function with_repo(prefix, fn)
   end)
 end
 
+local function with_temp_dir(prefix, fn)
+  local dir = helpers.make_external_temp_dir(prefix)
+  local ok, err = pcall(fn, dir)
+  helpers.finalize(ok, err, {
+    {
+      label = "remove temp dir " .. dir,
+      fn = function()
+        helpers.rm_rf(dir)
+      end,
+    },
+  })
+end
+
 local tests = {}
 
 local function test(name, fn)
@@ -48,25 +61,6 @@ test(
       mkdir_p(pide_dir .. "/artifacts")
       vim.fn.writefile({ '{"partial":' }, pide_dir .. "/threads.json.tmp.99999.1")
       vim.fn.writefile({ "half" }, pide_dir .. "/comments.json.tmp")
-      write_lock_file(pide_dir .. "/lock.stage.old", {
-        pid = 99999999,
-        pgid = 99999999,
-        start_time = "Mon Jan  1 00:00:00 2000",
-        host = uv.os_gethostname() or "unknown",
-        nonce = "stale-stage",
-      })
-      write_lock_file(pide_dir .. "/lock.reclaim.stage.old", {
-        pid = 99999999,
-        pgid = 99999999,
-        start_time = "Mon Jan  1 00:00:00 2000",
-        host = uv.os_gethostname() or "unknown",
-        nonce = "stale-reclaim-stage",
-      })
-      vim.fn.writefile({ '{"pid":99999999' }, pide_dir .. "/lock.stage.99999999.tok1")
-      vim.fn.writefile(
-        { '{"pid":99999999' },
-        pide_dir .. "/lock.reclaim.dead-1.1.stage.99999999.tok2"
-      )
       vim.fn.writefile({ "nested" }, pide_dir .. "/artifacts/note.json.tmp.1")
 
       local store, open_err = storage.open(repo)
@@ -78,10 +72,6 @@ test(
       end
       assert(vim.fn.filereadable(pide_dir .. "/threads.json.tmp.99999.1") == 0)
       assert(vim.fn.filereadable(pide_dir .. "/comments.json.tmp") == 0)
-      assert(vim.fn.filereadable(pide_dir .. "/lock.stage.old") == 0)
-      assert(vim.fn.filereadable(pide_dir .. "/lock.reclaim.stage.old") == 0)
-      assert(vim.fn.filereadable(pide_dir .. "/lock.stage.99999999.tok1") == 0)
-      assert(vim.fn.filereadable(pide_dir .. "/lock.reclaim.dead-1.1.stage.99999999.tok2") == 0)
       assert(vim.fn.filereadable(pide_dir .. "/artifacts/note.json.tmp.1") == 0)
 
       assert(store:write_json("threads.json", { threads = { { id = "t1" } } }))
@@ -170,66 +160,169 @@ test("single-writer lock degrades second live nvim to read-only without mutating
   end)
 end)
 
-test("lockfile reclaims stale dead and reused-PID locks", function()
+test("lockfile reclaims a stale dead-owner lock through storage.open", function()
   with_repo("lock-stale", function(repo)
     local storage = require("pide.workspace.storage")
     local host = uv.os_gethostname() or "unknown"
-    local dead_payload = {
-      pid = 99999999,
-      pgid = 99999999,
-      start_time = "Mon Jan  1 00:00:00 2000",
-      host = host,
-      nonce = "dead-1",
-    }
-    write_lock_file(repo .. "/.pide/lock", dead_payload)
-    write_lock_file(
-      repo .. "/.pide/lock.reclaim.dead-1.1",
-      vim.tbl_extend("force", dead_payload, { nonce = "dead-reclaim" })
-    )
-    local store = storage.open(repo, { silent = true })
-    assert(not store.read_only, "stale lock and reclaim slot should be recovered")
-    assert(vim.fn.filereadable(repo .. "/.pide/lock.reclaim.dead-1.1") == 0)
-    store:close()
+    local lock_path = repo .. "/.pide/lock"
+    write_lock_file(lock_path, { pid = 99999999, host = host, nonce = "dead-1" })
 
-    write_lock_file(repo .. "/.pide/lock", {
-      pid = vim.fn.getpid(),
-      pgid = vim.fn.getpid(),
-      start_time = "Mon Jan  1 00:00:00 1999",
-      host = host,
-      nonce = "reused-1",
-    })
-    local reused = storage.open(repo, { silent = true })
-    assert(not reused.read_only)
-    reused:close()
+    local store = storage.open(repo, { silent = true })
+    assert(not store.read_only, "stale lock should be reclaimed by the live instance")
+    local raw = assert(vim.json.decode(helpers.read_file(lock_path)))
+    assert(raw.pid == vim.fn.getpid() and raw.host == host)
+    assert(type(raw.nonce) == "string" and raw.nonce ~= "")
+    store:close()
+    assert(vim.fn.filereadable(lock_path) == 0)
   end)
 end)
 
-test("lockfile degrades to read-only on foreign or invalid locks", function()
+test("lockfile degrades to read-only on foreign or corrupt locks", function()
   with_repo("lock-degrade", function(repo)
     local storage = require("pide.workspace.storage")
     local host = uv.os_gethostname() or "unknown"
+    local lock_path = repo .. "/.pide/lock"
     for _, payload in ipairs({
-      {
-        pid = 12345,
-        pgid = 12345,
-        start_time = "Thu Dec  3 00:00:00 2026",
-        host = host .. "-other",
-        nonce = "foreign-1",
-      },
-      {
-        pid = 0,
-        pgid = 1,
-        start_time = "Thu Dec  3 00:00:00 2026",
-        host = host,
-        nonce = "zero-pid",
-      },
+      { pid = 12345, host = host .. "-other", nonce = "foreign-1" },
       "{not-valid-json",
     }) do
-      write_lock_file(repo .. "/.pide/lock", payload)
+      write_lock_file(lock_path, payload)
       local ro = storage.open(repo, { silent = true })
       assert(ro.read_only == true)
+      assert(vim.fn.filereadable(lock_path) == 1, "degraded lock must be left in place")
       ro:close()
     end
+  end)
+end)
+
+test("lock acquire refuses alive and foreign lockfiles without deleting them", function()
+  with_temp_dir("lock-refuse", function(dir)
+    local lock = require("pide.workspace.lock")
+    local pide_dir = dir .. "/.pide"
+    local lock_path = pide_dir .. "/lock"
+    local host = uv.os_gethostname() or "unknown"
+
+    write_lock_file(lock_path, { pid = vim.fn.getpid(), host = host, nonce = "alive-1" })
+    local alive = lock.acquire(pide_dir)
+    assert(alive.handle == nil)
+    assert(
+      alive.reason == string.format("workspace locked by active pid %d", vim.fn.getpid()),
+      alive.reason
+    )
+    assert(alive.owner.pid == vim.fn.getpid())
+    assert(vim.fn.filereadable(lock_path) == 1, "an alive lock must never be removed or replaced")
+
+    write_lock_file(lock_path, { pid = vim.fn.getpid(), host = host .. "-other", nonce = "f-1" })
+    local foreign = lock.acquire(pide_dir)
+    assert(foreign.handle == nil)
+    assert(
+      foreign.reason == string.format("workspace locked by host %s", host .. "-other"),
+      foreign.reason
+    )
+    assert(vim.fn.filereadable(lock_path) == 1)
+  end)
+end)
+
+test("lock acquire defers to a fresh corrupt lockfile and reclaims an old one", function()
+  with_temp_dir("lock-corrupt", function(dir)
+    local lock = require("pide.workspace.lock")
+    local pide_dir = dir .. "/.pide"
+    local lock_path = pide_dir .. "/lock"
+
+    write_lock_file(lock_path, "{half-written")
+    local fresh = lock.acquire(pide_dir)
+    assert(fresh.handle == nil, "a fresh corrupt lockfile must not be stolen")
+    assert(fresh.reason == "lock contention", fresh.reason)
+    assert(vim.fn.filereadable(lock_path) == 1)
+
+    local aged = os.time() - 60
+    assert(uv.fs_utime(lock_path, aged, aged))
+    local reclaimed = lock.acquire(pide_dir)
+    assert(reclaimed.handle, "an old corrupt lockfile must be reclaimed")
+    local raw = assert(vim.json.decode(helpers.read_file(lock_path)))
+    assert(raw.pid == vim.fn.getpid())
+    reclaimed.handle:release()
+    assert(vim.fn.filereadable(lock_path) == 0)
+  end)
+end)
+
+test("lock release only unlinks the lockfile owned by the handle nonce", function()
+  with_temp_dir("lock-release", function(dir)
+    local lock = require("pide.workspace.lock")
+    local pide_dir = dir .. "/.pide"
+    local lock_path = pide_dir .. "/lock"
+
+    local acquired = assert(lock.acquire(pide_dir).handle)
+    -- Another instance replaced the lockfile; release must not delete its lock.
+    write_lock_file(lock_path, {
+      pid = 99999999,
+      host = uv.os_gethostname() or "unknown",
+      nonce = "not-ours",
+    })
+    acquired:release()
+    assert(vim.fn.filereadable(lock_path) == 1, "release must not delete another owner's lock")
+
+    -- The stale replacement is reclaimable, and its new owner's release unlinks it.
+    local reclaimed = assert(lock.acquire(pide_dir).handle)
+    reclaimed:release()
+    assert(vim.fn.filereadable(lock_path) == 0)
+  end)
+end)
+
+test(
+  "fs write_file_atomic retries rename on EPERM and EBUSY and gives up after three retries",
+  function()
+    with_temp_dir("fs-rename-retry", function(dir)
+      local fs = require("pide.workspace.fs")
+      local target = dir .. "/data.json"
+
+      for _, retryable in ipairs({ "EPERM", "EBUSY" }) do
+        local calls = 0
+        local ok, err = fs.write_file_atomic(target, "retry-" .. retryable, false, {
+          rename = function(from, to)
+            calls = calls + 1
+            if calls < 3 then
+              return nil, retryable .. ": mock busy handle", retryable
+            end
+            return uv.fs_rename(from, to)
+          end,
+        })
+        assert(ok, tostring(err))
+        assert(calls == 3, retryable .. ": expected 3 rename calls, got " .. calls)
+        assert(helpers.read_file(target) == "retry-" .. retryable)
+      end
+
+      local calls = 0
+      local ok, err = fs.write_file_atomic(target, "never-lands", false, {
+        rename = function()
+          calls = calls + 1
+          return nil, "EPERM: mock stuck handle", "EPERM"
+        end,
+      })
+      assert(ok == false and err and err:find("EPERM", 1, true))
+      assert(calls == 4, "expected 1 attempt + 3 retries, got " .. calls)
+      assert(
+        helpers.read_file(target) == "retry-EBUSY",
+        "failed rename must not replace the target"
+      )
+      assert(#vim.fn.glob(dir .. "/*", true, true) == 1, "failed rename must clean up its tmp file")
+    end)
+  end
+)
+
+test("fs write_file_atomic does not retry rename errors other than EPERM and EBUSY", function()
+  with_temp_dir("fs-rename-once", function(dir)
+    local fs = require("pide.workspace.fs")
+    local calls = 0
+    local ok, err = fs.write_file_atomic(dir .. "/data.json", "x", false, {
+      rename = function()
+        calls = calls + 1
+        return nil, "ENOENT: mock missing source", "ENOENT"
+      end,
+    })
+    assert(ok == false and err and err:find("ENOENT", 1, true))
+    assert(calls == 1, "non-retryable rename errors must not be retried, got " .. calls)
+    assert(#vim.fn.glob(dir .. "/*", true, true) == 0)
   end)
 end)
 

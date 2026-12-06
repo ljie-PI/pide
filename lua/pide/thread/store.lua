@@ -66,9 +66,8 @@ function M.build_thread(ws, spec)
 end
 
 ---@param th table
----@param proc_meta table|nil
 ---@return table
-function M.serialize(th, proc_meta)
+function M.serialize(th)
   return {
     id = th.id,
     ws_id = th.ws_id,
@@ -101,7 +100,6 @@ function M.serialize(th, proc_meta)
     backend_session_id = th.backend_session_id,
     session_file = th.session_file,
     leaf_entry_id = th.leaf_entry_id,
-    running_process = proc_meta,
   }
 end
 
@@ -117,40 +115,34 @@ function M.wire_close_hook(ws, on_before_close)
   end
 end
 
-local function build_workspace_payload(thread_list, get_proc_meta)
+local function build_workspace_payload(thread_list)
   local payload = { threads = {} }
   for _, th in ipairs(thread_list) do
-    table.insert(payload.threads, M.serialize(th, get_proc_meta(th)))
+    table.insert(payload.threads, M.serialize(th))
   end
   return payload
 end
 
 ---@param ws_id string
 ---@param thread_list table[]
----@param get_proc_meta fun(th: table): table|nil
-function M.save_workspace(ws_id, thread_list, get_proc_meta)
+function M.save_workspace(ws_id, thread_list)
   if M.is_workspace_read_only(ws_id) then
     return
   end
   local ws = workspace.get(ws_id)
-  ws.store:write_json(THREADS_FILE, build_workspace_payload(thread_list, get_proc_meta), {
+  ws.store:write_json(THREADS_FILE, build_workspace_payload(thread_list), {
     sync = true,
   })
 end
 
 ---@param ws_id string
 ---@param thread_list table[]
----@param get_proc_meta fun(th: table): table|nil
-function M.save_workspace_debounced(ws_id, thread_list, get_proc_meta)
+function M.save_workspace_debounced(ws_id, thread_list)
   if M.is_workspace_read_only(ws_id) then
     return
   end
   local ws = workspace.get(ws_id)
-  ws.store:write_json_debounced(
-    THREADS_FILE,
-    build_workspace_payload(thread_list, get_proc_meta),
-    60
-  )
+  ws.store:write_json_debounced(THREADS_FILE, build_workspace_payload(thread_list), 60)
 end
 
 ---@param ws table
