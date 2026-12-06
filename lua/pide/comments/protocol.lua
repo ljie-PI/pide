@@ -15,7 +15,44 @@ local UTF8_SEPARATORS = {
   "：",
 }
 
----@param c PideComment
+--- Single validation point for the references a turn carries: dispatches carry
+--- per-comment cancel context, bare ids are fallbacks.
+---@param turn_info table
+---@param fallback_ws_id? string
+---@return string[] ids
+---@return table<string, string> ws_by_id
+---@return table<string, table> dispatches_by_id
+function M.parse_turn_comment_ids(turn_info, fallback_ws_id)
+  local ids = {}
+  local ws_by_id = {}
+  local dispatches_by_id = {}
+  local seen = {}
+  if type(turn_info) ~= "table" then
+    return ids, ws_by_id, dispatches_by_id
+  end
+  local raw_dispatches = type(turn_info.comment_dispatches) == "table"
+      and turn_info.comment_dispatches
+    or {}
+  for _, d in ipairs(raw_dispatches) do
+    if type(d) == "table" and type(d.id) == "string" and not seen[d.id] then
+      seen[d.id] = true
+      table.insert(ids, d.id)
+      ws_by_id[d.id] = d.ws_id or fallback_ws_id
+      dispatches_by_id[d.id] = d
+    end
+  end
+  local raw_ids = type(turn_info.comment_ids) == "table" and turn_info.comment_ids or {}
+  for _, cid in ipairs(raw_ids) do
+    if type(cid) == "string" and not seen[cid] then
+      seen[cid] = true
+      table.insert(ids, cid)
+      ws_by_id[cid] = fallback_ws_id
+    end
+  end
+  return ids, ws_by_id, dispatches_by_id
+end
+
+---@param c PideComment|nil
 ---@return string
 function M.pending_text(c)
   if c.persisted == "draft" then
