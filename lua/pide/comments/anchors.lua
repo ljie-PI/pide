@@ -10,6 +10,7 @@ M.NS = NS
 
 local augroup_id = nil
 local listener_disposables = util.new_disposables()
+local marks_by_buf = {} -- buf -> comment id -> extmark id (positions drift with edits)
 
 local function style_for_comment(c)
   if c.anchor == "outdated" then
@@ -38,6 +39,8 @@ end
 
 local function render_buffer(bufnr, ctx)
   vim.api.nvim_buf_clear_namespace(bufnr, NS, 0, -1)
+  local marks = {}
+  marks_by_buf[bufnr] = marks
   if not ctx then
     return
   end
@@ -63,7 +66,7 @@ local function render_buffer(bufnr, ctx)
     local style = style_for_comment(c)
 
     -- Strictly sign + range underline highlight only; never virt_lines or ASCII boxes.
-    vim.api.nvim_buf_set_extmark(bufnr, NS, s - 1, 0, {
+    marks[c.id] = vim.api.nvim_buf_set_extmark(bufnr, NS, s - 1, 0, {
       end_row = e - 1,
       end_col = #end_line_text,
       hl_group = style.hl_group,
@@ -72,6 +75,7 @@ local function render_buffer(bufnr, ctx)
       priority = style.priority,
     })
   end
+  marks_by_buf[bufnr] = marks
 end
 
 local function refresh_file(ws_id, file)
@@ -110,6 +114,21 @@ function M.get_extmarks(bufnr)
   return vim.api.nvim_buf_get_extmarks(bufnr, NS, 0, -1, { details = true })
 end
 
+-- Anchor extmarks drift with buffer edits natively; read them back to learn the
+-- current range of each comment without recomputing a diff on every keystroke.
+---@param bufnr integer
+---@return table<string, { start_line: integer, end_line: integer }> # comment id -> drifted range
+function M.live_ranges(bufnr)
+  local out = {}
+  for comment_id, mark_id in pairs(marks_by_buf[bufnr] or {}) do
+    local pos = vim.api.nvim_buf_get_extmark_by_id(bufnr, NS, mark_id, { details = true })
+    if pos and #pos > 0 then
+      out[comment_id] = { start_line = pos[1] + 1, end_line = pos[3].end_row + 1 }
+    end
+  end
+  return out
+end
+
 function M.enable()
   listener_disposables.dispose()
   listener_disposables.add(comment_state.on_change(function(ev)
@@ -136,6 +155,7 @@ end
 
 function M.reset()
   listener_disposables.dispose()
+  marks_by_buf = {}
   if augroup_id then
     pcall(vim.api.nvim_del_augroup_by_id, augroup_id)
     augroup_id = nil

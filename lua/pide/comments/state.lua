@@ -877,6 +877,33 @@ function M.update_relocation(id, patch, ws_id, opts)
   return cur, nil
 end
 
+-- Live drift: extmark-derived range updates advance both the range and its
+-- basis, so the (basis, range) snapshot pair stays consistent for the next
+-- validation pass (otherwise the diff would map an already-drifted range twice).
+---@param id string
+---@param range PideCommentRange
+---@param basis string
+---@param ws_id? string
+---@return boolean changed
+function M.update_live_range(id, range, basis, ws_id)
+  local c = M.get(id, ws_id)
+  if not c then
+    return false
+  end
+  if
+    c.range.start_line == range.start_line
+    and c.range.end_line == range.end_line
+    and c.basis == basis
+  then
+    return false
+  end
+  c.range = { start_line = range.start_line, end_line = range.end_line }
+  c.basis = basis
+  c.pending_persist = true
+  change_emitter.emit({ type = "live_range", comment = c, ws_id = c.workspace_id })
+  return true
+end
+
 ---@param id string
 ---@param ws_id? string
 ---@return PideComment|nil

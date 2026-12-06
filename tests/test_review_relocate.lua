@@ -240,7 +240,7 @@ test(
   end
 )
 
-test("boundary 4: duplicate-quote guards & Stage 2 unique-quote fallback", function()
+test("boundary 4: duplicate-quote guards without a full-text rescue stage", function()
   with_workspace("reloc-dups", function(ws, repo)
     local comments = require("pide.comments")
 
@@ -388,85 +388,112 @@ test("boundary 5: rewritten quote & deleted file mark outdated with snapshot pre
   end)
 end)
 
-test(
-  "boundary 6: external disk change via buffer_guard, debounced TextChanged, and restart restore",
-  function()
-    with_workspace("reloc-external", function(ws, repo)
-      local comments = require("pide.comments")
-      local workspace = require("pide.workspace")
+test("boundary 6: external disk change, live TextChanged drift, and restart restore", function()
+  with_workspace("reloc-external", function(ws, repo)
+    local comments = require("pide.comments")
+    local workspace = require("pide.workspace")
 
-      vim.cmd("edit " .. vim.fn.fnameescape(repo .. "/app.lua"))
-      local app_buf = vim.api.nvim_get_current_buf()
-      workspace.attach_buffer_guard()
+    vim.cmd("edit " .. vim.fn.fnameescape(repo .. "/app.lua"))
+    local app_buf = vim.api.nvim_get_current_buf()
+    workspace.attach_buffer_guard()
 
-      local c1 = assert(comments.create_comment({
-        ws_id = ws.id,
-        buf = app_buf,
-        start_line = 2,
-        end_line = 2,
-        text = "Track external edit",
-      }))
-      local c2 = assert(comments.create_comment({
-        ws_id = ws.id,
-        file = "helper.lua",
-        start_line = 2,
-        end_line = 2,
-        text = "Track unloaded external edit",
-      }))
+    local c1 = assert(comments.create_comment({
+      ws_id = ws.id,
+      buf = app_buf,
+      start_line = 2,
+      end_line = 2,
+      text = "Track external edit",
+    }))
+    local c2 = assert(comments.create_comment({
+      ws_id = ws.id,
+      file = "helper.lua",
+      start_line = 2,
+      end_line = 2,
+      text = "Track unloaded external edit",
+    }))
 
-      -- External disk write on both open clean buffer and unloaded file.
-      vim.fn.writefile({
-        "-- ext 1",
-        "-- ext 2",
-        "local a = 1",
-        "local b = 2",
-        "local c = 3",
-        "return a + b + c",
-      }, repo .. "/app.lua")
-      vim.fn.writefile({
-        "-- ext helper",
-        "local M = {}",
-        "function M.double(x)",
-        "  return x * 2",
-        "end",
-        "return M",
-      }, repo .. "/helper.lua")
+    -- External disk write on both open clean buffer and unloaded file.
+    vim.fn.writefile({
+      "-- ext 1",
+      "-- ext 2",
+      "local a = 1",
+      "local b = 2",
+      "local c = 3",
+      "return a + b + c",
+    }, repo .. "/app.lua")
+    vim.fn.writefile({
+      "-- ext helper",
+      "local M = {}",
+      "function M.double(x)",
+      "  return x * 2",
+      "end",
+      "return M",
+    }, repo .. "/helper.lua")
 
-      local res = workspace.refresh_external_changes(ws.root, { silent = true })
-      assert(#res.refreshed == 1 and res.refreshed[1].buf == app_buf)
-      assert(c1.range.start_line == 4 and c1.anchor == "moved")
-      assert(c2.range.start_line == 3 and c2.anchor == "moved")
+    local res = workspace.refresh_external_changes(ws.root, { silent = true })
+    assert(#res.refreshed == 1 and res.refreshed[1].buf == app_buf)
+    assert(c1.range.start_line == 4 and c1.anchor == "moved")
+    assert(c2.range.start_line == 3 and c2.anchor == "moved")
 
-      -- Debounced TextChanged in memory relocates automatically after debounce window.
-      vim.api.nvim_buf_set_lines(app_buf, 0, 0, false, { "-- live typing" })
-      vim.api.nvim_exec_autocmds("TextChanged", { buffer = app_buf })
-      wait_for(function()
-        return c1.range.start_line == 5
-      end, 1500, "debounced TextChanged must relocate c1 to L5")
+    -- Debounced TextChanged in memory relocates automatically after debounce window.
+    vim.api.nvim_buf_set_lines(app_buf, 0, 0, false, { "-- live typing" })
+    vim.api.nvim_exec_autocmds("TextChanged", { buffer = app_buf })
+    wait_for(function()
+      return c1.range.start_line == 5
+    end, 1500, "debounced TextChanged must relocate c1 to L5")
+    vim.cmd("silent! write")
+
+    -- Restart recovery: clear in-memory comments, modify disk again, restore_workspace relocates.
+    vim.fn.writefile({
+      "-- after restart",
+      "-- live typing",
+      "-- ext 1",
+      "-- ext 2",
+      "local a = 1",
+      "local b = 2",
+      "local c = 3",
+      "return a + b + c",
+    }, repo .. "/app.lua")
+    vim.cmd("silent! edit!")
+
+    comments.reset()
+    comments.enable()
+    local restored = assert(comments.restore_workspace(ws))
+    assert(#restored == 2)
+    local rc1 = assert(comments.get(c1.id, ws.id))
+    assert(rc1.range.start_line == 6 and rc1.anchor == "moved")
+  end)
+end)
+
+test("live TextChanged drifts comment ranges without persisting until write", function()
+  with_workspace("live-drift", function(ws, repo)
+    local comments = require("pide.comments")
+    local app_buf = vim.fn.bufadd(repo .. "/app.lua")
+    vim.fn.bufload(app_buf)
+    local c1 = assert(comments.create_comment({
+      ws_id = ws.id,
+      buf = app_buf,
+      start_line = 2,
+      end_line = 2,
+      text = "Drift probe",
+    }))
+    local before = helpers.read_file(repo .. "/.pide/comments.json")
+
+    vim.api.nvim_buf_set_lines(app_buf, 0, 0, false, { "-- new line" })
+    vim.api.nvim_exec_autocmds("TextChanged", { buffer = app_buf })
+    assert(c1.range.start_line == 3, "extmark drift must move the comment to L3 immediately")
+    vim.wait(400)
+    local after = helpers.read_file(repo .. "/.pide/comments.json")
+    assert(before == after, "live edits must not rewrite the persisted comment snapshot")
+
+    vim.api.nvim_buf_call(app_buf, function()
       vim.cmd("silent! write")
-
-      -- Restart recovery: clear in-memory comments, modify disk again, restore_workspace relocates.
-      vim.fn.writefile({
-        "-- after restart",
-        "-- live typing",
-        "-- ext 1",
-        "-- ext 2",
-        "local a = 1",
-        "local b = 2",
-        "local c = 3",
-        "return a + b + c",
-      }, repo .. "/app.lua")
-      vim.cmd("silent! edit!")
-
-      comments.reset()
-      comments.enable()
-      local restored = assert(comments.restore_workspace(ws))
-      assert(#restored == 2)
-      local rc1 = assert(comments.get(c1.id, ws.id))
-      assert(rc1.range.start_line == 6 and rc1.anchor == "moved")
     end)
-  end
-)
+    local persisted = helpers.read_file(repo .. "/.pide/comments.json")
+    assert(persisted ~= before, "validation on write must persist the drifted range")
+    assert(c1.anchor == "moved")
+  end)
+end)
 
 test(
   ":PideReview wide (>=78) & narrow (<78), diffopt, dirty [+] protection, and restore",
