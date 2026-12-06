@@ -38,54 +38,6 @@ function M.is_pid_alive(pid)
   return M.classify_probe(ok, err_name)
 end
 
----@param pid integer
----@return { pgid: integer, stat: string, start_time: string }|nil
-function M.read_info(pid)
-  if not M.is_positive_int(pid) then
-    return nil
-  end
-  -- Pin TZ=UTC + LC_ALL=C so lstart strings match across different session timezones and DST.
-  local res = vim
-    .system({ "ps", "-o", "pgid=,stat=,lstart=", "-p", tostring(pid) }, {
-      text = true,
-      env = { LC_ALL = "C", TZ = "UTC" },
-    })
-    :wait()
-  if res.code ~= 0 then
-    return nil
-  end
-  local line = vim.trim(res.stdout or "")
-  if line == "" then
-    return nil
-  end
-  local pgid_str, stat_str, start_str = line:match("^(%d+)%s+(%S+)%s+(.+)$")
-  if not pgid_str then
-    return nil
-  end
-  return {
-    pgid = tonumber(pgid_str),
-    stat = stat_str,
-    start_time = vim.trim(start_str),
-  }
-end
-
----@param pid integer
----@return { pgid: integer, stat: string, start_time: string }|nil, boolean dead_or_zombie
-function M.inspect_live(pid)
-  if not M.is_pid_alive(pid) then
-    return nil, true
-  end
-  local info = M.read_info(pid)
-  if not info then
-    return nil, not M.is_pid_alive(pid)
-  end
-  -- Zombies respond to kill(0) as alive on POSIX.
-  if info.stat:find("Z", 1, true) then
-    return nil, true
-  end
-  return info, false
-end
-
 local function is_group_alive(pgid)
   if not M.is_positive_int(pgid) then
     return false

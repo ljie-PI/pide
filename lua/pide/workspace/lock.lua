@@ -1,4 +1,5 @@
---- POSIX single-writer lockfile protocol with race-free stale-lock recovery.
+--- Cross-platform single-writer lockfile protocol: atomic exclusive create
+--- plus PID liveness probing.
 local fs = require("pide.workspace.fs")
 local process = require("pide.process")
 local util = require("pide.util")
@@ -7,7 +8,10 @@ local M = {}
 
 local uv = vim.uv
 local LOCK_FILENAME = "lock"
-local MAX_RECLAIM_GENERATIONS = 32
+local LOCK_MODE = tonumber("600", 8)
+local MAX_ACQUIRE_ATTEMPTS = 3
+local CORRUPT_LOCK_GRACE_S = 5
+local CORRUPT_LOCK_RETRY_WAIT_MS = 50
 
 local function lock_path_for(pide_dir)
   return pide_dir .. "/" .. LOCK_FILENAME
@@ -18,19 +22,11 @@ local function make_result(handle, owner, reason)
 end
 
 local function current_payload()
-  local pid = vim.fn.getpid()
-  local info = process.read_info(pid)
-  if not info or info.start_time == "" then
-    return nil, "unable to inspect current process identity via ps"
-  end
   return {
-    pid = pid,
-    pgid = info.pgid,
-    start_time = info.start_time,
+    pid = vim.fn.getpid(),
     host = process.hostname(),
     nonce = util.unique_token(),
-  },
-    nil
+  }
 end
 
 ---@param lock_data table|nil
@@ -40,9 +36,6 @@ local function classify_lock(lock_data, current_host)
   if
     type(lock_data) ~= "table"
     or not process.is_positive_int(lock_data.pid)
-    or not process.is_positive_int(lock_data.pgid)
-    or type(lock_data.start_time) ~= "string"
-    or lock_data.start_time == ""
     or type(lock_data.host) ~= "string"
     or lock_data.host == ""
     or type(lock_data.nonce) ~= "string"
@@ -55,19 +48,7 @@ local function classify_lock(lock_data, current_host)
     return "foreign"
   end
 
-  local proc, dead_or_zombie = process.inspect_live(lock_data.pid)
-  if dead_or_zombie then
-    return "stale"
-  end
-  if not proc then
-    return "alive"
-  end
-
-  if proc.pgid ~= lock_data.pgid or proc.start_time ~= lock_data.start_time then
-    return "stale"
-  end
-
-  return "alive"
+  return process.is_pid_alive(lock_data.pid) and "alive" or "stale"
 end
 
 local function format_reason(state, lock_data)
@@ -92,45 +73,38 @@ local function read_lock_file(path)
   return decoded
 end
 
-local function try_create_lock_file(target_path, payload)
-  local encoded = vim.json.encode(payload)
-  local staging = string.format("%s.stage.%d.%s", target_path, payload.pid, payload.nonce)
-  local ok_w, w_err = fs.write_staged_file(staging, encoded, true)
-  if not ok_w then
-    return false, w_err
+local function probe_lock(lock_path)
+  if not uv.fs_stat(lock_path) then
+    return "absent", nil, nil
   end
-
-  -- Hard-link guarantees readers never observe a half-written lockfile.
-  local ok_link, link_err, link_name = uv.fs_link(staging, target_path)
-  uv.fs_unlink(staging)
-  if ok_link then
-    fs.fsync_dir(vim.fn.fnamemodify(target_path, ":h"))
-    return true, nil
+  local existing = read_lock_file(lock_path)
+  local state = classify_lock(existing, process.hostname())
+  if state == "stale" then
+    return "stale", existing, nil
   end
-  return false, link_name or link_err
+  return state, existing, format_reason(state, existing)
 end
 
--- Uses write-once generational claim files (`lock.reclaim.<stale_nonce>.<gen>`) so a live
--- reclaimer's guard is never renamed or displaced by a racing process.
-local function claim_reclaim_slot(pide_dir, stale_nonce, payload)
-  local prefix = string.format("%s/%s.reclaim.%s", pide_dir, LOCK_FILENAME, stale_nonce)
-  for gen = 1, MAX_RECLAIM_GENERATIONS do
-    local slot_path = string.format("%s.%d", prefix, gen)
-    local slot_payload = vim.tbl_extend("force", payload, { nonce = util.unique_token() })
-    local ok, err = try_create_lock_file(slot_path, slot_payload)
-    if ok then
-      return slot_path
-    end
-    if err ~= "EEXIST" then
-      return nil
-    end
+--- A corrupt lockfile younger than the grace window may be another contender's
+--- in-flight write, so it is never stolen; older ones are crash leftovers.
+---@param lock_path string
+---@return boolean
+local function is_recent(lock_path)
+  local stat = uv.fs_stat(lock_path)
+  return stat ~= nil and (os.time() - stat.mtime.sec) < CORRUPT_LOCK_GRACE_S
+end
 
-    local existing = read_lock_file(slot_path)
-    if classify_lock(existing, payload.host) ~= "stale" then
-      return nil
-    end
+local function write_payload(fd, encoded)
+  local ok_write, write_err = uv.fs_write(fd, encoded, 0)
+  local ok_sync, sync_err = uv.fs_fsync(fd)
+  uv.fs_close(fd)
+  if not ok_write then
+    return false, write_err
   end
-  return nil
+  if not ok_sync then
+    return false, sync_err
+  end
+  return true, nil
 end
 
 local LockHandle = {}
@@ -151,130 +125,53 @@ local function new_handle(lock_path, payload)
   return setmetatable({ path = lock_path, payload = payload, released = false }, LockHandle)
 end
 
-local function reclaim_stale_lock(pide_dir, expected_nonce, payload)
-  local lock_path = lock_path_for(pide_dir)
-  local slot_path = claim_reclaim_slot(pide_dir, expected_nonce, payload)
-  if not slot_path then
-    return make_result(
-      nil,
-      read_lock_file(lock_path),
-      "workspace lock is being reclaimed by another instance"
-    )
-  end
-
-  local ok_lock, lock_err = false, "replaced"
-  local ok_step, step_err = pcall(function()
-    local current = read_lock_file(lock_path)
-    if
-      current
-      and current.nonce == expected_nonce
-      and classify_lock(current, payload.host) == "stale"
-    then
-      -- Exclusively own this stale nonce via slot_path, so unlinking lock_path cannot race.
-      uv.fs_unlink(lock_path)
-      ok_lock, lock_err = try_create_lock_file(lock_path, payload)
-    end
-  end)
-
-  if ok_step and ok_lock then
-    uv.fs_unlink(slot_path)
-    return make_result(new_handle(lock_path, payload), nil, nil)
-  end
-  -- Leave the write-once slot file in place on failure so no contender can reuse this generation;
-  -- sweep_stale_artifacts cleans it once its owner exits.
-  local owner = read_lock_file(lock_path)
-  local reason = ok_step and tostring(lock_err) or tostring(step_err)
-  return make_result(nil, owner, string.format("lock contention (%s)", reason))
-end
-
-local function is_transient_artifact_name(name)
-  return name:match("^" .. LOCK_FILENAME .. "%.stage%.") ~= nil
-    or name:match("^" .. LOCK_FILENAME .. "%.reclaim%.") ~= nil
-end
-
-local function probe_lock(lock_path)
-  if not uv.fs_stat(lock_path) then
-    return "absent", nil, nil
-  end
-  local existing = read_lock_file(lock_path)
-  local state = classify_lock(existing, process.hostname())
-  if state == "stale" then
-    return "stale", existing, nil
-  end
-  return state, existing, format_reason(state, existing)
-end
-
 ---@param pide_dir string
 ---@return { handle: table|nil, owner: table|nil, reason: string|nil }
 function M.acquire(pide_dir)
   local lock_path = lock_path_for(pide_dir)
-
-  -- Probe before mkdir or staging so a second instance never mutates disk when locked.
-  local probe_state, existing_owner, probe_reason = probe_lock(lock_path)
-  if probe_state ~= "absent" and probe_state ~= "stale" then
-    return make_result(nil, existing_owner, probe_reason)
-  end
-
-  local payload, payload_err = current_payload()
-  if not payload then
-    return make_result(nil, nil, payload_err)
-  end
+  local payload = current_payload()
+  local encoded = vim.json.encode(payload)
 
   vim.fn.mkdir(pide_dir, "p")
 
-  if probe_state == "stale" then
-    return reclaim_stale_lock(pide_dir, existing_owner.nonce, payload)
-  end
-
-  local ok, err = try_create_lock_file(lock_path, payload)
-  if ok then
-    return make_result(new_handle(lock_path, payload), nil, nil)
-  end
-  if err ~= "EEXIST" then
-    return make_result(nil, nil, string.format("failed to create lockfile: %s", tostring(err)))
-  end
-
-  local state, existing, reason = probe_lock(lock_path)
-  if state ~= "stale" then
-    return make_result(nil, existing, reason)
-  end
-
-  return reclaim_stale_lock(pide_dir, existing.nonce, payload)
-end
-
-local function is_truncated_dead_stage(name)
-  local stage_pid = tonumber(name:match("%.stage%.(%d+)%."))
-  if not stage_pid then
-    return false
-  end
-  local _, dead_or_zombie = process.inspect_live(stage_pid)
-  return dead_or_zombie
-end
-
----@param pide_dir string
-function M.sweep_stale_artifacts(pide_dir)
-  local host = process.hostname()
-  local handle = uv.fs_scandir(pide_dir)
-  if not handle then
-    return
-  end
-  while true do
-    local name, kind = uv.fs_scandir_next(handle)
-    if not name then
-      break
-    end
-    if kind == "file" and is_transient_artifact_name(name) then
-      local full = pide_dir .. "/" .. name
-      local data = read_lock_file(full)
-      -- Never remove a contender's in-flight lock artifact; only sweep provably stale ones.
-      if
-        (data and classify_lock(data, host) == "stale")
-        or (not data and is_truncated_dead_stage(name))
-      then
-        uv.fs_unlink(full)
+  for _ = 1, MAX_ACQUIRE_ATTEMPTS do
+    local fd, open_msg, err_name = uv.fs_open(lock_path, "wx", LOCK_MODE)
+    if fd then
+      local ok_write, write_err = write_payload(fd, encoded)
+      if ok_write then
+        return make_result(new_handle(lock_path, payload), nil, nil)
       end
+      -- The exclusive create already owns the path, so dropping the partial file is safe.
+      uv.fs_unlink(lock_path)
+      return make_result(
+        nil,
+        nil,
+        string.format("failed to create lockfile: %s", tostring(write_err))
+      )
+    end
+    if err_name ~= "EEXIST" then
+      return make_result(
+        nil,
+        nil,
+        string.format("failed to create lockfile: %s", tostring(open_msg))
+      )
+    end
+
+    local state, owner, reason = probe_lock(lock_path)
+    if state == "alive" or state == "foreign" then
+      return make_result(nil, owner, reason)
+    end
+    if state == "stale" then
+      -- ENOENT is ignored: a racing contender already removed the stale lock.
+      uv.fs_unlink(lock_path)
+    elseif state == "corrupt" and not is_recent(lock_path) then
+      uv.fs_unlink(lock_path)
+    elseif state == "corrupt" then
+      vim.wait(CORRUPT_LOCK_RETRY_WAIT_MS)
     end
   end
+
+  return make_result(nil, nil, "lock contention")
 end
 
 return M

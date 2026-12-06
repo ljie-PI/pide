@@ -231,6 +231,11 @@ test("detach keeps Pi alive; restart reconciles entries and marks interrupted", 
 
     -- Flush persisted thread state before simulating an abrupt restart.
     ws.store:close()
+    local saved_threads = assert(vim.json.decode(helpers.read_file(repo .. "/.pide/threads.json")))
+    assert(
+      saved_threads.threads[1].running_process == nil,
+      "threads.json must not persist process metadata"
+    )
 
     local leaked_handles = {}
     local orig_stop = process.stop

@@ -58,13 +58,8 @@ local function threads_in_workspace(ws_id)
   return list
 end
 
--- removed in #100
-local function process_meta_for()
-  return nil
-end
-
 local function persist_workspace(ws_id)
-  thread_store.save_workspace(ws_id, threads_in_workspace(ws_id), process_meta_for)
+  thread_store.save_workspace(ws_id, threads_in_workspace(ws_id))
 end
 
 local runtime_hooks = {
@@ -547,7 +542,7 @@ function M.update_draft(thread_id, draft)
     return
   end
   th.composer_draft = draft
-  thread_store.save_workspace_debounced(th.ws_id, threads_in_workspace(th.ws_id), process_meta_for)
+  thread_store.save_workspace_debounced(th.ws_id, threads_in_workspace(th.ws_id))
 end
 
 ---@param thread_id string

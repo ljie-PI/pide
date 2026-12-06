@@ -208,7 +208,7 @@ Each Workspace stores state atomically under `<workspace>/.pide/`:
 
     .pide/threads.json    Persisted Thread metadata, queues, and lineage
     .pide/comments.json   Persisted `[C-<id>]` comments and relocation basis
-    .pide/lock            Single-writer PID/PGID lockfile
+    .pide/lock            Single-writer PID lockfile
     .pide/sessions/       Pi JSONL session files
     .pide/artifacts/      Workspace metadata (e.g. Managed worktree info)
     .pide/plans/          Reserved plan storage directory
