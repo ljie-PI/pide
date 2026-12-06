@@ -15,6 +15,7 @@
 
 --- Unified `style = "minimal"` floating window engine with exact focus restoration.
 local tab_session = require("pide.ui.tab_session")
+local panel = require("pide.ui.panel")
 local util = require("pide.util")
 
 local M = {}
@@ -81,18 +82,12 @@ function M.open(opts)
   ensure_hooks()
 
   local origin_win = vim.api.nvim_get_current_win()
-  local buf = vim.api.nvim_create_buf(false, true)
-  vim.bo[buf].buftype = "nofile"
-  vim.bo[buf].bufhidden = "wipe"
-  vim.bo[buf].swapfile = false
-  vim.bo[buf].buflisted = false
-  if opts.filetype then
-    vim.bo[buf].filetype = opts.filetype
-  end
-
   local lines = opts.lines or { "" }
-  vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
-  vim.bo[buf].modifiable = opts.modifiable == true
+  local buf = panel.create_scratch_buf({
+    filetype = opts.filetype,
+    lines = lines,
+    modifiable = opts.modifiable == true,
+  })
 
   local max_w = math.max(20, vim.o.columns - 4)
   local max_h = math.max(3, vim.o.lines - 4)

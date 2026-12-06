@@ -1,5 +1,6 @@
 --- Per-Tabpage special view stack (`push_view`/`pop_view`) preserving exact code/Thread state.
 local nav = require("pide.ui.nav")
+local panel = require("pide.ui.panel")
 local tab_session = require("pide.ui.tab_session")
 local tabline = require("pide.ui.tabline")
 local util = require("pide.util")
@@ -30,38 +31,6 @@ local function ensure_stack(tab)
     stacks[tab] = st
   end
   return st
-end
-
-local function capture_win_opts(win)
-  return {
-    winbar = vim.wo[win].winbar,
-    number = vim.wo[win].number,
-    relativenumber = vim.wo[win].relativenumber,
-    cursorline = vim.wo[win].cursorline,
-    wrap = vim.wo[win].wrap,
-    foldmethod = vim.wo[win].foldmethod,
-    foldenable = vim.wo[win].foldenable,
-    winfixbuf = vim.wo[win].winfixbuf,
-    winfixheight = vim.wo[win].winfixheight,
-    winfixwidth = vim.wo[win].winfixwidth,
-  }
-end
-
-local function restore_win_opts(win, opts)
-  if not opts or not vim.api.nvim_win_is_valid(win) then
-    return
-  end
-  vim.wo[win].winfixbuf = false
-  vim.wo[win].winfixheight = opts.winfixheight
-  vim.wo[win].winfixwidth = opts.winfixwidth
-  vim.wo[win].winbar = opts.winbar
-  vim.wo[win].number = opts.number
-  vim.wo[win].relativenumber = opts.relativenumber
-  vim.wo[win].cursorline = opts.cursorline
-  vim.wo[win].wrap = opts.wrap
-  vim.wo[win].foldmethod = opts.foldmethod
-  vim.wo[win].foldenable = opts.foldenable
-  vim.wo[win].winfixbuf = opts.winfixbuf
 end
 
 local function teardown_frame(frame, tab, opts)
@@ -112,7 +81,7 @@ local function cleanup_discarded_frame(tab)
     if snap and snap.kind == "file" and snap.bufnr and vim.api.nvim_buf_is_valid(snap.bufnr) then
       vim.wo[pending.win].winfixbuf = false
       vim.api.nvim_win_set_buf(pending.win, snap.bufnr)
-      restore_win_opts(pending.win, snap.win_opts)
+      panel.restore_win_opts(pending.win, snap.win_opts)
       if type(snap.view) == "table" then
         vim.api.nvim_win_call(pending.win, function()
           pcall(vim.fn.winrestview, snap.view)
@@ -189,21 +158,13 @@ local function unique_tab_buf_name(base_name, tab)
 end
 
 local function create_scratch_buffer(opts, tab)
-  local buf = vim.api.nvim_create_buf(false, true)
-  if opts.name and opts.name ~= "" then
-    pcall(vim.api.nvim_buf_set_name, buf, unique_tab_buf_name(opts.name, tab))
-  end
-  vim.bo[buf].buftype = "nofile"
-  vim.bo[buf].bufhidden = "wipe"
-  vim.bo[buf].swapfile = false
-  vim.bo[buf].buflisted = false
-  if opts.filetype then
-    vim.bo[buf].filetype = opts.filetype
-  end
-  vim.api.nvim_buf_set_lines(buf, 0, -1, false, opts.lines or { "" })
-  vim.bo[buf].modifiable = opts.modifiable == true
-  vim.bo[buf].modified = false
-  return buf
+  return panel.create_scratch_buf({
+    name = opts.name and opts.name ~= "" and unique_tab_buf_name(opts.name, tab) or nil,
+    filetype = opts.filetype,
+    lines = opts.lines or { "" },
+    modifiable = opts.modifiable == true,
+    reset_modified = true,
+  })
 end
 
 local function apply_special_win_opts(win, frame_opts)
@@ -288,7 +249,7 @@ function M.push_view(opts)
       snapshot.win = target_win
       snapshot.bufnr = vim.api.nvim_win_get_buf(target_win)
       snapshot.view = vim.api.nvim_win_call(target_win, vim.fn.winsaveview)
-      snapshot.win_opts = capture_win_opts(target_win)
+      snapshot.win_opts = panel.capture_win_opts(target_win)
     end
   end
 
@@ -403,7 +364,7 @@ local function restore_snapshot(frame, tab)
     if snap.bufnr and vim.api.nvim_buf_is_valid(snap.bufnr) then
       vim.wo[target_win].winfixbuf = false
       vim.api.nvim_win_set_buf(target_win, snap.bufnr)
-      restore_win_opts(target_win, snap.win_opts)
+      panel.restore_win_opts(target_win, snap.win_opts)
       vim.api.nvim_set_current_win(target_win)
       if type(snap.view) == "table" then
         vim.api.nvim_win_call(target_win, function()
