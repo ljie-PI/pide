@@ -20,10 +20,6 @@ local INTERACTIVE_UI_METHODS = {
   editor = true,
 }
 
-local function non_empty(val)
-  return type(val) == "string" and val ~= "" and val or nil
-end
-
 local runtimes = {}
 local running_count = 0
 
@@ -697,10 +693,10 @@ end
 function M.run_ephemeral(opts)
   opts = opts or {}
   local prompt = type(opts.prompt) == "string" and opts.prompt or ""
-  local cwd = non_empty(opts.cwd) or vim.fn.getcwd()
-  local provider = non_empty(opts.provider)
-  local model = non_empty(opts.model)
-  local thinking = non_empty(opts.thinking)
+  local cwd = util.non_empty(opts.cwd) or vim.fn.getcwd()
+  local provider = util.non_empty(opts.provider)
+  local model = util.non_empty(opts.model)
+  local thinking = util.non_empty(opts.thinking)
   local raw_timeout = tonumber(opts.timeout_ms)
   local timeout_ms = raw_timeout ~= nil and math.max(0, raw_timeout) or DEFAULT_EPHEMERAL_TIMEOUT_MS
   local deadline = uv.now() + timeout_ms

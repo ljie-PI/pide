@@ -23,29 +23,13 @@ M.transcript_format = {
   summarize_tool_result = transcript_format.summarize_tool_result,
 }
 
-local function non_empty(val)
-  return type(val) == "string" and val ~= "" and val or nil
-end
-
 local threads = {}
 local thread_order = {}
 local thread_seq = 0
-local event_listeners = {}
-local turn_complete_listeners = {}
-local comment_rollback_listeners = {}
+local event_emitter = util.new_emitter()
+local turn_complete_emitter = util.new_emitter()
+local comment_rollback_emitter = util.new_emitter()
 local provider_wired = false
-
-local function emit_event(ev)
-  for _, fn in ipairs(event_listeners) do
-    pcall(fn, ev)
-  end
-end
-
-local function emit_turn_complete(th, turn_info)
-  for _, fn in ipairs(turn_complete_listeners) do
-    pcall(fn, th, turn_info)
-  end
-end
 
 local function threads_in_workspace(ws_id)
   local list = {}
@@ -63,8 +47,8 @@ local function persist_workspace(ws_id)
 end
 
 local runtime_hooks = {
-  on_event = emit_event,
-  on_turn_complete = emit_turn_complete,
+  on_event = event_emitter.emit,
+  on_turn_complete = turn_complete_emitter.emit,
   on_persist = persist_workspace,
 }
 
@@ -100,7 +84,7 @@ local function require_writable_thread(thread_id)
 end
 
 local function rollback_queued_items(th, items)
-  local result = thread_queue.rollback_items(th, items, comment_rollback_listeners)
+  local result = thread_queue.rollback_items(th, items, comment_rollback_emitter.emit)
   if result.count > 0 then
     persist_workspace(th.ws_id)
   end
@@ -114,9 +98,9 @@ local function stop_and_drain(th, rt)
   local rolled = rollback_queued_items(th, drained)
   rt:set_status("idle")
   if #drained > 0 then
-    emit_event({ type = "queue_changed", thread_id = th.id })
+    event_emitter.emit({ type = "queue_changed", thread_id = th.id })
   end
-  emit_event({ type = "aborted", thread_id = th.id })
+  event_emitter.emit({ type = "aborted", thread_id = th.id })
   return rolled
 end
 
@@ -142,7 +126,7 @@ local function register_thread(ws, spec, before_emit)
     before_emit(th, rt)
   end
   persist_workspace(ws.id)
-  emit_event({ type = "thread_created", thread_id = th.id })
+  event_emitter.emit({ type = "thread_created", thread_id = th.id })
   return th
 end
 
@@ -159,17 +143,17 @@ function M.create(opts)
   end
 
   local cfg = config.get().agent or {}
-  local opt_model = non_empty(opts.model)
-  local opt_provider = non_empty(opts.provider)
-  local model = opt_model or non_empty(cfg.model)
+  local opt_model = util.non_empty(opts.model)
+  local opt_provider = util.non_empty(opts.provider)
+  local model = opt_model or util.non_empty(cfg.model)
   -- Keep (provider, model) paired: an explicit model never inherits a mismatched default provider.
   local provider
   if opt_model ~= nil then
     provider = opt_provider
   else
-    provider = opt_provider or non_empty(cfg.provider)
+    provider = opt_provider or util.non_empty(cfg.provider)
   end
-  local thinking = non_empty(opts.thinking) or non_empty(cfg.thinking)
+  local thinking = util.non_empty(opts.thinking) or util.non_empty(cfg.thinking)
 
   local th = register_thread(ws, {
     id = opts.id,
@@ -265,7 +249,7 @@ function M.send(thread_id, input, opts)
       end
     end
     persist_workspace(th.ws_id)
-    emit_event({ type = "queue_changed", thread_id = th.id })
+    event_emitter.emit({ type = "queue_changed", thread_id = th.id })
     return { queued = true, lane = lane, item = item }, nil
   end
 
@@ -294,7 +278,7 @@ function M.withdraw_queue_item(thread_id, lane, index_or_id)
     thread_queue.resync_client(th, rt)
   end
   local rolled = rollback_queued_items(th, { removed })
-  emit_event({ type = "queue_changed", thread_id = th.id })
+  event_emitter.emit({ type = "queue_changed", thread_id = th.id })
   return rolled, nil
 end
 
@@ -341,7 +325,7 @@ function M.compact(thread_id)
   local drained = thread_queue.drain_user_queues(th)
   local rolled = rollback_queued_items(th, drained)
   if #drained > 0 then
-    emit_event({ type = "queue_changed", thread_id = th.id })
+    event_emitter.emit({ type = "queue_changed", thread_id = th.id })
   end
 
   -- Preserve lazy backend_session_id materialization on empty threads.
@@ -624,34 +608,22 @@ function M.has_dedupe_key(thread_id, key)
   return thread_queue.has_dedupe_key(th, key)
 end
 
-local function register_listener(list, fn)
-  table.insert(list, fn)
-  return function()
-    for i = #list, 1, -1 do
-      if list[i] == fn then
-        table.remove(list, i)
-        break
-      end
-    end
-  end
-end
-
 ---@param fn fun(ev: table)
 ---@return fun() unsubscribe
 function M.on_event(fn)
-  return register_listener(event_listeners, fn)
+  return event_emitter.on(fn)
 end
 
 ---@param fn fun(th: table, turn_info: table)
 ---@return fun() unsubscribe
 function M.on_turn_complete(fn)
-  return register_listener(turn_complete_listeners, fn)
+  return turn_complete_emitter.on(fn)
 end
 
 ---@param fn fun(th: table, comment_dispatches: table[])
 ---@return fun() unsubscribe
 function M.on_comment_rollback(fn)
-  return register_listener(comment_rollback_listeners, fn)
+  return comment_rollback_emitter.on(fn)
 end
 
 function M.reset()
@@ -662,9 +634,9 @@ function M.reset()
   threads = {}
   thread_order = {}
   thread_seq = 0
-  event_listeners = {}
-  turn_complete_listeners = {}
-  comment_rollback_listeners = {}
+  event_emitter.clear()
+  turn_complete_emitter.clear()
+  comment_rollback_emitter.clear()
   provider_wired = false
 end
 

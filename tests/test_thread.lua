@@ -656,6 +656,27 @@ test("run_ephemeral reports structured spawn, rpc, exit, and timeout failures", 
   end)
 end)
 
+test(
+  "on_event emit visits a snapshot so unsubscribing another listener during emit still runs it",
+  function()
+    with_workspace("th-emit-snapshot", function(ws)
+      local thread = require("pide.thread")
+
+      local b_called = false
+      local unsub_b
+      thread.on_event(function()
+        unsub_b()
+      end)
+      unsub_b = thread.on_event(function()
+        b_called = true
+      end)
+
+      assert(thread.create({ ws_id = ws.id, title = "Emit snapshot" }))
+      assert(b_called == true)
+    end)
+  end
+)
+
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)
   if not ok then
