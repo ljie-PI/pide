@@ -1,6 +1,5 @@
 --- Public Handoff Merge facade orchestrating core workflow, format contract, and wizard UI.
 local merge_core = require("pide.merge.core")
-local merge_format = require("pide.merge.format")
 local merge_wizard = require("pide.merge.wizard")
 
 local M = {}
@@ -20,9 +19,6 @@ M.default_model_config = merge_core.default_model_config
 M.open_merged_thread = merge_core.open_merged_thread
 M.prepare_preview = merge_core.prepare_preview
 M.merge_threads = merge_core.merge_threads
-
-M.SECTIONS = merge_format.SECTIONS
-M.has_required_sections = merge_format.has_required_sections
 
 M.WIZARD_BANNER = merge_wizard.BANNER
 M.open_wizard = merge_wizard.open

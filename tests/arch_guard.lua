@@ -141,11 +141,10 @@ local ALLOWED_INTRA_EDGES = {
     diff = {},
   },
   merge = {
-    init = set_of({ "wizard", "core", "format" }),
+    init = set_of({ "wizard", "core" }),
     wizard = set_of({ "core", "wizard_format" }),
-    core = set_of({ "synthesizer", "collect", "format" }),
+    core = set_of({ "synthesizer", "format" }),
     synthesizer = set_of({ "format" }),
-    collect = {},
     format = {},
     wizard_format = {},
   },

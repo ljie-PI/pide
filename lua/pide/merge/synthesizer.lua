@@ -1,4 +1,4 @@
---- Handoff summary synthesizer dispatching between Pi ephemeral and 7-section template adapters.
+--- Handoff summary synthesizer dispatching between Pi ephemeral and minimal template fallback.
 local merge_format = require("pide.merge.format")
 local thread = require("pide.thread")
 
@@ -45,10 +45,9 @@ end
 
 ---@param bundle table
 ---@param fallback_reason? string
----@param template? table
 ---@return PideMergeSummaryResult
-function M.synthesize_template(bundle, fallback_reason, template)
-  local baseline = template or merge_format.build_template_summary(bundle)
+function M.synthesize_template(bundle, fallback_reason)
+  local baseline = merge_format.build_template_summary(bundle)
   return {
     text = baseline.text,
     source = "template",
@@ -59,18 +58,16 @@ function M.synthesize_template(bundle, fallback_reason, template)
 end
 
 ---@param bundle table
----@param template? table
 ---@param opts? PideMergeSummaryOpts
 ---@return PideMergeSummaryResult|nil, string|nil
-function M.synthesize_with_pi(bundle, template, opts)
+function M.synthesize_with_pi(bundle, opts)
   opts = opts or {}
-  local baseline = template or merge_format.build_template_summary(bundle)
   local cwd = opts.cwd
     or (bundle.sources and bundle.sources[1] and bundle.sources[1].workspace_root)
     or vim.fn.getcwd()
 
   local res = thread.run_ephemeral({
-    prompt = merge_format.build_synthesis_prompt(bundle, baseline),
+    prompt = merge_format.build_synthesis_prompt(bundle),
     cwd = cwd,
     command = opts.command,
     provider = non_empty(opts.provider),
@@ -86,18 +83,16 @@ function M.synthesize_with_pi(bundle, template, opts)
   if reply == "" then
     return nil, "empty summary from Pi"
   end
-  if not merge_format.has_required_sections(reply) then
-    return nil, "incomplete Pi summary sections"
-  end
 
-  local metadata = vim.deepcopy(baseline)
-  metadata.included_summary = reply
   return {
     text = reply,
     source = "pi",
     fallback = false,
     fallback_reason = nil,
-    metadata = metadata,
+    metadata = {
+      source_refs = vim.deepcopy(bundle.source_refs or {}),
+      included_summary = reply,
+    },
   },
     nil
 end
@@ -107,16 +102,15 @@ end
 ---@return PideMergeSummaryResult
 function M.generate_summary(bundle, opts)
   opts = opts or {}
-  local template = merge_format.build_template_summary(bundle)
   if opts.skip_pi then
-    return M.synthesize_template(bundle, nil, template)
+    return M.synthesize_template(bundle, nil)
   end
 
-  local result, err_reason = M.synthesize_with_pi(bundle, template, opts)
+  local result, err_reason = M.synthesize_with_pi(bundle, opts)
   if result then
     return result
   end
-  return M.synthesize_template(bundle, err_reason or "summary synthesis failed", template)
+  return M.synthesize_template(bundle, err_reason or "summary synthesis failed")
 end
 
 return M
