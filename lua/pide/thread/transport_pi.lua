@@ -1,4 +1,4 @@
---- Pi JSONL RPC transport over detached `vim.system()` process groups.
+--- Pi JSONL RPC transport over `pide.process` spawn plans.
 local config = require("pide.config")
 local process = require("pide.process")
 
@@ -131,19 +131,6 @@ end
 ---@return boolean
 function Client:is_alive()
   return not self._stopped and self._proc ~= nil and not self._proc.exited
-end
-
----@return { pid: integer, pgid: integer, start_time: string, host: string }|nil
-function Client:process_meta()
-  if not self._proc or not self._proc.pid then
-    return nil
-  end
-  return {
-    pid = self._proc.pid,
-    pgid = self._proc.pgid,
-    start_time = self._proc.start_time,
-    host = self._proc.host,
-  }
 end
 
 ---@param payload table
@@ -329,7 +316,7 @@ function Client:stop(opts)
   active_clients[self.id] = nil
   fail_all_pending(self, "client stopped")
   if self._proc then
-    process.stop_group(self._proc, opts)
+    process.stop(self._proc, opts)
   end
 end
 
@@ -338,8 +325,9 @@ end
 function M.spawn(opts)
   opts = opts or {}
   local cmd = build_command(opts)
-  if #cmd == 0 or vim.fn.executable(cmd[1]) ~= 1 then
-    return nil, string.format("agent executable not found: %s", tostring(cmd[1]))
+  local plan, resolve_err = process.resolve_command(cmd)
+  if not plan then
+    return nil, resolve_err
   end
   if opts.session_dir and not opts.no_session then
     vim.fn.mkdir(opts.session_dir, "p")
@@ -362,7 +350,7 @@ function M.spawn(opts)
     _stopped = false,
   }, Client)
 
-  local proc, spawn_err = process.spawn_detached(cmd, {
+  local proc, spawn_err = process.spawn(plan, {
     cwd = client.cwd,
     stdin = true,
     stdout = function(err, data)

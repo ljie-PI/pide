@@ -1,7 +1,6 @@
 --- Thread lifecycle, run control, unified queue rollback, and workspace recovery.
 local agent = require("pide.thread.transport_pi")
 local config = require("pide.config")
-local process = require("pide.process")
 local thread_fork = require("pide.thread.fork")
 local thread_queue = require("pide.thread.queue")
 local thread_runtime = require("pide.thread.runtime")
@@ -59,11 +58,8 @@ local function threads_in_workspace(ws_id)
   return list
 end
 
-local function process_meta_for(th)
-  local rt = thread_runtime.get(th.id)
-  if rt and rt.client and rt.client:is_alive() then
-    return rt.client:process_meta()
-  end
+-- removed in #100
+local function process_meta_for()
   return nil
 end
 
@@ -492,11 +488,6 @@ function M.restore_workspace(ws)
 
   for _, raw in ipairs(saved.threads or {}) do
     if type(raw) == "table" and type(raw.id) == "string" then
-      -- Never kill live processes or spawn Pi in read-only instances.
-      if not read_only and raw.running_process then
-        process.kill_verified_orphan(raw.running_process)
-      end
-
       local restored_id = raw.id
       if threads[restored_id] then
         if threads[restored_id].ws_id == ws.id then

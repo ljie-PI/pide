@@ -199,87 +199,81 @@ test("interrupt and compact drain user queues into draft and preserve queue.syst
   end)
 end)
 
-test(
-  "detach keeps Pi alive; restart kills orphans, reconciles entries, and marks interrupted",
-  function()
-    with_workspace("th-restart", function(ws, repo, _, on_cleanup)
-      local thread = require("pide.thread")
-      local workspace = require("pide.workspace")
+test("detach keeps Pi alive; restart reconciles entries and marks interrupted", function()
+  with_workspace("th-restart", function(ws, repo)
+    local thread = require("pide.thread")
+    local workspace = require("pide.workspace")
 
-      local th = assert(thread.create({ ws_id = ws.id, title = "Persist" }))
-      assert(thread.send(th.id, "first completed turn"))
-      assert(vim.wait(3000, function()
-        return th.status == "idle"
-      end))
+    local th = assert(thread.create({ ws_id = ws.id, title = "Persist" }))
+    assert(thread.send(th.id, "first completed turn"))
+    assert(vim.wait(3000, function()
+      return th.status == "idle"
+    end))
 
-      assert(thread.send(th.id, "HANG:crash-mid-turn"))
-      assert(vim.wait(3000, function()
-        return th.status == "running"
-      end))
-      assert(thread.set_viewed(th.id, false))
+    assert(thread.send(th.id, "HANG:crash-mid-turn"))
+    assert(vim.wait(3000, function()
+      return th.status == "running"
+    end))
+    assert(thread.set_viewed(th.id, false))
 
-      assert(thread.send(th.id, { text = "survives crash", refs = { "r1" } }))
-      table.insert(th.queue.system, { id = "sys-crash", text = "bg done" })
-      th.composer_draft = "unsent draft"
-      th.composer_refs = { "r0" }
+    assert(thread.send(th.id, { text = "survives crash", refs = { "r1" } }))
+    table.insert(th.queue.system, { id = "sys-crash", text = "bg done" })
+    th.composer_draft = "unsent draft"
+    th.composer_refs = { "r0" }
 
-      assert(vim.wait(1000, function()
-        return th.session_file ~= nil
-          and vim.fn.filereadable(th.session_file) == 1
-          and helpers.read_file(th.session_file):find("HANG:crash-mid-turn", 1, true) ~= nil
-      end))
+    assert(vim.wait(1000, function()
+      return th.session_file ~= nil
+        and vim.fn.filereadable(th.session_file) == 1
+        and helpers.read_file(th.session_file):find("HANG:crash-mid-turn", 1, true) ~= nil
+    end))
+    -- mock_pi records its pid in the session header; process metadata is no longer persisted.
+    local orphan_pid = assert(vim.json.decode(vim.fn.readfile(th.session_file)[1]).pid)
 
-      -- Flush persisted thread state + running_process before simulating an abrupt restart.
-      ws.store:close()
-      local saved = vim.json.decode(helpers.read_file(repo .. "/.pide/threads.json"))
-      local orphan_meta = assert(saved.threads[1] and saved.threads[1].running_process)
-      on_cleanup("kill orphan Pi process", function()
-        process.kill_verified_orphan(orphan_meta)
-      end)
+    -- Flush persisted thread state before simulating an abrupt restart.
+    ws.store:close()
 
-      local leaked_handles = {}
-      local orig_stop_group = process.stop_group
-      process.stop_group = function(handle)
-        table.insert(leaked_handles, handle)
-      end
-      local reset_ok, reset_err = pcall(helpers.reset_all_modules)
-      process.stop_group = orig_stop_group
-      assert(reset_ok, reset_err)
-      assert(#leaked_handles >= 1)
+    local leaked_handles = {}
+    local orig_stop = process.stop
+    process.stop = function(handle)
+      table.insert(leaked_handles, handle)
+    end
+    local reset_ok, reset_err = pcall(helpers.reset_all_modules)
+    process.stop = orig_stop
+    assert(reset_ok, reset_err)
+    assert(#leaked_handles >= 1)
 
-      assert(uv.kill(orphan_meta.pid, 0))
+    -- The detached Pi survives the simulated crash.
+    assert(uv.kill(orphan_pid, 0))
 
-      local ws2 = assert(workspace.open_default(repo, { silent = true }))
-      local restored = assert(thread.restore_workspace(ws2))
-      assert(#restored == 1)
+    local ws2 = assert(workspace.open_default(repo, { silent = true }))
+    local restored = assert(thread.restore_workspace(ws2))
+    assert(#restored == 1)
 
-      assert(vim.wait(1500, function()
-        return not uv.kill(orphan_meta.pid, 0)
-      end))
+    -- Orphan cleanup on restart is abandoned (#98); the stale Pi outlives restore.
+    assert(uv.kill(orphan_pid, 0))
 
-      local rth = restored[1]
-      assert(rth.status == "interrupted")
-      assert(#rth.messages == 3)
-      assert(rth.messages[1].role == "user" and rth.messages[1].text == "first completed turn")
-      assert(
-        rth.messages[2].role == "assistant" and rth.messages[2].text == "echo:first completed turn"
-      )
-      assert(rth.messages[3].role == "user" and rth.messages[3].text == "HANG:crash-mid-turn")
-      assert(#rth.queue.follow_up == 1 and rth.queue.follow_up[1].text == "survives crash")
-      assert(#rth.queue.system == 1 and rth.queue.system[1].id == "sys-crash")
-      assert(rth.composer_draft == "unsent draft")
+    local rth = restored[1]
+    assert(rth.status == "interrupted")
+    assert(#rth.messages == 3)
+    assert(rth.messages[1].role == "user" and rth.messages[1].text == "first completed turn")
+    assert(
+      rth.messages[2].role == "assistant" and rth.messages[2].text == "echo:first completed turn"
+    )
+    assert(rth.messages[3].role == "user" and rth.messages[3].text == "HANG:crash-mid-turn")
+    assert(#rth.queue.follow_up == 1 and rth.queue.follow_up[1].text == "survives crash")
+    assert(#rth.queue.system == 1 and rth.queue.system[1].id == "sys-crash")
+    assert(rth.composer_draft == "unsent draft")
 
-      assert(thread.reconcile(rth.id))
-      assert(#rth.messages == 3)
+    assert(thread.reconcile(rth.id))
+    assert(#rth.messages == 3)
 
-      assert(thread.send(rth.id, "after restart"))
-      assert(vim.wait(3000, function()
-        return rth.status == "idle"
-      end))
-      assert(#rth.messages == 5 and rth.messages[5].text == "echo:after restart")
-    end)
-  end
-)
+    assert(thread.send(rth.id, "after restart"))
+    assert(vim.wait(3000, function()
+      return rth.status == "idle"
+    end))
+    assert(#rth.messages == 5 and rth.messages[5].text == "echo:after restart")
+  end)
+end)
 
 test("read-only second instance never kills primary Pi process or writes sessions", function()
   with_workspace("th-readonly", function(ws, repo)
@@ -289,10 +283,13 @@ test("read-only second instance never kills primary Pi process or writes session
     assert(vim.wait(2000, function()
       return th.status == "running"
     end))
+    assert(vim.wait(2000, function()
+      return th.session_file ~= nil and vim.fn.filereadable(th.session_file) == 1
+    end))
+    -- mock_pi records its pid in the session header; process metadata is no longer persisted.
+    local primary_pid = assert(vim.json.decode(vim.fn.readfile(th.session_file)[1]).pid)
     ws.store:flush()
     local threads_json_before = helpers.read_file(repo .. "/.pide/threads.json")
-    local saved = vim.json.decode(threads_json_before)
-    local primary_pid = assert(saved.threads[1] and saved.threads[1].running_process).pid
 
     local script = string.format(
       [[
@@ -476,7 +473,6 @@ test("VimLeavePre cleanly terminates spawned Pi child process group on Neovim ex
     files = { ["app.lua"] = { "initial" } },
   }, function(ctx)
     local meta_file = ctx.repo .. "/pi_meta.json"
-    local recorded_meta = nil
     local function read_meta()
       if vim.fn.filereadable(meta_file) ~= 1 then
         return nil
@@ -484,12 +480,6 @@ test("VimLeavePre cleanly terminates spawned Pi child process group on Neovim ex
       local raw = table.concat(vim.fn.readfile(meta_file), "\n")
       return raw ~= "" and vim.json.decode(raw) or nil
     end
-    ctx.on_cleanup("kill orphan Pi process", function()
-      recorded_meta = recorded_meta or read_meta()
-      if recorded_meta then
-        process.kill_verified_orphan(recorded_meta)
-      end
-    end)
 
     helpers.run_child_nvim(string.format(
       [[
@@ -500,18 +490,18 @@ test("VimLeavePre cleanly terminates spawned Pi child process group on Neovim ex
       local ws = assert(workspace.open_default(%q, { silent = true }))
       local th = assert(thread.create({ ws_id = ws.id, title = "Leave" }))
       assert(thread.send(th.id, "HOLD:exit"))
-      ws.store:flush()
-      local raw = table.concat(vim.fn.readfile(%q .. "/.pide/threads.json"), "\n")
-      local saved = vim.json.decode(raw)
-      local meta = assert(saved.threads[1] and saved.threads[1].running_process)
-      vim.fn.writefile({ vim.json.encode(meta) }, %q)
+      assert(vim.wait(2000, function()
+        return th.session_file ~= nil and vim.fn.filereadable(th.session_file) == 1
+      end))
+      -- mock_pi records its pid in the session header; process metadata is no longer persisted.
+      local header = vim.json.decode(vim.fn.readfile(th.session_file)[1])
+      vim.fn.writefile({ vim.json.encode({ pid = header.pid }) }, %q)
       ]],
       helpers.MOCK_PI,
       ctx.repo,
-      ctx.repo,
       meta_file
     ))
-    recorded_meta = read_meta()
+    local recorded_meta = read_meta()
     local child_pid = recorded_meta and tonumber(recorded_meta.pid) or nil
     assert(child_pid and child_pid > 0, "missing recorded pi pid")
     assert(vim.wait(1500, function()
