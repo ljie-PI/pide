@@ -100,7 +100,9 @@ local function signal_group(pgid, sig)
   end
 end
 
--- cmd.exe has no reliable escape for `%` on the command line; expansion risk is accepted.
+-- cmd.exe has no reliable escape for `%` on the command line; expansion risk is
+-- accepted. `!` is only special under delayed expansion, which is off by default
+-- and never enabled by our invocation, so it stays literal without escaping.
 local CMD_METACHARS = "[%(%)%^%<%>%&%|]"
 
 local function quote_cmd_element(el)
@@ -174,7 +176,7 @@ function M.resolve_command(cmd, opts)
     return { argv = argv, verbatim = true, display = table.concat(argv, " ") }, nil
   end
   if exe == "" then
-    return nil, string.format("agent executable not found: %s", name)
+    return nil, string.format("agent executable not found: %s", tostring(name))
   end
 
   local args = vim.list_slice(cmd, 2)
@@ -185,9 +187,8 @@ function M.resolve_command(cmd, opts)
   return { argv = vim.list_slice(cmd, 1), verbatim = false, display = display }, nil
 end
 
-local function spawn_system(plan, opts)
-  opts = opts or {}
-  local handle = {
+local function new_handle()
+  return {
     sys = nil,
     pid = nil,
     pgid = nil,
@@ -196,6 +197,11 @@ local function spawn_system(plan, opts)
     exit_code = nil,
     exit_signal = nil,
   }
+end
+
+local function spawn_system(plan, opts)
+  opts = opts or {}
+  local handle = new_handle()
 
   local sys_opts = {
     cwd = opts.cwd,
@@ -284,15 +290,7 @@ end
 
 local function spawn_verbatim(plan, opts)
   opts = opts or {}
-  local handle = {
-    sys = nil,
-    pid = nil,
-    pgid = nil,
-    host = M.hostname(),
-    exited = false,
-    exit_code = nil,
-    exit_signal = nil,
-  }
+  local handle = new_handle()
 
   local stdin_pipe = opts.stdin ~= false and uv.new_pipe(false) or nil
   local stdout_pipe = type(opts.stdout) == "function" and uv.new_pipe(false) or nil
