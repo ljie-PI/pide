@@ -101,10 +101,8 @@ function M.make_external_temp_dir(prefix)
   local dir = string.format("%s-%s-%d", vim.fn.tempname(), prefix or "pide", tmp_seq)
   assert(vim.fn.mkdir(dir, "p") == 1, "failed to create external temp dir: " .. dir)
   local real = uv.fs_realpath(dir) or dir
-  local root = util.normalize_path(M.REPO_ROOT)
-  local real_path = util.normalize_path(real)
   assert(
-    not util.path_eq(real_path, root) and not vim.startswith(real_path, root .. "/"),
+    not util.is_path_within(real, M.REPO_ROOT),
     "external temp dir must be outside REPO_ROOT: " .. real
   )
   return real
