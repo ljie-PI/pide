@@ -129,9 +129,9 @@ end
 
 ---@param th table
 ---@param items table[]
----@param rollback_listeners fun(th: table, dispatches: table[])[]
+---@param emit_rollback fun(th: table, dispatches: table[])
 ---@return { count: integer, comment_ids: string[], comment_dispatches: table[] }
-function M.rollback_items(th, items, rollback_listeners)
+function M.rollback_items(th, items, emit_rollback)
   if not items or #items == 0 then
     return { count = 0, comment_ids = {}, comment_dispatches = {} }
   end
@@ -169,9 +169,7 @@ function M.rollback_items(th, items, rollback_listeners)
   th.composer_refs = merge_refs_dedup(th.composer_refs, all_refs)
 
   if #all_dispatches > 0 then
-    for _, hook in ipairs(rollback_listeners or {}) do
-      pcall(hook, th, all_dispatches)
-    end
+    emit_rollback(th, all_dispatches)
   end
 
   return {
