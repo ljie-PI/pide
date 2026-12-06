@@ -124,10 +124,6 @@ function M.set_columns_override(cols)
   columns_override = cols
 end
 
-local function click_seg(mod, fn, text)
-  return string.format("%%0@v:lua.require'%s'.%s@%s%%X", mod, fn, text)
-end
-
 ---@param opts PideReviewWinbarOpts
 ---@return string
 function M.format_winbar(opts)
@@ -140,9 +136,9 @@ function M.format_winbar(opts)
       and string.format("[%s] ", opts.status)
     or ""
 
-  local nav_right = click_seg(mod, h.prev_file or DEFAULT_HANDLERS.prev_file, " < ")
-    .. click_seg(mod, h.next_file or DEFAULT_HANDLERS.next_file, " > ")
-    .. click_seg(mod, h.close or DEFAULT_HANDLERS.close, " × ")
+  local nav_right = util.click_seg(mod, h.prev_file or DEFAULT_HANDLERS.prev_file, 0, " < ")
+    .. util.click_seg(mod, h.next_file or DEFAULT_HANDLERS.next_file, 0, " > ")
+    .. util.click_seg(mod, h.close or DEFAULT_HANDLERS.close, 0, " × ")
 
   local reserved = (opts.mode == "narrow" and 48 or 46) + #status_tag
   local max_name = math.max(10, (opts.width or 80) - reserved)
@@ -150,7 +146,7 @@ function M.format_winbar(opts)
 
   if opts.mode == "narrow" then
     local toggle_seg =
-      click_seg(mod, h.toggle_side or DEFAULT_HANDLERS.toggle_side, " Base ⇄ Modified ")
+      util.click_seg(mod, h.toggle_side or DEFAULT_HANDLERS.toggle_side, 0, " Base ⇄ Modified ")
     return string.format(
       " %s %s%s · %s · %s%%=%s",
       idx_tag,
@@ -211,14 +207,6 @@ function M.plan_layout(opts)
   }
 end
 
-local function is_valid_win_in_tab(win, tab)
-  return win ~= nil and vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_tabpage(win) == tab
-end
-
-local function is_floating_win(win)
-  return vim.api.nvim_win_get_config(win).relative ~= ""
-end
-
 local function buf_list(set_tbl)
   local out = {}
   for buf in pairs(set_tbl or {}) do
@@ -243,13 +231,13 @@ local function collect_code_wins(tab, st)
   local code_wins = {}
   if st then
     for _, win in ipairs({ st.primary_win, st.base_win, st.mod_win }) do
-      if is_valid_win_in_tab(win, tab) then
+      if util.is_valid_win_in_tab(win, tab) then
         code_wins[win] = true
       end
     end
   end
   for _, win in ipairs(vim.api.nvim_tabpage_list_wins(tab)) do
-    if not is_floating_win(win) and vim.w[win].pide_review_win == true then
+    if not util.is_floating_win(win) and vim.w[win].pide_review_win == true then
       code_wins[win] = true
     end
   end
@@ -259,15 +247,15 @@ local function collect_code_wins(tab, st)
 
   local cur = vim.api.nvim_get_current_win()
   if
-    is_valid_win_in_tab(cur, tab)
-    and not is_floating_win(cur)
+    util.is_valid_win_in_tab(cur, tab)
+    and not util.is_floating_win(cur)
     and vim.w[cur].pide_panel ~= true
   then
     code_wins[cur] = true
     return code_wins
   end
   for _, win in ipairs(vim.api.nvim_tabpage_list_wins(tab)) do
-    if not is_floating_win(win) and vim.w[win].pide_panel ~= true then
+    if not util.is_floating_win(win) and vim.w[win].pide_panel ~= true then
       code_wins[win] = true
       return code_wins
     end
@@ -473,7 +461,7 @@ local function set_win_buf_safely(win, buf)
 end
 
 local function disable_diff_in_win(win, tab)
-  if is_valid_win_in_tab(win, tab) then
+  if util.is_valid_win_in_tab(win, tab) then
     vim.api.nvim_win_call(win, function()
       pcall(vim.cmd, "diffoff")
     end)
@@ -481,7 +469,7 @@ local function disable_diff_in_win(win, tab)
 end
 
 local function clear_review_win_tag(win, tab)
-  if is_valid_win_in_tab(win, tab) then
+  if util.is_valid_win_in_tab(win, tab) then
     vim.w[win].pide_review_win = nil
   end
 end
@@ -553,7 +541,7 @@ local function refresh_winbars(st)
   local tab = st.tab
   local base_ref = st.file_base_refs[entry.path] or st.base_ref
 
-  if st.layout == "narrow" and is_valid_win_in_tab(st.primary_win, tab) then
+  if st.layout == "narrow" and util.is_valid_win_in_tab(st.primary_win, tab) then
     vim.wo[st.primary_win].winbar = M.format_winbar({
       mode = "narrow",
       side = st.narrow_side,
@@ -565,7 +553,7 @@ local function refresh_winbars(st)
       width = vim.api.nvim_win_get_width(st.primary_win),
     })
   elseif st.layout == "wide" then
-    if is_valid_win_in_tab(st.base_win, tab) then
+    if util.is_valid_win_in_tab(st.base_win, tab) then
       vim.wo[st.base_win].winbar = M.format_winbar({
         mode = "wide",
         side = "base",
@@ -577,7 +565,7 @@ local function refresh_winbars(st)
         width = vim.api.nvim_win_get_width(st.base_win),
       })
     end
-    if is_valid_win_in_tab(st.mod_win, tab) then
+    if util.is_valid_win_in_tab(st.mod_win, tab) then
       vim.wo[st.mod_win].winbar = M.format_winbar({
         mode = "wide",
         side = "modified",
@@ -631,7 +619,7 @@ local function apply_narrow_layout(st, ws, entry, base_ref, opts)
   if
     st.base_win
     and st.base_win ~= primary_win
-    and is_valid_win_in_tab(st.base_win, tab)
+    and util.is_valid_win_in_tab(st.base_win, tab)
     and #vim.api.nvim_tabpage_list_wins(tab) > 1
   then
     clear_review_win_tag(st.base_win, tab)
@@ -689,7 +677,11 @@ local function apply_wide_layout(st, ws, entry, base_ref, opts)
   vim.wo[primary_win].winfixbuf = mod_is_scratch
   vim.wo[primary_win].number = true
 
-  if not st.base_win or st.base_win == primary_win or not is_valid_win_in_tab(st.base_win, tab) then
+  if
+    not st.base_win
+    or st.base_win == primary_win
+    or not util.is_valid_win_in_tab(st.base_win, tab)
+  then
     vim.api.nvim_set_current_win(primary_win)
     vim.cmd("leftabove vsplit")
     st.base_win = vim.api.nvim_get_current_win()
@@ -730,7 +722,7 @@ local function finalize_focus_and_cursor(result, opts, keep_prev_focus, prev_win
   end
   if not keep_prev_focus then
     vim.api.nvim_set_current_win(result.win)
-  elseif is_valid_win_in_tab(prev_win, tab) then
+  elseif util.is_valid_win_in_tab(prev_win, tab) then
     vim.api.nvim_set_current_win(prev_win)
   end
 end
@@ -744,16 +736,16 @@ local function render_session(st, ws, opts, precomputed_plan)
   end
 
   local prev_win = vim.api.nvim_get_current_win()
-  local keep_prev_focus = (opts.preserve_focus == true and is_valid_win_in_tab(prev_win, tab))
+  local keep_prev_focus = (opts.preserve_focus == true and util.is_valid_win_in_tab(prev_win, tab))
     or (
       opts.preserve_panel_focus == true
-      and is_valid_win_in_tab(prev_win, tab)
+      and util.is_valid_win_in_tab(prev_win, tab)
       and vim.w[prev_win].pide_panel == true
     )
 
   local plan = precomputed_plan or plan_for_session(st)
   local base_ref = st.file_base_refs[entry.path] or st.base_ref
-  if not is_valid_win_in_tab(st.primary_win, tab) then
+  if not util.is_valid_win_in_tab(st.primary_win, tab) then
     return nil
   end
 
@@ -807,12 +799,12 @@ local function restore_dock_state(tab, want_open)
   local dock_open = comments.is_dock_open(tab)
   if want_open and not dock_open then
     comments.open_dock()
-    if is_valid_win_in_tab(focus_win, tab) then
+    if util.is_valid_win_in_tab(focus_win, tab) then
       pcall(vim.api.nvim_set_current_win, focus_win)
     end
   elseif not want_open and dock_open then
     comments.close_dock(tab, { restore_focus = false })
-    if is_valid_win_in_tab(focus_win, tab) then
+    if util.is_valid_win_in_tab(focus_win, tab) then
       pcall(vim.api.nvim_set_current_win, focus_win)
     end
   end
@@ -820,9 +812,7 @@ end
 
 local function delete_scratch_bufs(st)
   for buf in pairs(st.scratch_bufs or {}) do
-    if vim.api.nvim_buf_is_valid(buf) then
-      pcall(vim.api.nvim_buf_delete, buf, { force = true })
-    end
+    util.safe_delete_buf(buf)
   end
   st.scratch_bufs = {}
 end
@@ -838,7 +828,7 @@ end
 local function count_other_main_wins(tab, excluded)
   local count = 0
   for _, win in ipairs(vim.api.nvim_tabpage_list_wins(tab)) do
-    if not excluded[win] and not is_floating_win(win) and vim.w[win].pide_panel ~= true then
+    if not excluded[win] and not util.is_floating_win(win) and vim.w[win].pide_panel ~= true then
       count = count + 1
     end
   end
@@ -879,7 +869,7 @@ local function teardown_windows(st, opts)
     if closing_win then
       local other_win = (closing_win == st.base_win) and st.mod_win
         or ((closing_win == st.mod_win) and st.base_win or nil)
-      if other_win and other_win ~= closing_win and is_valid_win_in_tab(other_win, tab) then
+      if other_win and other_win ~= closing_win and util.is_valid_win_in_tab(other_win, tab) then
         vim.wo[other_win].winfixbuf = false
         vim.wo[other_win].winbar = ""
         local other_buf = vim.api.nvim_win_get_buf(other_win)
@@ -895,12 +885,12 @@ local function teardown_windows(st, opts)
       if
         st.base_win
         and st.base_win ~= st.primary_win
-        and is_valid_win_in_tab(st.base_win, tab)
+        and util.is_valid_win_in_tab(st.base_win, tab)
         and #vim.api.nvim_tabpage_list_wins(tab) > 1
       then
         pcall(vim.api.nvim_win_close, st.base_win, true)
       end
-      if is_valid_win_in_tab(st.primary_win, tab) then
+      if util.is_valid_win_in_tab(st.primary_win, tab) then
         vim.wo[st.primary_win].winfixbuf = false
         vim.wo[st.primary_win].winbar = ""
         -- Swap primary_win off any review scratch buffer before deleting scratch_bufs so
@@ -980,13 +970,13 @@ local function can_auto_refresh(st)
     and not st.suspended
     and not st.in_sync
     and vim.api.nvim_tabpage_is_valid(st.tab)
-    and is_valid_win_in_tab(st.primary_win, st.tab)
+    and util.is_valid_win_in_tab(st.primary_win, st.tab)
 end
 
 ---@return boolean
 function Session:is_visible()
   local st = states[self]
-  return not st.closed and not st.suspended and is_valid_win_in_tab(st.primary_win, st.tab)
+  return not st.closed and not st.suspended and util.is_valid_win_in_tab(st.primary_win, st.tab)
 end
 
 ---@param opts? PideReviewRenderOpts
@@ -1052,7 +1042,7 @@ function Session:try_reopen(ws_id, opts)
       ui.pop_view(st.tab)
     end
   end
-  if st.closed or not is_valid_win_in_tab(st.primary_win, st.tab) then
+  if st.closed or not util.is_valid_win_in_tab(st.primary_win, st.tab) then
     return "stale", nil
   end
   if st.ws_id ~= ws_id or st.suspended or ui.top_view(st.tab) ~= st.frame then
@@ -1221,7 +1211,7 @@ function Session:toggle_side()
     local next_side = (cur == st.base_win) and "modified" or "base"
     st.narrow_side = next_side
     local target_win = next_side == "base" and st.base_win or st.mod_win
-    if is_valid_win_in_tab(target_win, st.tab) then
+    if util.is_valid_win_in_tab(target_win, st.tab) then
       vim.api.nvim_set_current_win(target_win)
     end
     return next_side
@@ -1286,10 +1276,11 @@ function Session:suspend()
   end
 
   local cursor_win = side == "base" and st.base_win or st.mod_win
-  if not is_valid_win_in_tab(cursor_win, tab) then
+  if not util.is_valid_win_in_tab(cursor_win, tab) then
     cursor_win = st.primary_win
   end
-  local cursor = is_valid_win_in_tab(cursor_win, tab) and vim.api.nvim_win_get_cursor(cursor_win)
+  local cursor = util.is_valid_win_in_tab(cursor_win, tab)
+      and vim.api.nvim_win_get_cursor(cursor_win)
     or { 1, 0 }
   local entry = st.files[st.file_idx]
   local saved = {
@@ -1312,7 +1303,7 @@ end
 function Session:resume(saved, win, diff_tab_id)
   local st = states[self]
   local ws = workspace.get(st.ws_id)
-  if st.closed or not ws or not is_valid_win_in_tab(win, st.tab) then
+  if st.closed or not ws or not util.is_valid_win_in_tab(win, st.tab) then
     teardown_windows(st)
     return false
   end

@@ -15,10 +15,6 @@ M.TARGET_REQUIRED_ERR = "Cross-workspace Merge requires selecting an existing ta
   .. " or creating a new Managed Workspace"
 M.READ_ONLY_ERR = "read_only"
 
-local function non_empty(val)
-  return type(val) == "string" and val ~= "" and val or nil
-end
-
 local function thread_project_id(th)
   local ws = workspace.get(th.ws_id)
   return (ws and ws.project_id) or th.project_id
@@ -203,7 +199,7 @@ function M.plan_target(sources_or_validation, opts)
     if not source_root then
       return nil, root_err
     end
-    local base_ref = non_empty(type(cm.base_ref) == "string" and vim.trim(cm.base_ref) or nil)
+    local base_ref = util.non_empty(type(cm.base_ref) == "string" and vim.trim(cm.base_ref) or nil)
     if base_ref then
       local sha, sha_err = workspace.resolve_commit_sha(source_root, base_ref)
       if not sha then
@@ -298,12 +294,12 @@ function M.default_model_config(sources, opts)
   local first = (type(sources) == "table" and sources[1]) or {}
   local cfg = config.get().agent or {}
 
-  local opt_model = non_empty(opts.model)
-  local opt_provider = non_empty(opts.provider)
-  local cfg_model = non_empty(cfg.model)
-  local cfg_provider = non_empty(cfg.provider)
-  local first_model = non_empty(first.model)
-  local first_provider = non_empty(first.provider)
+  local opt_model = util.non_empty(opts.model)
+  local opt_provider = util.non_empty(opts.provider)
+  local cfg_model = util.non_empty(cfg.model)
+  local cfg_provider = util.non_empty(cfg.provider)
+  local first_model = util.non_empty(first.model)
+  local first_provider = util.non_empty(first.provider)
 
   local provider, model
   if opt_model then
@@ -320,7 +316,9 @@ function M.default_model_config(sources, opts)
     provider = opt_provider or cfg_provider or first_provider
   end
 
-  local thinking = non_empty(opts.thinking) or non_empty(cfg.thinking) or non_empty(first.thinking)
+  local thinking = util.non_empty(opts.thinking)
+    or util.non_empty(cfg.thinking)
+    or util.non_empty(first.thinking)
   return {
     provider = provider,
     model = model,

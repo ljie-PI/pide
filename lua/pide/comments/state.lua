@@ -92,7 +92,7 @@ local ALLOWED_CONFIG_FIELDS = {
 
 local store_by_ws = {}
 local ws_store_order = {}
-local change_listeners = {}
+local change_emitter = util.new_emitter()
 local in_flight = {}
 ---@type PideCommentsConfig
 local config = {}
@@ -259,12 +259,6 @@ local function is_inflight(c)
   return M.inflight_status(c) ~= nil
 end
 
-local function emit_change(ev)
-  for _, fn in ipairs(vim.list_slice(change_listeners)) do
-    pcall(fn, ev)
-  end
-end
-
 local function ensure_ws_store(ws_id)
   local ws_store = store_by_ws[ws_id]
   if not ws_store then
@@ -347,7 +341,7 @@ local function mutate_comment(id, ws_id, event_type, fn)
     cur[k] = v
   end
 
-  emit_change({ type = event_type, comment = cur, ws_id = ws.id })
+  change_emitter.emit({ type = event_type, comment = cur, ws_id = ws.id })
   return cur, nil
 end
 
@@ -467,7 +461,7 @@ function M.create_comment(opts)
   table.insert(ws_store.order, comment.id)
   ws_store.next_seq = next_seq
 
-  emit_change({ type = "created", comment = comment, ws_id = ws.id })
+  change_emitter.emit({ type = "created", comment = comment, ws_id = ws.id })
   return comment, nil
 end
 
@@ -844,7 +838,7 @@ function M.batch_update_relocations(ws_id, patches, opts)
   end
 
   if has_structural_change then
-    emit_change({
+    change_emitter.emit({
       type = "relocated",
       ws_id = ws.id,
       files = changed_files,
@@ -1051,21 +1045,14 @@ function M.restore_workspace(ws)
 
   local saved_next = tonumber(saved.next_seq) or 1
   ws_store.next_seq = math.max(ws_store.next_seq, saved_next, max_seq + 1)
-  emit_change({ type = "restored", ws_id = ws.id, count = #restored })
+  change_emitter.emit({ type = "restored", ws_id = ws.id, count = #restored })
   return restored, nil
 end
 
 ---@param fn fun(ev: table)
 ---@return fun() unsubscribe
 function M.on_change(fn)
-  table.insert(change_listeners, fn)
-  return function()
-    for i = #change_listeners, 1, -1 do
-      if change_listeners[i] == fn then
-        table.remove(change_listeners, i)
-      end
-    end
-  end
+  return change_emitter.on(fn)
 end
 
 function M.reset()
@@ -1073,8 +1060,8 @@ function M.reset()
   ws_store_order = {}
   in_flight = {}
   config = {}
-  emit_change({ type = "reset" })
-  change_listeners = {}
+  change_emitter.emit({ type = "reset" })
+  change_emitter.clear()
 end
 
 return M

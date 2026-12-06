@@ -1,5 +1,6 @@
 --- Inline extmark anchor renderer for `[C-<id>]` comments (sign + underline only, no virt_lines).
 local comment_state = require("pide.comments.state")
+local util = require("pide.util")
 local workspace = require("pide.workspace")
 
 local M = {}
@@ -8,7 +9,7 @@ local NS = vim.api.nvim_create_namespace("pide_comment_anchors")
 M.NS = NS
 
 local augroup_id = nil
-local change_unsub = nil
+local listener_disposables = util.new_disposables()
 
 local function style_for_comment(c)
   if c.anchor == "outdated" then
@@ -110,10 +111,8 @@ function M.get_extmarks(bufnr)
 end
 
 function M.enable()
-  if change_unsub then
-    change_unsub()
-  end
-  change_unsub = comment_state.on_change(function(ev)
+  listener_disposables.dispose()
+  listener_disposables.add(comment_state.on_change(function(ev)
     if ev and ev.comment and ev.ws_id and ev.comment.file then
       refresh_file(ev.ws_id, ev.comment.file)
     elseif ev and type(ev.files) == "table" and ev.ws_id then
@@ -123,7 +122,7 @@ function M.enable()
     else
       M.refresh_all()
     end
-  end)
+  end))
 
   augroup_id = vim.api.nvim_create_augroup("PideCommentAnchors", { clear = true })
   vim.api.nvim_create_autocmd({ "BufEnter", "BufReadPost" }, {
@@ -136,10 +135,7 @@ function M.enable()
 end
 
 function M.reset()
-  if change_unsub then
-    change_unsub()
-    change_unsub = nil
-  end
+  listener_disposables.dispose()
   if augroup_id then
     pcall(vim.api.nvim_del_augroup_by_id, augroup_id)
     augroup_id = nil

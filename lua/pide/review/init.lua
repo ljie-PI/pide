@@ -14,10 +14,8 @@ local REVIEW_TAB_ID = "review"
 local active_reviews = {}
 local saved_diffopt = nil
 local review_augroup = nil
-local tab_closed_unsub = nil
-local dock_toggle_unsub = nil
-local nav_toggle_unsub = nil
-local refresh_unsub = nil
+local listeners_bound = false
+local listener_disposables = util.new_disposables()
 
 M.NARROW_THRESHOLD = review_session.NARROW_THRESHOLD
 M.plan_layout = review_session.plan_layout
@@ -85,38 +83,27 @@ local function prune_closed_tabs()
 end
 
 local function bind_listeners()
-  if tab_closed_unsub then
-    tab_closed_unsub()
-  end
-  tab_closed_unsub = ui.on_tab_closed(prune_closed_tabs)
-
-  if dock_toggle_unsub then
-    dock_toggle_unsub()
-  end
-  dock_toggle_unsub = comments.on_dock_toggle(function(ev)
-    if ev and ev.tab then
-      M.sync_layout(ev.tab, { preserve_panel_focus = ev.open == true })
-    end
-  end)
-
-  if nav_toggle_unsub then
-    nav_toggle_unsub()
-  end
-  nav_toggle_unsub = ui.on_nav_toggle(function(ev)
-    if ev and ev.kind == "nav" and ev.open == true and ev.tab then
-      M.sync_layout(ev.tab)
-    end
-  end)
-
-  if refresh_unsub then
-    refresh_unsub()
-  end
-  refresh_unsub = workspace.on_buffer_refresh(function(target)
-    local cur_tab = vim.api.nvim_get_current_tabpage()
-    for _, session in pairs(active_reviews) do
-      session:handle_external_refresh(target, cur_tab)
-    end
-  end)
+  listener_disposables.dispose()
+  listener_disposables.add({
+    ui.on_tab_closed(prune_closed_tabs),
+    comments.on_dock_toggle(function(ev)
+      if ev and ev.tab then
+        M.sync_layout(ev.tab, { preserve_panel_focus = ev.open == true })
+      end
+    end),
+    ui.on_nav_toggle(function(ev)
+      if ev and ev.kind == "nav" and ev.open == true and ev.tab then
+        M.sync_layout(ev.tab)
+      end
+    end),
+    workspace.on_buffer_refresh(function(target)
+      local cur_tab = vim.api.nvim_get_current_tabpage()
+      for _, session in pairs(active_reviews) do
+        session:handle_external_refresh(target, cur_tab)
+      end
+    end),
+  })
+  listeners_bound = true
 end
 
 local function ensure_hooks()
@@ -165,7 +152,7 @@ local function ensure_hooks()
     })
   end
 
-  if not tab_closed_unsub or not dock_toggle_unsub or not nav_toggle_unsub or not refresh_unsub then
+  if not listeners_bound then
     bind_listeners()
   end
 end
@@ -477,22 +464,8 @@ function M.enable()
 end
 
 function M.reset()
-  if tab_closed_unsub then
-    tab_closed_unsub()
-    tab_closed_unsub = nil
-  end
-  if dock_toggle_unsub then
-    dock_toggle_unsub()
-    dock_toggle_unsub = nil
-  end
-  if nav_toggle_unsub then
-    nav_toggle_unsub()
-    nav_toggle_unsub = nil
-  end
-  if refresh_unsub then
-    refresh_unsub()
-    refresh_unsub = nil
-  end
+  listener_disposables.dispose()
+  listeners_bound = false
   if review_augroup then
     pcall(vim.api.nvim_del_augroup_by_id, review_augroup)
     review_augroup = nil
