@@ -4,6 +4,7 @@ local config = require("pide.config")
 local thread_queue = require("pide.thread.queue")
 local thread_store = require("pide.thread.store")
 local transcript = require("pide.thread.transcript")
+local util = require("pide.util")
 local workspace = require("pide.workspace")
 
 local M = {}
@@ -142,7 +143,7 @@ function Runtime:refresh_workspace_files(rel_path)
     return
   end
   if type(rel_path) == "string" and rel_path ~= "" then
-    local target = vim.startswith(rel_path, "/") and rel_path or (ws.root .. "/" .. rel_path)
+    local target = util.is_abs_path(rel_path) and rel_path or (ws.root .. "/" .. rel_path)
     workspace.refresh_external_changes({ target })
   else
     workspace.refresh_external_changes(ws.root)

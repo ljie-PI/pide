@@ -81,12 +81,16 @@ local function build_target_matcher(target)
     end
   end
   if type(target) == "table" then
+    local is_win = util.is_windows()
     local path_set = {}
+    local function key(p)
+      return is_win and p:lower() or p
+    end
     for _, p in ipairs(target) do
-      path_set[util.normalize_path(p)] = true
+      path_set[key(util.normalize_path(p))] = true
     end
     return function(real_path)
-      return path_set[real_path] == true
+      return path_set[key(real_path)] == true
     end
   end
   return function()
@@ -308,7 +312,7 @@ function M.open_file_safely(path, line)
     if vim.api.nvim_win_get_config(win).relative == "" and not is_panel_win(win) then
       local buf = vim.api.nvim_win_get_buf(win)
       local name = vim.api.nvim_buf_get_name(buf)
-      if name ~= "" and util.normalize_path(name) == real_path then
+      if name ~= "" and util.path_eq(util.normalize_path(name), real_path) then
         vim.api.nvim_set_current_win(win)
         jump_to_line(win, buf, line)
         return { win = win, buf = buf }, nil

@@ -150,7 +150,7 @@ flowchart LR
   `is_path_within(path, root)` = `is_normalized_path_within(normalize_path(path), normalize_path(root))`，签名不变。
 - **改动范围**：
   - `util.lua`：按上述契约实现；`normalize_path` 的 `\`→`/` **仅 Windows 分支**。
-  - 大小写不敏感落点（必须覆盖，否则盘符/目录大小写差异静默失配）：`workspace/buffer_guard.lua` `build_target_matcher` 的 `path_set` 改为规范化 + Windows 小写键；`workspace/source.lua` `find_loaded_file_buf` 的字符串相等改 `util.path_eq`；`workspace/init.lua` `find_workspace_for_path` 经 `is_path_within` 自动受益。
+  - 大小写不敏感落点（必须覆盖，否则盘符/目录大小写差异静默失配）：`workspace/buffer_guard.lua` `build_target_matcher` 的 `path_set` 改为规范化 + Windows 小写键、`open_file_safely` 的窗口复用比较；`workspace/source.lua` `find_loaded_file_buf` 的字符串相等改 `util.path_eq`；`workspace/init.lua` `find_workspace_for_path` 经 `is_path_within` 自动受益、`find_by_root` 的根相等比较改 `util.path_eq`；`review/session.lua` `find_file_index` 的两侧均为 git/realpath 实际大小写的仓库相对路径，维持 `==`。
   - 上层收口（原 M4）：`workspace/source.lua:19/:34/:122/:178`、`workspace/init.lua:528`、`thread/runtime.lua:145`、`ui/selection_ask.lua:25-31` 改调 `util.is_abs_path` / `util.normalize_path` / `util.resolve_path` / `workspace.relative_path`。
   - Citation：`workspace/source.lua:57` 正则 `([%w%._/%-]+):(%d+):?(%d*)` 不含 `\` 与 `:`，需扩为可匹配 Windows 路径并保留 `:42` 的 `find("://")` URI 过滤。**必须命中**：`C:\repo\a.lua:10:4`、`src\foo.lua:12`；**必须不命中**：`http://x:80`、`12:30`、磁盘上不存在的无分隔符 `foo:12`。
   - 去重：`ui/citations.lua:6-12` 的 `resolve_candidate_path` 与 `source.lua:33-39` 重复，统一改调 `util.resolve_path`（注意语义变化：`util.resolve_path` 会 realpath、空输入返回 nil，`ui/citations.lua` 的 `vim.fn.filereadable` 校验保留在解析结果上）。

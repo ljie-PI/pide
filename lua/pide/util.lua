@@ -11,6 +11,11 @@ function M.unique_token()
   return string.format("%d-%d-%d", vim.fn.getpid(), uv.hrtime(), token_seq)
 end
 
+---@return boolean
+function M.is_windows()
+  return vim.fn.has("win32") == 1
+end
+
 ---@param path string
 ---@return string
 function M.strip_trailing_slash(path)
@@ -20,46 +25,168 @@ function M.strip_trailing_slash(path)
   return path
 end
 
+-- Windows canonical form: "/" separators, collapsed duplicate slashes (UNC prefix "//" and
+-- drive root "C:/" preserved), no trailing slash ("/" and "C:/" kept), uppercase drive letter.
+local function normalize_win_form(path)
+  local p = path:gsub("\\", "/")
+  if vim.startswith(p, "//") then
+    p = "//" .. p:sub(3):gsub("/+", "/")
+  else
+    p = p:gsub("/+", "/")
+  end
+  p = p:gsub("^(%a:)", string.upper)
+  if #p > 1 and vim.endswith(p, "/") and not p:match("^%a:/$") then
+    p = p:sub(1, -2)
+  end
+  return p
+end
+
+---@param p string
+---@param is_win boolean
+---@return boolean
+function M.is_abs_path_for(p, is_win)
+  if is_win then
+    -- Raw UNC ("\\server\share") must count as absolute so resolve_path never joins a base
+    -- onto it; normalized UNC ("//server/share") is covered by the "/" prefix rule.
+    return vim.startswith(p, "/") or vim.startswith(p, "\\\\") or p:match("^[A-Za-z]:[/\\]") ~= nil
+  end
+  return vim.startswith(p, "/")
+end
+
+---@param path string
+---@param is_win boolean
+---@return string
+local function expand_for(path, is_win)
+  if not is_win then
+    return M.strip_trailing_slash(vim.fn.fnamemodify(path, ":p"))
+  end
+  -- fnamemodify(":p") on a POSIX host would treat "C:\..." as relative, so Windows-absolute
+  -- inputs skip expansion; on Windows itself ":p" is a no-op for them.
+  local raw = M.is_abs_path_for(path, true) and path or vim.fn.fnamemodify(path, ":p")
+  return normalize_win_form(raw)
+end
+
 ---@param path string
 ---@return string
 function M.expand_path(path)
-  return M.strip_trailing_slash(vim.fn.fnamemodify(path, ":p"))
+  return expand_for(path, M.is_windows())
+end
+
+---@param path string
+---@param is_win boolean
+---@return string # realpath when it exists, otherwise the expanded form; Windows input is
+--- canonicalized (separators, duplicate-slash collapse, trailing slash, drive letter case)
+function M.normalize_path_for(path, is_win)
+  local expanded = expand_for(path, is_win)
+  local real = uv.fs_realpath(expanded)
+  if real then
+    return is_win and normalize_win_form(real) or real
+  end
+  return expanded
 end
 
 ---@param path string
 ---@return string
 function M.normalize_path(path)
-  local expanded = M.expand_path(path)
-  return uv.fs_realpath(expanded) or expanded
+  return M.normalize_path_for(path, M.is_windows())
+end
+
+---@param p string
+---@return boolean # true for "/" (and raw "\\" UNC); Windows also accepts "X:/" and "X:\"
+function M.is_abs_path(p)
+  return M.is_abs_path_for(p, M.is_windows())
+end
+
+---@param a string  -- must already be normalize_path'd
+---@param b string  -- must already be normalize_path'd
+---@param is_win boolean
+---@return boolean
+function M.path_eq_for(a, b, is_win)
+  if is_win then
+    return a:lower() == b:lower()
+  end
+  return a == b
+end
+
+---@param a string  -- must already be normalize_path'd
+---@param b string  -- must already be normalize_path'd
+---@return boolean  -- Windows compares case-insensitively
+function M.path_eq(a, b)
+  return M.path_eq_for(a, b, M.is_windows())
 end
 
 ---@param base string
----@param raw_path string
----@return string|nil
-function M.resolve_path(base, raw_path)
+---@param raw_path string|nil
+---@param is_win boolean
+---@return string|nil # nil for empty raw_path; absolute paths are normalized as-is,
+--- otherwise base .. "/" .. raw_path is normalized
+function M.resolve_path_for(base, raw_path, is_win)
   local trimmed = vim.trim(raw_path or "")
   if trimmed == "" then
     return nil
   end
-  local joined = vim.startswith(trimmed, "/") and trimmed or (base .. "/" .. trimmed)
-  return M.normalize_path(joined)
+  local joined = M.is_abs_path_for(trimmed, is_win) and trimmed or (base .. "/" .. trimmed)
+  return M.normalize_path_for(joined, is_win)
 end
 
----@param real_path string
----@param real_root string
+---@param base string
+---@param raw_path string|nil
+---@return string|nil
+function M.resolve_path(base, raw_path)
+  return M.resolve_path_for(base, raw_path, M.is_windows())
+end
+
+---@param real_path string  -- must already be normalize_path'd
+---@param real_root string  -- must already be normalize_path'd
+---@param is_win boolean
 ---@return boolean
-function M.is_normalized_path_within(real_path, real_root)
+function M.is_normalized_path_within_for(real_path, real_root, is_win)
+  if is_win then
+    local pl, rl = real_path:lower(), real_root:lower()
+    if rl:match("^%a:/$") then
+      return pl:sub(1, 2) == rl:sub(1, 2)
+    end
+    return pl == rl or vim.startswith(pl, rl .. "/")
+  end
   if real_root == "/" then
     return vim.startswith(real_path, "/")
   end
   return real_path == real_root or vim.startswith(real_path, real_root .. "/")
 end
 
+---@param real_path string  -- must already be normalize_path'd
+---@param real_root string  -- must already be normalize_path'd
+---@return boolean
+function M.is_normalized_path_within(real_path, real_root)
+  return M.is_normalized_path_within_for(real_path, real_root, M.is_windows())
+end
+
+-- Slicing is pure string logic so every root form is unit-testable on any platform.
+-- Drive roots keep their trailing "/" as part of the root, so the slice starts one
+-- character earlier than for regular roots.
+---@param real_path string  -- must already be normalize_path'd and strictly inside real_root
+---@param real_root string  -- must already be normalize_path'd ("/", "C:/", or deeper)
+---@return string # the part of real_path after the root separator
+function M.strip_root(real_path, real_root)
+  if real_root == "/" then
+    return real_path:sub(2)
+  end
+  if real_root:match("^%a:/$") then
+    return real_path:sub(#real_root + 1)
+  end
+  return real_path:sub(#real_root + 2)
+end
+
 ---@param path string
 ---@param root string
 ---@return boolean
 function M.is_path_within(path, root)
-  return M.is_normalized_path_within(M.normalize_path(path), M.normalize_path(root))
+  local is_win = M.is_windows()
+  return M.is_normalized_path_within_for(
+    M.normalize_path_for(path, is_win),
+    M.normalize_path_for(root, is_win),
+    is_win
+  )
 end
 
 ---@param cwd string
