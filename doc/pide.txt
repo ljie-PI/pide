@@ -26,7 +26,7 @@ Merge (`pide://merge`).
 
 Requirements & platform support:
 - Neovim >= 0.12, plus `git` and `pi` (`pi --mode rpc`) in PATH.
-- OS: POSIX systems (macOS / Linux). Windows is not supported.
+- OS: macOS, Linux, or Windows (native Windows supported; WSL counts as Linux).
 - Terminals: works in any terminal, with or without `tmux`. `<C-CR>` works
   when the terminal forwards enhanced key sequences; `<C-x><CR>` and
   `:PideSend` work in every terminal.
