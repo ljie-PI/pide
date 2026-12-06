@@ -28,7 +28,7 @@ end
 ---@param content string
 ---@param sync boolean
 ---@return boolean, string|nil
-function M.write_staged_file(path, content, sync)
+local function write_staged_file(path, content, sync)
   local fd, open_err = uv.fs_open(path, "w", FILE_MODE_PRIVATE)
   if not fd then
     return false, open_err
@@ -81,7 +81,7 @@ end
 function M.write_file_atomic(target_path, content, sync, opts)
   local tmp_path = string.format("%s.tmp.%s", target_path, util.unique_token())
 
-  local ok_stage, stage_err = M.write_staged_file(tmp_path, content, sync)
+  local ok_stage, stage_err = write_staged_file(tmp_path, content, sync)
   if not ok_stage then
     return false, stage_err
   end

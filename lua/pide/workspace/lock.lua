@@ -94,7 +94,7 @@ local function is_recent(lock_path)
   return stat ~= nil and (os.time() - stat.mtime.sec) < CORRUPT_LOCK_GRACE_S
 end
 
-local function write_exclusive(fd, encoded)
+local function write_payload(fd, encoded)
   local ok_write, write_err = uv.fs_write(fd, encoded, 0)
   local ok_sync, sync_err = uv.fs_fsync(fd)
   uv.fs_close(fd)
@@ -135,9 +135,9 @@ function M.acquire(pide_dir)
   vim.fn.mkdir(pide_dir, "p")
 
   for _ = 1, MAX_ACQUIRE_ATTEMPTS do
-    local fd, open_msg, open_err = uv.fs_open(lock_path, "wx", LOCK_MODE)
+    local fd, open_msg, err_name = uv.fs_open(lock_path, "wx", LOCK_MODE)
     if fd then
-      local ok_write, write_err = write_exclusive(fd, encoded)
+      local ok_write, write_err = write_payload(fd, encoded)
       if ok_write then
         return make_result(new_handle(lock_path, payload), nil, nil)
       end
@@ -149,7 +149,7 @@ function M.acquire(pide_dir)
         string.format("failed to create lockfile: %s", tostring(write_err))
       )
     end
-    if open_err ~= "EEXIST" then
+    if err_name ~= "EEXIST" then
       return make_result(
         nil,
         nil,
