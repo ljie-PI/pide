@@ -17,13 +17,9 @@ local function with_mock_client(prefix, fn)
       session_dir = ctx.run_dir .. "/sessions",
     })
     assert(client, "spawn failed: " .. tostring(spawn_err))
-    local proc_meta = client:process_meta()
     ctx.on_cleanup("stop mock agent", function()
       if client:is_alive() then
         client:stop({ grace_ms = 50, term_ms = 100 })
-      end
-      if proc_meta then
-        process.kill_verified_orphan(proc_meta)
       end
     end)
     fn(client, ctx.run_dir, ctx)
@@ -145,13 +141,9 @@ test("agent spawn with empty provider omits leading slash in --model", function(
       model = "gpt-5.2",
     })
     assert(client ~= nil, tostring(err))
-    local proc_meta = client:process_meta()
     ctx.on_cleanup("stop mock agent", function()
       if client:is_alive() then
         client:stop({ grace_ms = 50, term_ms = 100 })
-      end
-      if proc_meta then
-        process.kill_verified_orphan(proc_meta)
       end
     end)
     local state, st_err = client:call_sync("get_state", 3000)
@@ -164,6 +156,74 @@ test("agent spawn with empty provider omits leading slash in --model", function(
         .. ")"
     )
   end)
+end)
+
+test("process classify_probe keeps permission-denied targets alive", function()
+  assert(process.classify_probe(true, nil))
+  assert(process.classify_probe(nil, "EPERM"))
+  assert(process.classify_probe(nil, "EACCES"))
+  assert(not process.classify_probe(nil, "ESRCH"))
+end)
+
+test("process build_cmd_shim quotes spaces and escapes cmd.exe metacharacters", function()
+  local shim = process.build_cmd_shim([[C:\Program Files\pi.cmd]], { "--mode", "rpc mode" })
+  assert(shim == [==[""C:\Program Files\pi.cmd" --mode "rpc mode""]==], shim)
+  local meta = process.build_cmd_shim([[C:\pi.cmd]], { "a&b|c", "x<y>z", "p^q(r)s" })
+  assert(meta == [==[""C:\pi.cmd" a^&b^|c x^<y^>z p^^q^(r^)s"]==], meta)
+end)
+
+test(
+  "process resolve_command returns argv as-is for resolvable executables and errors when missing",
+  function()
+    local found = assert(process.resolve_command({ "pi", "--mode", "rpc" }, {
+      exepath = function(name)
+        return name == "pi" and "/usr/local/bin/pi" or ""
+      end,
+    }))
+    assert(found.verbatim == false)
+    assert(vim.deep_equal(found.argv, { "pi", "--mode", "rpc" }))
+    assert(found.display == "/usr/local/bin/pi --mode rpc")
+
+    local missing, err = process.resolve_command({ "pi" }, {
+      exepath = function()
+        return ""
+      end,
+    })
+    assert(missing == nil)
+    assert(err == "agent executable not found: pi")
+  end
+)
+
+test("process resolve_command wraps .cmd shims in a verbatim cmd.exe plan", function()
+  local plan = assert(process.resolve_command({ "pi", "--mode", "rpc" }, {
+    exepath = function(name)
+      if name == "pi.cmd" then
+        return [[C:\Program Files\nodejs\pi.cmd]]
+      end
+      return ""
+    end,
+  }))
+  assert(plan.verbatim == true)
+  assert(
+    vim.deep_equal(plan.argv, {
+      "cmd.exe",
+      "/d",
+      "/s",
+      "/c",
+      [==[""C:\Program Files\nodejs\pi.cmd" --mode rpc"]==],
+    }),
+    vim.inspect(plan.argv)
+  )
+  assert(plan.display == table.concat(plan.argv, " "))
+
+  -- Windows PATHEXT resolution may return the shim path for the bare name.
+  local direct = assert(process.resolve_command({ "pi" }, {
+    exepath = function(name)
+      return name == "pi" and [[C:\x\pi.cmd]] or ""
+    end,
+  }))
+  assert(direct.verbatim == true)
+  assert(direct.argv[5] == [==[""C:\x\pi.cmd""]==], vim.inspect(direct.argv))
 end)
 
 for _, t in ipairs(tests) do

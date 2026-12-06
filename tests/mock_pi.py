@@ -138,6 +138,7 @@ class MockPi:
         header = {
             "type": "session",
             "id": self.session_id,
+            "pid": os.getpid(),
             "cwd": os.getcwd(),
             "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         }
