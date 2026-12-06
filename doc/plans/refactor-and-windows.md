@@ -286,7 +286,7 @@ flowchart LR
 
 - **依赖**：均依赖 M1b-0；A = `workspace/` + `thread/`（含 `lifecycle`、`process` 的监听器样板），B = `ui/`，C = `comments/` + `review/` + `merge/`
 - **交付**：各域的 `on_*` / 逆序退订 / `ensure_hooks` / `*_unsub` / `reset()` 样板与重复 helper 全部改为调用 M1b-0 原语；对外门面签名不变。
-- **要点**：12 处 `M.on_*` 定义（`comments/dock`、`comments/state`、`comments/dispatch`、`thread/init` ×3、`ui/buffers`、`ui/tabline` ×2、`ui/tab_session`、`ui/nav`、`workspace/buffer_guard`）与 11 处监听器/句柄列表逆序移除（`comments/dock:39`、`comments/state:1063`、`comments/dispatch:33`、`thread/init:644`、`ui/buffers:480`、`ui/tabline:650`/`:663`、`ui/tab_session:42`、`ui/nav:45`、`workspace/buffer_guard:19`、`ui/floats:30`）；`ensure_hooks` / `*_unsub` / `reset()` 样板见 `review/init.lua`、`comments/{dock,float,relocate,dispatch}.lua`、`workspace/buffer_guard.lua`。
+- **要点**：12 处 `M.on_*` 定义（`comments/dock`、`comments/state`、`comments/dispatch`、`thread/init` ×3、`ui/buffers`、`ui/tabline` ×2、`ui/tab_session`、`ui/nav`、`workspace/buffer_guard`）与 11 处监听器/句柄列表逆序移除（`comments/dock:39`、`comments/state:1063`、`comments/dispatch:33`、`thread/init:644`、`ui/buffers:480`、`ui/tabline:650`/`:663`、`ui/tab_session:42`、`ui/nav:45`、`workspace/buffer_guard:19`、`ui/floats:30`）；`ensure_hooks` / `*_unsub` / `reset()` 样板见 `review/init.lua`、`comments/{dock,anchors,relocate,dispatch}.lua`（`float.lua` 不含此样板）、`workspace/buffer_guard.lua`。
 - **验收**：`make check` + `make test` 零修改通过（纯替换）；每批 PR 不得跨域。
 
 ### M1b-Z · 原语收尾（contract）
