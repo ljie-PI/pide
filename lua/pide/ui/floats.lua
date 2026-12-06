@@ -15,6 +15,7 @@
 
 --- Unified `style = "minimal"` floating window engine with exact focus restoration.
 local tab_session = require("pide.ui.tab_session")
+local util = require("pide.util")
 
 local M = {}
 
@@ -22,10 +23,7 @@ local active_handles = {}
 local handles_by_tab = {}
 local tab_closed_unsub = nil
 
-local function clamp(val, min_v, max_v)
-  return math.max(min_v, math.min(max_v, val))
-end
-
+-- Handle-registry identity removal (not an event subscription); kept local on purpose.
 local function remove_from_list(list, handle)
   for i = #list, 1, -1 do
     if list[i] == handle then
@@ -96,8 +94,8 @@ function M.open(opts)
 
   local max_w = math.max(20, vim.o.columns - 4)
   local max_h = math.max(3, vim.o.lines - 4)
-  local width = clamp(opts.width or 56, 20, max_w)
-  local height = clamp(opts.height or math.max(1, #lines), 1, max_h)
+  local width = util.clamp(opts.width or 56, 20, max_w)
+  local height = util.clamp(opts.height or math.max(1, #lines), 1, max_h)
 
   local relative = opts.relative or "editor"
   local row = opts.row
@@ -162,12 +160,8 @@ function M.open(opts)
       win_closed_id = nil
     end
     remove_handle(handle, tab)
-    if vim.api.nvim_win_is_valid(win) then
-      pcall(vim.api.nvim_win_close, win, true)
-    end
-    if vim.api.nvim_buf_is_valid(buf) then
-      pcall(vim.api.nvim_buf_delete, buf, { force = true })
-    end
+    util.safe_close_win(win)
+    util.safe_delete_buf(buf)
     if
       close_opts.restore_focus ~= false
       and origin_win
@@ -188,9 +182,7 @@ function M.open(opts)
       if not closed then
         closed = true
         remove_handle(handle, tab)
-        if vim.api.nvim_buf_is_valid(buf) then
-          pcall(vim.api.nvim_buf_delete, buf, { force = true })
-        end
+        util.safe_delete_buf(buf)
         if type(opts.on_close) == "function" then
           pcall(opts.on_close)
         end

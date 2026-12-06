@@ -16,10 +16,6 @@ local before_switch_unsub = nil
 local after_switch_unsub = nil
 local in_transition = false
 
-local function is_valid_win_in_tab(win, tab)
-  return win ~= nil and vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_tabpage(win) == tab
-end
-
 local function with_transition(fn)
   local prev = in_transition
   in_transition = true
@@ -71,7 +67,7 @@ end
 
 local function teardown_frame(frame, tab, opts)
   opts = opts or {}
-  if vim.api.nvim_tabpage_is_valid(tab) and is_valid_win_in_tab(frame.win, tab) then
+  if vim.api.nvim_tabpage_is_valid(tab) and util.is_valid_win_in_tab(frame.win, tab) then
     if opts.clear_win_opts ~= false then
       util.clear_panel_window_opts(frame.win)
     else
@@ -81,8 +77,8 @@ local function teardown_frame(frame, tab, opts)
   if type(frame.on_pop) == "function" then
     pcall(frame.on_pop, frame, opts.reason or "pop")
   end
-  if opts.delete_buf and frame.buf and vim.api.nvim_buf_is_valid(frame.buf) then
-    pcall(vim.api.nvim_buf_delete, frame.buf, { force = true })
+  if opts.delete_buf then
+    util.safe_delete_buf(frame.buf)
   end
 end
 
@@ -110,7 +106,7 @@ local function cleanup_discarded_frame(tab)
   end
 
   if
-    is_valid_win_in_tab(pending.win, tab)
+    util.is_valid_win_in_tab(pending.win, tab)
     and vim.api.nvim_win_get_buf(pending.win) == pending.buf
   then
     local snap = pending.snapshot
@@ -128,9 +124,7 @@ local function cleanup_discarded_frame(tab)
     end
   end
 
-  if pending.buf and vim.api.nvim_buf_is_valid(pending.buf) then
-    pcall(vim.api.nvim_buf_delete, pending.buf, { force = true })
-  end
+  util.safe_delete_buf(pending.buf)
 end
 
 local function discard_tab_stack(tab)
@@ -264,7 +258,7 @@ function M.push_view(opts)
   local target_win
 
   local top = stack[#stack]
-  if top and is_valid_win_in_tab(top.win, tab) and vim.api.nvim_buf_is_valid(top.buf) then
+  if top and util.is_valid_win_in_tab(top.win, tab) and vim.api.nvim_buf_is_valid(top.buf) then
     if type(top.on_suspend) == "function" then
       local ok_s, suspended_state = pcall(top.on_suspend, top)
       top.suspended_state = ok_s and suspended_state or nil
@@ -275,7 +269,7 @@ function M.push_view(opts)
     vim.bo[top.buf].bufhidden = "hide"
     snapshot.kind = "stacked"
     snapshot.prev_frame = top
-    target_win = is_valid_win_in_tab(top.win, tab) and top.win or views.acquire_main_window()
+    target_win = util.is_valid_win_in_tab(top.win, tab) and top.win or views.acquire_main_window()
   else
     local tw = views.current_thread_windows()
     local thread_view = views.capture_thread_view_state()
@@ -346,14 +340,14 @@ local function restore_docks(snap, tab, focus_win)
   end
 
   -- Always return focus to the restored main window so re-opened docks never steal it.
-  if is_valid_win_in_tab(focus_win, tab) then
+  if util.is_valid_win_in_tab(focus_win, tab) then
     vim.api.nvim_set_current_win(focus_win)
   end
 end
 
 local function restore_snapshot(frame, tab)
   local snap = frame.snapshot
-  local target_win = is_valid_win_in_tab(frame.win, tab) and frame.win
+  local target_win = util.is_valid_win_in_tab(frame.win, tab) and frame.win
     or views.acquire_main_window()
 
   if
@@ -469,9 +463,7 @@ function M.pop_view(tabpage)
     pcall(vim.api.nvim_set_current_tabpage, prev_tab)
   end
 
-  if frame.buf and vim.api.nvim_buf_is_valid(frame.buf) then
-    pcall(vim.api.nvim_buf_delete, frame.buf, { force = true })
-  end
+  util.safe_delete_buf(frame.buf)
   if not ok_trans then
     return false, tostring(trans_err)
   end
@@ -493,9 +485,7 @@ function M.drop_frame(tabpage, target_frame)
       if #stack == 0 then
         stacks[tab] = nil
       end
-      if target_frame.buf and vim.api.nvim_buf_is_valid(target_frame.buf) then
-        pcall(vim.api.nvim_buf_delete, target_frame.buf, { force = true })
-      end
+      util.safe_delete_buf(target_frame.buf)
       return true
     end
   end
@@ -537,9 +527,7 @@ function M.reset()
     end
   end
   for _, pending in pairs(discarded_by_tab) do
-    if pending.buf and vim.api.nvim_buf_is_valid(pending.buf) then
-      pcall(vim.api.nvim_buf_delete, pending.buf, { force = true })
-    end
+    util.safe_delete_buf(pending.buf)
   end
   stacks = {}
   discarded_by_tab = {}

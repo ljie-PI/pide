@@ -334,10 +334,7 @@ local function render_state(st, focus_key)
   st.nodes_by_row = nodes_by_row
   st.row_by_key = row_by_key
 
-  vim.bo[st.frame.buf].modifiable = true
-  vim.api.nvim_buf_set_lines(st.frame.buf, 0, -1, false, lines)
-  vim.bo[st.frame.buf].modifiable = false
-  vim.bo[st.frame.buf].modified = false
+  util.write_readonly_lines(st.frame.buf, lines)
 
   if visible then
     local target_row = row_by_key[wanted_key] or sorted_rows(nodes_by_row)[1]

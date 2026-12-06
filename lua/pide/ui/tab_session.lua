@@ -1,19 +1,15 @@
 --- Thin TabClosed autocmd coordinator and single pide:// URI builder/parser.
+local util = require("pide.util")
+
 local M = {}
 
 local URI_PREFIX = "pide://"
 
 local tab_closed_augroup = nil
-local tab_closed_listeners = {}
+local tab_closed_emitter = util.new_emitter()
 
 local function dispatch_tab_closed(ev)
-  local closed_tabnr = tonumber(ev and ev.match)
-  local snapshot = vim.list_slice(tab_closed_listeners)
-  for _, entry in ipairs(snapshot) do
-    if entry.active then
-      pcall(entry.fn, closed_tabnr)
-    end
-  end
+  tab_closed_emitter.emit(tonumber(ev and ev.match))
 end
 
 local function ensure_augroup()
@@ -32,19 +28,21 @@ end
 function M.on_tab_closed(fn)
   assert(type(fn) == "function", "tab_session.on_tab_closed requires a function")
   ensure_augroup()
+  -- Deferred unsubscribe: a listener unsubscribed mid-dispatch must be skipped for the
+  -- rest of that round; the emitter snapshot would otherwise still call it.
   local entry = { fn = fn, active = true }
-  table.insert(tab_closed_listeners, entry)
+  local function wrapped(...)
+    if entry.active then
+      entry.fn(...)
+    end
+  end
+  local remove = tab_closed_emitter.on(wrapped)
   return function()
     if not entry.active then
       return
     end
     entry.active = false
-    for i = #tab_closed_listeners, 1, -1 do
-      if tab_closed_listeners[i] == entry then
-        table.remove(tab_closed_listeners, i)
-        break
-      end
-    end
+    remove()
   end
 end
 
@@ -117,10 +115,7 @@ function M.reset()
     pcall(vim.api.nvim_del_augroup_by_id, tab_closed_augroup)
     tab_closed_augroup = nil
   end
-  for _, entry in ipairs(tab_closed_listeners) do
-    entry.active = false
-  end
-  tab_closed_listeners = {}
+  tab_closed_emitter.clear()
 end
 
 return M

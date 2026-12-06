@@ -171,6 +171,7 @@ M.view_stack_depth = view_stack.depth
 M.buffers = {
   get_buffers = buffers.get_buffers,
   get_stats = buffers.get_stats,
+  on_ts_degraded = buffers.on_ts_degraded,
   composer_text = buffers.composer_text,
   set_composer_text = buffers.set_composer_text,
   prepend_history = buffers.prepend_history,
