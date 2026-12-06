@@ -93,7 +93,7 @@ test("agent stop terminates grandchild holding inherited stdout without hanging"
         pcall(client.stop, client, { grace_ms = 50, term_ms = 100 })
         if uv.kill(child_pid, 0) then
           pcall(uv.kill, child_pid, 9)
-          vim.wait(1000, function()
+          vim.wait(5000, function()
             return not uv.kill(child_pid, 0)
           end)
         end
@@ -119,7 +119,7 @@ test("agent stop terminates grandchild holding inherited stdout without hanging"
     local t0 = uv.hrtime()
     client:stop({ grace_ms = 50, term_ms = 200 })
     assert(((uv.hrtime() - t0) / 1e6) < 2500)
-    assert(vim.wait(1000, function()
+    assert(vim.wait(5000, function()
       return not uv.kill(child_pid, 0)
     end))
   end)

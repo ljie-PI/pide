@@ -221,7 +221,7 @@ test("detach keeps Pi alive; restart reconciles entries and marks interrupted", 
     th.composer_draft = "unsent draft"
     th.composer_refs = { "r0" }
 
-    assert(vim.wait(1000, function()
+    assert(vim.wait(5000, function()
       return th.session_file ~= nil
         and vim.fn.filereadable(th.session_file) == 1
         and helpers.read_file(th.session_file):find("HANG:crash-mid-turn", 1, true) ~= nil

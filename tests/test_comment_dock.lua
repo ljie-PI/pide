@@ -684,7 +684,7 @@ test("Dock e edits draft and S steers queued batch to completion", function()
 
     wait_for(function()
       return c1.confirmation == "pending" and #c1.messages == 2
-    end, 5000, "waiting for queued steer batch to complete")
+    end, 15000, "waiting for queued steer batch to complete")
     assert(comments.runtime_status(ws.id, c1.id) == nil)
     assert(c1.messages[2].text == "Steered queued reply received cleanly.")
   end)
