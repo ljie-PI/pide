@@ -517,11 +517,11 @@ test("tool execution refreshes clean buffers and protects dirty [+] buffers", fu
     end
 
     local th = assert(thread.create({ ws_id = ws.id, title = "Edits" }))
-    assert(thread.send(th.id, "EDIT:clean.lua:clean-v2-after-edit"))
+    assert(thread.send(th.id, "EDIT:clean.lua:clean-v2"))
     assert(vim.wait(3000, function()
       return th.status == "idle"
     end))
-    assert(vim.api.nvim_buf_get_lines(clean_buf, 0, -1, false)[1] == "clean-v2-after-edit")
+    assert(vim.api.nvim_buf_get_lines(clean_buf, 0, -1, false)[1] == "clean-v2")
 
     assert(thread.send(th.id, "EDIT:app.lua:agent-overwrite"))
     assert(vim.wait(3000, function()

@@ -413,7 +413,7 @@ class MockPi:
             self.emit({"type": "tool_execution_start", "toolName": "write", "args": {"path": rel}})
             full = os.path.join(os.getcwd(), rel)
             os.makedirs(os.path.dirname(full), exist_ok=True)
-            with open(full, "w", encoding="utf-8") as f:
+            with open(full, "w", encoding="utf-8", newline="\n") as f:
                 f.write(content + "\n")
             self.emit(
                 {
