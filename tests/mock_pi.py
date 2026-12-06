@@ -9,6 +9,13 @@ import time
 import uuid
 
 
+def force_utf8_stdio():
+    # Windows pipes default to the ANSI code page; JSONL is UTF-8.
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8")
+
+
 def parse_args(argv):
     opts = {
         "session_dir": None,
@@ -614,4 +621,5 @@ class MockPi:
 
 
 if __name__ == "__main__":
+    force_utf8_stdio()
     MockPi(parse_args(sys.argv[1:])).run()
