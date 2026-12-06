@@ -1,5 +1,6 @@
 --- Left Thread navigation (`<leader>al`) and bottom Queue Shelf (`<leader>aq`) dock panels.
 local buffers = require("pide.ui.buffers")
+local list = require("pide.ui.list")
 local panel = require("pide.ui.panel")
 local tab_session = require("pide.ui.tab_session")
 local tabline = require("pide.ui.tabline")
@@ -57,33 +58,6 @@ local function write_readonly_and_clamp(st, lines, rows)
       end
     end
   end
-end
-
-local function move_row(win, row_map, delta)
-  if not vim.api.nvim_win_is_valid(win) then
-    return
-  end
-  local rows = {}
-  for r in pairs(row_map) do
-    table.insert(rows, r)
-  end
-  table.sort(rows)
-  if #rows == 0 then
-    return
-  end
-  local cur = vim.api.nvim_win_get_cursor(win)[1]
-  local idx = 1
-  for i, r in ipairs(rows) do
-    if r == cur then
-      idx = i
-      break
-    elseif r > cur then
-      vim.api.nvim_win_set_cursor(win, { delta > 0 and r or rows[math.max(1, i - 1)], 0 })
-      return
-    end
-  end
-  local next_idx = ((idx - 1 + delta) % #rows) + 1
-  vim.api.nvim_win_set_cursor(win, { rows[next_idx], 0 })
 end
 
 local function render_nav(st)
@@ -207,7 +181,7 @@ panel.register("nav", {
   end,
   render = render_nav,
   move = function(st, delta)
-    move_row(st.win, st.rows, delta)
+    list.move_cursor(st.win, list.sorted_keys(st.rows), delta)
   end,
   bind = function(st, tab)
     panel.bind_buf_keys(st.buf, {
@@ -236,7 +210,7 @@ panel.register("shelf", {
   winbar = " Queue Shelf ",
   render = render_shelf,
   move = function(st, delta)
-    move_row(st.win, st.rows, delta)
+    list.move_cursor(st.win, list.sorted_keys(st.rows), delta)
   end,
   bind = function(st, _)
     panel.bind_buf_keys(st.buf, {

@@ -90,30 +90,14 @@ local function move_step1(st, delta)
   if not is_wizard_visible(st) or #st.selectable_rows == 0 then
     return
   end
-  local cur = vim.api.nvim_win_get_cursor(st.frame.win)[1]
-  local idx = 1
-  for i, r in ipairs(st.selectable_rows) do
-    if r == cur then
-      idx = i
-      break
-    elseif r > cur then
-      local target = delta > 0 and r or st.selectable_rows[math.max(1, i - 1)]
-      vim.api.nvim_win_set_cursor(st.frame.win, { target, 0 })
-      return
-    end
-  end
-  local next_idx = ((idx - 1 + delta) % #st.selectable_rows) + 1
-  vim.api.nvim_win_set_cursor(st.frame.win, { st.selectable_rows[next_idx], 0 })
+  ui.list.move_cursor(st.frame.win, st.selectable_rows, delta)
 end
 
 local function move_cursor_line(st, delta)
   if not is_wizard_visible(st) then
     return
   end
-  local count = vim.api.nvim_buf_line_count(st.frame.buf)
-  local cur = vim.api.nvim_win_get_cursor(st.frame.win)[1]
-  local next_row = math.max(1, math.min(count, cur + delta))
-  vim.api.nvim_win_set_cursor(st.frame.win, { next_row, 0 })
+  ui.list.move_cursor_line(st.frame.win, st.frame.buf, delta)
 end
 
 local function focus_step1_cursor(st, wanted_tid)
