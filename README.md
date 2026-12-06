@@ -17,7 +17,7 @@ A native agentic IDE inside Neovim 0.12+, powered by `pi --mode rpc`.
 - **Neovim** `>= 0.12`
 - **`git`** in `PATH`
 - **`pi`** CLI in `PATH` (`pi --mode rpc`)
-- **macOS or Linux** (Windows is not supported)
+- **macOS, Linux, or Windows** (native Windows supported; WSL counts as Linux)
 
 ## Installation
 

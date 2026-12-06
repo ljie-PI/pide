@@ -17,14 +17,13 @@ function M.check()
   end
 
   local config = require("pide.config")
+  local process = require("pide.process")
   local command = config.normalize_command(config.get().agent.command)
-  local executable = command[1]
-  if executable and vim.fn.executable(executable) == 1 then
-    vim.health.ok(string.format("Pi agent executable found: %s", executable))
+  local plan, err = process.resolve_command(command)
+  if plan then
+    vim.health.ok(string.format("Pi agent command: %s", plan.display))
   else
-    vim.health.warn(
-      string.format("Pi agent executable not found: %s", executable or "not configured")
-    )
+    vim.health.warn(string.format("Pi agent executable not found: %s", tostring(err)))
   end
 end
 

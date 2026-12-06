@@ -16,11 +16,8 @@ jobs:
           neovim: true
       - run: make test
 
-  # Allowed red until M9a/M1a/M3a/M3b land: tests still hardcode POSIX-only
-  # commands (python3, sleep, false). Made required in M9b.
   test-windows:
     runs-on: windows-latest
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
       - uses: rhysd/action-setup-vim@v1
