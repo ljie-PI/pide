@@ -378,7 +378,7 @@ test(
       helpers.reset_all_modules()
       helpers.cleanup_nvim(repo)
 
-      pide.setup({ agent = { command = { "python3", "-u", helpers.MOCK_PI } } })
+      pide.setup({ agent = { command = { helpers.PYTHON, "-u", helpers.MOCK_PI } } })
       local ws2 = assert(workspace.open_default(repo, { silent = true }))
       local thread2 = require("pide.thread")
       local restored = assert(thread2.restore_workspace(ws2))

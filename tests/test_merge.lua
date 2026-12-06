@@ -371,7 +371,7 @@ test("Pi summary failure falls back to minimal deterministic summary", function(
 
     local child, err, info = merge.merge_threads({
       source_ids = { s1.id, s2.id },
-      summary_command = { "false" },
+      summary_command = { helpers.PYTHON, "-c", "import sys; sys.exit(1)" },
       summary_timeout_ms = 2000,
       open_tab = false,
     })
@@ -432,7 +432,7 @@ test("fallback keeps six recent messages per source and excludes resolved commen
 
     local child, err, info = merge.merge_threads({
       source_ids = { s1.id, s2.id },
-      summary_command = { "false" },
+      summary_command = { helpers.PYTHON, "-c", "import sys; sys.exit(1)" },
       summary_timeout_ms = 2000,
       open_tab = false,
     })
@@ -498,7 +498,7 @@ test("Handoff metadata persists to .pide/threads.json and survives full restart"
     require("pide.workspace").close_all_stores()
     helpers.reset_all_modules()
     pide.setup({
-      agent = { command = { "python3", "-u", MOCK_PI } },
+      agent = { command = { helpers.PYTHON, "-u", MOCK_PI } },
     })
 
     local ws_reopened = assert(workspace.open_default(repo, { silent = true }))
@@ -874,7 +874,7 @@ test("model/provider pairing avoids mismatched config provider on explicit model
 
     pide.setup({
       agent = {
-        command = { "python3", "-u", MOCK_PI },
+        command = { helpers.PYTHON, "-u", MOCK_PI },
         provider = "anthropic",
         model = "claude-sonnet-4-5",
       },

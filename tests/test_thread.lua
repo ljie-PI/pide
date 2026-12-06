@@ -301,7 +301,7 @@ test("read-only second instance never kills primary Pi process or writes session
       local pide = require("pide")
       local workspace = require("pide.workspace")
       local thread = require("pide.thread")
-      pide.setup({ agent = { command = { "python3", "-u", %q } } })
+      pide.setup({ agent = { command = { %q, "-u", %q } } })
       local ro_ws = assert(workspace.open_default(%q, { silent = true }))
       assert(ro_ws.read_only == true)
       local restored = assert(thread.restore_workspace(ro_ws))
@@ -320,6 +320,7 @@ test("read-only second instance never kills primary Pi process or writes session
       local m_ok, m_err = thread.set_model(rid, "p", "m")
       assert(m_ok == false and m_err == "read_only")
       ]],
+      helpers.PYTHON,
       helpers.MOCK_PI,
       repo
     )
@@ -491,7 +492,7 @@ test("VimLeavePre cleanly terminates spawned Pi child process group on Neovim ex
       local pide = require("pide")
       local workspace = require("pide.workspace")
       local thread = require("pide.thread")
-      pide.setup({ agent = { command = { "python3", "-u", %q } } })
+      pide.setup({ agent = { command = { %q, "-u", %q } } })
       local ws = assert(workspace.open_default(%q, { silent = true }))
       local th = assert(thread.create({ ws_id = ws.id, title = "Leave" }))
       assert(thread.send(th.id, "HOLD:exit"))
@@ -502,6 +503,7 @@ test("VimLeavePre cleanly terminates spawned Pi child process group on Neovim ex
       local header = vim.json.decode(vim.fn.readfile(th.session_file)[1])
       vim.fn.writefile({ vim.json.encode({ pid = header.pid }) }, %q)
       ]],
+      helpers.PYTHON,
       helpers.MOCK_PI,
       ctx.repo,
       meta_file
@@ -572,7 +574,6 @@ local function write_argv_capture_wrapper(run_dir)
   local argv_file = run_dir .. "/argv.json"
   local wrapper = run_dir .. "/pi_wrapper.py"
   vim.fn.writefile({
-    "#!/usr/bin/env python3",
     "import json, os, sys",
     string.format("with open(%q, 'w', encoding='utf-8') as f:", argv_file),
     "    json.dump(sys.argv[1:], f)",
@@ -581,11 +582,10 @@ local function write_argv_capture_wrapper(run_dir)
       helpers.MOCK_PI
     ),
   }, wrapper)
-  assert(uv.fs_chmod(wrapper, tonumber("755", 8)))
   return wrapper, argv_file
 end
 
-test("run_ephemeral runs array/string commands with zero persisted state", function()
+test("run_ephemeral runs array commands with zero persisted state", function()
   with_ephemeral_env("th-ephemeral-ok", function(thread, ctx, work_dir)
     local res_arr = thread.run_ephemeral({
       prompt = "hello array",
@@ -593,20 +593,20 @@ test("run_ephemeral runs array/string commands with zero persisted state", funct
       provider = "mock-provider",
       model = "mock-sonnet",
       thinking = "low",
-      command = { "python3", "-u", helpers.MOCK_PI },
+      command = { helpers.PYTHON, "-u", helpers.MOCK_PI },
       timeout_ms = 3000,
     })
     assert(res_arr.ok == true and res_arr.text == "echo:hello array")
 
     local wrapper, argv_file = write_argv_capture_wrapper(ctx.run_dir)
-    local res_str = thread.run_ephemeral({
+    local res_wrap = thread.run_ephemeral({
       prompt = "hello string",
       cwd = work_dir,
       thinking = "medium",
-      command = wrapper,
+      command = { helpers.PYTHON, "-u", wrapper },
       timeout_ms = 3000,
     })
-    assert(res_str.ok == true and res_str.text == "echo:hello string")
+    assert(res_wrap.ok == true and res_wrap.text == "echo:hello string")
 
     local flags = parse_cli_flags(vim.json.decode(helpers.read_file(argv_file)))
     assert(flags.no_session and flags.no_tools and not flags.session_dir)
@@ -628,7 +628,7 @@ test("run_ephemeral reports structured spawn, rpc, exit, and timeout failures", 
       thread.run_ephemeral({
         prompt = "ERROR:rate_limited",
         cwd = work_dir,
-        command = { "python3", "-u", helpers.MOCK_PI },
+        command = { helpers.PYTHON, "-u", helpers.MOCK_PI },
         timeout_ms = 3000,
       }),
       "rpc_error",
@@ -638,7 +638,7 @@ test("run_ephemeral reports structured spawn, rpc, exit, and timeout failures", 
       thread.run_ephemeral({
         prompt = "hi",
         cwd = work_dir,
-        command = { "false" },
+        command = { helpers.PYTHON, "-c", "import sys; sys.exit(1)" },
         timeout_ms = 2000,
       }),
       "exit_error"
@@ -647,7 +647,7 @@ test("run_ephemeral reports structured spawn, rpc, exit, and timeout failures", 
       thread.run_ephemeral({
         prompt = "HOLD:timeout",
         cwd = work_dir,
-        command = { "python3", "-u", helpers.MOCK_PI },
+        command = { helpers.PYTHON, "-u", helpers.MOCK_PI },
         timeout_ms = 150,
       }),
       "timeout",
