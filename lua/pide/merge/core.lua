@@ -1,6 +1,5 @@
 --- Core Handoff Merge validation, target Workspace planning, preview, and thread creation.
 local config = require("pide.config")
-local merge_collect = require("pide.merge.collect")
 local merge_format = require("pide.merge.format")
 local synthesizer = require("pide.merge.synthesizer")
 local thread = require("pide.thread")
@@ -97,28 +96,6 @@ local function resolve_managed_source_root(validation, cm)
   return nil, "unable to determine source repository root for Managed Workspace"
 end
 
-local function normalize_validation(sources_or_validation)
-  if
-    type(sources_or_validation) == "table"
-    and type(sources_or_validation.sources) == "table"
-    and type(sources_or_validation.project_id) == "string"
-  then
-    return sources_or_validation, nil
-  end
-  if type(sources_or_validation) ~= "table" then
-    return nil, M.MIN_SOURCES_ERR
-  end
-  local ids = {}
-  for _, item in ipairs(sources_or_validation) do
-    if type(item) == "table" and type(item.id) == "string" then
-      table.insert(ids, item.id)
-    elseif type(item) == "string" then
-      table.insert(ids, item)
-    end
-  end
-  return M.validate_sources(ids)
-end
-
 ---@param source_ids string[]
 ---@param opts? { target_ws_id?: string }
 ---@return table|nil, string|nil
@@ -189,7 +166,25 @@ end
 ---@return table|nil, string|nil
 function M.plan_target(sources_or_validation, opts)
   opts = opts or {}
-  local validation, val_err = normalize_validation(sources_or_validation)
+  local validation = sources_or_validation
+  local val_err = nil
+  if
+    type(validation) ~= "table"
+    or type(validation.sources) ~= "table"
+    or type(validation.project_id) ~= "string"
+  then
+    local ids = {}
+    if type(validation) == "table" then
+      for _, item in ipairs(validation) do
+        if type(item) == "table" and type(item.id) == "string" then
+          table.insert(ids, item.id)
+        elseif type(item) == "string" then
+          table.insert(ids, item)
+        end
+      end
+    end
+    validation, val_err = M.validate_sources(ids)
+  end
   if not validation then
     return nil, val_err
   end
@@ -374,7 +369,7 @@ function M.prepare_preview(opts)
 
   local validation = plan.validation
   local model_cfg = M.default_model_config(validation.sources, opts)
-  local bundle = merge_collect.collect_bundle(validation.sources)
+  local bundle = merge_format.collect_bundle(validation.sources)
   local first_ws = workspace.get(validation.sources[1].ws_id)
   local summary = synthesizer.generate_summary(bundle, {
     provider = model_cfg.provider,
@@ -440,7 +435,7 @@ function M.merge_threads(opts)
     validation = plan.validation
     local model_cfg = M.default_model_config(validation.sources, opts)
     provider, model, thinking = model_cfg.provider, model_cfg.model, model_cfg.thinking
-    bundle = opts.bundle or merge_collect.collect_bundle(validation.sources)
+    bundle = opts.bundle or merge_format.collect_bundle(validation.sources)
     final_summary_text = vim.trim(opts.summary_text)
     metadata = opts.summary_metadata and vim.deepcopy(opts.summary_metadata)
       or merge_format.build_template_summary(bundle)
@@ -483,10 +478,6 @@ function M.merge_threads(opts)
     entry_lineage = {},
     source_refs = metadata.source_refs,
     included_summary = final_summary_text,
-    excluded_notes = metadata.excluded_notes,
-    unresolved_conflicts = metadata.unresolved_conflicts,
-    assumptions = metadata.assumptions,
-    evidence_links = metadata.evidence_links,
     target_workspace_id = target_ws.id,
     handoff_context = final_summary_text,
     handoff_injected = false,

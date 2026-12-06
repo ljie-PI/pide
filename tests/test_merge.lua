@@ -62,17 +62,6 @@ local function wait_idle(th, min_msgs)
   )
 end
 
-local function assert_all_sections(text)
-  local merge = require("pide.merge")
-  local last_pos = 0
-  for _, heading in ipairs(merge.SECTIONS) do
-    local s = text:find(heading, 1, true)
-    assert(s ~= nil, "missing required section heading: " .. heading)
-    assert(s > last_pos, "section heading out of order: " .. heading)
-    last_pos = s
-  end
-end
-
 local tests = {}
 local function test(name, fn)
   table.insert(tests, { name = name, fn = fn })
@@ -140,11 +129,46 @@ test(
   end
 )
 
+test("validate_target facade accepts ids, Thread tables, and validation tables", function()
+  with_workspace("validate-target", function(ws, repo)
+    local merge = require("pide.merge")
+    local thread = require("pide.thread")
+    local workspace = require("pide.workspace")
+
+    local ws_man = assert(workspace.create_managed({
+      source_root = repo,
+      name = "vt-man",
+      base_ref = "HEAD",
+      silent = true,
+    }))
+    local s1 = assert(thread.create({ ws_id = ws.id, title = "VT1" }))
+    local s2 = assert(thread.create({ ws_id = ws.id, title = "VT2" }))
+    local sm = assert(thread.create({ ws_id = ws_man.id, title = "VTM" }))
+
+    -- Source ids, Thread tables, and validation tables normalize identically.
+    assert(merge.validate_target({ s1.id, s2.id }) == true)
+    assert(merge.validate_target({ s1, s2 }) == true)
+    local validation = assert(merge.validate_sources({ s1.id, s2.id }))
+    assert(merge.validate_target(validation) == true)
+
+    -- Invalid source sets keep their hard-block errors.
+    local ok_min, err_min = merge.validate_target({ s1.id })
+    assert(ok_min == false and err_min == merge.MIN_SOURCES_ERR)
+    local ok_bad, err_bad = merge.validate_target("not-a-table")
+    assert(ok_bad == false and err_bad == merge.MIN_SOURCES_ERR)
+
+    -- Cross-workspace Merge still requires an explicit target Workspace.
+    local ok_cross, err_cross = merge.validate_target({ s1.id, sm.id })
+    assert(ok_cross == false and err_cross == merge.TARGET_REQUIRED_ERR)
+    local ok_target = merge.validate_target({ s1.id, sm.id }, { target_ws_id = ws_man.id })
+    assert(ok_target == true)
+  end)
+end)
+
 test(
   "same-Workspace Merge auto-reuses workspace, synthesizes via Pi, and opens idle Thread tab",
   function()
     with_workspace("same-ws", function(ws)
-      local comments = require("pide.comments")
       local merge = require("pide.merge")
       local thread = require("pide.thread")
       local ui = require("pide.ui")
@@ -169,24 +193,6 @@ test(
       assert(thread.send(s2.id, "TOOL:inspect"))
       wait_idle(s2, 4)
 
-      -- Add one unresolved comment and one resolved comment in the workspace.
-      local c_open = assert(comments.create_comment({
-        ws_id = ws.id,
-        file = "app.lua",
-        start_line = 2,
-        end_line = 3,
-        text = "Check overflow guard here",
-      }))
-      local c_done = assert(comments.create_comment({
-        ws_id = ws.id,
-        file = "app.lua",
-        start_line = 1,
-        end_line = 1,
-        text = "Already fixed",
-      }))
-      assert(comments.mark_sent(c_done.id, { target_thread_id = s1.id }, ws.id))
-      assert(comments.set_resolved(c_done.id, ws.id))
-
       local sessions_before = list_dir_sorted(ws.root .. "/.pide/sessions")
 
       -- Omit target_ws_id and create_managed: same-workspace Merge must auto-reuse ws.
@@ -201,7 +207,7 @@ test(
       assert(info.summary.source == "pi" and info.summary.fallback == false)
       assert(info.summary.text:find("anthropic/claude-opus-4-5", 1, true))
       assert(info.summary.text:find("thinking=xhigh", 1, true))
-      assert_all_sections(info.summary.text)
+      assert(info.summary.text:find("Synthesized by Pi", 1, true))
 
       -- Ephemeral synthesis (--no-session) must NOT pollute .pide/sessions/.
       local sessions_after = list_dir_sorted(ws.root .. "/.pide/sessions")
@@ -221,22 +227,13 @@ test(
       assert(merged.handoff_injected == false)
       assert(merged.handoff_context == info.summary.text)
       assert(#merged.source_refs == 2)
-      assert(#merged.evidence_links >= 2)
-      assert(
-        table.concat(merged.evidence_links, "\n"):find(c_open.id, 1, true),
-        "unresolved comment link should be collected"
-      )
-      assert(
-        not table.concat(merged.evidence_links, "\n"):find(c_done.id, 1, true),
-        "resolved comment should be excluded"
-      )
 
       -- Opened as active Thread tab showing `## Handoff Context`.
       assert(ui.active_thread_id() == merged.id)
       local bufs = assert(ui.buffers.get_buffers(merged.id))
       local tlines = table.concat(vim.api.nvim_buf_get_lines(bufs.tbuf, 0, -1, false), "\n")
       assert(tlines:find("## Handoff Context", 1, true))
-      assert(tlines:find("## Shared Goal", 1, true))
+      assert(tlines:find("Synthesized by Pi", 1, true))
     end)
   end
 )
@@ -314,12 +311,14 @@ test(
       assert(m_new.status == "idle")
       assert(workspace.current().id == created_ws.id)
       assert(ui.active_thread_id() == m_new.id)
-      assert_all_sections(m_new.included_summary)
+      assert(m_new.included_summary:find("DefaultIdea", 1, true))
+      assert(m_new.included_summary:find("ManagedIdea", 1, true))
+      assert(m_new.included_summary:find("Propose streaming RPC contract", 1, true))
     end)
   end
 )
 
-test("Pi summary failure falls back to deterministic 7-section template", function()
+test("Pi summary failure falls back to minimal deterministic summary", function()
   with_workspace("fallback", function(ws)
     local comments = require("pide.comments")
     local merge = require("pide.merge")
@@ -328,7 +327,6 @@ test("Pi summary failure falls back to deterministic 7-section template", functi
     local s1 = assert(thread.create({
       ws_id = ws.id,
       title = "SrcAlpha",
-      composer_draft = "unsent alpha note",
       messages = {
         { role = "user", text = "Fix parser edge case in app.lua:2" },
         {
@@ -354,7 +352,6 @@ test("Pi summary failure falls back to deterministic 7-section template", functi
         { role = "assistant", text = "Approach B: state machine parser" },
       },
     }))
-    table.insert(s2.queue.follow_up, { id = "q-1", text = "pending follow-up" })
 
     local c_draft = assert(comments.create_comment({
       ws_id = ws.id,
@@ -382,16 +379,20 @@ test("Pi summary failure falls back to deterministic 7-section template", functi
     local res_fail = info.summary
     assert(res_fail.source == "template" and res_fail.fallback == true)
     assert(type(res_fail.fallback_reason) == "string" and res_fail.fallback_reason ~= "")
-    assert_all_sections(res_fail.text)
+
+    -- Minimal template: source titles, recent conversational messages, unresolved comments.
+    assert(res_fail.text:find("SrcAlpha", 1, true))
+    assert(res_fail.text:find("SrcBeta", 1, true))
+    assert(res_fail.text:find("Approach A: recursive descent parser", 1, true))
+    assert(res_fail.text:find("Approach B: state machine parser", 1, true))
     assert(res_fail.text:find(c_draft.id, 1, true))
     assert(not res_fail.text:find(c_dismissed.id, 1, true))
-    assert(res_fail.text:find("make test", 1, true))
-    assert(res_fail.text:find("Approach A", 1, true))
-    assert(res_fail.text:find("Approach B", 1, true))
-    assert(#child.excluded_notes >= 2)
-    assert(#child.unresolved_conflicts >= 2)
-    assert(#child.assumptions >= 2)
-    assert(merge.has_required_sections("## Shared Goal\n- only one") == false)
+
+    -- Tool and bash execution details are no longer extracted into the fallback.
+    assert(not res_fail.text:find("make test", 1, true))
+    assert(not res_fail.text:find("permission denied", 1, true))
+    assert(child.included_summary == res_fail.text)
+    assert(#child.source_refs == 2)
   end)
 end)
 
@@ -433,10 +434,6 @@ test("Handoff metadata persists to .pide/threads.json and survives full restart"
       parent_ids = vim.deepcopy(child.parent_ids),
       source_refs = vim.deepcopy(child.source_refs),
       included_summary = child.included_summary,
-      excluded_notes = vim.deepcopy(child.excluded_notes),
-      unresolved_conflicts = vim.deepcopy(child.unresolved_conflicts),
-      assumptions = vim.deepcopy(child.assumptions),
-      evidence_links = vim.deepcopy(child.evidence_links),
       target_workspace_id = child.target_workspace_id,
       handoff_context = child.handoff_context,
     }
@@ -467,14 +464,11 @@ test("Handoff metadata persists to .pide/threads.json and survives full restart"
     assert(m.target_workspace_id == expected.target_workspace_id)
     assert(vim.deep_equal(m.parent_ids, expected.parent_ids))
     assert(vim.deep_equal(m.source_refs, expected.source_refs))
-    assert(vim.deep_equal(m.excluded_notes, expected.excluded_notes))
-    assert(vim.deep_equal(m.unresolved_conflicts, expected.unresolved_conflicts))
-    assert(vim.deep_equal(m.assumptions, expected.assumptions))
-    assert(vim.deep_equal(m.evidence_links, expected.evidence_links))
+    assert(m.included_summary == expected.included_summary)
 
     local rendered = table.concat(thread.transcript_format.render_thread_lines(m), "\n")
     assert(rendered:find("## Handoff Context", 1, true))
-    assert(rendered:find("## Artifacts & Source Links", 1, true))
+    assert(rendered:find("P1 conclusion", 1, true))
   end)
 end)
 
@@ -658,7 +652,7 @@ test(
 
       vim.api.nvim_feedkeys("\r", "x", false)
       assert(wiz.step == 3 and wiz.summary_result.source == "pi")
-      assert_all_sections(wiz.summary_text)
+      assert(wiz.summary_text:find("Synthesized by Pi", 1, true))
 
       vim.api.nvim_feedkeys("e", "x", false)
       vim.api.nvim_feedkeys("GoCUSTOM_WIZARD_EDIT\rSECOND_LINE\27", "x", false)
@@ -794,7 +788,6 @@ test(
       }))
       local bundle = preview.bundle
       local template = preview.summary.metadata
-      local links = table.concat(bundle.evidence_links, "\n")
 
       local collected_ids = {}
       for _, item in ipairs(bundle.unresolved_comments) do
@@ -815,8 +808,6 @@ test(
       assert(template.text:find("UNSCOPED_DRAFT_COMMENT", 1, true))
       assert(not template.text:find("LEAKED_UNSELECTED_COMMENT", 1, true))
       assert(not template.text:find("LEAKED_UNSELECTED_DRAFT", 1, true))
-      assert(links:find(c_sel.id, 1, true) and links:find(c_draft.id, 1, true))
-      assert(not links:find(c_other.id, 1, true) and not links:find(c_other_draft.id, 1, true))
     end)
   end
 )
