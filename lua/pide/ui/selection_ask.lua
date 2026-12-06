@@ -23,10 +23,10 @@ local function relative_file_path(bufnr)
   local norm = util.normalize_path(full)
   local ws_id = tabline.active_ws_id()
   local ws = (ws_id and workspace.get(ws_id)) or workspace.current()
-  if ws and util.is_path_within(norm, ws.root) then
+  if ws then
     local root = util.normalize_path(ws.root)
-    if util.is_normalized_path_within(norm, root) then
-      return norm:sub(#root + 2)
+    if util.is_normalized_path_within(norm, root) and not util.path_eq(norm, root) then
+      return util.strip_root(norm, root)
     end
   end
   return vim.fn.fnamemodify(norm, ":.")

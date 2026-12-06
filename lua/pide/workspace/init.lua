@@ -44,7 +44,7 @@ end
 local function find_by_root(root)
   local target = util.normalize_path(root)
   for _, ws in pairs(workspaces) do
-    if ws.root == target then
+    if util.path_eq(ws.root, target) then
       return ws
     end
   end

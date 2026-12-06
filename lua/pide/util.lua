@@ -92,7 +92,7 @@ function M.normalize_path(path)
 end
 
 ---@param p string
----@return boolean # true when p starts with "/" (POSIX); Windows also accepts ^[A-Za-z]:[/\]
+---@return boolean # true for "/" (and raw "\\" UNC); Windows also accepts "X:/" and "X:\"
 function M.is_abs_path(p)
   return M.is_abs_path_for(p, M.is_windows())
 end
@@ -159,6 +159,22 @@ end
 ---@return boolean
 function M.is_normalized_path_within(real_path, real_root)
   return M.is_normalized_path_within_for(real_path, real_root, M.is_windows())
+end
+
+-- Slicing is pure string logic so every root form is unit-testable on any platform.
+-- Drive roots keep their trailing "/" as part of the root, so the slice starts one
+-- character earlier than for regular roots.
+---@param real_path string  -- must already be normalize_path'd and strictly inside real_root
+---@param real_root string  -- must already be normalize_path'd ("/", "C:/", or deeper)
+---@return string # the part of real_path after the root separator
+function M.strip_root(real_path, real_root)
+  if real_root == "/" then
+    return real_path:sub(2)
+  end
+  if real_root:match("^%a:/$") then
+    return real_path:sub(#real_root + 1)
+  end
+  return real_path:sub(#real_root + 2)
 end
 
 ---@param path string

@@ -139,13 +139,7 @@ function M.relative_path(ws_root, abs_path)
   then
     return nil
   end
-  if real_root == "/" then
-    return real_path:sub(2)
-  end
-  if real_root:match("^%a:/$") then
-    return real_path:sub(#real_root + 1)
-  end
-  return real_path:sub(#real_root + 2)
+  return util.strip_root(real_path, real_root)
 end
 
 ---@param ws_root string

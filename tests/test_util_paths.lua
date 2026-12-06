@@ -21,7 +21,8 @@ test("path primitives keep POSIX behavior with is_win=false", function()
 
   assert(util.resolve_path_for("/base", nil) == nil)
   assert(util.resolve_path_for("/base", "  ") == nil)
-  assert(util.resolve_path_for("/base", "/pide-t97-missing/a.lua") == "/pide-t97-missing/a.lua")
+  local outside = "/pide-missing-sentinel/a.lua"
+  assert(util.resolve_path_for("/base", outside) == outside)
   assert(util.resolve_path_for("/base", "sub/a.lua") == "/base/sub/a.lua")
 end)
 
@@ -64,6 +65,11 @@ test("path primitives normalize Windows drives, UNC, and case with is_win=true",
   assert(util.resolve_path_for([[C:\repo]], [[C:\other\a.lua]], true) == "C:/other/a.lua")
   assert(util.resolve_path_for([[C:\repo]], [[src\a.lua]], true) == "C:/repo/src/a.lua")
   assert(util.resolve_path_for("C:/repo", "//srv/sh/a.lua", true) == "//srv/sh/a.lua")
+
+  assert(util.strip_root("C:/repo/a.lua", "C:/repo") == "a.lua")
+  assert(util.strip_root("C:/a.lua", "C:/") == "a.lua")
+  assert(util.strip_root("//server/share/a.lua", "//server/share") == "a.lua")
+  assert(util.strip_root("/a.lua", "/") == "a.lua")
 end)
 
 test("extract_citations matches Windows-style paths and keeps URI/time/stat guards", function()
@@ -99,7 +105,7 @@ test("relative_path keeps POSIX resolution and rejection behavior", function()
     assert(workspace.relative_path(dir, "./dot.lua") == "dot.lua")
     assert(workspace.relative_path(dir, dir) == nil)
     assert(workspace.relative_path(dir, nil) == nil)
-    assert(workspace.relative_path(dir, "/pide-t97-elsewhere/x.lua") == nil)
+    assert(workspace.relative_path(dir, "/pide-elsewhere-sentinel/x.lua") == nil)
   end)
 end)
 
