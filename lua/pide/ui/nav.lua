@@ -1,5 +1,6 @@
 --- Left Thread navigation (`<leader>al`) and bottom Queue Shelf (`<leader>aq`) dock panels.
 local buffers = require("pide.ui.buffers")
+local panel = require("pide.ui.panel")
 local tab_session = require("pide.ui.tab_session")
 local tabline = require("pide.ui.tabline")
 local thread = require("pide.thread")
@@ -21,19 +22,19 @@ local STATUS_LABELS = {
   failed = "Failed",
 }
 
-local panels = {
-  nav = {},
-  shelf = {},
-}
 local panel_augroup = nil
 local listeners_bound = false
 local listener_disposables = util.new_disposables()
-local toggle_emitter = util.new_emitter()
 
 ---@param fn fun(ev: { kind: "nav"|"shelf", open: boolean, tab: integer })
 ---@return fun() unsubscribe
 function M.on_toggle(fn)
-  return toggle_emitter.on(fn)
+  local unsub_nav = panel.on_toggle("nav", fn)
+  local unsub_shelf = panel.on_toggle("shelf", fn)
+  return function()
+    unsub_nav()
+    unsub_shelf()
+  end
 end
 
 local function write_readonly_and_clamp(st, lines, rows)
@@ -56,23 +57,6 @@ local function write_readonly_and_clamp(st, lines, rows)
       end
     end
   end
-end
-
-local function create_panel_buf(name)
-  local existing = vim.fn.bufnr("^" .. vim.fn.escape(name, "\\.*[]^$~") .. "$")
-  local buf
-  if existing ~= -1 and vim.api.nvim_buf_is_valid(existing) then
-    buf = existing
-  else
-    buf = vim.api.nvim_create_buf(false, true)
-    pcall(vim.api.nvim_buf_set_name, buf, name)
-  end
-  vim.bo[buf].buftype = "nofile"
-  vim.bo[buf].bufhidden = "hide"
-  vim.bo[buf].swapfile = false
-  vim.bo[buf].buflisted = false
-  vim.bo[buf].modifiable = false
-  return buf
 end
 
 local function move_row(win, row_map, delta)
@@ -149,25 +133,23 @@ local function render_shelf(st)
   write_readonly_and_clamp(st, lines, rows)
 end
 
-local SPECS
-
 local function refresh_open_panels()
   local cur_tab = vim.api.nvim_get_current_tabpage()
-  for tab, st in pairs(panels.nav) do
+  for tab, st in pairs(panel.tab_states("nav")) do
     if vim.api.nvim_tabpage_is_valid(tab) and util.is_valid_win_in_tab(st.win, tab) then
       render_nav(st)
     end
   end
   -- Shelf content depends on the current Tabpage's active Thread; refresh current tab only.
-  local shelf_st = panels.shelf[cur_tab]
+  local shelf_st = panel.tab_states("shelf")[cur_tab]
   if shelf_st and util.is_valid_win_in_tab(shelf_st.win, cur_tab) then
     render_shelf(shelf_st)
   end
 end
 
 local function prune_closed_tabs()
-  for _, map in pairs(panels) do
-    tab_session.prune_invalid_tabs(map, function(_, st)
+  for _, kind in ipairs({ "nav", "shelf" }) do
+    tab_session.prune_invalid_tabs(panel.tab_states(kind), function(_, st)
       if
         st
         and st.buf
@@ -213,184 +195,114 @@ local function ensure_hooks()
   end
 end
 
-local function close_panel(kind, tabpage, restore_focus)
-  local tab = tabpage or vim.api.nvim_get_current_tabpage()
-  local st = panels[kind][tab]
-  if not st then
-    return false
-  end
-  local origin = st.origin_win
-  local was_open = util.is_valid_win_in_tab(st.win, tab)
-  if was_open and #vim.api.nvim_tabpage_list_wins(tab) > 1 then
-    pcall(vim.api.nvim_win_close, st.win, true)
-  end
-  st.win = nil
-  if restore_focus ~= false and origin and util.is_valid_win_in_tab(origin, tab) then
-    pcall(vim.api.nvim_set_current_win, origin)
-  end
-  if SPECS[kind].refresh_winbars then
+panel.register("nav", {
+  name = function(tab)
+    return tab_session.make_uri("nav", tab)
+  end,
+  split_cmd = string.format("topleft %dvsplit", NAV_WIDTH),
+  fix_dim = "winfixwidth",
+  winbar = " Threads ",
+  refresh_winbars = function(tab)
     views.refresh_winbars(tab)
-  end
-  if was_open then
-    toggle_emitter.emit({ kind = kind, open = false, tab = tab })
-  end
-  return true
-end
+  end,
+  render = render_nav,
+  move = function(st, delta)
+    move_row(st.win, st.rows, delta)
+  end,
+  bind = function(st, tab)
+    panel.bind_buf_keys(st.buf, {
+      {
+        "<CR>",
+        function()
+          local row = vim.api.nvim_win_get_cursor(st.win)[1]
+          local tid = st.rows[row]
+          if not tid then
+            return
+          end
+          panel.close("nav", { tab = tab, restore_focus = true })
+          tabline.open_thread(tid)
+        end,
+      },
+    })
+  end,
+})
 
-local function open_panel(kind)
-  ensure_hooks()
-  local spec = SPECS[kind]
-  local tab = vim.api.nvim_get_current_tabpage()
-  local st = panels[kind][tab]
-  if st and util.is_valid_win_in_tab(st.win, tab) then
-    spec.render(st)
-    vim.api.nvim_set_current_win(st.win)
-    return st
-  end
-
-  local origin_win = vim.api.nvim_get_current_win()
-  local buf = create_panel_buf(tab_session.make_uri(spec.uri_kind, tab))
-  vim.cmd(spec.split_cmd)
-  local win = vim.api.nvim_get_current_win()
-  vim.api.nvim_win_set_buf(win, buf)
-  vim.w[win].pide_panel = true
-  vim.wo[win].winfixbuf = true
-  vim.wo[win][spec.fix_dim] = true
-  vim.wo[win].number = false
-  vim.wo[win].relativenumber = false
-  vim.wo[win].cursorline = true
-  vim.wo[win].wrap = false
-  vim.wo[win].winbar = spec.winbar
-
-  st = { win = win, buf = buf, origin_win = origin_win, rows = {}, thread_id = nil }
-  panels[kind][tab] = st
-  spec.render(st)
-
-  local map_opts = { buffer = buf, silent = true, nowait = true }
-  vim.keymap.set("n", "j", function()
-    move_row(st.win, st.rows, 1)
-  end, map_opts)
-  vim.keymap.set("n", "k", function()
-    move_row(st.win, st.rows, -1)
-  end, map_opts)
-  vim.keymap.set("n", "q", function()
-    close_panel(kind, tab, true)
-  end, map_opts)
-  vim.keymap.set("n", "<Esc>", function()
-    close_panel(kind, tab, true)
-  end, map_opts)
-  spec.bind(st, tab, map_opts)
-
-  if spec.refresh_winbars then
-    views.refresh_winbars(tab)
-  end
-  toggle_emitter.emit({ kind = kind, open = true, tab = tab })
-  return st
-end
-
-local function toggle_panel(kind)
-  local tab = vim.api.nvim_get_current_tabpage()
-  local st = panels[kind][tab]
-  if st and util.is_valid_win_in_tab(st.win, tab) then
-    close_panel(kind, tab, true)
-    return nil
-  end
-  return open_panel(kind)
-end
-
-local function current_panel(kind, tabpage)
-  local tab = tabpage or vim.api.nvim_get_current_tabpage()
-  local st = panels[kind][tab]
-  if st and util.is_valid_win_in_tab(st.win, tab) then
-    return st
-  end
-  return nil
-end
-
-SPECS = {
-  nav = {
-    uri_kind = "nav",
-    split_cmd = string.format("topleft %dvsplit", NAV_WIDTH),
-    fix_dim = "winfixwidth",
-    winbar = " Threads ",
-    refresh_winbars = true,
-    render = render_nav,
-    bind = function(st, tab, map_opts)
-      vim.keymap.set("n", "<CR>", function()
-        local row = vim.api.nvim_win_get_cursor(st.win)[1]
-        local tid = st.rows[row]
-        if not tid then
-          return
-        end
-        close_panel("nav", tab, true)
-        tabline.open_thread(tid)
-      end, map_opts)
-    end,
-  },
-  shelf = {
-    uri_kind = "queue",
-    split_cmd = string.format("botright %dsplit", SHELF_HEIGHT),
-    fix_dim = "winfixheight",
-    winbar = " Queue Shelf ",
-    refresh_winbars = false,
-    render = render_shelf,
-    bind = function(st, _, map_opts)
-      vim.keymap.set("n", "r", function()
-        local row = vim.api.nvim_win_get_cursor(st.win)[1]
-        local target = st.rows[row]
-        if not target or not st.thread_id then
-          util.notify("No queued item selected", vim.log.levels.INFO)
-          return
-        end
-        local rolled, err = thread.withdraw_queue_item(st.thread_id, target.lane, target.id)
-        if not rolled then
-          util.notify("Withdraw failed: " .. tostring(err), vim.log.levels.WARN)
-          return
-        end
-        buffers.sync_composer_from_thread(st.thread_id)
-        render_shelf(st)
-        views.refresh_winbars()
-      end, map_opts)
-    end,
-  },
-}
+panel.register("shelf", {
+  name = function(tab)
+    return tab_session.make_uri("queue", tab)
+  end,
+  split_cmd = string.format("botright %dsplit", SHELF_HEIGHT),
+  fix_dim = "winfixheight",
+  winbar = " Queue Shelf ",
+  render = render_shelf,
+  move = function(st, delta)
+    move_row(st.win, st.rows, delta)
+  end,
+  bind = function(st, _)
+    panel.bind_buf_keys(st.buf, {
+      {
+        "r",
+        function()
+          local row = vim.api.nvim_win_get_cursor(st.win)[1]
+          local target = st.rows[row]
+          if not target or not st.thread_id then
+            util.notify("No queued item selected", vim.log.levels.INFO)
+            return
+          end
+          local rolled, err = thread.withdraw_queue_item(st.thread_id, target.lane, target.id)
+          if not rolled then
+            util.notify("Withdraw failed: " .. tostring(err), vim.log.levels.WARN)
+            return
+          end
+          buffers.sync_composer_from_thread(st.thread_id)
+          render_shelf(st)
+          views.refresh_winbars()
+        end,
+      },
+    })
+  end,
+})
 
 ---@return table|nil
 function M.open_nav()
-  return open_panel("nav")
+  ensure_hooks()
+  return panel.open("nav")
 end
 
 ---@param tabpage? integer
 ---@return boolean
 function M.close_nav(tabpage)
-  return close_panel("nav", tabpage, true)
+  return panel.close("nav", { tab = tabpage, restore_focus = true })
 end
 
 ---@return table|nil
 function M.toggle_nav()
-  return toggle_panel("nav")
+  ensure_hooks()
+  return panel.toggle("nav")
 end
 
 ---@return table|nil
 function M.open_queue_shelf()
-  return open_panel("shelf")
+  ensure_hooks()
+  return panel.open("shelf")
 end
 
 ---@param tabpage? integer
 ---@return boolean
 function M.close_queue_shelf(tabpage)
-  return close_panel("shelf", tabpage, true)
+  return panel.close("shelf", { tab = tabpage, restore_focus = true })
 end
 
 ---@return table|nil
 function M.toggle_queue_shelf()
-  return toggle_panel("shelf")
+  ensure_hooks()
+  return panel.toggle("shelf")
 end
 
 ---@param tabpage? integer
 ---@return table|nil
 function M.current_nav(tabpage)
-  return current_panel("nav", tabpage)
+  return panel.current("nav", tabpage)
 end
 
 ---@param tabpage? integer
@@ -402,24 +314,18 @@ end
 ---@param tabpage? integer
 ---@return table|nil
 function M.current_queue_shelf(tabpage)
-  return current_panel("shelf", tabpage)
+  return panel.current("shelf", tabpage)
 end
 
 function M.reset()
-  toggle_emitter.clear()
   listener_disposables.dispose()
   listeners_bound = false
   if panel_augroup then
     pcall(vim.api.nvim_del_augroup_by_id, panel_augroup)
     panel_augroup = nil
   end
-  for kind, map in pairs(panels) do
-    for tab, st in pairs(map) do
-      close_panel(kind, tab, false)
-      util.safe_delete_buf(st.buf)
-    end
-    panels[kind] = {}
-  end
+  panel.reset("nav")
+  panel.reset("shelf")
 end
 
 return M

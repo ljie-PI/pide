@@ -21,12 +21,11 @@ local docks = {}
 local dock_augroup = nil
 local listeners_bound = false
 local listener_disposables = util.new_disposables()
-local toggle_emitter = util.new_emitter()
 
 ---@param fn fun(ev: { open: boolean, tab: integer })
 ---@return fun() unsubscribe
 function M.on_toggle(fn)
-  return toggle_emitter.on(fn)
+  return ui.panel.on_toggle("comments", fn)
 end
 
 local function ensure_highlight()
@@ -414,27 +413,11 @@ local function action_dismiss_comment(st)
   end
 end
 
-local function action_close_dock(st)
-  M.close(st.tab)
-end
-
 local DOCK_KEYMAPS = {
-  {
-    "j",
-    function(st)
-      move_selection(st, 1)
-    end,
-  },
   {
     "<Down>",
     function(st)
       move_selection(st, 1)
-    end,
-  },
-  {
-    "k",
-    function(st)
-      move_selection(st, -1)
     end,
   },
   {
@@ -463,11 +446,9 @@ local DOCK_KEYMAPS = {
   { "r", action_resolve_comment },
   { "R", action_reopen_comment },
   { "d", action_dismiss_comment },
-  { "q", action_close_dock },
-  { "<Esc>", action_close_dock },
 }
 
-local function create_dock_buf(tab)
+local function dock_buf_name(tab)
   local base_name = "pide://comments"
   local base_used_elsewhere = false
   for other_tab, other_st in pairs(docks) do
@@ -479,31 +460,21 @@ local function create_dock_buf(tab)
     end
   end
 
-  local name = base_used_elsewhere and (base_name .. "/" .. tostring(tab)) or base_name
-  local existing = vim.fn.bufnr("^" .. vim.fn.escape(name, "\\.*[]^$~") .. "$")
-  local buf
-  if existing ~= -1 and vim.api.nvim_buf_is_valid(existing) then
-    buf = existing
-  else
-    buf = vim.api.nvim_create_buf(false, true)
-    pcall(vim.api.nvim_buf_set_name, buf, name)
-  end
-  vim.bo[buf].buftype = "nofile"
-  vim.bo[buf].bufhidden = "hide"
-  vim.bo[buf].swapfile = false
-  vim.bo[buf].buflisted = false
-  vim.bo[buf].modifiable = false
-  return buf
+  return base_used_elsewhere and (base_name .. "/" .. tostring(tab)) or base_name
 end
 
 local function bind_dock_keys(st)
-  local map_opts = { buffer = st.buf, silent = true, nowait = true }
+  local keys = {}
   for _, binding in ipairs(DOCK_KEYMAPS) do
     local lhs, handler = binding[1], binding[2]
-    vim.keymap.set("n", lhs, function()
-      handler(st)
-    end, map_opts)
+    keys[#keys + 1] = {
+      lhs,
+      function()
+        handler(st)
+      end,
+    }
   end
+  ui.bind_buf_keys(st.buf, keys)
 end
 
 function M.enable()
@@ -514,44 +485,10 @@ end
 function M.open()
   ensure_hooks()
   local tab = vim.api.nvim_get_current_tabpage()
-  local st = docks[tab]
-  if st and util.is_valid_win_in_tab(st.win, tab) then
-    render_dock(st)
-    vim.api.nvim_set_current_win(st.win)
-    return st
+  local st = ui.panel.open("comments")
+  if st then
+    docks[tab] = st
   end
-
-  local origin_win = vim.api.nvim_get_current_win()
-  local buf = create_dock_buf(tab)
-  vim.cmd(string.format("botright %dvsplit", DOCK_WIDTH))
-  local win = vim.api.nvim_get_current_win()
-  vim.api.nvim_win_set_buf(win, buf)
-  vim.w[win].pide_panel = true
-  vim.wo[win].winfixbuf = true
-  vim.wo[win].winfixwidth = true
-  vim.wo[win].number = false
-  vim.wo[win].relativenumber = false
-  -- Multi-line extmark line_hl_group highlights the full record instead of single-line cursorline.
-  vim.wo[win].cursorline = false
-  vim.wo[win].wrap = false
-  vim.wo[win].signcolumn = "no"
-  vim.wo[win].winbar = " Comments "
-
-  st = {
-    tab = tab,
-    win = win,
-    buf = buf,
-    origin_win = origin_win,
-    entries = {},
-    selected_idx = 1,
-    target_mode = (st and st.target_mode) or "active",
-    target_thread_id = st and st.target_thread_id or nil,
-  }
-  docks[tab] = st
-  bind_dock_keys(st)
-  render_dock(st)
-  ui.refresh_winbars(tab)
-  toggle_emitter.emit({ open = true, tab = tab })
   return st
 end
 
@@ -561,31 +498,13 @@ end
 function M.close(tabpage, opts)
   opts = opts or {}
   local tab = tabpage or vim.api.nvim_get_current_tabpage()
-  local st = docks[tab]
-  if not st then
-    return false
-  end
-  local origin = st.origin_win
-  local was_open = util.is_valid_win_in_tab(st.win, tab)
-  if was_open and #vim.api.nvim_tabpage_list_wins(tab) > 1 then
-    pcall(vim.api.nvim_win_close, st.win, true)
-  end
-  st.win = nil
-  if opts.restore_focus ~= false and origin and util.is_valid_win_in_tab(origin, tab) then
-    pcall(vim.api.nvim_set_current_win, origin)
-  end
-  ui.refresh_winbars(tab)
-  if was_open then
-    toggle_emitter.emit({ open = false, tab = tab })
-  end
-  return true
+  return ui.panel.close("comments", { tab = tab, restore_focus = opts.restore_focus })
 end
 
 ---@return table|nil
 function M.toggle()
   local tab = vim.api.nvim_get_current_tabpage()
-  local st = docks[tab]
-  if st and util.is_valid_win_in_tab(st.win, tab) then
+  if ui.panel.current("comments", tab) then
     M.close(tab)
     return nil
   end
@@ -595,12 +514,7 @@ end
 ---@param tabpage? integer
 ---@return table|nil
 function M.current(tabpage)
-  local tab = tabpage or vim.api.nvim_get_current_tabpage()
-  local st = docks[tab]
-  if st and util.is_valid_win_in_tab(st.win, tab) then
-    return st
-  end
-  return nil
+  return ui.panel.current("comments", tabpage)
 end
 
 function M.refresh()
@@ -627,12 +541,40 @@ function M.reset()
     pcall(vim.api.nvim_del_augroup_by_id, dock_augroup)
     dock_augroup = nil
   end
-  toggle_emitter.clear()
-  for tab, st in pairs(docks) do
-    M.close(tab, { restore_focus = false })
-    util.safe_delete_buf(st.buf)
-  end
+  ui.panel.reset("comments")
   docks = {}
 end
+
+ui.panel.register("comments", {
+  name = dock_buf_name,
+  split_cmd = string.format("botright %dvsplit", DOCK_WIDTH),
+  fix_dim = "winfixwidth",
+  winbar = " Comments ",
+  -- Multi-line extmark line_hl_group highlights the full record instead of single-line cursorline.
+  cursorline = false,
+  signcolumn = "no",
+  bufhidden = "hide",
+  refresh_winbars = function(tab)
+    ui.refresh_winbars(tab)
+  end,
+  render = render_dock,
+  move = move_selection,
+  create_state = function(args)
+    local prev = args.prev
+    return {
+      tab = args.tab,
+      win = args.win,
+      buf = args.buf,
+      origin_win = args.origin_win,
+      entries = {},
+      selected_idx = 1,
+      target_mode = (prev and prev.target_mode) or "active",
+      target_thread_id = prev and prev.target_thread_id or nil,
+    }
+  end,
+  bind = function(st, _)
+    bind_dock_keys(st)
+  end,
+})
 
 return M

@@ -1,5 +1,6 @@
 --- Git uncommitted diff discovery, Base/Modified buffer lifecycle, and narrow diff extmarks.
 local comments = require("pide.comments")
+local ui = require("pide.ui")
 local util = require("pide.util")
 local workspace = require("pide.workspace")
 
@@ -159,20 +160,12 @@ end
 
 local function create_scratch_diff_buf(name, lines, meta, bind_readonly_keys)
   local existing = vim.fn.bufnr("^" .. vim.fn.escape(name, "\\.*[]^$~") .. "$")
-  local buf
-  if existing ~= -1 and vim.api.nvim_buf_is_valid(existing) then
-    -- Reuse in-place so deleting an existing buffer never closes a winfixbuf window showing it.
-    buf = existing
+  local reused = existing ~= -1 and vim.api.nvim_buf_is_valid(existing)
+  local buf = ui.create_scratch_buf({ name = name, reuse = true })
+  if reused then
     -- Unlock before filetype autocmds fire; write_readonly_lines re-unlocks at write time.
     vim.bo[buf].modifiable = true
-  else
-    buf = vim.api.nvim_create_buf(false, true)
-    pcall(vim.api.nvim_buf_set_name, buf, name)
   end
-  vim.bo[buf].buftype = "nofile"
-  vim.bo[buf].bufhidden = "wipe"
-  vim.bo[buf].swapfile = false
-  vim.bo[buf].buflisted = false
 
   local ok_ft, ft = pcall(vim.filetype.match, { filename = meta.file })
   if ok_ft and type(ft) == "string" and ft ~= "" then

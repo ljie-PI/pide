@@ -51,19 +51,36 @@ local function bind_readonly_keys(tab)
   return function(buf)
     -- Only read-only Base / deleted scratch buffers bind local keys; editable Modified buffers
     -- stay completely clean so native Vim operators (`c/C/r/s/gd/gt/gq/gw`) are never overridden.
-    local map_opts = { buffer = buf, silent = true, nowait = true }
-    vim.keymap.set("n", "q", function()
-      M.close(tab)
-    end, vim.tbl_extend("force", map_opts, { desc = "Close PideReview" }))
-    vim.keymap.set("n", "<Tab>", function()
-      M.toggle_side(tab)
-    end, vim.tbl_extend("force", map_opts, { desc = "Switch Base / Modified side" }))
-    vim.keymap.set("n", "]f", function()
-      M.next_file(tab)
-    end, vim.tbl_extend("force", map_opts, { desc = "Next changed file" }))
-    vim.keymap.set("n", "[f", function()
-      M.prev_file(tab)
-    end, vim.tbl_extend("force", map_opts, { desc = "Previous changed file" }))
+    ui.bind_buf_keys(buf, {
+      {
+        "q",
+        function()
+          M.close(tab)
+        end,
+        desc = "Close PideReview",
+      },
+      {
+        "<Tab>",
+        function()
+          M.toggle_side(tab)
+        end,
+        desc = "Switch Base / Modified side",
+      },
+      {
+        "]f",
+        function()
+          M.next_file(tab)
+        end,
+        desc = "Next changed file",
+      },
+      {
+        "[f",
+        function()
+          M.prev_file(tab)
+        end,
+        desc = "Previous changed file",
+      },
+    })
   end
 end
 

@@ -1,4 +1,5 @@
 --- Listed scratch dual-buffer registry, lazy transcript windowing, and throttled tail streaming.
+local panel = require("pide.ui.panel")
 local thread = require("pide.thread")
 local util = require("pide.util")
 
@@ -67,23 +68,14 @@ local function write_readonly_range(buf, start_idx, end_idx, lines)
 end
 
 local function create_named_scratch(name, readonly)
-  local existing = vim.fn.bufnr("^" .. vim.fn.escape(name, "\\.*[]^$~") .. "$")
-  local buf
-  if existing ~= -1 and vim.api.nvim_buf_is_valid(existing) then
-    buf = existing
-  else
-    buf = vim.api.nvim_create_buf(true, true)
-    pcall(vim.api.nvim_buf_set_name, buf, name)
-  end
-  vim.bo[buf].buftype = "nofile"
-  vim.bo[buf].bufhidden = "hide"
-  vim.bo[buf].swapfile = false
-  vim.bo[buf].buflisted = true
-  vim.bo[buf].modifiable = not readonly
-  if readonly then
-    vim.bo[buf].filetype = "markdown"
-  end
-  return buf
+  return panel.create_scratch_buf({
+    name = name,
+    reuse = true,
+    listed = true,
+    bufhidden = "hide",
+    modifiable = not readonly,
+    filetype = readonly and "markdown" or nil,
+  })
 end
 
 local function stop_stream_timer(entry)

@@ -1,5 +1,6 @@
 --- Public UI facade orchestrating tabs, dual-buffer Thread views, docks, view stack, and floats.
 local buffers = require("pide.ui.buffers")
+local panel = require("pide.ui.panel")
 local citations = require("pide.ui.citations")
 local floats = require("pide.ui.floats")
 local nav = require("pide.ui.nav")
@@ -70,13 +71,13 @@ local function copy_tab_entry(entry)
   return snap
 end
 
-local function copy_panel_snapshot(panel)
-  if type(panel) ~= "table" then
+local function copy_panel_snapshot(st)
+  if type(st) ~= "table" then
     return nil
   end
   return {
-    win = panel.win,
-    buf = panel.buf,
+    win = st.win,
+    buf = st.buf,
   }
 end
 
@@ -194,6 +195,19 @@ M.send_keys = {
   format_hint = send_keys.format_hint,
   bind_composer = send_keys.bind_composer,
   parse_command_args = send_keys.parse_command_args,
+}
+
+M.create_scratch_buf = panel.create_scratch_buf
+M.bind_buf_keys = panel.bind_buf_keys
+
+M.panel = {
+  register = panel.register,
+  open = panel.open,
+  close = panel.close,
+  toggle = panel.toggle,
+  current = panel.current,
+  reset = panel.reset,
+  on_toggle = panel.on_toggle,
 }
 
 return M
