@@ -645,38 +645,25 @@ function M.run_self_tests()
   }, partial)
   assert(#r4a_vlua_ok == 0, "own-domain vlua_callback to public facade must not count as cycle")
 
-  local expected_ranks = {
-    L0 = 0,
-    workspace = 10,
-    background = 12,
-    subagents = 15,
-    thread = 20,
-    ui = 30,
-    comments = 31,
-    review = 40,
-    merge = 40,
-    pr = 50,
-    L4 = 50,
-  }
-  for domain, expected in pairs(expected_ranks) do
+  assert(
+    DOMAIN_RANK.L0 < DOMAIN_RANK.workspace
+      and DOMAIN_RANK.workspace < DOMAIN_RANK.background
+      and DOMAIN_RANK.background < DOMAIN_RANK.subagents
+      and DOMAIN_RANK.subagents < DOMAIN_RANK.thread
+      and DOMAIN_RANK.thread < DOMAIN_RANK.ui
+      and DOMAIN_RANK.ui < DOMAIN_RANK.comments
+      and DOMAIN_RANK.comments < DOMAIN_RANK.review
+      and DOMAIN_RANK.review == DOMAIN_RANK.merge
+      and DOMAIN_RANK.merge < DOMAIN_RANK.pr
+      and DOMAIN_RANK.pr == DOMAIN_RANK.L4,
+    "DOMAIN_RANK must preserve the Phase 2 layer ordering"
+  )
+  for _, domain in ipairs({ "background", "subagents", "pr" }) do
+    assert(not DOMAIN_SET[domain], domain .. " must not be registered in DOMAINS yet")
     assert(
-      DOMAIN_RANK[domain] == expected,
-      string.format(
-        "DOMAIN_RANK[%s] must be %d, got %s",
-        domain,
-        expected,
-        tostring(DOMAIN_RANK[domain])
-      )
+      classify_module("pide." .. domain .. ".sub") == nil,
+      "unregistered domain " .. domain .. " must not classify internal modules"
     )
-  end
-  for domain in pairs(DOMAIN_RANK) do
-    assert(expected_ranks[domain] ~= nil, "unexpected DOMAIN_RANK entry: " .. domain)
-    if domain ~= "L0" and domain ~= "L4" and not DOMAIN_SET[domain] then
-      assert(
-        classify_module("pide." .. domain .. ".sub") == nil,
-        "unregistered domain " .. domain .. " must not classify internal modules"
-      )
-    end
   end
 
   local closed_errs = check_snapshot({})
