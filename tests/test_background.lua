@@ -1035,6 +1035,149 @@ test("background_result event enqueues summary, exit_code, and log_path to queue
   end)
 end)
 
+test("Background Shelf renders task metadata and live-refreshes on completion", function()
+  helpers.with_workspace("bg-shelf-render", function(ctx)
+    local ui = require("pide.ui")
+
+    vim.cmd("edit " .. vim.fn.fnameescape(ctx.repo .. "/app.lua"))
+    local origin_win = vim.api.nvim_get_current_win()
+    local tab = vim.api.nvim_get_current_tabpage()
+
+    local shelf = assert(ui.open_background_shelf())
+    assert(shelf.page == "background")
+    assert(vim.api.nvim_buf_get_name(shelf.buf) == "pide://background/" .. tostring(tab))
+    assert(vim.wo[shelf.win].winbar:find("[Background]", 1, true))
+    assert(helpers.buf_text(shelf.buf):find("(no background tasks)", 1, true))
+
+    local failing_script = write_py_script(
+      ctx.run_dir,
+      "fail_render.py",
+      [[
+import sys
+sys.stdout.write("render-ok\n")
+sys.stdout.flush()
+sys.exit(3)
+]]
+    )
+
+    local task = assert(background.start({
+      ws_id = ctx.ws.id,
+      command = { helpers.PYTHON, "-u", failing_script },
+      reason = "check shelf failure output",
+    }))
+
+    helpers.wait_for(function()
+      local text = helpers.buf_text(shelf.buf)
+      return text:find("[failed]", 1, true) ~= nil and text:find("exit=3", 1, true) ~= nil
+    end, 5000, "Background Shelf must live-refresh on task completion")
+
+    local text = helpers.buf_text(shelf.buf)
+    assert(text:find(task.task_id, 1, true))
+    assert(text:find("check shelf failure output", 1, true))
+    assert(text:find(task.log_path, 1, true))
+
+    vim.api.nvim_set_current_win(shelf.win)
+    vim.api.nvim_feedkeys("q", "x", false)
+    assert(ui.current_queue_shelf() == nil)
+    assert(vim.api.nvim_get_current_win() == origin_win)
+  end)
+end)
+
+test("Background Shelf <CR> opens bounded log preview float", function()
+  helpers.with_workspace("bg-shelf-preview", function(ctx)
+    local ui = require("pide.ui")
+
+    local failing_script = write_py_script(
+      ctx.run_dir,
+      "fail_preview.py",
+      [[
+import sys
+sys.stdout.write("shelf-log-line-1\n")
+sys.stderr.write("shelf-err-line-2\n")
+sys.stdout.flush()
+sys.stderr.flush()
+sys.exit(3)
+]]
+    )
+
+    local task = assert(background.start({
+      ws_id = ctx.ws.id,
+      command = { helpers.PYTHON, "-u", failing_script },
+      reason = "preview bounded log output",
+    }))
+
+    helpers.wait_for(function()
+      local cur = background.get(task.task_id)
+      return cur ~= nil and cur.status == "failed"
+    end, 5000, "preview task should fail")
+
+    local shelf = assert(ui.open_background_shelf())
+    vim.api.nvim_set_current_win(shelf.win)
+    local cr = vim.api.nvim_replace_termcodes("<CR>", true, false, true)
+    vim.api.nvim_feedkeys(cr, "x", false)
+
+    local active_floats = ui.floats.active_floats()
+    assert(#active_floats == 1, "expected background log preview float on <CR>")
+    local preview_text = helpers.buf_text(active_floats[1].buf)
+    assert(preview_text:find(task.task_id, 1, true))
+    assert(preview_text:find("Status:    failed", 1, true))
+    assert(preview_text:find("Exit code: 3", 1, true))
+    assert(preview_text:find("preview bounded log output", 1, true))
+    assert(preview_text:find(task.log_path, 1, true))
+    assert(preview_text:find("shelf-log-line-1", 1, true))
+    assert(preview_text:find("shelf-err-line-2", 1, true))
+
+    vim.api.nvim_feedkeys("q", "x", false)
+    assert(#ui.floats.active_floats() == 0)
+    assert(vim.api.nvim_get_current_win() == shelf.win)
+  end)
+end)
+
+test("Background Shelf X stops a running task and notifies when not running", function()
+  helpers.with_workspace("bg-shelf-stop", function(ctx)
+    local ui = require("pide.ui")
+
+    local notices = {}
+    vim.notify = function(msg)
+      table.insert(notices, tostring(msg))
+    end
+
+    local shelf = assert(ui.open_background_shelf())
+    local sleeper_script = write_py_script(
+      ctx.run_dir,
+      "shelf_sleep.py",
+      [[
+import sys, time
+sys.stdout.write("sleeper-ready\n")
+sys.stdout.flush()
+time.sleep(30)
+]]
+    )
+    local task = assert(background.start({
+      ws_id = ctx.ws.id,
+      command = { helpers.PYTHON, "-u", sleeper_script },
+      reason = "long running watcher",
+    }))
+    ctx.on_cleanup("kill shelf sleeper", function()
+      kill_pid_fallback(task.pid)
+    end)
+
+    helpers.wait_for(function()
+      local text = helpers.buf_text(shelf.buf)
+      return text:find(task.task_id, 1, true) ~= nil and text:find("[running]", 1, true) ~= nil
+    end, 5000, "Background Shelf must live-refresh when new task starts")
+
+    vim.api.nvim_set_current_win(shelf.win)
+    vim.api.nvim_feedkeys("X", "x", false)
+    assert(background.get(task.task_id).status == "stopped")
+    assert(not process.is_pid_alive(task.pid))
+    assert(helpers.buf_text(shelf.buf):find("[stopped]", 1, true))
+
+    vim.api.nvim_feedkeys("X", "x", false)
+    assert(notices[#notices]:find("not running", 1, true))
+  end)
+end)
+
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)
   if not ok then

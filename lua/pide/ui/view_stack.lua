@@ -1,6 +1,7 @@
 --- Per-Tabpage special view stack (`push_view`/`pop_view`) preserving exact code/Thread state.
 local nav = require("pide.ui.nav")
 local panel = require("pide.ui.panel")
+local shelf = require("pide.ui.shelf")
 local tab_session = require("pide.ui.tab_session")
 local tabline = require("pide.ui.tabline")
 local util = require("pide.util")
@@ -212,7 +213,8 @@ function M.push_view(opts)
     ws_id = ws_id,
     active_tab_idx = active_tab_idx,
     nav_open = nav.current_nav() ~= nil,
-    shelf_open = nav.current_queue_shelf() ~= nil,
+    shelf_open = shelf.current() ~= nil,
+    shelf_page = shelf.current_page(),
   }
   local target_win
 
@@ -292,10 +294,12 @@ local function restore_docks(snap, tab, focus_win)
     nav.close_nav(tab)
   end
 
-  if snap.shelf_open and not nav.current_queue_shelf() then
-    nav.open_queue_shelf()
-  elseif not snap.shelf_open and nav.current_queue_shelf() then
-    nav.close_queue_shelf(tab)
+  if snap.shelf_open and not shelf.current() then
+    shelf.open({ page = snap.shelf_page })
+  elseif not snap.shelf_open and shelf.current() then
+    shelf.close(tab)
+  elseif snap.shelf_open and snap.shelf_page and shelf.current_page(tab) ~= snap.shelf_page then
+    shelf.switch_page(snap.shelf_page, tab)
   end
 
   -- Always return focus to the restored main window so re-opened docks never steal it.

@@ -9,6 +9,7 @@ local plan_dispatch = require("pide.ui.plan_dispatch")
 local plan_view = require("pide.ui.plan_view")
 local selection_ask = require("pide.ui.selection_ask")
 local send_keys = require("pide.ui.send_keys")
+local shelf = require("pide.ui.shelf")
 local subagent_create = require("pide.ui.subagent_create")
 local tab_session = require("pide.ui.tab_session")
 local tabline = require("pide.ui.tabline")
@@ -38,6 +39,7 @@ function M.reset()
   plan_view.reset()
   thread_tree.reset()
   view_stack.reset()
+  shelf.reset()
   nav.reset()
   floats.reset()
   views.reset()
@@ -66,7 +68,12 @@ function M._click_model_picker()
 end
 
 function M._click_queue_shelf()
-  return nav.toggle_queue_shelf()
+  return shelf.toggle()
+end
+
+function M._click_shelf_page(arg)
+  local page = arg == 2 and "background" or "queue"
+  return shelf.switch_page(page)
 end
 
 function M._click_comments()
@@ -97,6 +104,7 @@ local function copy_panel_snapshot(st)
   return {
     win = st.win,
     buf = st.buf,
+    page = st.page,
   }
 end
 
@@ -223,16 +231,64 @@ function M.current_nav(tab)
 end
 
 M.is_nav_open = nav.is_nav_open
-M.on_nav_toggle = nav.on_toggle
-M.open_queue_shelf = nav.open_queue_shelf
-M.close_queue_shelf = nav.close_queue_shelf
-M.toggle_queue_shelf = nav.toggle_queue_shelf
+
+---@param fn fun(ev: { kind: "nav"|"shelf", open: boolean, tab: integer })
+---@return fun() unsubscribe
+function M.on_nav_toggle(fn)
+  local unsub_nav = nav.on_toggle(fn)
+  local unsub_shelf = shelf.on_toggle(fn)
+  return function()
+    unsub_nav()
+    unsub_shelf()
+  end
+end
+
+---@param opts? { page?: "queue"|"background" }
+---@return table|nil, string|nil
+function M.open_queue_shelf(opts)
+  local st, err = shelf.open(opts or { page = "queue" })
+  if not st then
+    return nil, err
+  end
+  return copy_panel_snapshot(st), nil
+end
+
+---@return table|nil
+function M.open_background_shelf()
+  return copy_panel_snapshot(shelf.open_background())
+end
+
+M.close_queue_shelf = shelf.close
+
+---@param opts? { page?: "queue"|"background" }
+---@return table|nil, string|nil
+function M.toggle_queue_shelf(opts)
+  local st, err = shelf.toggle(opts)
+  if not st then
+    return nil, err
+  end
+  return copy_panel_snapshot(st), nil
+end
+
+---@param page? "queue"|"background"
+---@param tab? integer
+---@return table|nil, string|nil
+function M.switch_shelf_page(page, tab)
+  local st, err = shelf.switch_page(page, tab)
+  if not st then
+    return nil, err
+  end
+  return copy_panel_snapshot(st), nil
+end
 
 ---@param tab? integer
 ---@return table|nil
 function M.current_queue_shelf(tab)
-  return copy_panel_snapshot(nav.current_queue_shelf(tab))
+  return copy_panel_snapshot(shelf.current(tab))
 end
+
+M.current_shelf = M.current_queue_shelf
+M.current_shelf_page = shelf.current_page
 M.push_view = view_stack.push_view
 M.pop_view = view_stack.pop_view
 M.drop_view_frame = view_stack.drop_frame

@@ -681,8 +681,8 @@
       <h3>1. 键位作用域边界（绝不污染原生 Vim 操作符） <span>PRD §14.1, §14.6</span></h3>
       <table class="tbl">
         <tr><th>Buffer 类型</th><th>允许的键位形式</th><th>禁止事项与作用域边界</th></tr>
-        <tr><td><strong>可编辑代码 / Diff / Plan Buffer</strong></td><td>仅注册 <code>&lt;leader&gt;a…</code> 11 项前缀命令（<code>s/S</code> 合算为 10 项）：<code>c</code> 评论、<code>a</code> 打开 Thread、<code>s/S</code> 选区快问（Follow-up/Steer）、<code>r</code> 评论栏、<code>l</code> 左导航、<code>q</code> Queue Shelf、<code>t</code> Thread Tree、<code>m</code> Merge、<code>M</code> 模型、<code>p</code> 打开 Plan doc；窗口跳转沿用原生 <code>&lt;C-w&gt;h/j/k/l</code>，Workspace 切换沿用原生 <code>gt/gT</code></td><td>严禁占用 <code>c/C</code>（修改）、<code>r</code>（替换）、<code>gd</code>（跳定义）、<code>gt</code>（切 Tabpage）、<code>gq/gw</code>（排版）</td></tr>
-        <tr><td><strong>pide 只读插件 Buffer / 浮窗</strong></td><td>按各自 Buffer 局部绑定短键：<br>• <b>Thread Buffer</b>：<code>j/k</code>、<code>v</code>、<code>Esc</code>、<code>i</code> 进 composer、<code>Tab</code> 切 Thread、<code>n</code> 新建、<code>f</code> Fork、<code>s</code> 拆分 skill、<code>m</code> Merge、<code>r</code> 撤回队首、<code>1/2</code> 评论栏（不绑 <code>q</code>，切页签即返回）<br>• <b>右侧评论 Dock</b>：<code>j/k</code> 移动、<code>Space</code> 勾选待发、<code>e</code> 编辑草稿/追加追问、<code>T</code> 发送目标、<code>s/S</code> 批量发送、<code>Enter</code> 定位原文件弹多轮对话浮窗、<code>t</code> 查看所属 Thread、<code>r/R</code> Resolved/Reopen、<code>d</code> 清理、<code>q</code> 收起<br>• <b>Queue Shelf</b>：<code>j/k</code>、<code>r</code> 撤回、<code>q</code> 收起<br>• <b>Thread Tree / Merge</b>：<code>j/k</code>、<code>&lt;CR&gt;/&lt;Space&gt;</code> 展开/折叠历史（Tree）、<code>p</code> 预览（Tree）、<code>f</code> Fork / <code>s</code> 子代理、<code>m</code> Merge、<code>q</code> 栈式返回</td><td>浮窗（评论查看、评论草稿/追问、Merge 摘要、发送目标、模型选择、选区快问）均支持纯键盘闭环；不设工作区选择器浮窗</td></tr>
+        <tr><td><strong>可编辑代码 / Diff / Plan Buffer</strong></td><td>仅注册 <code>&lt;leader&gt;a…</code> 11 项前缀命令（<code>s/S</code> 合算为 10 项）：<code>c</code> 评论、<code>a</code> 打开 Thread、<code>s/S</code> 选区快问（Follow-up/Steer）、<code>r</code> 评论栏、<code>l</code> 左导航、<code>q</code> 底部 Shelf（Queue ⇄ Background）、<code>t</code> Thread Tree、<code>m</code> Merge、<code>M</code> 模型、<code>p</code> 打开 Plan doc；窗口跳转沿用原生 <code>&lt;C-w&gt;h/j/k/l</code>，Workspace 切换沿用原生 <code>gt/gT</code></td><td>严禁占用 <code>c/C</code>（修改）、<code>r</code>（替换）、<code>gd</code>（跳定义）、<code>gt</code>（切 Tabpage）、<code>gq/gw</code>（排版）</td></tr>
+        <tr><td><strong>pide 只读插件 Buffer / 浮窗</strong></td><td>按各自 Buffer 局部绑定短键：<br>• <b>Thread Buffer</b>：<code>j/k</code>、<code>v</code>、<code>Esc</code>、<code>i</code> 进 composer、<code>Tab</code> 切 Thread、<code>n</code> 新建、<code>f</code> Fork、<code>s</code> 拆分 skill、<code>m</code> Merge、<code>r</code> 撤回队首、<code>1/2</code> 评论栏（不绑 <code>q</code>，切页签即返回）<br>• <b>右侧评论 Dock</b>：<code>j/k</code> 移动、<code>Space</code> 勾选待发、<code>e</code> 编辑草稿/追加追问、<code>T</code> 发送目标、<code>s/S</code> 批量发送、<code>Enter</code> 定位原文件弹多轮对话浮窗、<code>t</code> 查看所属 Thread、<code>r/R</code> Resolved/Reopen、<code>d</code> 清理、<code>q</code> 收起<br>• <b>底部 Shelf（Queue ⇄ Background）</b>：<code>j/k</code>、<code>Tab</code>（或 <code>1/2</code>）切页、<code>r</code> 撤回（Queue）、<code>Enter</code> 查看日志 / <code>X</code> 停止（Background）、<code>q</code>/<code>Esc</code> 收起<br>• <b>Thread Tree / Merge</b>：<code>j/k</code>、<code>&lt;CR&gt;/&lt;Space&gt;</code> 展开/折叠历史（Tree）、<code>p</code> 预览（Tree）、<code>f</code> Fork / <code>s</code> 子代理、<code>m</code> Merge、<code>q</code> 栈式返回</td><td>浮窗（评论查看、评论草稿/追问、Merge 摘要、发送目标、模型选择、选区快问）均支持纯键盘闭环；不设工作区选择器浮窗</td></tr>
       </table>
     </div>
 
@@ -719,7 +719,7 @@
         <tr><td><strong>Dock 摘要</strong></td><td>所有屏幕尺寸均使用可切换的右侧 Dock（<code>&lt;Space&gt;ar</code>）；每条仅显示行号、截断原文引用、最新摘要与状态，不显示 Comment ID。移动选择不自动跳转。</td></tr>
         <tr><td><strong>确认后浮窗展示多轮对话</strong></td><td>按 <code>Enter</code> 后复用已打开的原文窗口，或在主工作区打开原文（不覆盖 <code>[+]</code> 未保存窗口）并跳转；在评论行附近以统一 <code>minimal</code> 浮窗展示多轮「用户 / Agent」对话（内部 wrap），<strong>不使用 <code>virt_lines</code> 承载评论正文</strong>。</td></tr>
         <tr><td><strong>保留与清理</strong></td><td>Resolved 折叠保留且后续不再发送，可 <code>R</code> Reopen；Dismissed（<code>d</code>）才清理锚点。Dock 中 <code>q</code> 收起面板并归还焦点。</td></tr>
-        <tr><td><strong>底部 Shelf</strong></td><td><code>&lt;Space&gt;aq</code> 仅承载当前 Thread 的 Queue（<code>r</code> 撤回），不承载 Comments；诊断与终端直接复用 Neovim 原生能力。</td></tr>
+        <tr><td><strong>底部 Shelf</strong></td><td><code>&lt;Space&gt;aq</code> 承载 Queue（<code>pide://queue/&lt;tab&gt;</code>，<code>r</code> 撤回）⇄ Background（<code>pide://background/&lt;tab&gt;</code>，<code>Enter</code> 查看有界日志、<code>X</code> 停止）双页，按 <code>Tab</code>（或 <code>1/2</code>）切页，<code>:PideBackground</code> 直达 Background 页；不承载 Comments。</td></tr>
         <tr><td><strong>winbar 约束</strong></td><td>winbar 为单行文本（<code>%@</code> 可点击段），操作段控制数量，低频操作收入 <code>⋯</code> 菜单或 <code>&lt;leader&gt;a</code> 前缀键；专用面板统一启用 <code>winfixbuf = true</code>。</td></tr>
       </table>
     </div>
@@ -998,6 +998,10 @@ function initState() {
     shelfOpen: false,
     shelfTab: "queue",
     shelfIdx: 0,
+    backgroundTasks: [
+      { id: "bg-1", status: "running", exitCode: null, reason: "watch unit tests", command: "make test", logPath: ".pide/background/bg-1.log" },
+      { id: "bg-2", status: "completed", exitCode: 0, reason: "lint check", command: "make check", logPath: ".pide/background/bg-2.log" }
+    ],
     commentTargetId: "current",
 
     centerMode: "code",
@@ -2823,23 +2827,41 @@ function renderShelf() {
   const shelf = document.getElementById("tuiShelf");
   shelf.classList.toggle("hidden", !state.shelfOpen);
   if (!state.shelfOpen) return;
-  state.shelfTab = "queue";
+  if (state.shelfTab !== "queue" && state.shelfTab !== "background") state.shelfTab = "queue";
 
-  const items = [
+  const queueItems = [
     ...state.queue.steering.map((it, idx) => ({ ...it, lane: "steering", idx, label: "下一步插话" })),
     ...state.queue.followUp.map((it, idx) => ({ ...it, lane: "followUp", idx, label: "后续排队" }))
   ];
-  const rowsHtml = items.length ? items.map((it, i) => `
-    <div class="vlist-row ${state.shelfIdx === i ? "selected" : ""}" onclick="state.focusedPane='shelf'; state.shelfIdx=${i}; render();">
-      <div><span class="tag tag-foam">${it.label}</span> <span style="margin-left:6px;">${esc(it.text)}</span></div>
-      <span class="wb-seg accent" onclick="event.stopPropagation(); withdrawQueueItem('${it.lane}', ${it.idx})">r 撤回</span>
-    </div>
-  `).join("") : `<div style="padding:8px 12px; color:var(--muted);">当前无待消费的排队消息（系统通道 queue.system 独立保留 [Phase 2]）</div>`;
+  const bgTasks = state.backgroundTasks || [];
 
+  let rowsHtml;
+  if (state.shelfTab === "background") {
+    rowsHtml = bgTasks.length ? bgTasks.map((t, i) => `
+      <div class="vlist-row ${state.shelfIdx === i ? "selected" : ""}" onclick="state.focusedPane='shelf'; state.shelfIdx=${i}; render();">
+        <div>
+          <span class="tag ${t.status === "running" ? "tag-foam" : "tag-dim"}">${esc(t.status)}</span>
+          <span style="margin-left:6px;">${esc(t.id)}${t.exitCode !== null ? ` · exit=${t.exitCode}` : ""} · ${esc(t.reason)} · ${esc(t.logPath)}</span>
+        </div>
+        ${t.status === "running" ? `<span class="wb-seg accent" onclick="event.stopPropagation(); state.backgroundTasks[${i}].status='stopped'; render();">X 停止</span>` : ""}
+      </div>
+    `).join("") : `<div style="padding:8px 12px; color:var(--muted);">(no background tasks)</div>`;
+  } else {
+    rowsHtml = queueItems.length ? queueItems.map((it, i) => `
+      <div class="vlist-row ${state.shelfIdx === i ? "selected" : ""}" onclick="state.focusedPane='shelf'; state.shelfIdx=${i}; render();">
+        <div><span class="tag tag-foam">${it.label}</span> <span style="margin-left:6px;">${esc(it.text)}</span></div>
+        <span class="wb-seg accent" onclick="event.stopPropagation(); withdrawQueueItem('${it.lane}', ${it.idx})">r 撤回</span>
+      </div>
+    `).join("") : `<div style="padding:8px 12px; color:var(--muted);">当前无待消费的排队消息（系统通道 queue.system 独立保留）</div>`;
+  }
+
+  const uriLabel = state.shelfTab === "background" ? "pide://background/1" : "pide://queue/1";
   shelf.innerHTML = `
     <div class="shelf-header" onclick="state.focusedPane='shelf'; render();">
       <div style="display:flex; gap:12px; align-items:center;">
-        <span style="color:var(--rose);">排队消息 (${items.length})</span>
+        <span class="wb-seg ${state.shelfTab === "queue" ? "active" : ""}" onclick="event.stopPropagation(); state.shelfTab='queue'; state.shelfIdx=0; render();">${state.shelfTab === "queue" ? "[Queue]" : "Queue"} (${queueItems.length})</span>
+        <span class="wb-seg ${state.shelfTab === "background" ? "active" : ""}" onclick="event.stopPropagation(); state.shelfTab='background'; state.shelfIdx=0; render();">${state.shelfTab === "background" ? "[Background]" : "Background"} (${bgTasks.length})</span>
+        <span style="color:var(--muted); font-size:11px;">${uriLabel} · Tab 切页</span>
       </div>
       <span class="wb-seg" onclick="event.stopPropagation(); toggleShelf()">q 收起</span>
     </div>
@@ -2886,7 +2908,7 @@ function renderLeaderGuide() {
     : `<div class="leader-guide-title">Space a</div>
        <div class="leader-guide-grid">
          <span><b>c</b> 评论</span><span><b>a</b> 打开Thread</span><span><b>s/S</b> 发送/Steer</span>
-         <span><b>r</b> 评论栏</span><span><b>l</b> 左导航</span><span><b>q</b> Queue</span>
+         <span><b>r</b> 评论栏</span><span><b>l</b> 左导航</span><span><b>q</b> Shelf</span>
          <span><b>t</b> Thread Tree</span><span><b>m</b> Merge</span><span><b>M</b> 模型</span>
        </div>`;
 }
@@ -3120,7 +3142,7 @@ document.addEventListener("keydown", (e) => {
     if (e.key === "c") openCommentCreator(true);
     else if (e.key === "s") sendFromCode(false);
     else if (e.key === "S") sendFromCode(true);
-    else if (e.key === "q") toggleShelf("queue");
+    else if (e.key === "q") toggleShelf();
     else if (e.key === "t") openThreadTree();
     else if (e.key === "m") openMergeView();
     else if (e.key === "M") openModelFloat();
@@ -3146,6 +3168,15 @@ document.addEventListener("keydown", (e) => {
 
   // 4. Plugin Read-Only Buffers ONLY: local short keys (j/k/Space/Enter/p/t/r/d/q)
   if (state.focusedPane === "shelf" && state.shelfOpen) {
+    if (e.key === "Tab") {
+      e.preventDefault();
+      state.shelfTab = state.shelfTab === "queue" ? "background" : "queue";
+      state.shelfIdx = 0;
+      render();
+      return;
+    }
+    if (e.key === "1") { state.shelfTab = "queue"; state.shelfIdx = 0; render(); return; }
+    if (e.key === "2") { state.shelfTab = "background"; state.shelfIdx = 0; render(); return; }
     if (state.shelfTab === "queue") {
       const total = state.queue.steering.length + state.queue.followUp.length;
       if (e.key === "j") { state.shelfIdx = Math.min(Math.max(0, total - 1), state.shelfIdx + 1); render(); }
@@ -3153,8 +3184,16 @@ document.addEventListener("keydown", (e) => {
       else if (e.key === "r" && total > 0) {
         if (state.shelfIdx < state.queue.steering.length) withdrawQueueItem("steering", state.shelfIdx);
         else withdrawQueueItem("followUp", state.shelfIdx - state.queue.steering.length);
-      } else if (e.key === "q") { toggleShelf(); }
-    } else if (e.key === "q") { toggleShelf(); }
+      } else if (e.key === "q" || e.key === "Escape") { toggleShelf(); }
+    } else {
+      const total = (state.backgroundTasks || []).length;
+      if (e.key === "j") { state.shelfIdx = Math.min(Math.max(0, total - 1), state.shelfIdx + 1); render(); }
+      else if (e.key === "k") { state.shelfIdx = Math.max(0, state.shelfIdx - 1); render(); }
+      else if (e.key === "X" && total > 0 && state.backgroundTasks[state.shelfIdx].status === "running") {
+        state.backgroundTasks[state.shelfIdx].status = "stopped";
+        render();
+      } else if (e.key === "q" || e.key === "Escape") { toggleShelf(); }
+    }
     return;
   }
 

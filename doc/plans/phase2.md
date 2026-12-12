@@ -720,7 +720,7 @@ buffer-local 键（现有键位已核实，新增键均未占用）：
 | Thread buffer | `i` `<Tab>` `<S-Tab>` `n` `f` `r` `<CR>` `gf` `.` | `a` 附加/管理 prompt 图片（B1-7）；`P` 打开 plan 视图；`s` 拆分 skill 派生子代理；`X` 停止选中 thread 的 run | B1-7 / B3-0 / B2-7 / B2-5 |
 | Thread Tree | `j` `k` `<Down>` `<Up>` `p` `f` `m` `q` `<Esc>` | `<CR>` / `<Space>` 展开/折叠历史节点；`f` 改为任意节点 fork；`s` 历史节点派生子代理；`X` 停止 | B1-3 / B2-7 / B2-5 |
 | 左导航 Threads | `<CR>` | `X` 停止选中 thread 的 run | B2-5 |
-| Queue Shelf | `r` | `<Tab>` Queue ⇄ Background 切页 | B3-6 |
+| Shelf（Queue ⇄ Background） | `r`（Queue） | `<Tab>` / `1` / `2` Queue ⇄ Background 切页；`<CR>` 查看有界日志、`X` 停止任务（Background） | B3-6 |
 | Comment Dock | `<Space>` `e` `T` `s` `S` `<CR>` `t` `r` `R` `d` | `a` 用选中评论 / review finding 打开统一子代理创建浮窗 | B2-7 / B2-8 |
 | `:PideReview` 只读 diff 窗格 | `q` `<Tab>` `]f` `[f` | `a` 为当前光标或选中的 review finding 打开修复子代理创建浮窗 | B2-8 |
 | plan 视图（主区域） | — | `j` `k` `<Down>` `<Up>` 移动；`g` 编辑目标；`a` 新增结构化条目；`A` 新增 loose 条目；`e` 编辑选中条目；`c` 编辑完成条件；`x` 选择状态；`b` 编辑 `blocked_by`；`m` 在 `items`/`loose` 间移动；`d` 删除条目；`s` 经统一创建浮窗派发选中条目为子代理；`S` 经统一创建浮窗并行派发所有无阻塞条目；`q` `<Esc>` 返回 | B3-0 |
