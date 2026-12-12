@@ -199,13 +199,28 @@ function M.open_anchored(opts)
   return M.open(opts)
 end
 
+---@class PidePickerItem
+---@field label string
+---@field header? boolean
+---@field key? string
+
 ---@class PidePickerOpts
 ---@field title? string
 ---@field footer? string
----@field items table[]
+---@field items PidePickerItem[]
 ---@field width? integer
 ---@field on_select fun(item: table)
 ---@field on_cancel? fun()
+
+local RESERVED_PICKER_KEYS = {
+  j = true,
+  k = true,
+  q = true,
+  ["<CR>"] = true,
+  ["<Esc>"] = true,
+  ["<Down>"] = true,
+  ["<Up>"] = true,
+}
 
 ---@param opts PidePickerOpts
 ---@return table handle
@@ -249,19 +264,22 @@ function M.open_picker(opts)
     list.move_cursor(handle.win, selectable, delta)
   end
 
-  local function confirm()
-    if not handle.is_open() then
-      return
-    end
-    local row = vim.api.nvim_win_get_cursor(handle.win)[1]
-    local item = items[row]
-    if not item or item.header then
+  local function select_item(item)
+    if not handle.is_open() or not item or item.header then
       return
     end
     handle.close({ restore_focus = true })
     if type(opts.on_select) == "function" then
       opts.on_select(item)
     end
+  end
+
+  local function confirm()
+    if not handle.is_open() then
+      return
+    end
+    local row = vim.api.nvim_win_get_cursor(handle.win)[1]
+    select_item(items[row])
   end
 
   local function cancel()
@@ -287,6 +305,19 @@ function M.open_picker(opts)
   vim.keymap.set("n", "<CR>", confirm, map_opts)
   vim.keymap.set("n", "<Esc>", cancel, map_opts)
   vim.keymap.set("n", "q", cancel, map_opts)
+
+  for _, item in ipairs(items) do
+    if
+      not item.header
+      and type(item.key) == "string"
+      and item.key ~= ""
+      and not RESERVED_PICKER_KEYS[item.key]
+    then
+      vim.keymap.set("n", item.key, function()
+        select_item(item)
+      end, map_opts)
+    end
+  end
 
   handle.confirm = confirm
   handle.move = move_selection

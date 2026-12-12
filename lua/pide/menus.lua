@@ -1,4 +1,4 @@
---- Thread-scoped Model/Thinking picker (`<leader>aM`) and winbar `⋯` actions menu.
+--- Thread-scoped Model/Thinking picker (`<leader>aM`) and extensible winbar `⋯` actions menu.
 local thread = require("pide.thread")
 local ui = require("pide.ui")
 local util = require("pide.util")
@@ -6,13 +6,33 @@ local util = require("pide.util")
 local M = {}
 
 M.THINKING_LEVELS = thread.THINKING_LEVELS
-local custom_actions = {}
 
----@param name string
----@param fn fun(ctx?: table)
-function M.register_action(name, fn)
-  custom_actions[name] = fn
-end
+---@class PideMenuContext
+---@field thread_id? string
+---@field thread? table
+
+---@class PideMenuItemSpec
+---@field id string
+---@field label string
+---@field key? string
+---@field group? string
+---@field order? number
+---@field when? fun(ctx: PideMenuContext): boolean
+---@field handler fun(ctx: PideMenuContext)
+
+local GROUP_ORDER = {
+  thread = 10,
+  run = 20,
+  view = 30,
+  subagents = 40,
+  review = 50,
+  workspace = 60,
+  pr = 70,
+  other = 100,
+}
+
+local items_by_id = {}
+local item_seq = 0
 
 ---@param thread_id? string
 ---@return table|nil, string|nil
@@ -86,86 +106,233 @@ local function run_prompt_action(tid, label, fn)
   })
 end
 
-local BUILTIN_MORE_HANDLERS = {
-  new_thread = function()
-    ui.open_thread(nil, { create_new = true })
-  end,
-  fork = function(tid)
-    ui.fork_and_open(tid)
-  end,
-  merge = function()
-    require("pide.merge").open_wizard()
-  end,
-  thread_tree = function(tid)
-    ui.open_thread_tree({ thread_id = tid })
-  end,
-  model = function(tid)
-    M.open_model_picker(tid)
-  end,
-  compact = function(tid)
-    if not tid then
-      util.notify("No active Thread", vim.log.levels.WARN)
-      return
+---@param spec PideMenuItemSpec
+function M.register_item(spec)
+  assert(type(spec) == "table", "menu item spec must be a table")
+  assert(type(spec.id) == "string" and spec.id ~= "", "menu item id must be a non-empty string")
+  assert(
+    type(spec.label) == "string" and spec.label ~= "",
+    "menu item label must be a non-empty string"
+  )
+  assert(type(spec.handler) == "function", "menu item handler must be a function")
+  assert(
+    spec.key == nil or (type(spec.key) == "string" and spec.key ~= ""),
+    "menu item key must be nil or a non-empty string"
+  )
+  assert(
+    spec.group == nil or (type(spec.group) == "string" and spec.group ~= ""),
+    "menu item group must be nil or a non-empty string"
+  )
+  assert(spec.order == nil or type(spec.order) == "number", "menu item order must be a number")
+  assert(spec.when == nil or type(spec.when) == "function", "menu item when must be a function")
+
+  local existing = items_by_id[spec.id]
+  local seq = existing and existing.seq or (item_seq + 1)
+  if not existing then
+    item_seq = seq
+  end
+
+  items_by_id[spec.id] = {
+    id = spec.id,
+    key = spec.key,
+    label = spec.label,
+    group = spec.group or "other",
+    order = spec.order or 1000,
+    when = spec.when,
+    handler = spec.handler,
+    seq = seq,
+  }
+end
+
+---@param spec PideMenuItemSpec
+function M.register_action(spec)
+  M.register_item(spec)
+end
+
+local function register_default_items()
+  local defaults = {
+    {
+      id = "new_thread",
+      label = "New Thread",
+      group = "thread",
+      order = 10,
+      handler = function()
+        ui.open_thread(nil, { create_new = true })
+      end,
+    },
+    {
+      id = "fork",
+      label = "Fork from current node",
+      group = "thread",
+      order = 20,
+      handler = function(ctx)
+        ui.fork_and_open(ctx.thread_id)
+      end,
+    },
+    {
+      id = "merge",
+      label = "Merge handoff",
+      group = "thread",
+      order = 30,
+      handler = function()
+        require("pide.merge").open_wizard()
+      end,
+    },
+    {
+      id = "steer",
+      label = "Steer active run",
+      group = "run",
+      order = 10,
+      handler = function(ctx)
+        run_prompt_action(ctx.thread_id, "Steer", function(id, text)
+          return thread.send(id, text, { steer = true })
+        end)
+      end,
+    },
+    {
+      id = "interrupt",
+      label = "Interrupt & re-prompt",
+      group = "run",
+      order = 20,
+      handler = function(ctx)
+        run_prompt_action(ctx.thread_id, "Interrupt", function(id, text)
+          return thread.interrupt(id, text)
+        end)
+      end,
+    },
+    {
+      id = "compact",
+      label = "Compact context",
+      group = "run",
+      order = 30,
+      handler = function(ctx)
+        local tid = ctx.thread_id
+        if not tid then
+          util.notify("No active Thread", vim.log.levels.WARN)
+          return
+        end
+        local res, err = thread.compact(tid)
+        if not res then
+          util.notify("Compact failed: " .. tostring(err), vim.log.levels.WARN)
+          return
+        end
+        ui.sync_composer(tid)
+        ui.refresh_winbars()
+      end,
+    },
+    {
+      id = "thread_tree",
+      label = "Thread Tree",
+      group = "view",
+      order = 10,
+      handler = function(ctx)
+        ui.open_thread_tree({ thread_id = ctx.thread_id })
+      end,
+    },
+    {
+      id = "model",
+      label = "Switch Model / Thinking",
+      group = "view",
+      order = 20,
+      handler = function(ctx)
+        M.open_model_picker(ctx.thread_id)
+      end,
+    },
+  }
+  for _, spec in ipairs(defaults) do
+    M.register_item(spec)
+  end
+end
+
+local function compare_items(a, b)
+  local ga = GROUP_ORDER[a.group] or 100
+  local gb = GROUP_ORDER[b.group] or 100
+  if ga ~= gb then
+    return ga < gb
+  end
+  if a.group ~= b.group then
+    return a.group < b.group
+  end
+  if a.order ~= b.order then
+    return a.order < b.order
+  end
+  if a.seq ~= b.seq then
+    return a.seq < b.seq
+  end
+  return a.id < b.id
+end
+
+local function is_visible(item, ctx)
+  if item.when == nil then
+    return true
+  end
+  local ok, visible = pcall(item.when, ctx)
+  return ok and not not visible
+end
+
+local function resolve_items(ctx)
+  local visible = {}
+  for _, item in pairs(items_by_id) do
+    if is_visible(item, ctx) then
+      table.insert(visible, item)
     end
-    local res, err = thread.compact(tid)
-    if not res then
-      util.notify("Compact failed: " .. tostring(err), vim.log.levels.WARN)
-      return
-    end
-    ui.sync_composer(tid)
-    ui.refresh_winbars()
-  end,
-  steer = function(tid)
-    run_prompt_action(tid, "Steer", function(id, text)
-      return thread.send(id, text, { steer = true })
-    end)
-  end,
-  interrupt = function(tid)
-    run_prompt_action(tid, "Interrupt", function(id, text)
-      return thread.interrupt(id, text)
-    end)
-  end,
-}
+  end
+  table.sort(visible, compare_items)
+  return visible
+end
+
+---@param ctx? PideMenuContext
+---@return table[]
+function M.list_items(ctx)
+  local out = {}
+  for _, item in ipairs(resolve_items(ctx or {})) do
+    table.insert(out, {
+      id = item.id,
+      key = item.key,
+      label = item.label,
+      group = item.group,
+      order = item.order,
+    })
+  end
+  return out
+end
 
 ---@param thread_id? string
 ---@return table|nil, string|nil
 function M.open_more_menu(thread_id)
   local th = ui.resolve_active_thread({ thread_id = thread_id })
   local tid = th and th.id or nil
-  local items = {
-    { id = "new_thread", label = "New Thread" },
-    { id = "fork", label = "Fork from current node" },
-    { id = "merge", label = "Merge handoff" },
-    { id = "steer", label = "Steer active run" },
-    { id = "interrupt", label = "Interrupt & re-prompt" },
-    { id = "compact", label = "Compact context" },
-    { id = "thread_tree", label = "Thread Tree" },
-    { id = "model", label = "Switch Model / Thinking" },
-  }
+  local ctx = { thread_id = tid, thread = th }
+  local resolved = resolve_items(ctx)
+  local picker_items = {}
+  for _, item in ipairs(resolved) do
+    local display = item.key and string.format("[%s] %s", item.key, item.label) or item.label
+    table.insert(picker_items, {
+      id = item.id,
+      key = item.key,
+      label = display,
+      group = item.group,
+      _entry = item,
+    })
+  end
 
   return ui.floats.open_picker({
     title = "Thread Actions (⋯)",
     footer = "j/k move · Enter run · Esc close",
-    items = items,
+    items = picker_items,
     on_select = function(item)
-      local custom = custom_actions[item.id]
-      if type(custom) == "function" then
-        custom({ thread_id = tid })
-        return
-      end
-      local builtin = BUILTIN_MORE_HANDLERS[item.id]
-      if builtin then
-        builtin(tid)
-      else
-        util.notify("Action not registered yet: " .. item.label, vim.log.levels.INFO)
-      end
+      item._entry.handler(ctx)
     end,
   }),
     nil
 end
 
 function M.reset()
-  custom_actions = {}
+  items_by_id = {}
+  item_seq = 0
+  register_default_items()
 end
+
+register_default_items()
 
 return M
