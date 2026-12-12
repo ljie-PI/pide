@@ -1,6 +1,7 @@
 local tests_dir = vim.fn.fnamemodify(debug.getinfo(1, "S").source:gsub("^@", ""), ":p:h")
 local helpers = dofile(tests_dir .. "/helpers.lua")
 
+local comments = require("pide.comments")
 local keys = require("pide.keys")
 local menus = require("pide.menus")
 local thread = require("pide.thread")
@@ -594,7 +595,7 @@ test(
 
 test("plan view opens via Thread P, :PidePlan, toggle_plan_view, and actions menu", function()
   with_workspace("plan-view-entry", function(ws)
-    assert(#keys.LEADER_ITEMS == 10)
+    assert(#keys.LEADER_ITEMS == 11)
 
     local th = assert(thread.create({ ws_id = ws.id, title = "EntryThread" }))
     assert(ui.open_thread(th.id))
@@ -1320,6 +1321,527 @@ test("nudge_plan enforces run-binding gate", function()
     assert(thread.unbind_run("run-gate-2"))
   end)
 end)
+
+local function find_line_containing(buf, needle)
+  for idx, line in ipairs(vim.api.nvim_buf_get_lines(buf, 0, -1, false)) do
+    if line:find(needle, 1, true) then
+      return idx
+    end
+  end
+  return nil
+end
+
+test("plan doc auto-generates on turn end", function()
+  with_workspace("plan-doc-auto", function(ws)
+    local sync_events = {}
+    thread.on_event(function(ev)
+      if ev.type == "plan_doc_synced" then
+        table.insert(sync_events, ev)
+      end
+    end)
+
+    local th = assert(thread.create({
+      ws_id = ws.id,
+      title = "DocSyncThread",
+      provider = "mock-provider",
+      model = "mock-sonnet",
+      thinking = "high",
+    }))
+    assert(thread.set_plan(
+      th.id,
+      thread.new_plan({
+        goal = "Deliver plan docs",
+        items = {
+          { id = "p1", title = "Generate markdown", status = "in_progress" },
+          { id = "p2", title = "Anchor comments", status = "pending", blocked_by = { "p1" } },
+        },
+      })
+    ))
+
+    local abs_path, rel_path = thread.plan_doc_path(th.id)
+    assert(rel_path == ".pide/plans/" .. th.id .. ".md")
+    assert(vim.fn.filereadable(abs_path) == 0)
+
+    assert(thread.send(th.id, "planning turn 1"))
+    helpers.wait_for(function()
+      return (th.status == "idle" or th.status == "unread") and #th.messages >= 2
+    end, 4000)
+
+    assert(#sync_events == 1 and sync_events[1].revision == 1)
+    assert(vim.fn.filereadable(abs_path) == 1)
+    local rev1_text = helpers.read_file(abs_path)
+    local rev1_hash = vim.fn.sha256(rev1_text)
+    assert(th.plan_doc_revision == 1 and th.plan_doc_hash == rev1_hash)
+    assert(#th.plan_doc_history == 1 and th.plan_doc_history[1].doc_hash == rev1_hash)
+    assert(rev1_text:find("Deliver plan docs", 1, true) ~= nil)
+    assert(rev1_text:find("[p1] Generate markdown", 1, true) ~= nil)
+  end)
+end)
+
+test("plan doc skips regeneration when plan is unchanged", function()
+  with_workspace("plan-doc-skip-unchanged", function(ws)
+    local sync_events = {}
+    thread.on_event(function(ev)
+      if ev.type == "plan_doc_synced" then
+        table.insert(sync_events, ev)
+      end
+    end)
+
+    local th = assert(thread.create({
+      ws_id = ws.id,
+      title = "DocSkipThread",
+      provider = "mock-provider",
+      model = "mock-sonnet",
+      thinking = "high",
+    }))
+    assert(thread.set_plan(
+      th.id,
+      thread.new_plan({
+        goal = "Stable plan",
+        items = { { id = "p1", title = "Keep steady", status = "in_progress" } },
+      })
+    ))
+
+    assert(thread.send(th.id, "planning turn 1"))
+    helpers.wait_for(function()
+      return (th.status == "idle" or th.status == "unread") and #th.messages >= 2
+    end, 4000)
+    assert(#sync_events == 1)
+    local rev1_hash = th.plan_doc_hash
+
+    assert(thread.send(th.id, "no plan change turn 2"))
+    helpers.wait_for(function()
+      return (th.status == "idle" or th.status == "unread") and #th.messages >= 4
+    end, 4000)
+
+    assert(#sync_events == 1)
+    local skipped = assert(thread.sync_plan_doc(th.id))
+    assert(skipped.updated == false and skipped.doc_hash == rev1_hash)
+  end)
+end)
+
+test("plan doc tracks revision history across plan updates", function()
+  with_workspace("plan-doc-history", function(ws)
+    local sync_events = {}
+    thread.on_event(function(ev)
+      if ev.type == "plan_doc_synced" then
+        table.insert(sync_events, ev)
+      end
+    end)
+
+    local th = assert(thread.create({ ws_id = ws.id, title = "DocHistoryThread" }))
+    local p1 = assert(thread.set_plan(
+      th.id,
+      thread.new_plan({
+        goal = "Deliver plan docs",
+        items = { { id = "p1", title = "Generate markdown", status = "in_progress" } },
+      })
+    ))
+
+    local sync1 = assert(thread.sync_plan_doc(th.id))
+    local abs_path = assert(thread.plan_doc_path(th.id))
+    local rev1_hash = sync1.doc_hash
+
+    p1.goal = "Deliver plan docs v2"
+    p1.items[1].status = "done"
+    assert(thread.set_plan(th.id, p1, { expected_revision = 1 }))
+
+    local sync2 = assert(thread.sync_plan_doc(th.id))
+    assert(#sync_events == 2 and sync_events[2].revision == 2)
+    local rev2_text = helpers.read_file(abs_path)
+    local rev2_hash = vim.fn.sha256(rev2_text)
+    assert(sync2.updated == true and rev2_hash == sync2.doc_hash and rev2_hash ~= rev1_hash)
+    assert(th.plan_doc_revision == 2 and th.plan_doc_hash == rev2_hash)
+    assert(#th.plan_doc_history == 2)
+    assert(th.plan_doc_history[2].prev_doc_hash == rev1_hash)
+    assert(rev2_text:find("## Revision History", 1, true) ~= nil)
+    assert(rev2_text:find("rev 1: `" .. rev1_hash .. "`", 1, true) ~= nil)
+  end)
+end)
+
+test("sync_plan_doc rejects read-only workspaces", function()
+  with_workspace("plan-doc-readonly", function(ws)
+    local th = assert(thread.create({ ws_id = ws.id, title = "DocReadOnlyThread" }))
+    assert(thread.set_plan(
+      th.id,
+      thread.new_plan({
+        goal = "Read-only guard",
+        items = { { id = "p1", title = "Check guard", status = "pending" } },
+      })
+    ))
+
+    ws.store.read_only = true
+    local ro_res, ro_err = thread.sync_plan_doc(th.id, { force = true })
+    ws.store.read_only = false
+    assert(ro_res == nil and ro_err == "read_only")
+  end)
+end)
+
+test("<leader>ap opens active Thread plan doc tagged source_type plan", function()
+  with_workspace("plan-doc-leader-ap", function(ws)
+    local has_p = false
+    for _, item in ipairs(keys.LEADER_ITEMS) do
+      if item.key == "p" then
+        has_p = true
+        break
+      end
+    end
+    assert(has_p)
+
+    local th = assert(thread.create({ ws_id = ws.id, title = "PlanOne" }))
+    assert(thread.set_plan(
+      th.id,
+      thread.new_plan({
+        goal = "First doc",
+        items = { { id = "p1", title = "Review step one", status = "pending" } },
+      })
+    ))
+    local sync1 = assert(thread.sync_plan_doc(th.id))
+
+    assert(ui.open_thread(th.id))
+    keys.arm_leader_seq()
+    assert(keys.dispatch_key("p") == true)
+
+    local buf = vim.api.nvim_get_current_buf()
+    assert(vim.b[buf].pide_source_type == "plan")
+    local ctx = assert(workspace.resolve_buffer_context(buf))
+    assert(ctx.source_type == "plan" and ctx.file == sync1.rel_path)
+  end)
+end)
+
+test(":PidePlanReview <id> loads target Thread plan doc tagged source_type plan", function()
+  with_workspace("plan-doc-cmd-id", function(ws)
+    local th = assert(thread.create({ ws_id = ws.id, title = "PlanTwo" }))
+    assert(thread.set_plan(
+      th.id,
+      thread.new_plan({
+        goal = "Second doc",
+        items = { { id = "p1", title = "Review step two", status = "pending" } },
+      })
+    ))
+    local sync = assert(thread.sync_plan_doc(th.id))
+
+    vim.cmd("PidePlanReview " .. th.id)
+    local buf = vim.api.nvim_get_current_buf()
+    assert(vim.b[buf].pide_source_type == "plan")
+    local ctx = assert(workspace.resolve_buffer_context(buf))
+    assert(ctx.source_type == "plan" and ctx.file == sync.rel_path)
+  end)
+end)
+
+test(":PidePlanReview opens picker when multiple plan docs exist", function()
+  with_workspace("plan-doc-picker", function(ws)
+    local th1 = assert(thread.create({ ws_id = ws.id, title = "PlanOne" }))
+    assert(thread.set_plan(
+      th1.id,
+      thread.new_plan({
+        goal = "First doc",
+        items = { { id = "p1", title = "Review step one", status = "pending" } },
+      })
+    ))
+    local sync1 = assert(thread.sync_plan_doc(th1.id))
+
+    local th2 = assert(thread.create({ ws_id = ws.id, title = "PlanTwo" }))
+    assert(thread.set_plan(
+      th2.id,
+      thread.new_plan({
+        goal = "Second doc",
+        items = { { id = "p1", title = "Review step two", status = "pending" } },
+      })
+    ))
+    local sync2 = assert(thread.sync_plan_doc(th2.id))
+
+    vim.cmd("PidePlanReview")
+    select_picker_row(0)
+    local picked_buf = vim.api.nvim_get_current_buf()
+    local picked_ctx = assert(workspace.resolve_buffer_context(picked_buf))
+    assert(picked_ctx.source_type == "plan")
+    assert(picked_ctx.file == sync1.rel_path or picked_ctx.file == sync2.rel_path)
+  end)
+end)
+
+test(
+  "Plan comments capture .pide/plans path, source_type plan, and full doc_hash across round-trip",
+  function()
+    with_workspace("plan-comment-meta", function(ws, repo)
+      local th = assert(thread.create({ ws_id = ws.id, title = "CommentPlan" }))
+      assert(thread.set_plan(
+        th.id,
+        thread.new_plan({
+          goal = "Reviewable plan",
+          items = {
+            { id = "p1", title = "Validate schema", status = "pending" },
+            { id = "p2", title = "Ship review flow", status = "pending" },
+          },
+        })
+      ))
+      local synced = assert(thread.sync_plan_doc(th.id))
+
+      vim.cmd("PidePlanReview " .. th.id)
+      local plan_buf = vim.api.nvim_get_current_buf()
+      local target_line = assert(find_line_containing(plan_buf, "[p1] Validate schema"))
+      vim.api.nvim_win_set_cursor(0, { target_line, 0 })
+
+      keys.arm_leader_seq({ start_line = target_line, end_line = target_line })
+      assert(keys.dispatch_key("c") == true)
+      local editor = assert(comments.current_float())
+      vim.api.nvim_buf_set_lines(editor.buf, 0, -1, false, { "Clarify edge cases for p1" })
+      assert(comments.save_active_editor() == true)
+
+      local plan_comments = comments.list(ws.id, { source_type = "plan" })
+      assert(#plan_comments == 1)
+      local pc = plan_comments[1]
+      assert(pc.source_type == "plan")
+      assert(pc.file == synced.rel_path)
+      assert(pc.hash == vim.fn.sha256(pc.quote))
+      assert(pc.doc_hash == synced.doc_hash)
+      assert(pc.doc_hash ~= pc.hash)
+
+      local fc = assert(comments.create_comment({
+        ws_id = ws.id,
+        file = "app.lua",
+        start_line = 1,
+        end_line = 1,
+        text = "Regular file comment",
+      }))
+      assert(fc.source_type == "file" and fc.doc_hash == nil)
+
+      local pc_id, fc_id = pc.id, fc.id
+      ws.store:close()
+      helpers.reset_all_modules()
+
+      local ws2 = assert(workspace.open_default(repo, { silent = true }))
+      local restored = assert(comments.restore_workspace(ws2))
+      assert(#restored == 2)
+      local r_pc = assert(comments.get(pc_id, ws2.id))
+      local r_fc = assert(comments.get(fc_id, ws2.id))
+      assert(r_pc.source_type == "plan" and r_pc.file == synced.rel_path)
+      assert(r_pc.doc_hash == synced.doc_hash and r_pc.hash == pc.hash)
+      assert(vim.deep_equal(r_pc.snapshot, pc.snapshot))
+      assert(r_fc.source_type == "file" and r_fc.doc_hash == nil)
+    end)
+  end
+)
+
+test(
+  "updating plan doc relocates Plan comments, preserves snapshots, and marks edited lines outdated",
+  function()
+    with_workspace("plan-comment-relocate", function(ws)
+      local th = assert(thread.create({ ws_id = ws.id, title = "RelocatePlan" }))
+      local p1 = assert(thread.set_plan(
+        th.id,
+        thread.new_plan({
+          goal = "Iterative plan",
+          items = {
+            { id = "p1", title = "Build core", status = "pending" },
+            { id = "p2", title = "Add tests", status = "pending" },
+          },
+        })
+      ))
+      local sync1 = assert(thread.sync_plan_doc(th.id))
+
+      vim.cmd("PidePlanReview " .. th.id)
+      local plan_buf = vim.api.nvim_get_current_buf()
+      local p1_line = assert(find_line_containing(plan_buf, "[p1] Build core"))
+      local p2_line = assert(find_line_containing(plan_buf, "[p2] Add tests"))
+
+      local c_edit = assert(comments.create_comment({
+        ws_id = ws.id,
+        buf = plan_buf,
+        start_line = p1_line,
+        end_line = p1_line,
+        text = "Check core boundaries",
+      }))
+      local c_move = assert(comments.create_comment({
+        ws_id = ws.id,
+        buf = plan_buf,
+        start_line = p2_line,
+        end_line = p2_line,
+        text = "Cover relocation paths",
+      }))
+      local snap_edit = vim.deepcopy(c_edit.snapshot)
+      local snap_move = vim.deepcopy(c_move.snapshot)
+
+      p1.items = {
+        { id = "p0", title = "Scaffold module", status = "done", blocked_by = {}, steps = {} },
+        { id = "p1", title = "Build core v2", status = "in_progress", blocked_by = {}, steps = {} },
+        { id = "p2", title = "Add tests", status = "pending", blocked_by = {}, steps = {} },
+      }
+      assert(thread.set_plan(th.id, p1, { expected_revision = 1 }))
+      local sync2 = assert(thread.sync_plan_doc(th.id))
+      assert(sync2.updated == true and sync2.doc_hash ~= sync1.doc_hash)
+
+      local moved = assert(comments.get(c_move.id, ws.id))
+      local outdated = assert(comments.get(c_edit.id, ws.id))
+      assert(moved.anchor == "moved")
+      assert(moved.range.start_line == p2_line + 1 and moved.range.end_line == p2_line + 1)
+      assert(vim.deep_equal(moved.snapshot, snap_move))
+      assert(moved.doc_hash == sync1.doc_hash)
+
+      assert(outdated.anchor == "outdated")
+      assert(vim.deep_equal(outdated.snapshot, snap_edit))
+      assert(outdated.doc_hash == sync1.doc_hash)
+
+      local reloaded = helpers.buf_text(plan_buf)
+      assert(reloaded:find("[p0] Scaffold module", 1, true) ~= nil)
+      assert(reloaded:find("rev 1: `" .. sync1.doc_hash .. "`", 1, true) ~= nil)
+    end)
+  end
+)
+
+test("open_plan_review rejects path traversal and files outside .pide/plans/*.md", function()
+  with_workspace("plan-doc-containment", function(_, repo)
+    local readme = repo .. "/README.md"
+    vim.fn.writefile({ "# Readme" }, readme)
+    vim.fn.mkdir(repo .. "/.pide/plans", "p")
+    vim.fn.writefile({ "not markdown" }, repo .. "/.pide/plans/notes.txt")
+    local outside = vim.fn.tempname() .. ".md"
+    vim.fn.writefile({ "# Outside" }, outside)
+
+    local ok, err = pcall(function()
+      local r1, e1 = ui.open_plan_review({ path = "README.md" })
+      assert(r1 == nil and e1 ~= nil)
+
+      local r2, e2 = ui.open_plan_review({ path = ".pide/plans/../../README.md" })
+      assert(r2 == nil and e2 ~= nil)
+
+      local r3, e3 = ui.open_plan_review({ thread_id = "../../README.md" })
+      assert(r3 == nil and e3 ~= nil)
+
+      local r4, e4 = ui.open_plan_review({ path = ".pide/plans/notes.txt" })
+      assert(r4 == nil and e4 ~= nil)
+
+      local r5, e5 = ui.open_plan_review({ path = outside })
+      assert(r5 == nil and e5 ~= nil)
+
+      for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+        if vim.api.nvim_buf_is_valid(buf) then
+          local name = vim.api.nvim_buf_get_name(buf)
+          if name:find("README.md", 1, true) then
+            assert(vim.b[buf].pide_source_type ~= "plan")
+          end
+        end
+      end
+    end)
+    vim.fn.delete(outside)
+    assert(ok, err)
+  end)
+end)
+
+test("cross-workspace :PidePlanReview activates the target workspace tab", function()
+  with_workspace("plan-doc-cross-ws", function(ws1, _, ws_ctx)
+    local repo2 =
+      helpers.make_git_repo(ws_ctx.run_dir, "repo2", { files = { ["other.lua"] = { "return 2" } } })
+    local ws2 = assert(workspace.open_default(repo2, { silent = true }))
+    local th1 = assert(thread.create({ ws_id = ws1.id, title = "WS1Thread" }))
+    local th2 = assert(thread.create({ ws_id = ws2.id, title = "WS2Thread" }))
+    assert(thread.set_plan(
+      th2.id,
+      thread.new_plan({
+        goal = "Cross-ws plan",
+        items = { { id = "p1", title = "Review in ws2", status = "pending" } },
+      })
+    ))
+    local sync2 = assert(thread.sync_plan_doc(th2.id))
+
+    assert(workspace.switch(ws1.id))
+    assert(ui.open_thread(th1.id))
+    assert(assert(workspace.current()).id == ws1.id)
+
+    vim.cmd("PidePlanReview " .. th2.id)
+    assert(assert(workspace.current()).id == ws2.id)
+    local buf = vim.api.nvim_get_current_buf()
+    assert(vim.b[buf].pide_source_type == "plan")
+    assert(vim.b[buf].pide_ws_id == ws2.id)
+    local ctx = assert(workspace.resolve_buffer_context(buf))
+    assert(ctx.ws.id == ws2.id and ctx.source_type == "plan" and ctx.file == sync2.rel_path)
+  end)
+end)
+
+test(
+  "cross-workspace :PidePlanReview from regular file buffer switches to target workspace tab",
+  function()
+    with_workspace("plan-doc-cross-ws-code", function(ws1, repo1, ws_ctx)
+      local repo2 = helpers.make_git_repo(
+        ws_ctx.run_dir,
+        "repo2",
+        { files = { ["other.lua"] = { "return 2" } } }
+      )
+      local ws2 = assert(workspace.open_default(repo2, { silent = true }))
+      local th2 = assert(thread.create({ ws_id = ws2.id, title = "WS2Thread" }))
+      assert(thread.set_plan(
+        th2.id,
+        thread.new_plan({
+          goal = "Cross-ws plan from code buffer",
+          items = { { id = "p1", title = "Review in ws2", status = "pending" } },
+        })
+      ))
+      local sync2 = assert(thread.sync_plan_doc(th2.id))
+
+      assert(workspace.switch(ws1.id))
+      local opened = assert(workspace.open_file_safely(repo1 .. "/app.lua"))
+      local ws1_tab = vim.api.nvim_get_current_tabpage()
+      assert(assert(workspace.current()).id == ws1.id)
+      assert(ui.current_thread_windows() == nil and ui.view_stack_depth() == 0)
+
+      vim.cmd("PidePlanReview " .. th2.id)
+      assert(assert(workspace.current()).id == ws2.id)
+      assert(vim.api.nvim_get_current_tabpage() == ws2.tabpage)
+      assert(vim.api.nvim_get_current_tabpage() ~= ws1_tab)
+
+      local buf = vim.api.nvim_get_current_buf()
+      assert(vim.b[buf].pide_source_type == "plan")
+      assert(vim.b[buf].pide_ws_id == ws2.id)
+      local ctx = assert(workspace.resolve_buffer_context(buf))
+      assert(ctx.ws.id == ws2.id and ctx.source_type == "plan" and ctx.file == sync2.rel_path)
+
+      local ws1_wins = vim.api.nvim_tabpage_list_wins(ws1_tab)
+      assert(vim.api.nvim_win_get_buf(ws1_wins[1]) == opened.buf)
+    end)
+  end
+)
+
+test("Plan comment batch prompt includes .pide/plans path and full doc_hash", function()
+  with_workspace("plan-comment-prompt", function(ws)
+    local th = assert(thread.create({ ws_id = ws.id, title = "PromptFormatPlan" }))
+    assert(thread.set_plan(
+      th.id,
+      thread.new_plan({
+        goal = "Verify prompt metadata",
+        items = { { id = "p1", title = "Check full hash", status = "pending" } },
+      })
+    ))
+    local synced = assert(thread.sync_plan_doc(th.id))
+    assert(#synced.doc_hash == 64)
+
+    vim.cmd("PidePlanReview " .. th.id)
+    local plan_buf = vim.api.nvim_get_current_buf()
+    local line = assert(find_line_containing(plan_buf, "[p1] Check full hash"))
+
+    local pc = assert(comments.create_comment({
+      ws_id = ws.id,
+      buf = plan_buf,
+      start_line = line,
+      end_line = line,
+      text = "Ensure doc hash is not truncated",
+    }))
+    local fc = assert(comments.create_comment({
+      ws_id = ws.id,
+      file = "app.lua",
+      start_line = 1,
+      end_line = 1,
+      text = "Plain file note",
+    }))
+
+    local plan_prompt = comments.protocol.format_batch_prompt({ pc }, th)
+    assert(plan_prompt:find("(comment · plan) " .. synced.rel_path, 1, true) ~= nil)
+    assert(plan_prompt:find("| DocHash: " .. synced.doc_hash, 1, true) ~= nil)
+
+    local file_prompt = comments.protocol.format_batch_prompt({ fc }, th)
+    assert(file_prompt:find("DocHash:", 1, true) == nil)
+  end)
+end)
+
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)
   if not ok then

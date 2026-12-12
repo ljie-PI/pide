@@ -196,7 +196,7 @@ end
 ---@param item table|string
 ---@param opts? { detailed?: boolean }
 ---@return string
-local function format_plan_item(item, opts)
+function M.format_plan_item(item, opts)
   opts = opts or {}
   if type(item) == "string" then
     return string.format("- [ ] %s", item)
@@ -238,7 +238,7 @@ end
 local function append_plan_items(lines, items, opts, meta, bucket)
   for idx, item in ipairs(items) do
     local row = #lines + 1
-    table.insert(lines, format_plan_item(item, opts))
+    table.insert(lines, M.format_plan_item(item, opts))
     if meta and type(item) == "table" and type(item.id) == "string" and item.id ~= "" then
       meta.rows_by_line[row] = {
         id = item.id,

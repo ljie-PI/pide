@@ -8,7 +8,7 @@ A native agentic IDE inside Neovim 0.12+, powered by `pi --mode rpc`.
 
 - **Workspaces**: Open a Git repository as a Workspace or spin up isolated Managed Workspaces (`git worktree`), each in its own `:tcd`-isolated Tabpage (`gt` / `gT`).
 - **Dual-Buffer Threads**: Read-only Markdown transcript stacked above an editable composer, sharing a flat per-workspace tabline with your code buffers.
-- **Anchored Code & Diff Comments**: Attach multi-turn `[C-<id>]` comments to files or diff hunks, batch-send them to a Thread, and track replies, resolution, and shifted lines as code changes.
+- **Anchored Code, Diff & Plan Comments**: Attach multi-turn `[C-<id>]` comments to files, diff hunks, or generated `.pide/plans/` Markdown docs, batch-send them to a Thread, and track replies, resolution, and shifted lines as content changes.
 - **Diff Review (`:PideReview`, `:PideReviewScope`)**: Side-by-side or single-column diff review (adapts automatically to window width) for uncommitted changes, branches, commits, merge-bases, or explicit ref ranges, with integrated comment anchoring.
 - **Fork & Handoff Merge**: Fork a Thread from its current or any historical node into an independent session, inspect lineage in the Thread Tree (`<leader>at`), or synthesize multiple Threads into a new Handoff Thread (`<leader>am`).
 
@@ -78,6 +78,7 @@ workspace.switch(ws.id)
 | `:PideReviewToggleSide` | Toggle between `Base` and `Modified` sides in `:PideReview`. |
 | `:PideReviewClose` | Close `:PideReview` and restore the previous view. |
 | `:PidePlan` | Open editable Plan view (`pide://plan/<id>`) for the active Thread. |
+| `:PidePlanReview [thread_id]` | Load a generated Plan doc (`.pide/plans/<thread_id>.md`) into the main workspace for review and Plan comments. |
 | `:PidePrCreate [base_ref]` | Run PR preflight checks and compose a PR title/body draft for the active Workspace. |
 | `:PideTabNext` | Switch to the next peer tab in the active Workspace. |
 | `:PideTabPrev` | Switch to the previous peer tab in the active Workspace. |
@@ -104,6 +105,7 @@ Pressing `<leader>a` in Normal or Visual mode opens a floating action guide.
 | `<leader>at` | Toggle Thread Tree |
 | `<leader>am` | Open Handoff Merge wizard |
 | `<leader>aM` | Open Thread Model & Thinking picker |
+| `<leader>ap` | Open Plan doc for review |
 
 ### Composer & Editor Send Keys
 

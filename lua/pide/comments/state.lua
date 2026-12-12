@@ -30,6 +30,7 @@
 ---@field orig_range PideCommentRange
 ---@field quote string
 ---@field hash string
+---@field doc_hash string|nil
 ---@field snapshot PideCommentSnapshot
 ---@field basis string
 ---@field anchor "anchored"|"moved"|"outdated"
@@ -398,7 +399,8 @@ function M.create_comment(opts)
     opts.start_line,
     opts.end_line,
     buf,
-    target_ref
+    target_ref,
+    source_type
   )
 
   local ws_store = ensure_ws_store(ws.id)
@@ -426,6 +428,7 @@ function M.create_comment(opts)
     orig_range = captured.orig_range,
     quote = captured.quote,
     hash = captured.hash,
+    doc_hash = source_type == "plan" and (opts.doc_hash or captured.doc_hash) or nil,
     snapshot = captured.snapshot,
     basis = captured.basis,
     anchor = "anchored",

@@ -5,6 +5,7 @@ local thread_attachments = require("pide.thread.attachments")
 local thread_fork = require("pide.thread.fork")
 local thread_pi_subagents = require("pide.thread.pi_subagents")
 local thread_plan = require("pide.thread.plan")
+local thread_plan_doc = require("pide.thread.plan_doc")
 local thread_plan_steps = require("pide.thread.plan_steps")
 local thread_queue = require("pide.thread.queue")
 local thread_run_binding = require("pide.thread.run_binding")
@@ -63,9 +64,20 @@ local function persist_workspace(ws_id)
   thread_store.save_workspace(ws_id, threads_in_workspace(ws_id))
 end
 
+local function handle_turn_complete(th, turn_info)
+  if
+    th
+    and th.plan ~= nil
+    and (type(turn_info) ~= "table" or turn_info.stop_reason ~= "aborted")
+  then
+    thread_plan_doc.sync(th, persist_workspace, event_emitter.emit)
+  end
+  turn_complete_emitter.emit(th, turn_info)
+end
+
 local runtime_hooks = {
   on_event = event_emitter.emit,
-  on_turn_complete = turn_complete_emitter.emit,
+  on_turn_complete = handle_turn_complete,
   on_persist = persist_workspace,
 }
 
@@ -868,6 +880,31 @@ function M.nudge_plan(thread_id, opts)
   return thread_plan_steps.route_nudge(th, plan, opts, function(payload, send_opts)
     return M.send(th.id, payload, send_opts)
   end)
+end
+
+---@param thread_id string
+---@return string|nil, string|nil
+function M.plan_doc_path(thread_id)
+  local th = threads[thread_id]
+  if not th then
+    return nil, "unknown thread: " .. tostring(thread_id)
+  end
+  local ws = workspace.get(th.ws_id)
+  if not ws then
+    return nil, "unknown workspace: " .. tostring(th.ws_id)
+  end
+  return thread_plan_doc.abs_path(ws, th.id), thread_plan_doc.rel_path(th.id)
+end
+
+---@param thread_id string
+---@param opts? { force?: boolean }
+---@return PidePlanDocSyncResult|nil, string|nil
+function M.sync_plan_doc(thread_id, opts)
+  local th, _, err = require_writable_thread(thread_id)
+  if not th then
+    return nil, err
+  end
+  return thread_plan_doc.sync(th, persist_workspace, event_emitter.emit, opts)
 end
 
 ---@param thread_id string

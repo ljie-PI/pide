@@ -6,6 +6,7 @@ local tabline = require("pide.ui.tabline")
 local thread = require("pide.thread")
 local util = require("pide.util")
 local view_stack = require("pide.ui.view_stack")
+local views = require("pide.ui.views")
 local workspace = require("pide.workspace")
 
 local M = {}
@@ -620,6 +621,228 @@ function M.current(tab)
     return st
   end
   return nil
+end
+
+local function tag_plan_buffer(buf, ws, thread_id)
+  if not buf or not vim.api.nvim_buf_is_valid(buf) then
+    return
+  end
+  vim.b[buf].pide_source_type = "plan"
+  vim.b[buf].pide_ws_id = ws.id
+  if thread_id then
+    vim.b[buf].pide_plan_thread_id = thread_id
+  end
+  if vim.bo[buf].filetype == "" then
+    vim.bo[buf].filetype = "markdown"
+  end
+end
+
+local function is_plan_doc_rel_path(rel)
+  if type(rel) ~= "string" or rel:match("^%.pide/plans/.+%.md$") == nil then
+    return false
+  end
+  for seg in rel:gmatch("[^/]+") do
+    if seg == ".." or seg == "." then
+      return false
+    end
+  end
+  return true
+end
+
+local function load_plan_doc_buffer(ws, abs_path, thread_id)
+  local real_path = util.normalize_path(abs_path)
+  local rel_path = workspace.relative_path(ws.root, real_path)
+  if not is_plan_doc_rel_path(rel_path) then
+    return nil,
+      "plan doc path must stay inside .pide/plans/*.md: " .. tostring(rel_path or abs_path)
+  end
+  if vim.fn.filereadable(real_path) == 0 then
+    return nil, "plan doc not found: " .. real_path
+  end
+
+  local cur_ws = workspace.current()
+  if not cur_ws or cur_ws.id ~= ws.id then
+    local switched, switch_err = workspace.switch(ws.id)
+    if not switched then
+      return nil, switch_err
+    end
+  end
+
+  local opened
+  if views.current_thread_windows() ~= nil or view_stack.depth() > 0 then
+    local buf = vim.fn.bufadd(real_path)
+    vim.fn.bufload(buf)
+    tag_plan_buffer(buf, ws, thread_id)
+    local idx = tabline.register_file_tab(ws.id, buf)
+    if idx then
+      tabline.activate_tab(idx, ws.id)
+    else
+      views.show_file(buf)
+    end
+    workspace.refresh_external_changes({ real_path }, { silent = true })
+    opened = { win = vim.api.nvim_get_current_win(), buf = buf }
+  else
+    local res, err = workspace.open_file_safely(real_path)
+    if not res then
+      return nil, err
+    end
+    tag_plan_buffer(res.buf, ws, thread_id)
+    tabline.register_file_tab(ws.id, res.buf)
+    opened = res
+  end
+
+  return {
+    win = opened.win,
+    buf = opened.buf,
+    path = real_path,
+    rel_path = rel_path,
+    thread_id = thread_id,
+  },
+    nil
+end
+
+local function collect_plan_doc_candidates(ws, active_th)
+  local threads_by_path = {}
+  for _, th in ipairs(thread.list(ws.id)) do
+    local p = thread.plan_doc_path(th.id)
+    if p then
+      threads_by_path[util.normalize_path(p)] = th
+    end
+  end
+
+  local plans_dir = ws.root .. "/.pide/plans"
+  local files = vim.fn.isdirectory(plans_dir) == 1
+      and vim.fn.globpath(plans_dir, "*.md", false, true)
+    or {}
+  table.sort(files)
+
+  local candidates = {}
+  for _, path in ipairs(files) do
+    local norm = util.normalize_path(path)
+    local th = threads_by_path[norm]
+    local rel = workspace.relative_path(ws.root, norm) or vim.fn.fnamemodify(norm, ":t")
+    local is_active = active_th ~= nil and th ~= nil and th.id == active_th.id
+    local label = th
+        and string.format("%s (%s)%s", th.title or th.id, rel, is_active and " *" or "")
+      or rel
+    table.insert(candidates, {
+      path = norm,
+      rel_path = rel,
+      thread_id = th and th.id or nil,
+      is_active = is_active,
+      label = label,
+    })
+  end
+
+  table.sort(candidates, function(a, b)
+    if a.is_active ~= b.is_active then
+      return a.is_active
+    end
+    return a.rel_path < b.rel_path
+  end)
+  return candidates
+end
+
+---@param opts? { thread_id?: string, path?: string }
+---@return table|nil, string|nil
+function M.open_review(opts)
+  opts = opts or {}
+  local ws = workspace.current()
+
+  if type(opts.path) == "string" and vim.trim(opts.path) ~= "" then
+    local target_ws = ws or workspace.find_workspace_for_path(opts.path)
+    if not target_ws then
+      util.notify("No active workspace for Plan review", vim.log.levels.WARN)
+      return nil, "no active workspace"
+    end
+    local abs = util.resolve_path(target_ws.root, opts.path)
+    local res, err = load_plan_doc_buffer(target_ws, abs, opts.thread_id)
+    if not res then
+      util.notify("Open Plan doc failed: " .. tostring(err), vim.log.levels.WARN)
+    end
+    return res, err
+  end
+
+  if type(opts.thread_id) == "string" and vim.trim(opts.thread_id) ~= "" then
+    local arg = vim.trim(opts.thread_id)
+    local th = thread.get(arg)
+    if th then
+      local target_ws = workspace.get(th.ws_id) or ws
+      if not target_ws then
+        util.notify("No workspace found for Thread: " .. arg, vim.log.levels.WARN)
+        return nil, "unknown workspace"
+      end
+      if th.plan ~= nil and not workspace.is_read_only(target_ws.id) then
+        thread.sync_plan_doc(th.id)
+      end
+      local abs_path = thread.plan_doc_path(th.id)
+      if not abs_path or vim.fn.filereadable(abs_path) == 0 then
+        util.notify("No plan doc found for Thread: " .. (th.title or th.id), vim.log.levels.WARN)
+        return nil, "no plan doc"
+      end
+      local res, err = load_plan_doc_buffer(target_ws, abs_path, th.id)
+      if not res then
+        util.notify("Open Plan doc failed: " .. tostring(err), vim.log.levels.WARN)
+      end
+      return res, err
+    end
+    if ws then
+      local fallback = arg:match("%.md$") and arg or (arg .. ".md")
+      local candidate = ws.root .. "/.pide/plans/" .. fallback
+      if vim.fn.filereadable(candidate) == 1 then
+        local res, err = load_plan_doc_buffer(ws, candidate, nil)
+        if not res then
+          util.notify("Open Plan doc failed: " .. tostring(err), vim.log.levels.WARN)
+        end
+        return res, err
+      end
+    end
+    util.notify("Unknown Thread or Plan doc: " .. arg, vim.log.levels.WARN)
+    return nil, "unknown thread: " .. arg
+  end
+
+  if not ws then
+    util.notify("No active workspace for Plan review", vim.log.levels.WARN)
+    return nil, "no active workspace"
+  end
+
+  local active_th = tabline.resolve_active_thread()
+  if
+    active_th
+    and active_th.ws_id == ws.id
+    and active_th.plan ~= nil
+    and not workspace.is_read_only(ws.id)
+  then
+    thread.sync_plan_doc(active_th.id)
+  end
+
+  local candidates = collect_plan_doc_candidates(ws, active_th)
+  if #candidates == 0 then
+    util.notify("No plan doc found in workspace (.pide/plans/)", vim.log.levels.WARN)
+    return nil, "no plan doc"
+  end
+
+  if #candidates == 1 then
+    local only = candidates[1]
+    local res, err = load_plan_doc_buffer(ws, only.path, only.thread_id)
+    if not res then
+      util.notify("Open Plan doc failed: " .. tostring(err), vim.log.levels.WARN)
+    end
+    return res, err
+  end
+
+  return floats.open_picker({
+    title = "Open Plan Doc for Review",
+    footer = "j/k move · Enter open · Esc close",
+    items = candidates,
+    on_select = function(choice)
+      local res, err = load_plan_doc_buffer(ws, choice.path, choice.thread_id)
+      if not res then
+        util.notify("Open Plan doc failed: " .. tostring(err), vim.log.levels.WARN)
+      end
+    end,
+  }),
+    nil
 end
 
 function M.reset()

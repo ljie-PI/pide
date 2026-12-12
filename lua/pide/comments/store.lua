@@ -82,6 +82,7 @@ end
 ---@param end_line integer
 ---@param explicit_buf? integer
 ---@param target_ref? string|nil
+---@param source_type? "file"|"diff"|"plan"
 ---@return table
 function M.capture_source(
   ws,
@@ -91,7 +92,8 @@ function M.capture_source(
   start_line,
   end_line,
   explicit_buf,
-  target_ref
+  target_ref,
+  source_type
 )
   local lines = read_source_lines(ws, rel_path, side, base_ref, explicit_buf, target_ref)
   local line_count = math.max(1, #lines)
@@ -111,6 +113,7 @@ function M.capture_source(
   local quote = table.concat(excerpt, "\n")
   local hash = vim.fn.sha256(quote)
   local basis = workspace.build_basis(lines)
+  local doc_hash = source_type == "plan" and vim.fn.sha256(basis) or nil
   local range = { start_line = s, end_line = e }
 
   return {
@@ -118,6 +121,7 @@ function M.capture_source(
     orig_range = copy_range(range),
     quote = quote,
     hash = hash,
+    doc_hash = doc_hash,
     snapshot = {
       quote = quote,
       hash = hash,
@@ -156,6 +160,7 @@ function M.serialize(c)
     orig_range = copy_range(c.orig_range),
     quote = c.quote,
     hash = c.hash,
+    doc_hash = c.doc_hash,
     snapshot = {
       quote = c.snapshot.quote,
       hash = c.snapshot.hash,
@@ -197,6 +202,10 @@ function M.normalize_restored(ws, raw)
 
   local quote = type(raw.quote) == "string" and raw.quote or ""
   local hash = type(raw.hash) == "string" and raw.hash ~= "" and raw.hash or vim.fn.sha256(quote)
+  local doc_hash = nil_if_json_null(raw.doc_hash)
+  if type(doc_hash) ~= "string" or doc_hash == "" then
+    doc_hash = nil
+  end
 
   local raw_snap = type(raw.snapshot) == "table" and raw.snapshot or {}
   local snap_quote = type(raw_snap.quote) == "string" and raw_snap.quote or quote
@@ -270,6 +279,7 @@ function M.normalize_restored(ws, raw)
     orig_range = orig_range,
     quote = quote,
     hash = hash,
+    doc_hash = doc_hash,
     snapshot = snapshot,
     basis = type(raw.basis) == "string" and raw.basis or "",
     anchor = VALID_ANCHORS[raw.anchor] and raw.anchor or "anchored",

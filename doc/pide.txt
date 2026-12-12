@@ -90,6 +90,11 @@ COMMANDS                                                      *pide-commands*
 :PidePlan                                                         *:PidePlan*
     Open the editable Plan view (`pide://plan/<id>`) for the active Thread.
 
+:PidePlanReview [thread_id]                                 *:PidePlanReview*
+    Load a generated Plan doc (`.pide/plans/<thread_id>.md`) into the main
+    workspace for Plan comments (`<leader>ac`). When `[thread_id]` is omitted
+    and multiple plan docs exist, opens a picker.
+
 :PidePrCreate [base_ref]                                      *:PidePrCreate*
     Run PR preflight checks and compose a PR title and body draft for the
     active Workspace (also available via the Thread Actions `⋯` menu).
@@ -138,6 +143,7 @@ guide. Native Vim keys (`c`, `C`, `r`, `gd`, `gt`, `gT`, `gq`, `gw`,
     <leader>at      Toggle Thread Tree (`pide://tree/<id>`)
     <leader>am      Open 3-step Handoff Merge wizard (`pide://merge`)
     <leader>aM      Open Thread-scoped Model & Thinking picker
+    <leader>ap      Open Plan doc (`.pide/plans/<thread_id>.md`) for review
 
 COMPOSER & EDITOR SEND KEYS ~
                                                              *pide-send-keys*
@@ -289,7 +295,7 @@ Each Workspace stores state atomically under `<workspace>/.pide/`:
     .pide/lock            Single-writer PID lockfile
     .pide/sessions/       Pi JSONL session files
     .pide/artifacts/      Workspace metadata (e.g. Managed worktree info)
-    .pide/plans/          Reserved plan storage directory
+    .pide/plans/          Generated Markdown plan docs (`<thread_id>.md`)
 
 `.pide/` is automatically added to Git's local `info/exclude` so it never
 pollutes `git status`. Opening a Workspace already locked by another live

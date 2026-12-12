@@ -140,23 +140,31 @@ function Store:read_json(rel_path, default)
 end
 
 ---@param rel_path string
----@param value any
+---@param content string
 ---@param opts? { sync?: boolean }
 ---@return boolean, string|nil
-function Store:write_json(rel_path, value, opts)
+function Store:write_text(rel_path, content, opts)
   local writable, err = check_writable(self)
   if not writable then
     return false, err
   end
   cancel_pending(self, rel_path)
+  local full_path = self.pide_dir .. "/" .. rel_path
+  vim.fn.mkdir(vim.fn.fnamemodify(full_path, ":h"), "p")
+  local sync = not opts or opts.sync ~= false
+  return fs.write_file_atomic(full_path, content, sync)
+end
+
+---@param rel_path string
+---@param value any
+---@param opts? { sync?: boolean }
+---@return boolean, string|nil
+function Store:write_json(rel_path, value, opts)
   local ok_enc, encoded = pcall(vim.json.encode, value)
   if not ok_enc then
     return false, encoded
   end
-  local full_path = self.pide_dir .. "/" .. rel_path
-  vim.fn.mkdir(vim.fn.fnamemodify(full_path, ":h"), "p")
-  local sync = not opts or opts.sync ~= false
-  return fs.write_file_atomic(full_path, encoded .. "\n", sync)
+  return self:write_text(rel_path, encoded .. "\n", opts)
 end
 
 ---@param rel_path string

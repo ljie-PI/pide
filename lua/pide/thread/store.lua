@@ -71,6 +71,14 @@ function M.build_thread(ws, spec)
     composer_refs = spec.composer_refs and vim.deepcopy(spec.composer_refs) or {},
     draft_attachments = thread_attachments.clone_metadata_list(spec.draft_attachments),
     plan = plan_val,
+    plan_doc_revision = type(spec.plan_doc_revision) == "number" and spec.plan_doc_revision or nil,
+    plan_doc_hash = type(spec.plan_doc_hash) == "string"
+        and spec.plan_doc_hash ~= ""
+        and spec.plan_doc_hash
+      or nil,
+    plan_doc_history = type(spec.plan_doc_history) == "table" and vim.deepcopy(
+      spec.plan_doc_history
+    ) or {},
     backend_session_id = spec.backend_session_id,
     session_file = spec.session_file,
     leaf_entry_id = spec.leaf_entry_id,
@@ -114,6 +122,9 @@ function M.serialize(th)
     composer_refs = th.composer_refs,
     draft_attachments = thread_attachments.clone_metadata_list(th.draft_attachments),
     plan = th.plan,
+    plan_doc_revision = th.plan_doc_revision,
+    plan_doc_hash = th.plan_doc_hash,
+    plan_doc_history = th.plan_doc_history,
     backend_session_id = th.backend_session_id,
     session_file = th.session_file,
     leaf_entry_id = th.leaf_entry_id,

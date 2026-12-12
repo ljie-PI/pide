@@ -185,7 +185,7 @@ pide 是一个以 Neovim 为中心的 Agentic IDE：用户从需求、Spec 或 i
 - 文件路径及所在 workspace；Plan 必须记录 `.pide/plans/` 下的文档路径；
 - diff side（`base` / `modified`）与固定 `base_ref`，仅 Diff 评论需要；
 - 创建时的行范围、原文片段及必要上下文；
-- 内容 hash 和可重新定位的 text quote；
+- 片段内容 hash 和可重新定位的 text quote；Plan 评论另保存整篇 plan doc 的内容 hash（`doc_hash`）；
 - 当前状态：`draft`、`sent`、`dismissed`；发送后另向用户展示排队、处理中、待确认和 Resolved 等处理进度；
 - `待确认` 表示 Agent 已按 `[C-<id>]` 关联回复并追加为 `agent` message、等待用户核对，不等于问题已解决；用户确认后标记 `Resolved`，折叠但保留评论与锚点，可再次展开查看，**且在后续 Thread 问答与批量投递中不再发送**；
 - Resolved 评论支持 `Reopen`，恢复为待确认后才允许继续追加 `user` message，且保留原始对话与 Thread 历史；`dismissed` 仅表示用户主动清理评论与锚点，不代替 Resolved；
@@ -193,7 +193,7 @@ pide 是一个以 Neovim 为中心的 Agentic IDE：用户从需求、Spec 或 i
 - 发送目标 thread、发送时间与最新回复摘要；
 - 关联的 Thread / Turn 消息引用（Thread 为完整执行上下文与工具过程的事实来源，单条 Comment 的 `messages` 以 `[C-<id>]` 归档属于该评论的多轮「评论—回复」对话）。
 
-代码、Diff 和 Plan 评论共用上述草稿、投递、重定位、回复、Resolved/Reopen 和清理规则。类型专属字段可为空，但不能以另一种来源的字段替代：Diff 必须保存 side 与 `base_ref`，Plan 必须保存文档路径与内容 hash。
+代码、Diff 和 Plan 评论共用上述草稿、投递、重定位、回复、Resolved/Reopen 和清理规则。类型专属字段可为空，但不能以另一种来源的字段替代：Diff 必须保存 side 与 `base_ref`，Plan 必须保存文档路径与整篇文档内容 hash（`doc_hash`）。
 
 ### 6.3 草稿与分批投递管理
 
@@ -617,7 +617,7 @@ Merge 后仍可对任意来源再次 fork，形成可追踪的工作图。
 
 - 评论相关浮窗（查看、编辑）锚定在所评论行附近；发送目标、模型等选择器浮窗居中。均使用 `style = "minimal"` 浮窗，关闭后精确归还焦点；浮窗底部一行简短按键提示（快捷键 + 一两个词）。
 - `<Space>a` 前缀引导（which-key 式）不设置自动消失定时器：执行完整序列、序列不匹配或按 Esc 时才消失。
-- 当前 `<leader>a` 键位仅 9 个：`c` 评论、`a` 打开Thread、`s/S` 发送/Steer、`r` 评论栏、`l` 左导航、`q` Queue、`t` Thread Tree、`m` Merge、`M` 模型。不提供 AI 提问回答、Workspace 选择器、Diff/新旧侧切换等 leader 入口（工作区切换由 tabline 页签完成，Diff 由 `:PideReview` 或 Base 评论定位进入）。
+- 当前 `<leader>a` 键位共 11 项（`s/S` 合算为 10 项）：`c` 评论、`a` 打开Thread、`s/S` 发送/Steer、`r` 评论栏、`l` 左导航、`q` Queue、`t` Thread Tree、`m` Merge、`M` 模型、`p` 打开 Plan doc。不提供 AI 提问回答、Workspace 选择器、Diff/新旧侧切换等 leader 入口（工作区切换由 tabline 页签完成，Diff 由 `:PideReview` 或 Base 评论定位进入）。
 - 所有插件专用窗口（评论列表、底部 Shelf、左导航、Thread 上下双窗口）统一启用 Neovim 0.12 `winfixbuf = true`（配合 `winfixwidth` / `winfixheight`），防止 `:e`、`:bnext`、`:cnext` 误替换插件面板，同时严禁覆盖用户带有未保存修改 `[+]` 的编辑窗口。
 
 ## 15. 核心端到端工作流
