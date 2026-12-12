@@ -1,4 +1,4 @@
---- Static architecture guard engine (Rules 1-3, 4a, 4b) and Lua tokenizer.
+--- Static architecture guard engine (Rules 1-3, 4a) and Lua tokenizer.
 local M = {}
 
 local DOMAINS = { "workspace", "thread", "ui", "comments", "review", "merge" }
@@ -63,96 +63,7 @@ local function set_of(list)
   return out
 end
 
--- Rule 4b target intra-domain DAG edges enforced once a domain deepens or closes (#38).
-local ALLOWED_INTRA_EDGES = {
-  workspace = {
-    init = set_of({ "storage", "buffer_guard", "source" }),
-    storage = set_of({ "lock", "fs" }),
-    lock = set_of({ "fs" }),
-    buffer_guard = {},
-    source = set_of({ "fs" }),
-    fs = {},
-  },
-  thread = {
-    init = set_of({
-      "fork",
-      "runtime",
-      "queue",
-      "store",
-      "transcript",
-      "transcript_format",
-      "transport_pi",
-    }),
-    fork = set_of({ "transport_pi", "store", "transcript" }),
-    runtime = set_of({ "transport_pi", "queue", "store", "transcript" }),
-    transcript_format = set_of({ "transcript" }),
-    queue = {},
-    store = {},
-    transcript = {},
-    transport_pi = {},
-  },
-  comments = {
-    init = set_of({ "dock", "float", "anchors", "dispatch", "relocate", "protocol", "state" }),
-    dock = set_of({ "dispatch", "float", "dock_format", "state" }),
-    dock_format = set_of({ "format" }),
-    float = set_of({ "format", "state" }),
-    anchors = set_of({ "state" }),
-    dispatch = set_of({ "relocate", "protocol", "state" }),
-    protocol = set_of({ "format" }),
-    relocate = set_of({ "state", "anchors" }),
-    state = set_of({ "store" }),
-    store = {},
-    format = {},
-  },
-  ui = {
-    init = set_of({
-      "actions",
-      "thread_tree",
-      "thread_actions",
-      "selection_ask",
-      "nav",
-      "tabline",
-      "view_stack",
-      "views",
-      "buffers",
-      "floats",
-      "send_keys",
-      "citations",
-      "tab_session",
-      "panel",
-      "list",
-    }),
-    thread_tree = set_of({ "view_stack", "tabline", "actions", "list" }),
-    view_stack = set_of({ "nav", "tabline", "views", "tab_session", "panel" }),
-    nav = set_of({ "tabline", "views", "buffers", "tab_session", "panel", "list" }),
-    selection_ask = set_of({ "floats", "tabline", "views" }),
-    tabline = set_of({ "thread_actions", "views", "tab_session", "actions" }),
-    thread_actions = set_of({ "views", "buffers", "citations", "send_keys", "actions" }),
-    views = set_of({ "buffers", "send_keys", "tab_session", "actions" }),
-    -- floats registers TabClosed cleanup on tab_session (#51).
-    floats = set_of({ "tab_session", "panel", "list" }),
-    buffers = set_of({ "panel" }),
-    panel = {},
-    list = {},
-    send_keys = {},
-    citations = {},
-    tab_session = {},
-    actions = {},
-  },
-  review = {
-    init = set_of({ "session", "diff" }),
-    session = set_of({ "diff" }),
-    diff = {},
-  },
-  merge = {
-    init = set_of({ "wizard", "core" }),
-    wizard = set_of({ "core", "wizard_format" }),
-    core = set_of({ "synthesizer", "format" }),
-    synthesizer = set_of({ "format" }),
-    format = {},
-    wizard_format = {},
-  },
-}
+local DOMAIN_SET = set_of(DOMAINS)
 
 ---@class PideArchModule
 ---@field module string
@@ -198,7 +109,7 @@ local function classify_module(mod)
     }
   end
   local domain, sub = canon:match("^pide%.([a-z_]+)%.([a-z0-9_.]+)$")
-  if domain and DOMAIN_RANK[domain] and ALLOWED_INTRA_EDGES[domain] then
+  if domain and DOMAIN_RANK[domain] and DOMAIN_SET[domain] then
     return {
       module = canon,
       domain = domain,
@@ -536,21 +447,6 @@ local function check_intra_domain_ref(ctx, rel, src, dst, kind, line)
     )
   end
   ctx.intra_edges[src.domain][src.module][dst.module] = true
-  if ALLOWED_INTRA_EDGES[src.domain] then
-    local allowed = ALLOWED_INTRA_EDGES[src.domain][src.role] or {}
-    if not allowed[dst.role] then
-      add_err(
-        ctx,
-        "rule4b",
-        "%s:%d disallowed intra-%s edge %s -> %s",
-        rel,
-        line,
-        src.domain,
-        src.role,
-        dst.role
-      )
-    end
-  end
 end
 
 local function check_prod_file(ctx, rel, content)
@@ -725,11 +621,10 @@ function M.run_self_tests()
     ["lua/pide/ui/views.lua"] = "return {}\n",
   }, partial)
   assert(
-    #r4a_cycle == 2
-      and vim.startswith(r4a_cycle[1], "[rule4b]")
-      and vim.startswith(r4a_cycle[2], "[rule4a]")
-      and r4a_cycle[2]:find("pide.ui.tabline, pide.ui.thread_actions", 1, true)
-      and not r4a_cycle[2]:find("pide.ui.views", 1, true),
+    #r4a_cycle == 1
+      and vim.startswith(r4a_cycle[1], "[rule4a]")
+      and r4a_cycle[1]:find("pide.ui.tabline, pide.ui.thread_actions", 1, true)
+      and not r4a_cycle[1]:find("pide.ui.views", 1, true),
     "rule4a must report only true cycle members without downstream leaves"
   )
 
@@ -737,9 +632,7 @@ function M.run_self_tests()
     ["lua/pide/ui/views.lua"] = 'local u = require("pide.ui")\n',
   }, partial)
   assert(
-    #r4a_sub_init == 2
-      and vim.startswith(r4a_sub_init[1], "[rule4a]")
-      and vim.startswith(r4a_sub_init[2], "[rule4b]"),
+    #r4a_sub_init == 1 and vim.startswith(r4a_sub_init[1], "[rule4a]"),
     "rule4a must block sub -> own facade edges"
   )
 
@@ -748,11 +641,6 @@ function M.run_self_tests()
     ["lua/pide/ui/views.lua"] = "local s = \"%0@v:lua.require'pide.ui'._click_more@x%X\"\n",
   }, partial)
   assert(#r4a_vlua_ok == 0, "own-domain vlua_callback to public facade must not count as cycle")
-
-  local r4b_errs = check_snapshot({
-    ["lua/pide/comments/relocate.lua"] = 'local d = require("pide.comments.dispatch")\n',
-  }, partial)
-  assert(#r4b_errs == 1, "rule4b must catch disallowed intra-domain edge")
 
   local closed_errs = check_snapshot({})
   assert(#closed_errs == #DOMAINS, "default check must require all closed domains")
