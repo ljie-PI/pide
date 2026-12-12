@@ -26,17 +26,21 @@ test("path primitives keep POSIX behavior with is_win=false", function()
   assert(util.resolve_path_for("/base", "sub/a.lua") == "/base/sub/a.lua")
 end)
 
-test("path primitives keep realpath-or-expand normalization on POSIX", function()
-  helpers.with_workspace(
-    { prefix = "util-paths", create_repo = false, setup = false },
-    function(ctx)
-      local dir = ctx.run_dir
-      assert(util.normalize_path_for(dir, false) == dir)
-      assert(util.normalize_path_for(dir .. "/", false) == dir)
-      assert(util.normalize_path_for(dir .. "/missing.lua", false) == dir .. "/missing.lua")
-    end
-  )
-end)
+-- The POSIX fallback resolves a missing leaf through `fnamemodify(":p")`, whose
+-- separator form is host-dependent, so this case only runs on POSIX hosts.
+if not util.is_windows() then
+  test("path primitives keep realpath-or-expand normalization on POSIX", function()
+    helpers.with_workspace(
+      { prefix = "util-paths", create_repo = false, setup = false },
+      function(ctx)
+        local dir = ctx.run_dir
+        assert(util.normalize_path_for(dir, false) == dir)
+        assert(util.normalize_path_for(dir .. "/", false) == dir)
+        assert(util.normalize_path_for(dir .. "/missing.lua", false) == dir .. "/missing.lua")
+      end
+    )
+  end)
+end
 
 test("path primitives normalize Windows drives, UNC, and case with is_win=true", function()
   assert(util.normalize_path_for([[C:\repo\a.lua]], true) == "C:/repo/a.lua")
