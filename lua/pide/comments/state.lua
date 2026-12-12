@@ -98,6 +98,8 @@ M.relative_path = workspace.relative_path
 local VALID_SOURCE_TYPES = { file = true, diff = true, plan = true }
 local VALID_SIDES = { modified = true, base = true }
 local VALID_ANCHORS = { anchored = true, moved = true, outdated = true }
+local VALID_PERSISTED = { draft = true, sent = true, dismissed = true }
+local VALID_CONFIRMATIONS = { pending = true, resolved = true }
 local VALID_ROLES = { user = true, agent = true }
 local ALLOWED_CONFIG_FIELDS = {
   open_review_comment = true,
@@ -407,6 +409,33 @@ function M.create_comment(opts)
     head_ref = target_ref
   end
 
+  local role = opts.role or "user"
+  if not VALID_ROLES[role] then
+    return nil, "invalid role: " .. tostring(role)
+  end
+
+  local persisted = opts.persisted or "draft"
+  if not VALID_PERSISTED[persisted] then
+    return nil, "invalid persisted status: " .. tostring(persisted)
+  end
+
+  local confirmation = opts.confirmation
+  if confirmation ~= nil then
+    if not VALID_CONFIRMATIONS[confirmation] then
+      return nil, "invalid confirmation: " .. tostring(confirmation)
+    end
+    if persisted ~= "sent" then
+      return nil, "confirmation requires persisted status 'sent'"
+    end
+  end
+
+  local selected
+  if opts.selected ~= nil then
+    selected = opts.selected == true
+  else
+    selected = persisted == "draft"
+  end
+
   local captured = comment_store.capture_source(
     ws,
     rel_file,
@@ -448,18 +477,18 @@ function M.create_comment(opts)
     snapshot = captured.snapshot,
     basis = captured.basis,
     anchor = "anchored",
-    persisted = "draft",
-    confirmation = nil,
+    persisted = persisted,
+    confirmation = confirmation,
     messages = {
       {
-        role = "user",
+        role = role,
         text = trimmed,
-        turn_ref = nil,
-        ts = os.time(),
+        turn_ref = util.non_empty(opts.turn_ref),
+        ts = tonumber(opts.ts) or os.time(),
       },
     },
     draft_follow_up = nil,
-    selected = opts.selected ~= false,
+    selected = selected,
     target_thread_id = opts.target_thread_id,
     target_label = opts.target_label,
   }
@@ -475,6 +504,30 @@ function M.create_comment(opts)
 
   change_emitter.emit({ type = "created", comment = comment, ws_id = ws.id })
   return comment, nil
+end
+
+---@param ws_id_or_opts string|table
+---@param maybe_opts? table
+---@return PideComment|nil, string|nil
+function M.create_reviewer_finding(ws_id_or_opts, maybe_opts)
+  local opts
+  if type(ws_id_or_opts) == "string" then
+    opts = vim.tbl_extend("force", {}, type(maybe_opts) == "table" and maybe_opts or {}, {
+      ws_id = ws_id_or_opts,
+    })
+  elseif type(ws_id_or_opts) == "table" then
+    opts = vim.tbl_extend("force", {}, ws_id_or_opts)
+  else
+    return nil, "reviewer finding options must be a table"
+  end
+
+  opts.source_type = opts.source_type or "diff"
+  opts.persisted = "sent"
+  opts.confirmation = "pending"
+  opts.role = "agent"
+  opts.origin = "reviewer"
+  opts.selected = false
+  return M.create_comment(opts)
 end
 
 ---@param id string

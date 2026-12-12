@@ -130,6 +130,7 @@ function M.render(opts)
     local quote_excerpt = util.truncate_display_width(raw_quote, math.max(8, width - 8))
     table.insert(lines, string.format('     "%s"', quote_excerpt))
 
+    local agent_text = latest_role_text(c.messages, "agent")
     if type(c.draft_follow_up) == "string" and vim.trim(c.draft_follow_up) ~= "" then
       table.insert(
         lines,
@@ -137,14 +138,15 @@ function M.render(opts)
           .. util.truncate_display_width(c.draft_follow_up, math.max(8, width - 17))
       )
     else
-      local user_text = latest_role_text(c.messages, "user") or ""
-      table.insert(
-        lines,
-        "     User: " .. util.truncate_display_width(user_text, math.max(8, width - 12))
-      )
+      local user_text = latest_role_text(c.messages, "user")
+      if user_text ~= nil or not agent_text then
+        table.insert(
+          lines,
+          "     User: " .. util.truncate_display_width(user_text or "", math.max(8, width - 12))
+        )
+      end
     end
 
-    local agent_text = latest_role_text(c.messages, "agent")
     if agent_text then
       table.insert(
         lines,

@@ -34,6 +34,7 @@ M.inflight_status = comment_state.inflight_status
 M.runtime_status = comment_state.runtime_status
 M.is_sendable = comment_state.is_sendable
 M.create_comment = comment_state.create_comment
+M.create_reviewer_finding = comment_state.create_reviewer_finding
 M.edit_draft = comment_state.edit_draft
 M.set_follow_up = comment_state.set_follow_up
 M.append_message = comment_state.append_message

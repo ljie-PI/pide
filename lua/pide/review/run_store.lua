@@ -9,6 +9,7 @@ local SCHEMA_VERSION = 1
 M.VALID_REQUIREMENT_KINDS = { issue = true, plan = true, task_spec = true, dispatch = true }
 M.VALID_RUN_STATUSES = { running = true, completed = true, failed = true, cancelled = true }
 M.VALID_SEVERITIES = { must_fix = true, should_fix = true, nit = true }
+M.VALID_AXES = { standards = true, spec = true }
 M.VALID_EVIDENCE_KINDS = { file_line = true, command_output = true, spec_clause = true }
 M.VALID_SIDES = { base = true, modified = true }
 M.VALID_BASELINE_KINDS = { commit = true, snapshot = true }
@@ -77,6 +78,7 @@ M.SEVERITIES = { "must_fix", "should_fix", "nit" }
 ---@field base_ref string|nil
 ---@field target_ref string|nil
 ---@field head_ref string|nil
+---@field axis "standards"|"spec"|nil
 ---@field severity "must_fix"|"should_fix"|"nit"
 ---@field evidence PideFindingEvidence
 ---@field summary string
@@ -526,6 +528,7 @@ local function normalize_restored_finding(id, raw)
     base_ref = M.trim_non_empty(raw.base_ref),
     target_ref = M.trim_non_empty(raw.target_ref),
     head_ref = M.trim_non_empty(raw.head_ref),
+    axis = M.VALID_AXES[raw.axis] and raw.axis or nil,
     severity = M.VALID_SEVERITIES[raw.severity] and raw.severity or "should_fix",
     evidence = {
       kind = M.VALID_EVIDENCE_KINDS[ev_raw.kind] and ev_raw.kind or "file_line",

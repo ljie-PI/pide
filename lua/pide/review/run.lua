@@ -333,6 +333,12 @@ function M.add_finding(review_run_id, finding_opts, ws_id)
       )
   end
 
+  local axis = nil_if_json_null(finding_opts.axis)
+  if axis ~= nil and not run_store.VALID_AXES[axis] then
+    return nil,
+      string.format("invalid finding axis %q (expected standards or spec)", tostring(axis))
+  end
+
   local evidence, ev_err = run_store.validate_evidence(finding_opts.evidence)
   if not evidence then
     return nil, ev_err
@@ -382,6 +388,7 @@ function M.add_finding(review_run_id, finding_opts, ws_id)
     base_ref = base_ref,
     target_ref = target_ref,
     head_ref = head_ref,
+    axis = axis,
     severity = severity,
     evidence = evidence,
     summary = summary,

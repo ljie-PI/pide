@@ -2,6 +2,7 @@
 local comments = require("pide.comments")
 local review_diff = require("pide.review.diff")
 local review_refs = require("pide.review.refs")
+local review_reviewer = require("pide.review.reviewer")
 local review_run = require("pide.review.run")
 local review_scope_ui = require("pide.review.scope_ui")
 local review_session = require("pide.review.session")
@@ -53,6 +54,14 @@ M.build_finding_subagent_opts = review_subagent.build_finding_subagent_opts
 M.dispatch_finding_subagent = review_subagent.dispatch_finding_subagent
 M.dispatch_comment_finding_subagent = review_subagent.dispatch_comment_finding_subagent
 M.open_findings_picker = review_subagent.open_findings_picker
+
+M.REVIEWER_OUTPUT_FENCE = review_reviewer.OUTPUT_FENCE
+M.build_reviewer_instructions = review_reviewer.build_instructions
+M.build_reviewer_task_package = review_reviewer.build_task_package
+M.parse_reviewer_output = review_reviewer.parse_output
+M.land_findings = review_reviewer.land_findings
+M.start_reviewer_run = review_reviewer.start_reviewer_run
+M.get_reviewer_result = review_reviewer.get_result
 
 local function has_visible_review()
   for _, session in pairs(active_reviews) do
@@ -592,6 +601,7 @@ end
 function M.enable()
   ensure_hooks()
   bind_listeners()
+  review_reviewer.enable()
   for _, ws in ipairs(workspace.list()) do
     review_run.restore_workspace(ws)
   end
@@ -610,6 +620,7 @@ function M.reset()
     session:teardown()
   end
   active_reviews = {}
+  review_reviewer.reset()
   review_run.reset()
   review_session.set_columns_override(nil)
   restore_diffopt_if_idle()

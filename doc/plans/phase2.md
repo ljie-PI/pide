@@ -202,7 +202,7 @@
 | background | `init.lua` / `runner.lua` / `registry.lua` / `log.lua` | 门面、进程启停、任务注册与只读查询、有界日志 |
 | thread | `attachments.lua` / `run_binding.lua` / `pi_subagents.lua` / `adopt.lua` / `ui_requests.lua` / `system_delivery.lua` / `usage.lua` / `plan.lua` / `plan_doc.lua` / `plan_steps.lua` / `plan_patch.lua` / `commit.lua` | 图片附件 MIME 校验、base64 编码、Pi `images[]` 载荷构造与模型能力校验；`run_id ↔ thread_id ↔ client` 双向绑定表与单写入方命令门控、`pi-subagents` 线程侧观测/client 探测与离线状态汇总、run ⇄ 子 thread adopt、`extension_ui_request` 线程侧通知/对话分发与 `respond_ui` 应答处理（`runtime.lua` 仅保留单行调用钩子）、`queue.system` 信封构造/折叠/消费确认与崩溃对账（`queue.lua` 负责 lane 读写、去重、队列隔离与 `resync_client`；`runtime.lua` 仅保留薄生命周期钩子）、`get_session_stats` 用量归一化与按需刷新、plan 模型与校验、plan doc Markdown 生成/原子写入与修订历史追踪、步骤执行记录与 Nudge 状态分流、结构化 patch 应用与 CAS、分步提交归属证明 |
 | comments | `fanout.lua` | 跨 workspace fan-out 三方映射、路径归一化、未提交隔离策略与审查闭环纯语义模块（经 `require("pide.comments").fanout` 暴露） |
-| review | `refs.lua` / `snapshot.lua` / `run_store.lua` / `run.lua` / `scope_ui.lua` / `subagent.lua` / `reviewer.lua` | ref↔ref diff 与 blob 只读 buffer、临时 `GIT_INDEX_FILE` 快照提交、`reviews.json` 持久化与 schema 校验、ReviewRun / Finding 生命周期与派发追溯、范围参数解析与选择浮窗、review finding 子代理任务包与派发入口、审查编排与 blast radius（B2-8/B2-9，避免 `review/init.lua` 与 `run.lua` 过重） |
+| review | `refs.lua` / `snapshot.lua` / `run_store.lua` / `run.lua` / `scope_ui.lua` / `subagent.lua` / `reviewer.lua` | ref↔ref diff 与 blob 只读 buffer、临时 `GIT_INDEX_FILE` 快照提交、`reviews.json` 持久化与 schema 校验、ReviewRun / Finding 生命周期与派发追溯、范围参数解析与选择浮窗、review finding 子代理任务包与派发入口、单 run Standards+Spec reviewer 编排 / 结构化输出解析 / finding 落评论与 blast radius（B2-8/B2-9，避免 `review/init.lua` 与 `run.lua` 过重） |
 | merge | `lineage.lua` / `sources.lua` / `execute.lua` / `wizard_sources.lua` / `wizard_compare.lua` | session JSONL 谱系解析、`MergeSourceRef` 与谱系分组、Common-prefix 物理 fork 落地与结构化 `merge_record` 构建、向导第 1 步来源/分支/截断/附件选择、第 2/3 步 Comparison First 与冲突提取 |
 | pr | `init.lua` / `preflight.lua` / `body.lua` / `preview.lua` / `gh.lua` | PR 编排；rank 50 封闭域，门面 `pide.pr`（见 D28） |
 | ui | `attachments.lua` / `subagent_create.lua` / `subagent_source.lua` / `shelf.lua` / `plan_view.lua` | prompt 图片附件选择浮窗（B1-7）；统一「创建子代理任务」浮窗与来源上下文提取（供 comments / review / menus / tree / thread 复用）；Queue ⇄ Background 双页 Shelf（从 `ui/nav.lua` 拆出，B3-6）；plan 可编辑视图（B3-0）与 Plan Review 文档加载入口（B3-1） |
@@ -500,6 +500,7 @@ background.on_event(fn)          -- → unsubscribe
 ---@field base_ref string|nil
 ---@field target_ref string|nil
 ---@field head_ref string|nil
+---@field axis "standards"|"spec"|nil
 ---@field severity "must_fix"|"should_fix"|"nit"
 ---@field evidence { kind: "file_line"|"command_output"|"spec_clause", ref: string, text?: string }
 ---@field summary string
@@ -515,8 +516,13 @@ background.on_event(fn)          -- → unsubscribe
 - `requirement` 是 Spec 轴的原始要求来源：当 `axes.spec ~= false` 时强制要求合法 `requirement`（`kind ∈ { "issue", "plan", "task_spec", "dispatch" }` 且 `ref` 非空），缺失或格式非法时拒绝发起并给出清晰错误提示；`axes.spec = false`（仅 Standards 轴）时允许省略 `requirement`。
 - `severity` 枚举定稿为 `"must_fix" | "should_fix" | "nit"`。
 - `head_snapshot` 是 `uncommitted` 场景的可 diff 快照提交 SHA，定稿为通过临时 `GIT_INDEX_FILE`（`<tmp>/pide-snap-index-<token>`，全路径清理）生成的真实 Git commit SHA：先对临时索引执行 `git read-tree HEAD`（仓库已有提交时）与 `git add -A`（仅写入临时索引，不改动真实 `.git/index`、`HEAD` 或工作区），再 `git write-tree` → `git commit-tree <tree_sha> [-p <head_sha>] -m "pide uncommitted review snapshot"`（带 `GIT_AUTHOR_*` / `GIT_COMMITTER_*` 兜底）得到 40 位 commit SHA；该 SHA 可直接用于 `git diff <snap_sha>`（计算快照后的增量修复 diff）、`git show <snap_sha>:<path>` 与 `workspace.resolve_base_ref`。`baseline` 在每次创建 `ReviewRun` 时自动记录——ref↔ref 范围为 `{ kind = "commit", ref = scope.head_ref, recorded_at }`，`uncommitted` 范围为 `{ kind = "snapshot", ref = scope.head_snapshot, recorded_at }`，且 `uncommitted` 下的 `finding.head_ref` 同样指向该 `<snap_sha>`。
-- finding 落评论的字段按 D15：`persisted = "sent"`、`confirmation = "pending"`、`messages[1].role = "agent"`、`origin = "reviewer"`、`draft_follow_up = nil`、`target_thread_id` 指向发起 thread；评论新增 `target_ref` / `head_ref` / `review_run_id` / `origin` / 证据 / revision 并进 `comments/store.lua` 的 `serialize`。
-- reviewer 结构化输出的通道与解析失败处理定稿：B2-8；本节只固定落库 schema。
+- finding 落评论的字段按 D15：`persisted = "sent"`、`confirmation = "pending"`、`messages[1].role = "agent"`、`origin = "reviewer"`、`draft_follow_up = nil`、`selected = false`、`target_thread_id` 指向发起 thread；评论新增 `target_ref` / `head_ref` / `review_run_id` / `origin` / 证据 / revision 并进 `comments/store.lua` 的 `serialize`；经 `comments.create_reviewer_finding` 创建且**不新增评论状态**。
+- **reviewer 输出通道与解析失败处理（定稿：B2-8c）**：
+  - 单个 `role = "reviewer"` subagent run（默认只读工具 `{ "read", "grep", "find", "ls" }`）在单份 `instructions` 中同时携带 Standards（`standards`）与 Spec（`spec`）两轴指令，在最终 assistant 回复末尾输出**唯一一个**围栏 JSON 块（info string 为 `pide-review-findings` 或 `json pide-review-findings`）：
+    `{ "version": 1, "findings": [{ "axis": "standards"|"spec", "severity": "must_fix"|"should_fix"|"nit", "file": string, "side"?: "modified"|"base", "range": { "start_line": int, "end_line": int }, "title"?: string, "summary": string, "evidence": { "kind": "file_line"|"command_output"|"spec_clause", "ref": string, "text"?: string }, "requirement_ref"?: string, "suggestion"?: string }], "observations"?: any[] }`（解析器同时兼容 `P0`/`P1`/`P2` 严重度别名、`path`/`line_start`/`line_end`/`message` 字段别名以及具体 `path:line` 字符串证据）。
+  - **证据门槛**：每条正式 finding 必须附具体可核验证据（拒绝空白、占位符如 `N/A`/`TBD`/`none`、无行号的 `file_line` 或无具体内容的 `command_output`）；不满足证据或 schema 校验的条目与 `observations[]` 一律归入 `dropped_observations`（计入 `unverified_count`），**绝不**写入 `reviews.json` 正式 finding 列表，也**绝不**创建评论。
+  - **解析失败处理**：缺失围栏块、存在多个 `pide-review-findings` 块、围栏未闭合、JSON 语法错误、版本不支持或 `findings` 非数组时，整批拒绝解析并将 `ReviewRun.status` 置为 `"failed"`（不落 finding、不创建评论、不静默退化为空审查）；合法块内 `"findings": []` 视为通过审查并置 `"completed"`。
+  - 门面 API：`review.start_reviewer_run(opts)`、`review.parse_reviewer_output(text, opts)`、`review.land_findings(review_run_id, input, opts)`、`review.get_reviewer_result(review_run_id)`、`comments.create_reviewer_finding(ws_id, opts)`。
 
 ### 8. plan 模型与 patch ops（B3-0 / B3-2；D18）
 
@@ -642,7 +648,7 @@ buffer-local 键（现有键位已核实，新增键均未占用）：
 
 ### 本节未覆盖（由对应任务定稿并回写）
 
-`start_token` 取值来源（B2-4）、reviewer 输出通道（B2-8）、日志上限与轮转（B3-6）、用户编辑与外部变化的检测手段（B3-3）。
+`start_token` 取值来源（B2-4）、日志上限与轮转（B3-6）、用户编辑与外部变化的检测手段（B3-3）。
 
 ## 状态、所有权、并发、失败与恢复语义
 
