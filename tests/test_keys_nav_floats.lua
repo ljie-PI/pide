@@ -472,6 +472,7 @@ test(
       "model",
       "attach_image",
       "plan",
+      "create_subagent",
       "review_scope",
       "workspace_attach",
       "workspace_rename",
@@ -535,6 +536,7 @@ test(
       "model",
       "attach_image",
       "plan",
+      "create_subagent",
       "review_scope",
       "workspace_attach",
       "workspace_rename",
@@ -550,7 +552,7 @@ test(
     )
 
     menus.reset()
-    assert(#menus.list_items() == 16, "reset must restore only the 16 default menu items")
+    assert(#menus.list_items() == 17, "reset must restore only the 17 default menu items")
   end
 )
 

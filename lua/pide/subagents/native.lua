@@ -18,6 +18,10 @@ local EXCLUDED_SUBAGENT_TOOLS = {
   "structured_output",
   "bg_wait",
 }
+local STOP_TERMINAL_STATUSES = {
+  cancelled = true,
+  failed = true,
+}
 
 local handles = {}
 local pending_stops = {}
@@ -102,25 +106,82 @@ local function has_prompt_content(task_package)
     or util.non_empty(task_package.comment_block) ~= nil
 end
 
-local function build_initial_prompt(task_package, resolution)
+local function format_attachments(attachments)
+  local lines = {}
+  if type(attachments) ~= "table" then
+    return lines
+  end
+  for _, item in ipairs(attachments) do
+    if type(item) == "table" then
+      local fields = {}
+      local kind = util.non_empty(item.kind)
+      local id = util.non_empty(item.id)
+      local path = util.non_empty(item.path)
+      local revision = util.non_empty(item.revision)
+      local note = util.non_empty(item.note)
+      if kind then
+        table.insert(fields, "kind=" .. kind)
+      end
+      if id then
+        table.insert(fields, "id=" .. id)
+      end
+      if path then
+        table.insert(fields, "path=" .. path)
+      end
+      if revision then
+        table.insert(fields, "revision=" .. revision)
+      end
+      if note then
+        table.insert(fields, "note=" .. note)
+      end
+      if #fields > 0 then
+        table.insert(lines, "- " .. table.concat(fields, " | "))
+      end
+    end
+  end
+  return lines
+end
+
+local function build_initial_prompt(task_package, isolation, resolution)
   if not has_prompt_content(task_package) then
     return nil, "task_package requires goal, completion, instructions, or comment_block"
   end
-  local parts = {}
+
   local goal = util.non_empty(task_package.goal)
-  if goal then
-    table.insert(parts, goal)
-  end
   local completion = util.non_empty(task_package.completion)
-  if completion then
-    table.insert(parts, "Completion criteria:\n" .. completion)
+  local instructions = util.non_empty(task_package.instructions)
+  local comment_block = util.non_empty(task_package.comment_block)
+
+  local header = {}
+  local role = util.non_empty(task_package.role) or "worker"
+  table.insert(header, "Role: " .. role)
+  if goal then
+    table.insert(header, "Goal: " .. goal)
   end
-  local instructions =
-    workspace_select.apply_instruction_constraints(task_package.instructions, resolution)
+  if completion then
+    table.insert(header, "Completion: " .. completion)
+  end
+  local tools = normalize_string_list(task_package.tools or (isolation and isolation.tools))
+  if #tools > 0 then
+    table.insert(header, "Tools: " .. table.concat(tools, ", "))
+  end
+  local skills = normalize_string_list(task_package.skills)
+  if #skills > 0 then
+    table.insert(header, "Skills: " .. table.concat(skills, ", "))
+  end
+  local shared_notice = workspace_select.build_shared_file_notice(resolution)
+  if shared_notice then
+    table.insert(header, shared_notice)
+  end
+
+  local parts = { table.concat(header, "\n") }
   if instructions then
     table.insert(parts, "Instructions:\n" .. instructions)
   end
-  local comment_block = util.non_empty(task_package.comment_block)
+  local attachment_lines = format_attachments(task_package.attachments)
+  if #attachment_lines > 0 then
+    table.insert(parts, "Attachments:\n" .. table.concat(attachment_lines, "\n"))
+  end
   if comment_block then
     table.insert(parts, comment_block)
   end
@@ -253,7 +314,12 @@ end
 
 local function finalize_agent_end(run, handle)
   if handle.stop_requested then
-    finalize_deferred(run, handle, "cancelled", handle.stop_reason or "stopped")
+    finalize_deferred(
+      run,
+      handle,
+      handle.stop_status or "cancelled",
+      handle.stop_reason or "stopped"
+    )
   elseif handle.failed_error then
     finalize_deferred(run, handle, "failed", handle.failed_error)
   elseif handle.aborted then
@@ -342,7 +408,12 @@ local function attach_client_events(run, handle, exec_root)
         return
       end
       if handle.stop_requested then
-        finalize_run(run, handle, "cancelled", handle.stop_reason or "stopped")
+        finalize_run(
+          run,
+          handle,
+          handle.stop_status or "cancelled",
+          handle.stop_reason or "stopped"
+        )
       else
         local reason = handle.failed_error
           or handle.last_transport_error
@@ -394,6 +465,11 @@ function M.capabilities()
   }
 end
 
+local function is_supported_context_mode(mode)
+  local supported = M.capabilities().optional.context_modes or {}
+  return vim.tbl_contains(supported, mode)
+end
+
 ---@param task_package table
 ---@param opts? table
 ---@param ctx? table
@@ -410,6 +486,11 @@ function M.spawn(task_package, opts, ctx)
     return nil, "task_package requires goal, completion, instructions, or comment_block"
   end
 
+  local context_mode = task_package.context_mode == nil and "fresh" or task_package.context_mode
+  if type(context_mode) ~= "string" or not is_supported_context_mode(context_mode) then
+    return nil, "unsupported context_mode: " .. tostring(context_mode)
+  end
+
   local budget_cfg, budget_err = budget.resolve(opts, settings)
   if not budget_cfg then
     return nil, budget_err
@@ -420,12 +501,12 @@ function M.spawn(task_package, opts, ctx)
     return nil, ws_err
   end
 
-  local prompt_text, prompt_err = build_initial_prompt(task_package, resolution)
+  local isolation = build_isolation_opts(task_package, opts, settings)
+  local prompt_text, prompt_err = build_initial_prompt(task_package, isolation, resolution)
   if not prompt_text then
     return nil, prompt_err
   end
 
-  local isolation = build_isolation_opts(task_package, opts, settings)
   local model, model_provider = resolve_model_opts(task_package, opts)
   local thinking = util.non_empty(task_package.thinking)
     or util.non_empty(opts.thinking)
@@ -510,6 +591,7 @@ function M.spawn(task_package, opts, ctx)
     evidence = {},
     evidence_seen = {},
     stop_requested = false,
+    stop_status = nil,
     stop_reason = nil,
     aborted = false,
     failed_error = nil,
@@ -620,6 +702,10 @@ end
 ---@return boolean, string|nil
 function M.stop(run_id, opts)
   opts = opts or {}
+  local target_status = opts.status == nil and "cancelled" or opts.status
+  if not STOP_TERMINAL_STATUSES[target_status] then
+    return false, "invalid stop status: " .. tostring(opts.status)
+  end
   local run = registry.get(run_id)
   if not run then
     return false, "unknown run: " .. tostring(run_id)
@@ -630,14 +716,15 @@ function M.stop(run_id, opts)
   local handle = handles[run.run_id]
   if not handle then
     local reason = opts.reason or "stopped"
-    registry.transition(run, "cancelled", { reason = reason })
+    registry.transition(run, target_status, { reason = reason })
     registry.emit_status(run, reason)
     registry.emit_result(run)
     return true, nil
   end
   handle.stop_requested = true
+  handle.stop_status = target_status
   handle.stop_reason = opts.reason or "stopped"
-  finalize_and_stop(run, handle, "cancelled", handle.stop_reason, opts)
+  finalize_and_stop(run, handle, target_status, handle.stop_reason, opts)
   return true, nil
 end
 

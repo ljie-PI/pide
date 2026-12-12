@@ -1,6 +1,7 @@
 --- Thread lifecycle, run control, unified queue rollback, and workspace recovery.
 local agent = require("pide.transport_pi")
 local config = require("pide.config")
+local thread_adopt = require("pide.thread.adopt")
 local thread_attachments = require("pide.thread.attachments")
 local thread_fork = require("pide.thread.fork")
 local thread_pi_subagents = require("pide.thread.pi_subagents")
@@ -204,6 +205,7 @@ function M.create(opts)
     fork_entry_id = opts.fork_entry_id,
     entry_lineage = opts.entry_lineage,
     origin = opts.origin,
+    run_id = opts.run_id,
     strategy = opts.strategy,
     source_refs = opts.source_refs,
     included_summary = opts.included_summary,
@@ -308,6 +310,36 @@ end
 ---@return string|nil run_id, PideRunBindingInfo|nil binding
 function M.binding_for_client(client)
   return thread_run_binding.by_client(client)
+end
+
+local function remove_thread_record(thread_id)
+  threads[thread_id] = nil
+  for i = #thread_order, 1, -1 do
+    if thread_order[i] == thread_id then
+      table.remove(thread_order, i)
+      break
+    end
+  end
+end
+
+local function adopt_hooks()
+  return {
+    register_thread = register_thread,
+    get_thread = function(id)
+      return threads[id]
+    end,
+    remove_thread = remove_thread_record,
+    runtime_for = runtime_for,
+    persist_workspace = persist_workspace,
+    emit_event = event_emitter.emit,
+  }
+end
+
+---@param run_id string
+---@param opts? PideAdoptRunOpts
+---@return table|nil, string|nil
+function M.adopt_run(run_id, opts)
+  return thread_adopt.adopt_run(run_id, opts, adopt_hooks())
 end
 
 local function normalize_payload_attachments(th, payload)
@@ -1026,6 +1058,9 @@ function M.set_viewed(thread_id, viewed)
     return false, "read_only"
   end
   rt.viewed = true
+  if th.origin == "subagent" and th.session_file then
+    thread_adopt.sync_transcript(th, adopt_hooks())
+  end
   if th.status == "unread" then
     rt:set_status("idle")
   end
@@ -1106,6 +1141,7 @@ function M.on_comment_rollback(fn)
 end
 
 function M.reset()
+  thread_adopt.reset()
   thread_pi_subagents.reset()
   thread_run_binding.reset()
   thread_runtime.reset()

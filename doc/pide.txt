@@ -103,6 +103,9 @@ COMMANDS                                                      *pide-commands*
     toggle `--draft` or `--ready`, and confirm push and PR creation in the
     authorization prompt. Falls back to a GitHub compare URL if `gh` fails.
 
+:PideSubagent                                                 *:PideSubagent*
+    Open the subagent task creation float to configure and spawn a subagent.
+
 :PideTabNext                                                   *:PideTabNext*
     Switch to the next peer tab in the current Workspace.
 
@@ -246,6 +249,13 @@ PR preview float (`:PidePrCreate`):
     <C-CR>/<C-x><CR> Open explicit push & PR creation authorization prompt
     :PideSend       Open explicit push & PR creation authorization prompt
     <Esc>           Cancel and close preview float
+
+Subagent creation float (`:PideSubagent`):
+    j / k           Move across configuration fields
+    <CR> / e        Edit field, open picker, or submit on `[ Spawn Subagent ]`
+    <Space>         Toggle/cycle delivery, role, context mode, or workspace
+    <C-CR>          Spawn subagent (`<C-x><CR>` and `<C-s>` also submit)
+    q / <Esc>       Cancel and restore focus
 
 ==============================================================================
 CONFIGURATION                                                    *pide-config*

@@ -8,6 +8,7 @@ local nav = require("pide.ui.nav")
 local plan_view = require("pide.ui.plan_view")
 local selection_ask = require("pide.ui.selection_ask")
 local send_keys = require("pide.ui.send_keys")
+local subagent_create = require("pide.ui.subagent_create")
 local tab_session = require("pide.ui.tab_session")
 local tabline = require("pide.ui.tabline")
 local thread_actions = require("pide.ui.thread_actions")
@@ -152,6 +153,8 @@ end
 M.extract_citations = citations.extract
 M.open_selection_ask = selection_ask.open
 M.capture_selection_ref = selection_ask.capture_ref
+M.build_task_package = subagent_create.build_task_package
+M.open_subagent_create = subagent_create.open
 M.open_thread_tree = thread_tree.open
 M.toggle_thread_tree = thread_tree.toggle
 M.open_plan_view = plan_view.open

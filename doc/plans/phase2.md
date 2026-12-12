@@ -253,28 +253,29 @@
 - `MergeSourceRef.attachments[]`（D33）与 `PideTaskPackage.attachments[]` 共用 `PideContextAttachment`。
 - `comment_block` 由现有 `comments/protocol.lua:100` 的 `format_batch_prompt` 产出，任务包不重新定义评论块格式。
 - `workspace.mode` 默认 `"worktree"`；`task_package.isolation_policy` 与 `task_package.workspace.ws_id` 优先于 `opts.isolation_policy` / `opts.execution_workspace_id`。
-- `context_mode == "fork"` 必须带 `fork_entry_id`；`foreground` 的语义（是否阻塞 UI、是否 detached）定稿：B2-7。
+- `context_mode == "fork"` 必须带 `fork_entry_id`；`foreground` 语义（定稿）：`foreground = true` 立即切换并打开 adopt 后的子 Thread 视图；`foreground = false`（默认）保持当前视图、结果经 `queue.system` 异步回传；二者均不阻塞 Neovim 事件循环。
 
 ### 2. subagents 门面（rank 15；不 require `pide.thread`）
 
 ```lua
-subagents.spawn(task_package, opts)          -- opts: { parent_thread_id?, source_workspace_id?, execution_workspace_id?, provider?, isolation_policy?, dirty_files?, untracked_files?, uncommitted_files?, worktree_base?, silent? } → run|nil, err
-subagents.spawn_fanout(task_packages, opts)  -- 逐条独立 spawn；mode == "worktree" 时剥离 execution_workspace_id / workspace.ws_id，每 run 分配独立 Managed worktree → run[]|nil, err|table[]|nil
-subagents.get(run_id)                 -- → run|nil
-subagents.list(ws_id)                 -- → run[]
-subagents.active_runs(ws_id)          -- → run[]（B3-3 独占检查）
-subagents.status(run_id)              -- → status|nil
-subagents.steer(run_id, text)         -- → boolean, err
-subagents.interrupt(run_id)           -- → boolean, err（可选能力）
-subagents.stop(run_id, opts)          -- → boolean, err
-subagents.stop_all(opts)              -- → integer（停止数量）
-subagents.resume(run_id)              -- → run|nil, err（可选能力）
-subagents.result(run_id)              -- → { summary?: string, evidence: string[], partial?: boolean }|nil
-subagents.capabilities()              -- → table（provider 能力声明）
-subagents.detect_pi_subagents(opts)   -- → PidePiSubagentsDetection（{ enabled, sources, details }；三层检测：静态配置/扩展、`pi list`、`get_commands`/session `toolsAdded`/运行期工具事件）
+subagents.spawn(task_package, opts)              -- opts: { parent_thread_id?, source_workspace_id?, execution_workspace_id?, provider?, isolation_policy?, dirty_files?, untracked_files?, uncommitted_files?, worktree_base?, silent? } → run|nil, err
+subagents.spawn_fanout(task_packages, opts)      -- 逐条独立 spawn；mode == "worktree" 时剥离 execution_workspace_id / workspace.ws_id，每 run 分配独立 Managed worktree → run[]|nil, err|table[]|nil
+subagents.get(run_id)                            -- → run|nil
+subagents.set_child_thread_id(run_id, thread_id) -- → boolean, err（thread adopt 绑定或 D9 回滚写 nil）
+subagents.list(ws_id)                            -- → run[]
+subagents.active_runs(ws_id)                     -- → run[]（B3-3 独占检查）
+subagents.status(run_id)                         -- → status|nil
+subagents.steer(run_id, text)                    -- → boolean, err
+subagents.interrupt(run_id)                      -- → boolean, err（可选能力）
+subagents.stop(run_id, opts)                     -- opts?: { status?: "cancelled"|"failed", reason?: string } → boolean, err
+subagents.stop_all(opts)                         -- → integer（停止数量）
+subagents.resume(run_id)                         -- → run|nil, err（可选能力）
+subagents.result(run_id)                         -- → { summary?: string, evidence: string[], partial?: boolean }|nil
+subagents.capabilities()                         -- → table（provider 能力声明）
+subagents.detect_pi_subagents(opts)              -- → PidePiSubagentsDetection（{ enabled, sources, details }；三层检测：静态配置/扩展、`pi list`、`get_commands`/session `toolsAdded`/运行期工具事件）
 subagents.is_external_delegation_tool(tool_name) -- → boolean（匹配 `pi-subagents` 外部委派工具名）
 subagents.RESERVED_EXTERNAL_TOOL_PATTERNS        -- string[]（保留外部工具命名模式：`subagent*`、`contact_supervisor`、`structured_output`、`bg_wait`，避让 D10 工具名冲突）
-subagents.on_event(fn)                -- → unsubscribe；fn(ev)
+subagents.on_event(fn)                           -- → unsubscribe；fn(ev)
 ```
 
 - 未提供 `isolation_policy` 与显式阻塞列表（`dirty_files` / `untracked_files` / `uncommitted_files`）时，`worktree` 模式（含跨 workspace 指定 `execution_workspace_id` / `ws_id`）直接检查 `source_workspace` 的未保存 modified buffer、`git status --porcelain=v1 -uall`（忽略 `.pide/` 运行时元数据，但检查 `task_package.attachments` 引用的 `.pide/plans/*`、`.pide/artifacts/*` 及其他 workspace 本地文件），命中时 fail-closed 降级为 `current` 并附加共享文件风险约束；冲突的 `workspace.mode` 与执行 workspace 指定直接拒绝。
@@ -372,7 +373,7 @@ thread.binding_for_thread(thread_id)     -- → run_id|nil, PideRunBindingInfo|n
 thread.binding_for_client(client)        -- → run_id|nil, PideRunBindingInfo|nil
 thread.abort(thread_id)                  -- → { aborted: true }|nil, PideRunGateError|string|nil（取消当前 turn、不排空用户队列；run 活跃期间受命令门控）
 thread.get_history_entries(thread_id)    -- → table[]|nil, err；离线读取指定 thread 当前分支的有序规范化消息（附最新 label，不启动 Pi；无 session 文件时回退 thread.messages）
-thread.adopt_run(run_id, opts)           -- opts: { parent_thread_id, fork_entry_id?, entry_lineage? } → thread|nil, err；创建子 thread（origin = "subagent"）并写 run_id
+thread.adopt_run(run_id, opts)           -- opts: { parent_thread_id?, fork_entry_id?, entry_lineage?, title?, execution_workspace_id?, provider?, model?, thinking? } → thread|nil, err；创建子 thread（origin = "subagent"）并写 run_id
 thread.enqueue_system(thread_id, payload)
 thread.workspace_pi_subagents_status(ws_id, opts) -- → PidePiSubagentsDetection；汇总 workspace 静态/运行期缓存/session JSONL 与离线消息的 `pi-subagents` 检测状态（不启动 Pi）
 thread.pi_subagents_status(thread_id, opts)       -- → PidePiSubagentsDetection；查询指定 thread 所属 workspace 的 `pi-subagents` 检测状态
@@ -583,11 +584,7 @@ buffer-local 键（现有键位已核实，新增键均未占用）：
 
 ### 本节未覆盖（由对应任务定稿并回写）
 
-<<<<<<< HEAD
-`start_token` 取值来源（B2-4）、`foreground` 语义（B2-7）、reviewer 输出通道（B2-8）、超 `max_concurrency` 的排队策略（B2-5）、日志上限与轮转（B3-6）、用户编辑与外部变化的检测手段（B3-3）、PR 授权交互与提交/兜底（B3-4b）。
-=======
-`start_token` 取值来源（B2-4）、`foreground` 语义（B2-7）、reviewer 输出通道（B2-8）、预算默认值与 `partial` 原因枚举（B2-2）、超 `max_concurrency` 的排队策略（B2-5）、日志上限与轮转（B3-6）、用户编辑与外部变化的检测手段（B3-3）。
->>>>>>> 0b9b471 (feat(pr): add interactive PR preview/edit float, explicit push authorization, and compare URL fallback (#177))
+`start_token` 取值来源（B2-4）、reviewer 输出通道（B2-8）、超 `max_concurrency` 的排队策略（B2-5）、日志上限与轮转（B3-6）、用户编辑与外部变化的检测手段（B3-3）。
 
 ## 状态、所有权、并发、失败与恢复语义
 

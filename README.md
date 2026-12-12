@@ -80,6 +80,7 @@ workspace.switch(ws.id)
 | `:PidePlan` | Open editable Plan view (`pide://plan/<id>`) for the active Thread. |
 | `:PidePlanReview [thread_id]` | Load a generated Plan doc (`.pide/plans/<thread_id>.md`) into the main workspace for review and Plan comments. |
 | `:PidePrCreate [base_ref]` | Run PR preflight, compose a draft, open the PR preview editor (with workspace image media selection and draft/ready toggle), and push/create via `gh` after explicit confirmation (falls back to a GitHub compare URL on failure). |
+| `:PideSubagent` | Open the subagent task creation float. |
 | `:PideTabNext` | Switch to the next peer tab in the active Workspace. |
 | `:PideTabPrev` | Switch to the previous peer tab in the active Workspace. |
 | `:PideTab <n>` | Switch to peer tab `<n>` in the active Workspace. |
@@ -130,6 +131,7 @@ Insert-mode `<CR>` stays a normal newline by default.
 | **Thread Tree** | `j`/`k` move · `<CR>`/`<Space>` expand history · `p` preview · `f` fork · `m` merge · `q`/`<Esc>` back |
 | **Merge Wizard** | `j`/`k` move · `<Space>` toggle source/attachment · `o`/`<Tab>`/`l`/`h` expand/collapse branches · `c`/`C` set/add cutoff · `a` attachments · `v` toggle comparison · `w` target workspace · `M`/`T` model/thinking (Steps 2–3) · `e` edit summary · `b`/`<BS>` back · `<CR>` next/confirm · `q`/`<Esc>` cancel |
 | **PR Preview float** | `<C-x>d` toggle draft/ready · `<C-x>m` pick workspace image media · `<C-CR>`/`<C-x><CR>`/`:PideSend` authorize & submit · `<Esc>` cancel |
+| **Subagent creation float** | `j`/`k` move · `<CR>`/`e` edit/pick · `<Space>` toggle/cycle · `<C-CR>`/`<C-x><CR>`/`<C-s>` spawn · `q`/`<Esc>` cancel |
 
 ## Configuration
 

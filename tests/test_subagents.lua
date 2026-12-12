@@ -1,8 +1,10 @@
 local pide = require("pide")
 local config = require("pide.config")
 local health = require("pide.health")
+local menus = require("pide.menus")
 local subagents = require("pide.subagents")
 local thread = require("pide.thread")
+local ui = require("pide.ui")
 local util = require("pide.util")
 local workspace = require("pide.workspace")
 
@@ -583,6 +585,45 @@ test("subagents stop cancels active run immediately", function()
   end)
 end)
 
+test("subagents stop rejects invalid status overrides and supports failed status", function()
+  helpers.with_workspace("subagent-stop-status", function(ctx)
+    local ws = ctx.ws
+    local run = assert(subagents.spawn({
+      goal = "HOLD:stop-status-check",
+    }, { source_workspace_id = ws.id }))
+
+    local bad_ok, bad_err = subagents.stop(run.run_id, { status = "completed" })
+    assert(bad_ok == false and tostring(bad_err):find("invalid stop status", 1, true))
+    assert(subagents.status(run.run_id) == "running")
+
+    local ok_fail, fail_err =
+      subagents.stop(run.run_id, { status = "failed", reason = "explicit_fail" })
+    assert(ok_fail == true and fail_err == nil)
+    assert(subagents.status(run.run_id) == "failed")
+    assert(subagents.get(run.run_id).reason == "explicit_fail")
+  end)
+end)
+
+test("native spawn rejects unsupported context_mode cleanly", function()
+  helpers.with_workspace("subagent-context-mode-guard", function(ctx)
+    local ws = ctx.ws
+
+    local fork_run, fork_err = subagents.spawn({
+      goal = "fork context check",
+      context_mode = "fork",
+      fork_entry_id = "e-1",
+    }, { source_workspace_id = ws.id })
+    assert(fork_run == nil and tostring(fork_err):find("unsupported context_mode", 1, true))
+
+    local compact_run, compact_err = subagents.spawn({
+      goal = "compact context check",
+      context_mode = "compact",
+    }, { source_workspace_id = ws.id })
+    assert(compact_run == nil and tostring(compact_err):find("unsupported context_mode", 1, true))
+    assert(#subagents.list(ws.id) == 0, "rejected spawns must not register runs")
+  end)
+end)
+
 test("subagents stop_all cancels all active runs in workspace", function()
   helpers.with_workspace("subagent-stop-all", function(ctx)
     local ws = ctx.ws
@@ -686,7 +727,9 @@ test(
       )
 
       wait_status(run.run_id, "completed")
-      assert(subagents.result(run.run_id).summary == "echo:fallback check")
+      local summary = subagents.result(run.run_id).summary
+      assert(summary:find("echo:Role: worker\nGoal: fallback check", 1, true))
+      assert(not summary:find("Shared workspace warning:", 1, true))
     end)
   end
 )
@@ -2155,6 +2198,868 @@ test("spawn_fanout strips per-task workspace.ws_id without mutating caller input
     assert(fan_runs[2].workspace_resolution.created_worktree == true)
     wait_status(fan_runs[1].run_id, "completed")
     wait_status(fan_runs[2].run_id, "completed")
+  end)
+end)
+
+test("ui.build_task_package applies schema defaults", function()
+  local pkg, err = ui.build_task_package({ goal = "  Implement parser  " })
+  assert(pkg ~= nil and err == nil, tostring(err))
+  assert(pkg.goal == "Implement parser")
+  assert(pkg.completion == nil)
+  assert(pkg.role == "worker")
+  assert(pkg.instructions == nil)
+  assert(pkg.context_mode == "fresh")
+  assert(pkg.fork_entry_id == nil)
+  assert(pkg.source_thread_id == nil)
+  assert(vim.deep_equal(pkg.comment_ids, {}))
+  assert(pkg.comment_block == nil)
+  assert(vim.deep_equal(pkg.attachments, {}))
+  assert(vim.deep_equal(pkg.workspace, { mode = "worktree" }))
+  assert(pkg.tools == nil and pkg.skills == nil)
+  assert(pkg.model == nil and pkg.thinking == nil)
+  assert(pkg.foreground == false)
+  assert(pkg.dedupe_key == nil)
+end)
+
+test(
+  "ui.build_task_package validates required goal, fork_entry_id, and field constraints",
+  function()
+    local missing_goal, err1 = ui.build_task_package({})
+    assert(missing_goal == nil and tostring(err1):find("goal", 1, true))
+
+    local blank_goal, err2 = ui.build_task_package({ goal = "   " })
+    assert(blank_goal == nil and tostring(err2):find("goal", 1, true))
+
+    local fork_missing, err3 = ui.build_task_package({ goal = "Fork task", context_mode = "fork" })
+    assert(fork_missing == nil and tostring(err3):find("fork_entry_id", 1, true))
+
+    local bad_role, err4 = ui.build_task_package({ goal = "Role check", role = "manager" })
+    assert(bad_role == nil and tostring(err4):find("role", 1, true))
+
+    local bad_ctx, err5 = ui.build_task_package({ goal = "Ctx check", context_mode = "invalid" })
+    assert(bad_ctx == nil and tostring(err5):find("context_mode", 1, true))
+
+    local bad_ws, err6 =
+      ui.build_task_package({ goal = "WS check", workspace = { mode = "scratch" } })
+    assert(bad_ws == nil and tostring(err6):find("workspace", 1, true))
+
+    local bad_att, err7 = ui.build_task_package({
+      goal = "Att check",
+      attachments = { { kind = "unknown", id = "x" } },
+    })
+    assert(bad_att == nil and tostring(err7):find("attachment", 1, true))
+
+    local bad_think, err8 = ui.build_task_package({ goal = "Think check", thinking = "turbo" })
+    assert(bad_think == nil and tostring(err8):find("thinking", 1, true))
+
+    local cleared_fresh, err9 = ui.build_task_package({
+      goal = "Fresh clears stale fork",
+      context_mode = "fresh",
+      fork_entry_id = "e-stale",
+    })
+    assert(cleared_fresh ~= nil and err9 == nil and cleared_fresh.fork_entry_id == nil)
+  end
+)
+
+test(
+  "ui.build_task_package passes through prefilled comments, attachments, and fork fields",
+  function()
+    local comment_ids = { "C-1", "C-2", "C-1" }
+    local attachments = {
+      { kind = "comment", id = "C-1", path = "app.lua", note = "fix null guard" },
+      { kind = "plan", id = "p1", path = ".pide/plans/p1.md", revision = "3" },
+    }
+    local pkg, err = ui.build_task_package({
+      goal = "Address comments",
+      completion = "All tests green",
+      role = "reviewer",
+      instructions = "Check invariants",
+      context_mode = "fork",
+      fork_entry_id = "e-42",
+      source_thread_id = "t-src",
+      comment_ids = comment_ids,
+      comment_block = "[C-1] fix guard\n[C-2] add test",
+      attachments = attachments,
+      workspace = { mode = "current", ws_id = "ws-1", base_ref = "HEAD" },
+      tools = { "read", "grep", "read" },
+      skills = { "lua-check" },
+      model = "anthropic/claude-sonnet-4-5",
+      thinking = "high",
+      foreground = true,
+      dedupe_key = "batch-1",
+    })
+    assert(pkg ~= nil and err == nil, tostring(err))
+    assert(pkg.role == "reviewer")
+    assert(pkg.context_mode == "fork" and pkg.fork_entry_id == "e-42")
+    assert(pkg.source_thread_id == "t-src")
+    assert(vim.deep_equal(pkg.comment_ids, { "C-1", "C-2" }))
+    assert(pkg.comment_block == "[C-1] fix guard\n[C-2] add test")
+    assert(
+      #pkg.attachments == 2
+        and pkg.attachments[1].kind == "comment"
+        and pkg.attachments[2].revision == "3"
+    )
+    assert(vim.deep_equal(pkg.workspace, { mode = "current", ws_id = "ws-1", base_ref = "HEAD" }))
+    assert(vim.deep_equal(pkg.tools, { "read", "grep" }))
+    assert(vim.deep_equal(pkg.skills, { "lua-check" }))
+    assert(pkg.model == "anthropic/claude-sonnet-4-5" and pkg.thinking == "high")
+    assert(pkg.foreground == true and pkg.dedupe_key == "batch-1")
+
+    comment_ids[1] = "mutated"
+    attachments[1].note = "mutated"
+    assert(pkg.comment_ids[1] == "C-1" and pkg.attachments[1].note == "fix null guard")
+  end
+)
+
+test(
+  "thread.adopt_run creates subagent child thread, binds run_binding, and persists run_id",
+  function()
+    helpers.with_workspace("adopt-basic", function(ctx)
+      local ws = ctx.ws
+      local parent = assert(thread.create({ ws_id = ws.id, title = "Parent" }))
+      local run = assert(subagents.spawn({
+        goal = "HOLD:adopted-run",
+      }, {
+        source_workspace_id = ws.id,
+        execution_workspace_id = ws.id,
+        parent_thread_id = parent.id,
+      }))
+
+      local child, adopt_err = thread.adopt_run(run.run_id, {
+        parent_thread_id = parent.id,
+        fork_entry_id = "e-9",
+        entry_lineage = { "e-1", "e-9" },
+        title = "Worker Child",
+      })
+      assert(child ~= nil and adopt_err == nil, tostring(adopt_err))
+      assert(child.origin == "subagent")
+      assert(child.run_id == run.run_id)
+      assert(child.parent_id == parent.id)
+      assert(child.fork_entry_id == "e-9")
+      assert(vim.deep_equal(child.entry_lineage, { "e-1", "e-9" }))
+      assert(child.session_file == run.session_file)
+      assert(child.status == "running")
+      assert(subagents.get(run.run_id).child_thread_id == child.id)
+
+      local bound_tid = thread.run_binding(run.run_id)
+      local bound_rid = thread.binding_for_thread(child.id)
+      assert(bound_tid == child.id and bound_rid == run.run_id)
+
+      local persisted = ws.store:read_json("threads.json", { threads = {} })
+      local found = nil
+      for _, rec in ipairs(persisted.threads or {}) do
+        if rec.id == child.id then
+          found = rec
+          break
+        end
+      end
+      assert(found ~= nil and found.run_id == run.run_id and found.origin == "subagent")
+
+      local stop_ok, stop_err = thread.stop(child.id)
+      assert(stop_ok ~= nil and stop_err == nil, tostring(stop_err))
+      assert(subagents.status(run.run_id) == "cancelled")
+      assert(thread.get(child.id).status == "interrupted")
+      assert(thread.run_binding(run.run_id) == nil, "terminal status must unbind run_binding")
+    end)
+  end
+)
+
+test("thread.adopt_run maps all subagent run_status transitions to thread statuses", function()
+  helpers.with_workspace("adopt-status-map", function(ctx)
+    local ws = ctx.ws
+    local orig_get = subagents.get
+    local orig_on_event = subagents.on_event
+    local orig_stop = subagents.stop
+    local orig_set_child = subagents.set_child_thread_id
+
+    local fake_runs = {}
+    local listeners = {}
+    subagents.get = function(id)
+      return fake_runs[id]
+    end
+    subagents.on_event = function(fn)
+      table.insert(listeners, fn)
+      return function()
+        for i = #listeners, 1, -1 do
+          if listeners[i] == fn then
+            table.remove(listeners, i)
+          end
+        end
+      end
+    end
+    subagents.stop = function()
+      return true, nil
+    end
+    subagents.set_child_thread_id = function(run_id, thread_id)
+      if not fake_runs[run_id] then
+        return false, "unknown run"
+      end
+      fake_runs[run_id].child_thread_id = thread_id
+      return true, nil
+    end
+
+    local function emit_status(run_id, status)
+      fake_runs[run_id].status = status
+      for _, fn in ipairs(vim.list_slice(listeners)) do
+        fn({ type = "run_status", run_id = run_id, status = status })
+      end
+    end
+
+    local ok, err = pcall(function()
+      fake_runs["r-1"] = {
+        run_id = "r-1",
+        role = "worker",
+        status = "queued",
+        execution_workspace_id = ws.id,
+      }
+      local th1 = assert(thread.adopt_run("r-1"))
+      assert(th1.status == "idle", "queued must map to idle")
+
+      emit_status("r-1", "running")
+      assert(th1.status == "running", "running must map to running")
+
+      emit_status("r-1", "budget_summarizing")
+      assert(th1.status == "running", "budget_summarizing must map to running")
+
+      emit_status("r-1", "budget_exhausted")
+      assert(th1.status == "unread", "budget_exhausted must map to unread")
+      assert(thread.run_binding("r-1") == nil)
+
+      fake_runs["r-2"] = {
+        run_id = "r-2",
+        role = "worker",
+        status = "running",
+        execution_workspace_id = ws.id,
+      }
+      local th2 = assert(thread.adopt_run("r-2"))
+      emit_status("r-2", "completed")
+      assert(th2.status == "unread", "completed must map to unread")
+
+      fake_runs["r-3"] = {
+        run_id = "r-3",
+        role = "worker",
+        status = "running",
+        execution_workspace_id = ws.id,
+      }
+      local th3 = assert(thread.adopt_run("r-3"))
+      emit_status("r-3", "failed")
+      assert(th3.status == "failed", "failed must map to failed")
+
+      fake_runs["r-4"] = {
+        run_id = "r-4",
+        role = "worker",
+        status = "running",
+        execution_workspace_id = ws.id,
+      }
+      local th4 = assert(thread.adopt_run("r-4"))
+      emit_status("r-4", "cancelled")
+      assert(th4.status == "interrupted", "cancelled must map to interrupted")
+    end)
+
+    subagents.get = orig_get
+    subagents.on_event = orig_on_event
+    subagents.stop = orig_stop
+    subagents.set_child_thread_id = orig_set_child
+    assert(ok, tostring(err))
+  end)
+end)
+
+test("thread.adopt_run enforces D9 rollback by stopping run as failed on adopt errors", function()
+  helpers.with_workspace("adopt-d9-rollback", function(ctx)
+    local ws = ctx.ws
+    local run = assert(subagents.spawn({
+      goal = "HOLD:rollback-on-readonly",
+      workspace = { mode = "current" },
+    }, { source_workspace_id = ws.id }))
+    assert(#subagents.active_runs(ws.id) == 1)
+
+    ws.store.read_only = true
+    local child, ro_err = thread.adopt_run(run.run_id, { execution_workspace_id = ws.id })
+    ws.store.read_only = false
+
+    assert(child == nil and ro_err == "read_only")
+    assert(subagents.status(run.run_id) == "failed", "D9 must stop run as failed when adopt fails")
+    assert(
+      subagents.get(run.run_id).child_thread_id == nil,
+      "D9 rollback must clear child_thread_id"
+    )
+    assert(#subagents.active_runs(ws.id) == 0, "no active orphan run may remain")
+    assert(#thread.list(ws.id) == 0, "failed adopt must not leave a child thread")
+
+    local stopped_missing = nil
+    local stopped_opts = nil
+    local orig_stop = subagents.stop
+    subagents.stop = function(id, opts)
+      stopped_missing = id
+      stopped_opts = opts
+      return orig_stop(id, opts)
+    end
+    local missing_child, miss_err = thread.adopt_run("run-does-not-exist")
+    subagents.stop = orig_stop
+
+    assert(missing_child == nil and tostring(miss_err):find("unknown run", 1, true))
+    assert(stopped_missing == "run-does-not-exist", "D9 must invoke subagents.stop on missing run")
+    assert(
+      type(stopped_opts) == "table" and stopped_opts.status == "failed",
+      "D9 rollback must pass status='failed' to subagents.stop"
+    )
+  end)
+end)
+
+test("thread.adopt_run rejects duplicate adoption before and after terminal unbind", function()
+  helpers.with_workspace("adopt-duplicate-guard", function(ctx)
+    local ws = ctx.ws
+    local run = assert(subagents.spawn({
+      goal = "HOLD:dup-adopt",
+      workspace = { mode = "current" },
+    }, { source_workspace_id = ws.id }))
+
+    local child = assert(thread.adopt_run(run.run_id, { execution_workspace_id = ws.id }))
+    assert(subagents.get(run.run_id).child_thread_id == child.id)
+
+    local dup_active, active_err = thread.adopt_run(run.run_id, { execution_workspace_id = ws.id })
+    assert(dup_active == nil and tostring(active_err):find("already adopted", 1, true))
+    assert(subagents.status(run.run_id) == "running")
+    assert(thread.run_binding(run.run_id) == child.id)
+
+    assert(thread.stop(child.id))
+    assert(thread.run_binding(run.run_id) == nil, "terminal status must unbind active binding")
+    assert(subagents.get(run.run_id).child_thread_id == child.id)
+
+    local dup_terminal, term_err = thread.adopt_run(run.run_id, { execution_workspace_id = ws.id })
+    assert(dup_terminal == nil and tostring(term_err):find("already adopted", 1, true))
+    assert(#thread.list(ws.id) == 1, "duplicate adopt after terminal must not create second thread")
+  end)
+end)
+
+test(
+  "native spawn formats D14 run header, attachments, and shared-file warning by workspace",
+  function()
+    helpers.with_workspace("subagent-d14-header", function(ctx)
+      local ws = ctx.ws
+      local cur_run, err1 = subagents.spawn({
+        role = "reviewer",
+        goal = "Audit parser edge cases",
+        completion = "All edge cases verified",
+        tools = { "read", "grep" },
+        skills = { "lua-check", "diff-audit" },
+        workspace = { mode = "current", ws_id = ws.id },
+        instructions = "Focus on nil handling",
+        attachments = {
+          {
+            kind = "plan",
+            id = "p-1",
+            path = ".pide/plans/p1.md",
+            revision = "3",
+            note = "verify step 2",
+          },
+          { kind = "decision", id = "D14", note = "header fields" },
+        },
+        comment_block = "[C-7] Check nil branch",
+      }, { source_workspace_id = ws.id })
+      assert(cur_run ~= nil, tostring(err1))
+      wait_status(cur_run.run_id, "completed")
+
+      local lines = vim.fn.readfile(cur_run.session_file)
+      local user_entry = vim.json.decode(lines[2])
+      local sent_prompt = user_entry.message.content[1].text
+      assert(sent_prompt:find("Role: reviewer", 1, true), "prompt must include Role")
+      assert(sent_prompt:find("Goal: Audit parser edge cases", 1, true), "prompt must include Goal")
+      assert(
+        sent_prompt:find("Completion: All edge cases verified", 1, true),
+        "prompt must include Completion"
+      )
+      assert(sent_prompt:find("Tools: read, grep", 1, true), "prompt must include Tools")
+      assert(
+        sent_prompt:find("Skills: lua-check, diff-audit", 1, true),
+        "prompt must include Skills"
+      )
+      assert(
+        sent_prompt:find("Shared workspace warning:", 1, true)
+          and sent_prompt:find("Do not touch files not mentioned in this task.", 1, true),
+        "current workspace prompt must include shared-file risk warning"
+      )
+      assert(
+        sent_prompt:find("Instructions:\nFocus on nil handling", 1, true),
+        "prompt must include Instructions"
+      )
+      assert(sent_prompt:find("Attachments:\n", 1, true), "prompt must include Attachments section")
+      assert(
+        sent_prompt:find(
+          "- kind=plan | id=p-1 | path=.pide/plans/p1.md | revision=3 | note=verify step 2",
+          1,
+          true
+        ),
+        "prompt must serialize attachment fields"
+      )
+      assert(
+        sent_prompt:find("- kind=decision | id=D14 | note=header fields", 1, true),
+        "prompt must serialize second attachment"
+      )
+      assert(
+        sent_prompt:find("[C-7] Check nil branch", 1, true),
+        "prompt must include comment_block"
+      )
+
+      local downgraded_run, err2 = subagents.spawn({
+        role = "worker",
+        goal = "Downgraded worktree sharing source workspace",
+        workspace = { mode = "worktree" },
+      }, {
+        source_workspace_id = ws.id,
+        silent = true,
+        isolation_policy = {
+          decision = "disable_isolation",
+          reason_code = "uncommitted_changes",
+          reason = "Worktree isolation disabled: uncommitted edits",
+        },
+      })
+      assert(downgraded_run ~= nil, tostring(err2))
+      wait_status(downgraded_run.run_id, "completed")
+      local downgraded_prompt =
+        vim.json.decode(vim.fn.readfile(downgraded_run.session_file)[2]).message.content[1].text
+      assert(
+        downgraded_prompt:find("Shared workspace warning:", 1, true)
+          and downgraded_prompt:find("Do not touch files not mentioned in this task.", 1, true),
+        "downgraded worktree running in source workspace must emit shared-file warning"
+      )
+
+      local wt_base = ctx.run_dir .. "/worktrees"
+      vim.fn.mkdir(wt_base, "p")
+      local distinct_ws = assert(workspace.create_managed({
+        source_root = ws.root,
+        name = "wt-isolated",
+        branch = "feat/wt-isolated",
+        worktree_base = wt_base,
+        silent = true,
+      }))
+
+      local wt_run, err3 = subagents.spawn({
+        role = "worker",
+        goal = "Isolated worktree run",
+        workspace = { mode = "worktree", ws_id = distinct_ws.id },
+      }, { source_workspace_id = ws.id })
+      assert(wt_run ~= nil, tostring(err3))
+      wait_status(wt_run.run_id, "completed")
+
+      local wt_lines = vim.fn.readfile(wt_run.session_file)
+      local wt_prompt = vim.json.decode(wt_lines[2]).message.content[1].text
+      assert(wt_prompt:find("Role: worker", 1, true))
+      assert(wt_prompt:find("Goal: Isolated worktree run", 1, true))
+      assert(
+        not wt_prompt:find("Shared workspace warning:", 1, true),
+        "distinct worktree prompt must not include current-workspace shared-file warning"
+      )
+      assert(
+        not wt_prompt:find("Attachments:", 1, true),
+        "empty attachments must not emit Attachments section"
+      )
+    end)
+  end
+)
+
+test(
+  "adopted child thread populates transcript from run.session_file on completion and foreground",
+  function()
+    helpers.with_workspace({
+      prefix = "adopt-transcript-sync",
+      reply_rules = {
+        rules = {
+          { contains = "bg transcript goal", reply = "subagent background answer" },
+          {
+            contains = "fg live transcript goal",
+            delay_ms = 120,
+            reply = "foreground live transcript reply",
+          },
+        },
+      },
+    }, function(ctx)
+      local ws = ctx.ws
+      local parent = assert(thread.create({ ws_id = ws.id, title = "ParentHost" }))
+
+      local bg_run = assert(subagents.spawn({
+        goal = "bg transcript goal",
+      }, {
+        source_workspace_id = ws.id,
+        execution_workspace_id = ws.id,
+        parent_thread_id = parent.id,
+      }))
+      local bg_child = assert(thread.adopt_run(bg_run.run_id, {
+        parent_thread_id = parent.id,
+        title = "BG Child",
+      }))
+      wait_status(bg_run.run_id, "completed")
+
+      local refreshed_bg = thread.get(bg_child.id)
+      assert(
+        #refreshed_bg.messages >= 2,
+        "adopted child thread must populate messages from run.session_file"
+      )
+      assert(refreshed_bg.messages[#refreshed_bg.messages].text == "subagent background answer")
+
+      local persisted = ws.store:read_json("threads.json", { threads = {} })
+      local persisted_bg = nil
+      for _, rec in ipairs(persisted.threads or {}) do
+        if rec.id == bg_child.id then
+          persisted_bg = rec
+          break
+        end
+      end
+      assert(
+        persisted_bg ~= nil
+          and #(persisted_bg.messages or {}) >= 2
+          and persisted_bg.messages[#persisted_bg.messages].text == "subagent background answer",
+        "threads.json must persist synced subagent transcript"
+      )
+
+      assert(ui.open_thread(bg_child.id))
+      local bg_bufs = assert(ui.buffers.get_buffers(bg_child.id))
+      assert(
+        helpers.buf_text(bg_bufs.tbuf):find("subagent background answer", 1, true),
+        "opening adopted child thread must render subagent transcript"
+      )
+
+      local transcript_events = {}
+      local unsub = thread.on_event(function(ev)
+        if ev and ev.type == "transcript_updated" then
+          table.insert(transcript_events, ev.thread_id)
+        end
+      end)
+
+      local fg_form = assert(ui.open_subagent_create({
+        parent_thread_id = parent.id,
+        task = {
+          goal = "fg live transcript goal",
+          foreground = true,
+          workspace = { mode = "current", ws_id = ws.id },
+        },
+      }))
+      local fg_res, fg_err = fg_form.submit()
+      assert(fg_res ~= nil and fg_err == nil, tostring(fg_err))
+      assert(ui.active_thread_id() == fg_res.thread.id)
+
+      wait_status(fg_res.run.run_id, "completed")
+      unsub()
+
+      assert(
+        vim.tbl_contains(transcript_events, fg_res.thread.id),
+        "completing adopted run must emit transcript_updated"
+      )
+      local fg_th = thread.get(fg_res.thread.id)
+      assert(
+        #fg_th.messages >= 2
+          and fg_th.messages[#fg_th.messages].text == "foreground live transcript reply"
+      )
+      local fg_bufs = assert(ui.buffers.get_buffers(fg_res.thread.id))
+      assert(
+        helpers.buf_text(fg_bufs.tbuf):find("foreground live transcript reply", 1, true),
+        "foreground adopted child thread buffer must update to show full subagent transcript"
+      )
+    end)
+  end
+)
+
+test(
+  "ui.open_subagent_create edits fields via keyboard and respects background vs foreground",
+  function()
+    helpers.with_workspace("subagent-create-float", function(ctx)
+      local ws = ctx.ws
+      vim.cmd("edit " .. vim.fn.fnameescape(ctx.repo .. "/app.lua"))
+      local code_win = vim.api.nvim_get_current_win()
+      local parent = assert(thread.create({ ws_id = ws.id, title = "OriginParent" }))
+
+      local bg_spawned = nil
+      local bg_form = assert(ui.open_subagent_create({
+        parent_thread_id = parent.id,
+        on_spawn = function(res)
+          bg_spawned = res
+        end,
+      }))
+      assert(bg_form.is_open())
+
+      local invalid_res, invalid_err = bg_form.submit()
+      assert(invalid_res == nil and tostring(invalid_err):find("goal", 1, true))
+      assert(bg_form.is_open(), "validation failure must keep float open")
+
+      vim.api.nvim_win_set_cursor(bg_form.win, { bg_form.field_rows.goal, 0 })
+      bg_form.edit_current()
+      local goal_input = assert(ui.floats.active_floats()[2])
+      vim.api.nvim_buf_set_lines(goal_input.buf, 0, -1, false, { "background task goal" })
+      goal_input.submit()
+      assert(bg_form.get_state().goal == "background task goal")
+
+      vim.api.nvim_win_set_cursor(bg_form.win, { bg_form.field_rows.role, 0 })
+      vim.api.nvim_feedkeys(" ", "x", false)
+      assert(bg_form.get_state().role == "reviewer")
+
+      vim.api.nvim_win_set_cursor(bg_form.win, { bg_form.field_rows.workspace, 0 })
+      vim.api.nvim_feedkeys(" ", "x", false)
+      assert(bg_form.get_state().workspace.mode == "current")
+
+      assert(bg_form.set_field("tools", "read, grep"))
+      assert(bg_form.set_field("skills", "review-checklist"))
+      assert(bg_form.set_field("thinking", "low"))
+
+      local res_bg, err_bg = bg_form.submit()
+      assert(res_bg ~= nil and err_bg == nil, tostring(err_bg))
+      assert(not bg_form.is_open())
+      assert(bg_spawned ~= nil and bg_spawned.thread.origin == "subagent")
+      assert(bg_spawned.thread.parent_id == parent.id)
+      assert(bg_spawned.task_package.role == "reviewer")
+      assert(vim.deep_equal(bg_spawned.task_package.tools, { "read", "grep" }))
+      assert(vim.deep_equal(bg_spawned.task_package.skills, { "review-checklist" }))
+      assert(bg_spawned.task_package.foreground == false)
+      assert(
+        vim.api.nvim_get_current_win() == code_win and ui.active_thread_id() == nil,
+        "foreground=false must keep current view"
+      )
+      wait_status(bg_spawned.run.run_id, "completed")
+      assert(thread.get(bg_spawned.thread.id).status == "unread")
+
+      local fg_form = assert(ui.open_subagent_create({
+        parent_thread_id = parent.id,
+        task = {
+          goal = "foreground task goal",
+          foreground = true,
+          workspace = { mode = "current", ws_id = ws.id },
+        },
+      }))
+      local res_fg, err_fg = fg_form.submit()
+      assert(res_fg ~= nil and err_fg == nil, tostring(err_fg))
+      assert(not fg_form.is_open())
+      assert(
+        ui.active_thread_id() == res_fg.thread.id,
+        "foreground=true must open the adopted child thread view immediately"
+      )
+      wait_status(res_fg.run.run_id, "completed")
+    end)
+  end
+)
+
+test("ui.open_subagent_create clears stale fork_entry_id when leaving fork context_mode", function()
+  helpers.with_workspace("subagent-create-fork-clear", function(ctx)
+    local ws = ctx.ws
+    local parent = assert(thread.create({ ws_id = ws.id, title = "ForkClearHost" }))
+
+    local form = assert(ui.open_subagent_create({
+      parent_thread_id = parent.id,
+      source_workspace_id = ws.id,
+      task = {
+        goal = "fork clear check",
+        context_mode = "fork",
+        fork_entry_id = "e-stale",
+        workspace = { mode = "current", ws_id = ws.id },
+      },
+    }))
+    assert(form.get_state().fork_entry_id == "e-stale")
+
+    vim.api.nvim_win_set_cursor(form.win, { form.field_rows.context_mode, 0 })
+    vim.api.nvim_feedkeys(" ", "x", false)
+    assert(form.get_state().context_mode == "compact")
+    assert(form.get_state().fork_entry_id == nil, "switching off fork must clear fork_entry_id")
+
+    vim.api.nvim_feedkeys(" ", "x", false)
+    assert(form.get_state().context_mode == "fresh")
+    assert(form.get_state().fork_entry_id == nil)
+
+    local res, err = form.submit()
+    assert(res ~= nil and err == nil, tostring(err))
+    assert(res.task_package.fork_entry_id == nil)
+    wait_status(res.run.run_id, "completed")
+  end)
+end)
+
+test(
+  "ui.open_subagent_create current workspace mode bypasses opts.execution_workspace_id",
+  function()
+    helpers.with_workspace("subagent-create-current-ws", function(ctx)
+      local ws = ctx.ws
+      local wt_base = ctx.run_dir .. "/worktrees"
+      vim.fn.mkdir(wt_base, "p")
+      local ws2 = assert(workspace.create_managed({
+        source_root = ws.root,
+        name = "wt-default",
+        branch = "feat/wt-default",
+        worktree_base = wt_base,
+        silent = true,
+      }))
+      local parent = assert(thread.create({ ws_id = ws.id, title = "PickerHost" }))
+
+      local form_no_ws_id = assert(ui.open_subagent_create({
+        parent_thread_id = parent.id,
+        source_workspace_id = ws.id,
+        execution_workspace_id = ws2.id,
+        task = {
+          goal = "current mode without ws_id",
+          workspace = { mode = "current" },
+        },
+      }))
+      local res1, err1 = form_no_ws_id.submit()
+      assert(res1 ~= nil and err1 == nil, tostring(err1))
+      assert(
+        res1.run.execution_workspace_id == ws.id,
+        "current mode without ws_id must resolve to source_ws.id, never opts.execution_workspace_id"
+      )
+      wait_status(res1.run.run_id, "completed")
+
+      local form_toggle = assert(ui.open_subagent_create({
+        parent_thread_id = parent.id,
+        source_workspace_id = ws.id,
+        execution_workspace_id = ws2.id,
+        task = {
+          goal = "picker workspace precedence check",
+        },
+      }))
+      vim.api.nvim_win_set_cursor(form_toggle.win, { form_toggle.field_rows.workspace, 0 })
+      vim.api.nvim_feedkeys(" ", "x", false)
+      assert(form_toggle.get_state().workspace.mode == "current")
+      assert(form_toggle.get_state().workspace.ws_id == ws.id)
+
+      local res2, err2 = form_toggle.submit()
+      assert(res2 ~= nil and err2 == nil, tostring(err2))
+      assert(
+        res2.run.execution_workspace_id == ws.id,
+        "picker current workspace must take precedence over opts.execution_workspace_id"
+      )
+      wait_status(res2.run.run_id, "completed")
+    end)
+  end
+)
+
+test("ui.open_subagent_create respects worktree capability in picker and submit", function()
+  helpers.with_workspace("subagent-create-worktree-cap", function(ctx)
+    local ws = ctx.ws
+    local parent = assert(thread.create({ ws_id = ws.id, title = "WorktreeCapHost" }))
+
+    local orig_spawn = subagents.spawn
+    local seen_spawn_opts = nil
+    subagents.spawn = function(pkg, spawn_opts)
+      seen_spawn_opts = vim.deepcopy(spawn_opts)
+      return orig_spawn(pkg, spawn_opts)
+    end
+
+    local ok_wt, call_err_wt = pcall(function()
+      local form_wt = assert(ui.open_subagent_create({
+        parent_thread_id = parent.id,
+        source_workspace_id = ws.id,
+        task = { goal = "isolated worktree when supported" },
+      }))
+      local wt_text = helpers.buf_text(form_wt.buf)
+      assert(
+        not wt_text:find("worktree unavailable", 1, true),
+        "form label must not say worktree unavailable when optional.worktree == true"
+      )
+
+      vim.api.nvim_win_set_cursor(form_wt.win, { form_wt.field_rows.workspace, 0 })
+      form_wt.edit_current()
+      local picker_wt = assert(ui.floats.active_floats()[2])
+      assert(
+        helpers.buf_text(picker_wt.buf):find("worktree (isolated)", 1, true),
+        "workspace picker must offer isolated worktree when optional.worktree == true"
+      )
+      picker_wt.close()
+
+      local res_wt, err_wt = form_wt.submit()
+      assert(res_wt ~= nil and err_wt == nil, tostring(err_wt))
+      assert(seen_spawn_opts ~= nil)
+      assert(
+        seen_spawn_opts.execution_workspace_id == nil,
+        "worktree mode with optional.worktree == true must pass execution_workspace_id = nil"
+      )
+      assert(
+        res_wt.run.execution_workspace_id ~= ws.id,
+        "default native worktree spawn must isolate execution in a Managed worktree"
+      )
+      wait_status(res_wt.run.run_id, "completed")
+    end)
+    subagents.spawn = orig_spawn
+    assert(ok_wt, tostring(call_err_wt))
+
+    local orig_caps = subagents.capabilities
+    subagents.capabilities = function(provider_name)
+      local caps = orig_caps(provider_name)
+      caps.optional.worktree = false
+      return caps
+    end
+
+    local notices = {}
+    local orig_notify = vim.notify
+    vim.notify = function(msg, level)
+      table.insert(notices, { msg = tostring(msg), level = level })
+    end
+
+    local ok_no_wt, call_err_no_wt = pcall(function()
+      local form_no_wt = assert(ui.open_subagent_create({
+        parent_thread_id = parent.id,
+        source_workspace_id = ws.id,
+        task = { goal = "fallback when worktree unavailable" },
+      }))
+      local form_text = helpers.buf_text(form_no_wt.buf)
+      assert(
+        form_text:find("worktree unavailable", 1, true),
+        "form workspace label must indicate worktree is unavailable when optional.worktree == false"
+      )
+
+      vim.api.nvim_win_set_cursor(form_no_wt.win, { form_no_wt.field_rows.workspace, 0 })
+      form_no_wt.edit_current()
+      local picker_no_wt = assert(ui.floats.active_floats()[2])
+      local picker_no_wt_text = helpers.buf_text(picker_no_wt.buf)
+      assert(
+        not picker_no_wt_text:find("worktree (isolated)", 1, true),
+        "workspace picker must not offer isolated worktree when optional.worktree == false"
+      )
+      assert(picker_no_wt_text:find("current (", 1, true))
+      picker_no_wt.close()
+
+      local res_no_wt, err_no_wt = form_no_wt.submit()
+      assert(res_no_wt ~= nil and err_no_wt == nil, tostring(err_no_wt))
+      assert(res_no_wt.run.execution_workspace_id == ws.id)
+      local saw_warn = false
+      for _, item in ipairs(notices) do
+        if item.msg:find("Worktree isolation unavailable", 1, true) then
+          saw_warn = true
+          break
+        end
+      end
+      assert(saw_warn, "submitting worktree mode without support must notify clearly")
+      wait_status(res_no_wt.run.run_id, "completed")
+    end)
+    vim.notify = orig_notify
+    subagents.capabilities = orig_caps
+    assert(ok_no_wt, tostring(call_err_no_wt))
+  end)
+end)
+
+test(":PideSubagent and actions menu open the subagent creation float", function()
+  helpers.with_workspace("subagent-entrypoints", function(ctx)
+    local ws = ctx.ws
+    local th = assert(thread.create({ ws_id = ws.id, title = "MenuHost" }))
+    assert(ui.open_thread(th.id))
+
+    vim.cmd("PideSubagent")
+    local cmd_floats = ui.floats.active_floats()
+    assert(#cmd_floats == 1, ":PideSubagent must open creation float")
+    assert(helpers.buf_text(cmd_floats[1].buf):find("Goal:", 1, true))
+    assert(helpers.buf_text(cmd_floats[1].buf):find("fresh", 1, true))
+    cmd_floats[1].close()
+
+    local menu_float = assert(menus.open_more_menu(th.id))
+    local menu_lines = vim.api.nvim_buf_get_lines(menu_float.buf, 0, -1, false)
+    local subagent_row = nil
+    for i, line in ipairs(menu_lines) do
+      if line:find("Create subagent", 1, true) then
+        subagent_row = i
+        break
+      end
+    end
+    assert(subagent_row ~= nil, "more menu must include Create subagent")
+    vim.api.nvim_win_set_cursor(menu_float.win, { subagent_row, 0 })
+    menu_float.confirm()
+
+    local open_floats = ui.floats.active_floats()
+    assert(#open_floats == 1, "Create subagent menu item must open creation float")
+    assert(helpers.buf_text(open_floats[1].buf):find("Spawn Subagent", 1, true))
+    open_floats[1].close()
   end)
 end)
 

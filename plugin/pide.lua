@@ -92,6 +92,10 @@ vim.api.nvim_create_user_command("PidePlanReview", function(command)
   require("pide.ui").open_plan_review(thread_id ~= "" and { thread_id = thread_id } or nil)
 end, { nargs = "?", desc = "Load Plan doc into main workspace for review" })
 
+vim.api.nvim_create_user_command("PideSubagent", function()
+  require("pide.ui").open_subagent_create()
+end, { desc = "Open unified subagent task creation float" })
+
 vim.api.nvim_create_user_command("PideWorkspaceAttach", function(command)
   require("pide.menus").workspace_attach(command.args)
 end, {
