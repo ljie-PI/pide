@@ -142,6 +142,104 @@ local function format_attachments(attachments)
   return lines
 end
 
+local function format_source_header(task_package)
+  local ref = type(task_package.source_ref) == "table" and task_package.source_ref or nil
+  local tid = (ref and util.non_empty(ref.thread_id))
+    or util.non_empty(task_package.source_thread_id)
+  if not tid then
+    return nil
+  end
+  local fields = { "thread=" .. tid }
+  if ref and util.non_empty(ref.title) then
+    table.insert(fields, "title=" .. ref.title)
+  end
+  if ref and util.non_empty(ref.origin) then
+    table.insert(fields, "origin=" .. ref.origin)
+  end
+  local branch = (ref and util.non_empty(ref.branch_leaf_id))
+    or util.non_empty(task_package.source_branch_leaf_id)
+  if branch then
+    table.insert(fields, "branch=" .. branch)
+  end
+  local entry = (ref and util.non_empty(ref.entry_id))
+    or util.non_empty(task_package.source_entry_id)
+  if entry then
+    table.insert(fields, "entry=" .. entry)
+  end
+  if ref and ref.is_merged then
+    table.insert(fields, "merged=true")
+    if util.non_empty(ref.strategy) then
+      table.insert(fields, "strategy=" .. ref.strategy)
+    end
+    if type(ref.parent_ids) == "table" and #ref.parent_ids > 0 then
+      table.insert(fields, "parents=" .. table.concat(ref.parent_ids, ","))
+    end
+  end
+  return "Source: " .. table.concat(fields, " | ")
+end
+
+local function format_source_context(source_ref)
+  if type(source_ref) ~= "table" then
+    return nil
+  end
+  local lines = {}
+  if source_ref.is_merged then
+    if type(source_ref.lineage) == "table" and #source_ref.lineage > 0 then
+      table.insert(lines, "Lineage:")
+      for _, link in ipairs(source_ref.lineage) do
+        if type(link) == "string" and vim.trim(link) ~= "" then
+          table.insert(lines, "- " .. vim.trim(link))
+        elseif type(link) == "table" then
+          local parts = {}
+          if util.non_empty(link.thread_id) then
+            table.insert(parts, "thread=" .. link.thread_id)
+          end
+          if util.non_empty(link.title) then
+            table.insert(parts, "title=" .. link.title)
+          end
+          if util.non_empty(link.workspace_name or link.ws_id) then
+            table.insert(parts, "workspace=" .. (link.workspace_name or link.ws_id))
+          end
+          if util.non_empty(link.branch_leaf_id or link.entry_id) then
+            table.insert(parts, "entry=" .. (link.branch_leaf_id or link.entry_id))
+          end
+          if util.non_empty(link.cutoff_entry_id) then
+            table.insert(parts, "cutoff=" .. link.cutoff_entry_id)
+          end
+          if #parts > 0 then
+            table.insert(lines, "- " .. table.concat(parts, " | "))
+          end
+        end
+      end
+    end
+    if util.non_empty(source_ref.merge_summary) then
+      table.insert(lines, "Merge Summary:\n" .. source_ref.merge_summary)
+    end
+    if
+      type(source_ref.unresolved_conflicts) == "table" and #source_ref.unresolved_conflicts > 0
+    then
+      table.insert(lines, "Unresolved Conflicts:")
+      for _, cf in ipairs(source_ref.unresolved_conflicts) do
+        if type(cf) == "string" and vim.trim(cf) ~= "" then
+          table.insert(lines, "- " .. vim.trim(cf))
+        end
+      end
+    end
+    if util.non_empty(source_ref.excerpt) then
+      table.insert(lines, "Recent Messages:\n" .. source_ref.excerpt)
+    end
+    if #lines == 0 then
+      return nil
+    end
+    return "Source Context (Merged Thread):\n" .. table.concat(lines, "\n")
+  end
+
+  if util.non_empty(source_ref.excerpt) then
+    return "Source Context:\n" .. source_ref.excerpt
+  end
+  return nil
+end
+
 local function build_initial_prompt(task_package, isolation, resolution)
   if not has_prompt_content(task_package) then
     return nil, "task_package requires goal, completion, instructions, or comment_block"
@@ -169,6 +267,10 @@ local function build_initial_prompt(task_package, isolation, resolution)
   if #skills > 0 then
     table.insert(header, "Skills: " .. table.concat(skills, ", "))
   end
+  local source_line = format_source_header(task_package)
+  if source_line then
+    table.insert(header, source_line)
+  end
   local shared_notice = workspace_select.build_shared_file_notice(resolution)
   if shared_notice then
     table.insert(header, shared_notice)
@@ -177,6 +279,10 @@ local function build_initial_prompt(task_package, isolation, resolution)
   local parts = { table.concat(header, "\n") }
   if instructions then
     table.insert(parts, "Instructions:\n" .. instructions)
+  end
+  local source_context = format_source_context(task_package.source_ref)
+  if source_context then
+    table.insert(parts, source_context)
   end
   local attachment_lines = format_attachments(task_package.attachments)
   if #attachment_lines > 0 then

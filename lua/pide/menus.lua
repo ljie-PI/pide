@@ -466,6 +466,19 @@ local function register_default_items()
       end,
     },
     {
+      id = "split_skill",
+      key = "s",
+      label = "Split skill (spawn subagent)",
+      group = "subagents",
+      order = 20,
+      handler = function(ctx)
+        ui.open_subagent_create({
+          parent_thread_id = ctx.thread_id,
+          split_skill = true,
+        })
+      end,
+    },
+    {
       id = "review_scope",
       label = "Review scope",
       group = "review",

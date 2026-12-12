@@ -298,13 +298,24 @@ function M.fork(thread_id, opts)
 end
 
 ---@param thread_id string
+---@param opts? { branch_leaf_id?: string, entry_id?: string }
 ---@return table[]|nil, string|nil
-function M.get_history_entries(thread_id)
+function M.get_history_entries(thread_id, opts)
   local th = threads[thread_id]
   if not th then
     return nil, "unknown thread: " .. tostring(thread_id)
   end
-  return thread_fork.get_history_entries(th), nil
+  return thread_fork.get_history_entries(th, opts), nil
+end
+
+---@param thread_id string
+---@return table[]|nil, string|nil
+function M.list_branches(thread_id)
+  local th = threads[thread_id]
+  if not th then
+    return nil, "unknown thread: " .. tostring(thread_id)
+  end
+  return thread_fork.list_branches(th), nil
 end
 
 ---@param run_id string

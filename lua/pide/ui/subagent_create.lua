@@ -1,6 +1,7 @@
---- Pure PideTaskPackage builder and unified subagent creation float.
+--- PideTaskPackage builder, source context enrichment, and unified subagent creation float.
 local floats = require("pide.ui.floats")
 local list = require("pide.ui.list")
+local subagent_source = require("pide.ui.subagent_source")
 local subagents = require("pide.subagents")
 local tabline = require("pide.ui.tabline")
 local thread = require("pide.thread")
@@ -32,6 +33,7 @@ local VALID_ATTACHMENT_KINDS = {
   plan = true,
   artifact = true,
   decision = true,
+  thread_branch = true,
 }
 
 local VALID_THINKING = {}
@@ -214,6 +216,23 @@ function M.build_task_package(input)
     return nil, src_err
   end
 
+  local source_branch_leaf_id, sbl_err =
+    normalize_optional_string(input.source_branch_leaf_id, "source_branch_leaf_id")
+  if sbl_err then
+    return nil, sbl_err
+  end
+
+  local source_entry_id, sei_err =
+    normalize_optional_string(input.source_entry_id, "source_entry_id")
+  if sei_err then
+    return nil, sei_err
+  end
+
+  if input.source_ref ~= nil and type(input.source_ref) ~= "table" then
+    return nil, "source_ref must be a table"
+  end
+  local source_ref = type(input.source_ref) == "table" and vim.deepcopy(input.source_ref) or nil
+
   local comment_ids, cids_err = normalize_string_list(input.comment_ids, "comment_ids", false)
   if cids_err then
     return nil, cids_err
@@ -268,7 +287,7 @@ function M.build_task_package(input)
     return nil, dk_err
   end
 
-  return {
+  local pkg = {
     goal = goal,
     completion = completion,
     role = role,
@@ -276,6 +295,9 @@ function M.build_task_package(input)
     context_mode = context_mode,
     fork_entry_id = fork_entry_id,
     source_thread_id = source_thread_id,
+    source_branch_leaf_id = source_branch_leaf_id,
+    source_entry_id = source_entry_id,
+    source_ref = source_ref,
     comment_ids = comment_ids,
     comment_block = comment_block,
     attachments = attachments,
@@ -286,8 +308,9 @@ function M.build_task_package(input)
     thinking = thinking,
     foreground = foreground,
     dedupe_key = dedupe_key,
-  },
-    nil
+  }
+  subagent_source.enrich_task_package(pkg)
+  return pkg, nil
 end
 
 local function parse_csv_list(text)
@@ -318,6 +341,26 @@ local function derive_title(pkg)
   local prefix = pkg.role == "reviewer" and "Reviewer: " or "Subagent: "
   local summary = util.truncate_display_width(pkg.goal, 40)
   return prefix .. (summary ~= "" and summary or pkg.role)
+end
+
+local function build_source_lineage(source_thread_id, effective_entry)
+  local src_th = source_thread_id and thread.get(source_thread_id) or nil
+  local lineage = (src_th and type(src_th.entry_lineage) == "table")
+      and vim.deepcopy(src_th.entry_lineage)
+    or {}
+  if effective_entry then
+    local last = lineage[#lineage]
+    local dup = type(last) == "table"
+      and last.thread_id == source_thread_id
+      and last.entry_id == effective_entry
+    if not dup then
+      table.insert(lineage, {
+        thread_id = source_thread_id,
+        entry_id = effective_entry,
+      })
+    end
+  end
+  return lineage
 end
 
 local function next_in_cycle(items, current)
@@ -391,19 +434,38 @@ local function format_workspace_value(ws_spec, form_ctx)
   return mode
 end
 
-local function build_initial_state(opts, parent_thread_id)
+local function build_initial_state(opts, parent_thread_id, parent_th)
   local prefill = type(opts.task) == "table" and opts.task or {}
   local ws_spec = normalize_workspace_spec(prefill.workspace) or { mode = "worktree" }
   local context_mode = VALID_CONTEXT_MODES[prefill.context_mode] and prefill.context_mode or "fresh"
+  local source_thread_id = util.non_empty(prefill.source_thread_id)
+    or util.non_empty(opts.source_thread_id)
+    or parent_thread_id
+  local source_branch_leaf_id = util.non_empty(prefill.source_branch_leaf_id)
+    or util.non_empty(opts.source_branch_leaf_id)
+  local source_entry_id = util.non_empty(prefill.source_entry_id)
+    or util.non_empty(opts.source_entry_id)
+
+  local goal = type(prefill.goal) == "string" and prefill.goal or ""
+  if opts.split_skill == true then
+    if vim.trim(goal) == "" and parent_th and util.non_empty(parent_th.composer_draft) then
+      goal = vim.trim(parent_th.composer_draft)
+    end
+    if not source_entry_id and parent_th and source_thread_id == parent_th.id then
+      source_entry_id = thread.resolve_fork_entry_id(parent_th)
+    end
+  end
 
   return {
-    goal = type(prefill.goal) == "string" and prefill.goal or "",
+    goal = goal,
     completion = util.non_empty(prefill.completion),
     role = VALID_ROLES[prefill.role] and prefill.role or "worker",
     instructions = util.non_empty(prefill.instructions),
     context_mode = context_mode,
     fork_entry_id = context_mode == "fork" and util.non_empty(prefill.fork_entry_id) or nil,
-    source_thread_id = util.non_empty(prefill.source_thread_id) or parent_thread_id,
+    source_thread_id = source_thread_id,
+    source_branch_leaf_id = source_branch_leaf_id,
+    source_entry_id = source_entry_id,
     comment_ids = type(prefill.comment_ids) == "table" and vim.deepcopy(prefill.comment_ids) or {},
     comment_block = util.non_empty(prefill.comment_block),
     attachments = type(prefill.attachments) == "table" and vim.deepcopy(prefill.attachments) or {},
@@ -477,6 +539,28 @@ local FORM_FIELDS = {
     end,
   },
   {
+    key = "source_thread_id",
+    label = "Source Thread",
+    format = function(state, form_ctx)
+      return subagent_source.format_source_thread_value(
+        state.source_thread_id,
+        form_ctx and form_ctx.parent_thread_id or nil
+      )
+    end,
+  },
+  {
+    key = "source_branch",
+    label = "Source Branch",
+    conditional = true,
+    format = function(state)
+      return subagent_source.format_source_branch_value(
+        state.source_thread_id,
+        state.source_branch_leaf_id,
+        state.source_entry_id
+      )
+    end,
+  },
+  {
     key = "workspace",
     label = "Workspace",
     format = function(state, form_ctx)
@@ -515,12 +599,16 @@ local function build_form_lines(state, form_ctx)
 
   for _, field in ipairs(FORM_FIELDS) do
     local visible = not field.conditional
-      or state.context_mode == "fork"
-      or state.fork_entry_id ~= nil
+    if field.key == "fork_entry_id" then
+      visible = state.context_mode == "fork" or state.fork_entry_id ~= nil
+    elseif field.key == "source_branch" then
+      visible = util.non_empty(state.source_thread_id) ~= nil
+        and thread.get(state.source_thread_id) ~= nil
+    end
     if visible then
       table.insert(
         lines,
-        string.format("  %-13s %s", field.label .. ":", field.format(state, form_ctx))
+        string.format("  %-14s %s", field.label .. ":", field.format(state, form_ctx))
       )
       local row = #lines
       row_to_key[row] = field.key
@@ -537,7 +625,28 @@ local function build_form_lines(state, form_ctx)
     table.insert(context_notes, string.format("attachments=%d", #state.attachments))
   end
   if util.non_empty(state.source_thread_id) then
-    table.insert(context_notes, "source=" .. state.source_thread_id)
+    local src_ref = subagent_source.extract_source_ref(state.source_thread_id, {
+      branch_leaf_id = state.source_branch_leaf_id,
+      entry_id = state.source_entry_id,
+    })
+    if src_ref and src_ref.is_merged then
+      table.insert(
+        context_notes,
+        string.format(
+          "merged(%d sources, %d conflicts)",
+          #(src_ref.parent_ids or {}),
+          #(src_ref.unresolved_conflicts or {})
+        )
+      )
+    else
+      local src_label = "source=" .. state.source_thread_id
+      if util.non_empty(state.source_entry_id) then
+        src_label = src_label .. "@" .. state.source_entry_id
+      elseif util.non_empty(state.source_branch_leaf_id) then
+        src_label = src_label .. "#" .. state.source_branch_leaf_id
+      end
+      table.insert(context_notes, src_label)
+    end
   end
   if #context_notes > 0 then
     table.insert(lines, "")
@@ -559,7 +668,11 @@ end
 ---@field parent_thread_id? string
 ---@field source_workspace_id? string
 ---@field execution_workspace_id? string
----@field entry_lineage? string[]
+---@field source_thread_id? string
+---@field source_branch_leaf_id? string
+---@field source_entry_id? string
+---@field split_skill? boolean
+---@field entry_lineage? table[]|string[]
 ---@field title? string
 ---@field spawn_opts? table
 ---@field on_spawn? fun(res: table)
@@ -576,9 +689,13 @@ function M.open(opts)
     parent_thread_id = active_th and active_th.id or nil
   end
   local parent_th = parent_thread_id and thread.get(parent_thread_id) or nil
+  local opt_source_tid = util.non_empty(opts.source_thread_id)
+    or (type(opts.task) == "table" and util.non_empty(opts.task.source_thread_id) or nil)
+  local opt_source_th = opt_source_tid and thread.get(opt_source_tid) or nil
 
   local source_ws = (opts.source_workspace_id and workspace.get(opts.source_workspace_id))
     or (parent_th and workspace.get(parent_th.ws_id))
+    or (opt_source_th and workspace.get(opt_source_th.ws_id))
     or workspace.current()
   if not source_ws then
     util.notify("No active workspace for subagent creation", vim.log.levels.WARN)
@@ -589,20 +706,34 @@ function M.open(opts)
   local function build_form_ctx()
     return {
       source_ws = source_ws,
+      parent_thread_id = parent_thread_id,
       default_exec_ws_id = util.non_empty(opts.execution_workspace_id),
       worktree_ok = supports_worktree(provider_name),
     }
   end
 
-  local state = build_initial_state(opts, parent_thread_id)
+  local state = build_initial_state(opts, parent_thread_id, parent_th)
+  local initial_source_thread_id = state.source_thread_id
+  local initial_src_ref = initial_source_thread_id
+      and subagent_source.extract_source_ref(initial_source_thread_id, {
+        branch_leaf_id = state.source_branch_leaf_id,
+        entry_id = state.source_entry_id,
+      })
+    or nil
+  local initial_effective_entry = state.fork_entry_id
+    or state.source_entry_id
+    or state.source_branch_leaf_id
+    or (initial_src_ref and initial_src_ref.branch_leaf_id or nil)
   local lines, row_to_key, key_to_row, selectable = build_form_lines(state, build_form_ctx())
 
+  local float_title = opts.split_skill == true and "Split Skill · Create Subagent Task"
+    or "Create Subagent Task"
   local handle = floats.open({
     relative = "editor",
     lines = lines,
-    width = 72,
-    height = math.min(20, math.max(12, #lines + 1)),
-    title = "Create Subagent Task",
+    width = 76,
+    height = math.min(24, math.max(14, #lines + 1)),
+    title = float_title,
     footer = "j/k move · Enter/e edit · Space toggle · <C-CR>/<C-x><CR> spawn · Esc cancel",
     focus = true,
     modifiable = false,
@@ -715,6 +846,142 @@ function M.open(opts)
     })
   end
 
+  local function open_source_thread_picker()
+    local items = {
+      {
+        kind = "none",
+        thread_id = nil,
+        label = "(none)" .. (state.source_thread_id == nil and " *" or ""),
+      },
+    }
+    for _, th in ipairs(subagent_source.project_threads(source_ws)) do
+      local branches = thread.list_branches(th.id) or {}
+      local tags = {}
+      if th.id == parent_thread_id then
+        table.insert(tags, "parent")
+      end
+      if subagent_source.is_merged_thread(th) then
+        table.insert(tags, "merged")
+      end
+      if #branches > 1 then
+        table.insert(tags, string.format("%d branches", #branches))
+      end
+      table.insert(tags, th.status or "idle")
+      local active = state.source_thread_id == th.id and " *" or ""
+      table.insert(items, {
+        kind = "thread",
+        thread_id = th.id,
+        label = string.format(
+          "%s (%s) [%s]%s",
+          util.truncate_display_width(th.title or th.id, 30),
+          th.id,
+          table.concat(tags, ", "),
+          active
+        ),
+      })
+    end
+    floats.open_picker({
+      title = "Subagent Source Thread",
+      items = items,
+      on_select = function(item)
+        local prev = state.source_thread_id
+        state.source_thread_id = item.kind == "thread" and item.thread_id or nil
+        if state.source_thread_id ~= prev then
+          state.source_branch_leaf_id = nil
+          state.source_entry_id = nil
+        end
+        render("source_thread_id")
+      end,
+    })
+  end
+
+  local function open_source_branch_picker()
+    local tid = util.non_empty(state.source_thread_id)
+    local src_th = tid and thread.get(tid) or nil
+    if not src_th then
+      return
+    end
+    local items = {
+      {
+        kind = "default",
+        label = "(active leaf / full context)"
+          .. (state.source_branch_leaf_id == nil and state.source_entry_id == nil and " *" or ""),
+      },
+    }
+
+    local branches = thread.list_branches(tid) or {}
+    if #branches > 0 then
+      table.insert(items, { header = true, label = "Branches" })
+      for _, b in ipairs(branches) do
+        local lbl = b.label and (" [" .. b.label .. "]") or ""
+        local act = b.is_active and " (active)" or ""
+        local sel = (state.source_branch_leaf_id == b.entry_id and state.source_entry_id == nil)
+            and " *"
+          or ""
+        table.insert(items, {
+          kind = "branch",
+          entry_id = b.entry_id,
+          label = string.format(
+            "branch %s · %d msgs%s%s: %s%s",
+            tostring(b.entry_id or "?"),
+            b.depth or 0,
+            lbl,
+            act,
+            subagent_source.compact_text(b.text, 32),
+            sel
+          ),
+        })
+      end
+    end
+
+    local entries = thread.get_history_entries(tid, {
+      branch_leaf_id = state.source_branch_leaf_id,
+    }) or {}
+    local entry_items = {}
+    for idx, msg in ipairs(entries) do
+      if util.non_empty(msg.entry_id) then
+        local lbl = msg.label and (" [" .. msg.label .. "]") or ""
+        local sel = state.source_entry_id == msg.entry_id and " *" or ""
+        table.insert(entry_items, {
+          kind = "entry",
+          entry_id = msg.entry_id,
+          label = string.format(
+            "#%d %s (%s)%s: %s%s",
+            idx,
+            msg.role or "message",
+            msg.entry_id,
+            lbl,
+            subagent_source.compact_text(msg.text, 32),
+            sel
+          ),
+        })
+      end
+    end
+    if #entry_items > 0 then
+      table.insert(items, { header = true, label = "History Cutoff Entry" })
+      for _, it in ipairs(entry_items) do
+        table.insert(items, it)
+      end
+    end
+
+    floats.open_picker({
+      title = "Subagent Source Branch / Cutoff",
+      items = items,
+      on_select = function(item)
+        if item.kind == "default" then
+          state.source_branch_leaf_id = nil
+          state.source_entry_id = nil
+        elseif item.kind == "branch" then
+          state.source_branch_leaf_id = item.entry_id
+          state.source_entry_id = nil
+        elseif item.kind == "entry" then
+          state.source_entry_id = item.entry_id
+        end
+        render("source_branch")
+      end,
+    })
+  end
+
   local function open_workspace_picker()
     local worktree_ok = supports_worktree(provider_name)
     local default_distinct_ws_id = util.non_empty(opts.execution_workspace_id)
@@ -795,10 +1062,26 @@ function M.open(opts)
     end
 
     local model_provider, model_id = split_model_spec(pkg.model)
+    local effective_entry = pkg.fork_entry_id or pkg.source_entry_id or pkg.source_branch_leaf_id
+    local same_prefill = pkg.source_thread_id == initial_source_thread_id
+      and effective_entry == initial_effective_entry
+    local effective_lineage
+    if type(opts.entry_lineage) == "table" and #opts.entry_lineage > 0 and same_prefill then
+      effective_lineage = vim.deepcopy(opts.entry_lineage)
+    else
+      local lineage_tid = pkg.source_thread_id or (pkg.fork_entry_id and parent_thread_id or nil)
+      effective_lineage = build_source_lineage(lineage_tid, effective_entry)
+    end
+    local adopt_fork_entry = nil
+    if pkg.fork_entry_id then
+      adopt_fork_entry = pkg.fork_entry_id
+    elseif pkg.source_thread_id ~= nil and pkg.source_thread_id == parent_thread_id then
+      adopt_fork_entry = effective_entry
+    end
     local child, adopt_err = thread.adopt_run(run.run_id, {
       parent_thread_id = parent_thread_id,
-      fork_entry_id = pkg.fork_entry_id,
-      entry_lineage = opts.entry_lineage,
+      fork_entry_id = adopt_fork_entry,
+      entry_lineage = effective_lineage,
       title = util.non_empty(opts.title) or derive_title(pkg),
       execution_workspace_id = run.execution_workspace_id,
       provider = model_provider,
@@ -877,6 +1160,8 @@ function M.open(opts)
         state.fork_entry_id = util.non_empty(text)
       end)
     end,
+    source_thread_id = open_source_thread_picker,
+    source_branch = open_source_branch_picker,
     workspace = function(toggle_only)
       if toggle_only then
         local next_mode = state.workspace.mode == "worktree" and "current" or "worktree"
@@ -968,6 +1253,15 @@ function M.open(opts)
       if state.context_mode ~= "fork" then
         state.fork_entry_id = nil
       end
+    elseif key == "source_thread_id" then
+      local next_tid = util.non_empty(value)
+      if next_tid ~= state.source_thread_id then
+        state.source_branch_leaf_id = nil
+        state.source_entry_id = nil
+      end
+      state.source_thread_id = next_tid
+    elseif key == "source_branch_leaf_id" or key == "source_entry_id" then
+      state[key] = util.non_empty(value)
     elseif key == "tools" or key == "skills" then
       state[key] = type(value) == "string" and parse_csv_list(value)
         or (type(value) == "table" and vim.deepcopy(value) or nil)

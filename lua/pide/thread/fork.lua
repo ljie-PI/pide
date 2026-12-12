@@ -224,6 +224,26 @@ local function resolve_non_label_leaf(parsed, candidate_id)
   return find_default_leaf_id(parsed.entries)
 end
 
+local function resolve_non_label_ancestor(parsed, entry_id)
+  local visited = {}
+  local cur_id = entry_id
+  while is_non_empty_string(cur_id) do
+    if visited[cur_id] then
+      return nil
+    end
+    visited[cur_id] = true
+    local entry = parsed.by_id[cur_id]
+    if not entry then
+      return nil
+    end
+    if entry.type ~= "label" then
+      return entry.id
+    end
+    cur_id = not is_json_nil(entry.parentId) and entry.parentId or nil
+  end
+  return nil
+end
+
 local function trace_chain(parsed, target_entry_id)
   if not is_non_empty_string(target_entry_id) then
     return nil, "missing target entry_id"
@@ -388,10 +408,110 @@ local function truncate_session_jsonl(
     nil
 end
 
---- Read ordered normalized message entries along a Thread's active branch without spawning Pi.
+local function slice_chain_to_entry(chain, entry_id)
+  if not is_non_empty_string(entry_id) then
+    return chain
+  end
+  for i, entry in ipairs(chain) do
+    if entry.id == entry_id then
+      local sliced = {}
+      for j = 1, i do
+        sliced[j] = chain[j]
+      end
+      return sliced
+    end
+  end
+  return nil
+end
+
+local function normalize_chain_messages(chain, latest_labels, source_session_file)
+  local messages = {}
+  for _, entry in ipairs(chain) do
+    local msg = transcript.normalize_entry_message(entry, source_session_file)
+    if msg then
+      local lbl = latest_labels[entry.id]
+      if lbl and is_non_empty_string(lbl.label) then
+        msg.label = lbl.label
+      end
+      table.insert(messages, msg)
+    end
+  end
+  return messages
+end
+
+--- Read ordered normalized message entries along a Thread's branch without spawning Pi.
+---@param source table
+---@param opts? { branch_leaf_id?: string, entry_id?: string }
+---@return table[]
+function M.get_history_entries(source, opts)
+  if type(source) ~= "table" then
+    return {}
+  end
+  opts = opts or {}
+  local branch_leaf_id = is_non_empty_string(opts.branch_leaf_id) and opts.branch_leaf_id or nil
+  local cutoff_entry_id = is_non_empty_string(opts.entry_id) and opts.entry_id or nil
+
+  local ws = workspace.get(source.ws_id)
+  local source_session_file = ws and resolve_source_session_file(ws, source) or nil
+  if source_session_file then
+    local parsed = read_session_jsonl(source_session_file)
+    if parsed and #parsed.entries > 0 then
+      local chain = nil
+      if branch_leaf_id then
+        local leaf_id = resolve_non_label_ancestor(parsed, branch_leaf_id)
+        if leaf_id then
+          local full_chain = trace_chain(parsed, leaf_id)
+          if full_chain then
+            if cutoff_entry_id then
+              local cut_id = resolve_non_label_ancestor(parsed, cutoff_entry_id)
+              chain = cut_id and slice_chain_to_entry(full_chain, cut_id) or nil
+            else
+              chain = full_chain
+            end
+          end
+        end
+      end
+      if not chain and cutoff_entry_id then
+        local cut_id = resolve_non_label_ancestor(parsed, cutoff_entry_id)
+        if cut_id then
+          chain = trace_chain(parsed, cut_id)
+        end
+      end
+      if not chain and not branch_leaf_id and not cutoff_entry_id then
+        local leaf_id = resolve_non_label_leaf(parsed, M.resolve_fork_entry_id(source))
+        if leaf_id then
+          chain = trace_chain(parsed, leaf_id)
+        end
+      end
+      if chain then
+        return normalize_chain_messages(
+          chain,
+          collect_latest_labels(parsed.entries),
+          source_session_file
+        )
+      end
+    end
+  end
+
+  local fallback = source.messages and vim.deepcopy(source.messages) or {}
+  if cutoff_entry_id then
+    for i, msg in ipairs(fallback) do
+      if type(msg) == "table" and msg.entry_id == cutoff_entry_id then
+        local sliced = {}
+        for j = 1, i do
+          sliced[j] = fallback[j]
+        end
+        return sliced
+      end
+    end
+  end
+  return fallback
+end
+
+--- List non-label branch leaves in a Thread's session JSONL offline without spawning Pi.
 ---@param source table
 ---@return table[]
-function M.get_history_entries(source)
+function M.list_branches(source)
   if type(source) ~= "table" then
     return {}
   end
@@ -400,28 +520,59 @@ function M.get_history_entries(source)
   if source_session_file then
     local parsed = read_session_jsonl(source_session_file)
     if parsed and #parsed.entries > 0 then
-      local leaf_id = resolve_non_label_leaf(parsed, M.resolve_fork_entry_id(source))
-      if leaf_id then
-        local chain = trace_chain(parsed, leaf_id)
-        if chain then
-          local latest_labels = collect_latest_labels(parsed.entries)
-          local messages = {}
-          for _, entry in ipairs(chain) do
-            local msg = transcript.normalize_entry_message(entry, source_session_file)
-            if msg then
-              local lbl = latest_labels[entry.id]
-              if lbl and is_non_empty_string(lbl.label) then
-                msg.label = lbl.label
-              end
-              table.insert(messages, msg)
-            end
+      local latest_labels = collect_latest_labels(parsed.entries)
+      local active_leaf = resolve_non_label_leaf(parsed, M.resolve_fork_entry_id(source))
+      local has_child = {}
+      local non_labels = {}
+      for _, entry in ipairs(parsed.entries) do
+        if entry.type ~= "label" and is_non_empty_string(entry.id) then
+          table.insert(non_labels, entry)
+          local pid = resolve_non_label_ancestor(
+            parsed,
+            not is_json_nil(entry.parentId) and entry.parentId or nil
+          )
+          if is_non_empty_string(pid) then
+            has_child[pid] = true
           end
-          return messages
         end
       end
+
+      local leaves = {}
+      for _, entry in ipairs(non_labels) do
+        if not has_child[entry.id] then
+          local chain = trace_chain(parsed, entry.id) or {}
+          local msgs = normalize_chain_messages(chain, latest_labels, source_session_file)
+          local last_msg = msgs[#msgs]
+          local lbl = latest_labels[entry.id]
+          table.insert(leaves, {
+            entry_id = entry.id,
+            role = last_msg and last_msg.role or nil,
+            text = last_msg and last_msg.text or "",
+            label = lbl and lbl.label or (last_msg and last_msg.label or nil),
+            depth = #msgs,
+            is_active = entry.id == active_leaf,
+          })
+        end
+      end
+      return leaves
     end
   end
-  return source.messages and vim.deepcopy(source.messages) or {}
+
+  local msgs = source.messages or {}
+  if #msgs == 0 then
+    return {}
+  end
+  local last = msgs[#msgs]
+  return {
+    {
+      entry_id = M.resolve_fork_entry_id(source),
+      role = last and last.role or nil,
+      text = last and last.text or "",
+      label = last and last.label or nil,
+      depth = #msgs,
+      is_active = true,
+    },
+  }
 end
 
 local function build_child_spec(source, opts, fork_entry_id, overrides)
