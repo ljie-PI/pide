@@ -1,5 +1,6 @@
 --- Workspace lifecycle, Tabpage `:tcd` isolation, buffer guard, and source-query facade.
 local buffer_guard = require("pide.workspace.buffer_guard")
+local lifecycle = require("pide.workspace.lifecycle")
 local storage = require("pide.workspace.storage")
 local util = require("pide.util")
 local workspace_source = require("pide.workspace.source")
@@ -12,6 +13,7 @@ M.open_file_safely = buffer_guard.open_file_safely
 M.refresh_external_changes = buffer_guard.refresh_external_changes
 M.on_buffer_refresh = buffer_guard.on_refresh
 M.close_all_stores = storage.close_all
+M.format_active_tasks_summary = lifecycle.format_active_tasks_summary
 
 M.read_file = workspace_source.read_file
 M.relative_path = workspace_source.relative_path
@@ -26,7 +28,9 @@ local workspaces = {}
 local workspace_order = {}
 local ws_seq = 0
 local thread_status_provider = nil
+local active_tasks_provider = nil
 local tab_augroup_id = nil
+local event_emitter = util.new_emitter()
 
 local function slugify(text)
   local slug = (text or ""):lower():gsub("[^a-z0-9]+", "-"):gsub("^%-+", ""):gsub("%-+$", "")
@@ -53,7 +57,7 @@ end
 
 local function find_by_tabpage(tabpage)
   for _, ws in pairs(workspaces) do
-    if ws.tabpage == tabpage then
+    if not ws.archived and ws.tabpage == tabpage then
       return ws
     end
   end
@@ -62,7 +66,7 @@ end
 
 local function mark_active(active_id)
   for id, ws in pairs(workspaces) do
-    ws.active = (id == active_id)
+    ws.active = (not ws.archived) and (id == active_id)
   end
 end
 
@@ -136,7 +140,10 @@ local function register_workspace(spec)
     root = spec.root,
     branch = spec.branch,
     base_ref = spec.base_ref,
+    base_name = spec.base_name,
     initial_prompt = spec.initial_prompt,
+    archived = spec.archived == true,
+    archived_at = spec.archived_at,
     tabpage = nil,
     active = false,
     read_only = spec.store.read_only,
@@ -175,11 +182,23 @@ local function sync_tabpage_state()
     if ws.tabpage and not vim.api.nvim_tabpage_is_valid(ws.tabpage) then
       ws.tabpage = nil
     end
-    if ws.tabpage == cur_tab then
+    if not ws.archived and ws.tabpage == cur_tab then
       active_id = id
     end
   end
   mark_active(active_id)
+end
+
+local function hide_workspace_tab(ws)
+  local tab = ws.tabpage
+  ws.tabpage = nil
+  if tab and vim.api.nvim_tabpage_is_valid(tab) and #vim.api.nvim_list_tabpages() > 1 then
+    local ok_nr, tabnr = pcall(vim.api.nvim_tabpage_get_number, tab)
+    if ok_nr and tabnr then
+      pcall(vim.cmd, tostring(tabnr) .. "tabclose")
+    end
+  end
+  sync_tabpage_state()
 end
 
 local function ensure_tab_autocmds()
@@ -228,7 +247,7 @@ function M.project_id(path)
   return dirs.project_id, nil
 end
 
-local WORKSPACE_META_PATH = "artifacts/workspace.json"
+local WORKSPACE_META_PATH = lifecycle.WORKSPACE_META_PATH
 
 local function open_existing_workspace(root, expected_kind, opts)
   opts = opts or {}
@@ -240,19 +259,22 @@ local function open_existing_workspace(root, expected_kind, opts)
     return nil, "linked git worktree cannot be opened as default workspace"
   end
 
+  local raw_meta = storage.peek_json(id_info.root, WORKSPACE_META_PATH, nil)
   local meta = {}
   if expected_kind == "managed" then
     if not id_info.is_linked_worktree then
       return nil, "main repository root cannot be opened as managed workspace"
     end
-    local raw_meta = storage.peek_json(id_info.root, WORKSPACE_META_PATH, nil)
     if type(raw_meta) ~= "table" or raw_meta.kind ~= "managed" then
       return nil, "worktree is not owned as a pide managed workspace"
     end
     meta = raw_meta
+  elseif type(raw_meta) == "table" then
+    meta = raw_meta
   end
 
   local base_candidate = opts.base_ref or meta.base_ref
+  local base_name = lifecycle.symbolic_base_name(opts.base_ref) or meta.base_name
   local resolved_base = id_info.head_sha
   if base_candidate then
     local sha, sha_err = M.resolve_commit_sha(id_info.root, base_candidate)
@@ -266,6 +288,9 @@ local function open_existing_workspace(root, expected_kind, opts)
 
   local existing = find_by_root(id_info.root)
   if existing then
+    if existing.archived then
+      return M.restore_archived(existing.id)
+    end
     return M.switch(existing.id)
   end
 
@@ -277,9 +302,14 @@ local function open_existing_workspace(root, expected_kind, opts)
     name = opts.name or meta.name,
     branch = id_info.branch,
     base_ref = resolved_base,
+    base_name = base_name,
     initial_prompt = meta.initial_prompt,
+    archived = false,
     store = store,
   })
+  if meta.archived and not M.is_read_only(ws) then
+    lifecycle.persist_meta(ws)
+  end
   return M.switch(ws.id)
 end
 
@@ -295,6 +325,81 @@ end
 ---@return table|nil, string|nil
 function M.open_managed(root, opts)
   return open_existing_workspace(root, "managed", opts)
+end
+
+---@param path string
+---@param opts? { name?: string, base_ref?: string, silent?: boolean, switch?: boolean }
+---@return table|nil, string|nil
+function M.attach_external(path, opts)
+  opts = opts or {}
+  if type(path) ~= "string" or vim.trim(path) == "" then
+    return nil, "workspace path is required"
+  end
+  local target = util.normalize_path(vim.trim(path))
+  if vim.fn.isdirectory(target) ~= 1 then
+    return nil, "workspace path is not a directory: " .. tostring(path)
+  end
+
+  local id_info, err = read_git_identity(target)
+  if not id_info then
+    return nil, err
+  end
+
+  local raw_meta = storage.peek_json(id_info.root, WORKSPACE_META_PATH, nil)
+  if type(raw_meta) == "table" and raw_meta.kind == "managed" then
+    return nil, "managed workspace cannot be attached as external"
+  end
+  local meta = type(raw_meta) == "table" and raw_meta or {}
+
+  local base_candidate = opts.base_ref or meta.base_ref
+  local base_name = lifecycle.symbolic_base_name(opts.base_ref) or meta.base_name
+  local resolved_base = id_info.head_sha
+  if base_candidate then
+    local sha, sha_err = M.resolve_commit_sha(id_info.root, base_candidate)
+    if not sha then
+      return nil, sha_err
+    end
+    resolved_base = sha
+  end
+
+  activate_hooks()
+
+  local existing = find_by_root(id_info.root)
+  if existing then
+    if existing.archived then
+      return M.restore_archived(existing.id, { switch = opts.switch })
+    end
+    if opts.switch ~= false then
+      return M.switch(existing.id)
+    end
+    return existing, nil
+  end
+
+  local store = storage.open(id_info.root, { silent = opts.silent })
+  local custom_name = type(opts.name) == "string" and vim.trim(opts.name) or nil
+  if custom_name == "" then
+    custom_name = nil
+  end
+  local ws = register_workspace({
+    kind = "external",
+    project_id = id_info.project_id,
+    root = id_info.root,
+    name = custom_name or meta.name,
+    branch = id_info.branch,
+    base_ref = resolved_base,
+    base_name = base_name,
+    archived = false,
+    store = store,
+  })
+  if not M.is_read_only(ws) then
+    lifecycle.persist_meta(ws)
+  end
+  event_emitter.emit({ type = "workspace_attached", ws_id = ws.id, kind = "external" })
+
+  if opts.switch ~= false then
+    return M.switch(ws.id)
+  end
+  return ws, nil
 end
 
 ---@param opts table
@@ -345,13 +450,16 @@ function M.create_managed(opts)
   activate_hooks()
 
   local real_root = util.normalize_path(target_path)
+  local base_name = lifecycle.symbolic_base_name(opts.base_ref)
   local store = storage.open(real_root, { silent = opts.silent })
   local wrote_meta, meta_err = store:write_json(WORKSPACE_META_PATH, {
     kind = "managed",
     name = display_name,
     branch = branch,
     base_ref = resolved_base,
+    base_name = base_name,
     initial_prompt = opts.initial_prompt,
+    archived = false,
   })
   if not wrote_meta and not opts.silent then
     util.notify(
@@ -367,10 +475,22 @@ function M.create_managed(opts)
     name = display_name,
     branch = branch,
     base_ref = resolved_base,
+    base_name = base_name,
     initial_prompt = opts.initial_prompt,
+    archived = false,
     store = store,
   }),
     nil
+end
+
+---@param ws_id string
+---@return table|nil, string|nil
+function M.get_status(ws_id)
+  local ws = workspaces[ws_id]
+  if not ws then
+    return nil, "unknown workspace: " .. tostring(ws_id)
+  end
+  return lifecycle.get_status(ws)
 end
 
 ---@param ws_id string
@@ -381,26 +501,9 @@ function M.status(ws_id)
     return nil, "unknown workspace: " .. tostring(ws_id)
   end
 
-  local branch_out, branch_err = util.run_git(ws.root, { "rev-parse", "--abbrev-ref", "HEAD" })
-  if not branch_out then
-    return nil, branch_err
-  end
-  local branch = vim.trim(branch_out)
-  ws.branch = branch
-
-  local porcelain_out, porcelain_err = util.run_git(ws.root, { "status", "--porcelain" })
-  if not porcelain_out then
-    return nil, porcelain_err
-  end
-
-  local changes = {}
-  for line in porcelain_out:gmatch("[^\r\n]+") do
-    if #line >= 4 then
-      table.insert(changes, {
-        code = line:sub(1, 2),
-        path = line:sub(4),
-      })
-    end
+  local git_st, git_err = lifecycle.compute_git_status(ws)
+  if not git_st then
+    return nil, git_err
   end
 
   local active_threads
@@ -415,13 +518,75 @@ function M.status(ws_id)
     id = ws.id,
     project_id = ws.project_id,
     kind = ws.kind,
-    branch = branch,
+    branch = git_st.branch,
     base_ref = ws.base_ref,
-    changes = changes,
-    dirty = #changes > 0,
+    ahead = git_st.ahead,
+    behind = git_st.behind,
+    staged = git_st.staged,
+    unstaged = git_st.unstaged,
+    untracked = git_st.untracked,
+    changes = git_st.changes,
+    dirty = git_st.dirty,
     active_threads = active_threads,
   },
     nil
+end
+
+---@param ws_id string
+---@param new_name string
+---@return table|nil, string|nil
+function M.rename(ws_id, new_name)
+  local ws = workspaces[ws_id]
+  if not ws then
+    return nil, "unknown workspace: " .. tostring(ws_id)
+  end
+  return lifecycle.rename(ws, new_name, event_emitter.emit)
+end
+
+---@param ws_id string
+---@return table|nil, string|nil
+function M.preview_archive(ws_id)
+  local ws = workspaces[ws_id]
+  if not ws then
+    return nil, "unknown workspace: " .. tostring(ws_id)
+  end
+  return lifecycle.preview_archive(ws, {
+    active_tasks = active_tasks_provider,
+    thread_status = thread_status_provider,
+    persisted_threads = read_persisted_active_threads,
+  }),
+    nil
+end
+
+---@param ws_id string
+---@param opts? { force?: boolean }
+---@return table|nil, string|nil, table|nil
+function M.archive(ws_id, opts)
+  local ws = workspaces[ws_id]
+  if not ws then
+    return nil, "unknown workspace: " .. tostring(ws_id), nil
+  end
+  local preview = M.preview_archive(ws_id)
+  return lifecycle.archive(ws, opts, preview, hide_workspace_tab, event_emitter.emit)
+end
+
+---@param ws_id string
+---@param opts? { switch?: boolean }
+---@return table|nil, string|nil
+function M.restore_archived(ws_id, opts)
+  opts = opts or {}
+  local ws = workspaces[ws_id]
+  if not ws then
+    return nil, "unknown workspace: " .. tostring(ws_id)
+  end
+  local restored, err = lifecycle.restore_archived(ws, event_emitter.emit)
+  if not restored then
+    return nil, err
+  end
+  if opts.switch ~= false then
+    return M.switch(restored.id)
+  end
+  return restored, nil
 end
 
 ---@param ws_id string
@@ -430,6 +595,9 @@ function M.switch(ws_id)
   local ws = workspaces[ws_id]
   if not ws then
     return nil, "unknown workspace: " .. tostring(ws_id)
+  end
+  if ws.archived then
+    return nil, "workspace is archived: " .. tostring(ws_id)
   end
 
   ensure_tab_autocmds()
@@ -453,6 +621,17 @@ function M.set_thread_status_provider(fn)
   thread_status_provider = fn
 end
 
+---@param fn fun(ws_id: string): { threads?: table[], subagents?: table[], background?: table[] }
+function M.set_active_tasks_provider(fn)
+  active_tasks_provider = fn
+end
+
+---@param fn fun(ev: table)
+---@return fun() unsubscribe
+function M.on_event(fn)
+  return event_emitter.on(fn)
+end
+
 ---@param ws_id string
 ---@return table|nil
 function M.get(ws_id)
@@ -463,11 +642,43 @@ end
 function M.list()
   local out = {}
   for _, id in ipairs(workspace_order) do
-    if workspaces[id] then
-      table.insert(out, workspaces[id])
+    local ws = workspaces[id]
+    if ws and not ws.archived then
+      table.insert(out, ws)
     end
   end
   return out
+end
+
+---@return table[]
+function M.list_archived()
+  local out = {}
+  for _, id in ipairs(workspace_order) do
+    local ws = workspaces[id]
+    if ws and ws.archived then
+      table.insert(out, ws)
+    end
+  end
+  return out
+end
+
+---@param id_or_name string
+---@return table|nil
+function M.find_archived(id_or_name)
+  if type(id_or_name) ~= "string" or id_or_name == "" then
+    return nil
+  end
+  local by_id = workspaces[id_or_name]
+  if by_id and by_id.archived then
+    return by_id
+  end
+  for _, id in ipairs(workspace_order) do
+    local ws = workspaces[id]
+    if ws and ws.archived and ws.name == id_or_name then
+      return ws
+    end
+  end
+  return nil
 end
 
 ---@return table|nil
@@ -481,11 +692,7 @@ end
 ---@return boolean
 function M.is_read_only(ws_or_id)
   local ws = type(ws_or_id) == "string" and workspaces[ws_or_id] or ws_or_id
-  return type(ws) ~= "table"
-    or ws.read_only == true
-    or not ws.store
-    or ws.store.read_only == true
-    or ws.store.closed == true
+  return lifecycle.is_read_only(ws)
 end
 
 ---@param abs_path string|nil
@@ -599,6 +806,8 @@ function M.reset()
   workspace_order = {}
   ws_seq = 0
   thread_status_provider = nil
+  active_tasks_provider = nil
+  event_emitter.clear()
 end
 
 return M

@@ -92,6 +92,22 @@ COMMANDS                                                      *pide-commands*
 :PideTab {n}                                                       *:PideTab*
     Switch to peer tab {n} (1-based) in the current Workspace.
 
+:PideWorkspaceAttach [path]                            *:PideWorkspaceAttach*
+    Attach an existing Git worktree or repository as an External Workspace
+    without moving or renaming it on disk. Prompts for [path] when omitted.
+
+:PideWorkspaceRename [name]                            *:PideWorkspaceRename*
+    Rename the active Workspace display name without changing its path on
+    disk. Prompts for [name] when omitted.
+
+:PideWorkspaceArchive[!]                              *:PideWorkspaceArchive*
+    Archive the active Workspace and hide it from active tabs without
+    deleting External worktrees on disk. Displays running Threads, subagents,
+    and background commands before confirming unless `!` is given.
+
+:PideWorkspaceRestore [id|name]                       *:PideWorkspaceRestore*
+    Restore an archived Workspace by id, display name, or interactive picker.
+
 ==============================================================================
 KEYMAPS                                                        *pide-keymaps*
 

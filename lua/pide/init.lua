@@ -43,6 +43,26 @@ local function configure_ui_actions()
   })
 end
 
+local function configure_workspace()
+  require("pide.workspace").set_active_tasks_provider(function(ws_id)
+    local active_threads = {}
+    for _, th in ipairs(require("pide.thread").list(ws_id)) do
+      if th.status == "running" or th.status == "needs_input" then
+        table.insert(active_threads, {
+          id = th.id,
+          title = th.title,
+          status = th.status,
+        })
+      end
+    end
+    return {
+      threads = active_threads,
+      subagents = require("pide.subagents").active_runs(ws_id),
+      background = require("pide.background").active_tasks(ws_id),
+    }
+  end)
+end
+
 local function configure_comments()
   require("pide.comments").configure({
     open_review_comment = function(c)
@@ -58,7 +78,11 @@ local function ensure_registered()
   end
   registered = true
 
-  register_module("workspace", "pide.workspace")
+  register_module("workspace", "pide.workspace", {
+    enable = function()
+      configure_workspace()
+    end,
+  })
   register_module("background", "pide.background", {
     enable = function(m, cfg)
       m.setup(cfg.background)

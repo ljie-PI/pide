@@ -571,6 +571,311 @@ test("VimLeavePre releases workspace lock cleanly on normal Neovim exit", functi
   end)
 end)
 
+test(
+  "attach_external adopts worktree without moving, renaming on disk, or deleting on archive",
+  function()
+    with_repo("ws-ext-attach", function(repo, track)
+      local workspace = require("pide.workspace")
+
+      local def_ws = assert(workspace.open_default(repo, { silent = true }))
+      local ext_dir = track(helpers.make_external_temp_dir("ws-ext-dir")) .. "/my-ext-wt"
+      helpers.git(repo, "worktree", "add", "-b", "feat/ext-life", ext_dir, "HEAD")
+      local sentinel = ext_dir .. "/README.md"
+      vim.fn.writefile({ "keep intact" }, sentinel)
+
+      local ext_ws = assert(workspace.attach_external(ext_dir, {
+        name = "External Review",
+        base_ref = "main",
+        silent = true,
+      }))
+      assert(ext_ws.kind == "external")
+      assert(ext_ws.name == "External Review")
+      assert(ext_ws.branch == "feat/ext-life")
+      assert(ext_ws.project_id == def_ws.project_id)
+      assert(util.path_eq(ext_ws.root, util.normalize_path(ext_dir)))
+
+      local bad_managed, bad_err = workspace.open_managed(ext_dir, { silent = true })
+      assert(bad_managed == nil and type(bad_err) == "string")
+
+      local renamed = assert(workspace.rename(ext_ws.id, "Renamed External"))
+      assert(renamed.name == "Renamed External")
+      assert(util.path_eq(renamed.root, util.normalize_path(ext_dir)))
+      assert(vim.fn.isdirectory(ext_dir) == 1)
+
+      local archived = assert(workspace.archive(ext_ws.id))
+      assert(archived.archived == true)
+      assert(vim.fn.isdirectory(ext_dir) == 1)
+      assert(vim.fn.readfile(sentinel)[1] == "keep intact")
+
+      local bad_path, path_err = workspace.attach_external(ext_dir .. "/missing", { silent = true })
+      assert(bad_path == nil and type(path_err) == "string")
+    end)
+  end
+)
+
+test(
+  "workspace rename, archive, and restore round-trip with persistence and Ex commands",
+  function()
+    with_repo("ws-lifecycle-rt", function(repo, track)
+      local workspace = require("pide.workspace")
+      local def_ws = assert(workspace.open_default(repo, { silent = true }))
+      local ext_dir = track(helpers.make_external_temp_dir("ws-rt-ext")) .. "/wt"
+      helpers.git(repo, "worktree", "add", "-b", "feat/roundtrip", ext_dir, "HEAD")
+
+      local events = {}
+      local unsub = workspace.on_event(function(ev)
+        table.insert(events, ev.type)
+      end)
+
+      vim.cmd("PideWorkspaceAttach " .. vim.fn.fnameescape(ext_dir))
+      local ext_ws = assert(workspace.current())
+      assert(ext_ws.kind == "external" and ext_ws.id ~= def_ws.id)
+
+      local blank_res, blank_err = workspace.rename(ext_ws.id, "   ")
+      assert(blank_res == nil and type(blank_err) == "string")
+
+      vim.cmd("PideWorkspaceRename Custom Display")
+      assert(ext_ws.name == "Custom Display")
+      assert(util.path_eq(ext_ws.root, util.normalize_path(ext_dir)))
+
+      vim.cmd("PideWorkspaceArchive")
+      assert(ext_ws.archived == true)
+      assert(#workspace.list() == 1 and workspace.list()[1].id == def_ws.id)
+      assert(#workspace.list_archived() == 1 and workspace.list_archived()[1].id == ext_ws.id)
+      assert(workspace.find_archived(ext_ws.id).id == ext_ws.id)
+      assert(workspace.find_archived("Custom Display").id == ext_ws.id)
+      assert(workspace.find_archived(def_ws.id) == nil)
+      assert(workspace.current().id == def_ws.id)
+
+      local sw_res, sw_err = workspace.switch(ext_ws.id)
+      assert(sw_res == nil and type(sw_err) == "string")
+
+      vim.cmd("PideWorkspaceRestore Custom Display")
+      assert(ext_ws.archived == false)
+      assert(#workspace.list() == 2 and #workspace.list_archived() == 0)
+      assert(workspace.current().id == ext_ws.id)
+
+      unsub()
+      assert(
+        table.concat(events, ",")
+          == "workspace_attached,workspace_renamed,workspace_archived,workspace_restored"
+      )
+
+      ext_ws.store:close()
+      def_ws.store:close()
+      workspace.reset()
+      local reopened = assert(workspace.attach_external(ext_dir, { silent = true }))
+      assert(reopened.name == "Custom Display")
+    end)
+  end
+)
+
+test("workspace get_status reports branch, base_ref, ahead/behind, and dirty counts", function()
+  with_repo("ws-status", function(repo, track)
+    local workspace = require("pide.workspace")
+    local wt_base = track(helpers.make_external_temp_dir("ws-status-wt"))
+
+    assert(workspace.open_default(repo, { silent = true }))
+    local managed = assert(workspace.create_managed({
+      source_root = repo,
+      name = "status-check",
+      branch = "feat/status",
+      base_ref = "main",
+      worktree_base = wt_base,
+      silent = true,
+    }))
+
+    local clean = assert(workspace.get_status(managed.id))
+    assert(clean.branch == "feat/status" and clean.base_ref == "main")
+    assert(clean.ahead == 0 and clean.behind == 0 and clean.dirty == false)
+    assert(clean.staged == 0 and clean.unstaged == 0 and clean.untracked == 0)
+
+    vim.fn.writefile({ "commit 1" }, managed.root .. "/a.txt")
+    helpers.git(managed.root, "add", "a.txt")
+    helpers.git(managed.root, "commit", "-m", "ahead 1")
+    vim.fn.writefile({ "commit 2" }, managed.root .. "/b.txt")
+    helpers.git(managed.root, "add", "b.txt")
+    helpers.git(managed.root, "commit", "-m", "ahead 2")
+
+    vim.fn.writefile({ "main advance" }, repo .. "/main.txt")
+    helpers.git(repo, "add", "main.txt")
+    helpers.git(repo, "commit", "-m", "main ahead")
+
+    vim.fn.writefile({ "staged change" }, managed.root .. "/a.txt")
+    helpers.git(managed.root, "add", "a.txt")
+    vim.fn.writefile({ "unstaged change" }, managed.root .. "/b.txt")
+    vim.fn.writefile({ "new file" }, managed.root .. "/untracked.txt")
+
+    local dirty = assert(workspace.get_status(managed.id))
+    assert(dirty.branch == "feat/status" and dirty.base_ref == "main")
+    assert(dirty.ahead == 2 and dirty.behind == 1)
+    assert(dirty.dirty == true)
+    assert(dirty.staged == 1 and dirty.unstaged == 1 and dirty.untracked == 1)
+
+    managed.base_name = nil
+    managed.base_ref = nil
+    local no_base = assert(workspace.get_status(managed.id))
+    assert(no_base.base_ref == nil and no_base.ahead == 0 and no_base.behind == 0)
+    assert(no_base.dirty == true)
+  end)
+end)
+
+test(
+  "pre-archive active-task inspection surfaces threads, subagents, and background tasks",
+  function()
+    with_repo("ws-archive-tasks", function(repo)
+      local pide = require("pide")
+      local workspace = require("pide.workspace")
+      local subagents = require("pide.subagents")
+      local background = require("pide.background")
+      local thread = require("pide.thread")
+
+      pide.setup({})
+      local ws = assert(workspace.open_default(repo, { silent = true }))
+      local th = assert(thread.create({ ws_id = ws.id, title = "Worker Thread" }))
+      th.status = "running"
+
+      local orig_runs = subagents.active_runs
+      local orig_bg = background.active_tasks
+      subagents.active_runs = function(ws_id)
+        return ws_id == ws.id and { { run_id = "run-1", role = "worker", status = "running" } }
+          or {}
+      end
+      background.active_tasks = function(ws_id)
+        return ws_id == ws.id and { { id = "bg-1", command = "npm test", status = "running" } }
+          or {}
+      end
+
+      local ok, err = pcall(function()
+        local preview = assert(workspace.preview_archive(ws.id))
+        assert(preview.has_active == true)
+        assert(#preview.threads == 1 and preview.threads[1].id == th.id)
+        assert(#preview.subagents == 1 and preview.subagents[1].run_id == "run-1")
+        assert(#preview.background == 1 and preview.background[1].id == "bg-1")
+
+        local blocked, block_err, block_preview = workspace.archive(ws.id)
+        assert(blocked == nil)
+        assert(type(block_err) == "string" and block_err:find("1 thread", 1, true))
+        assert(block_err:find("1 subagent", 1, true) and block_err:find("1 background", 1, true))
+        assert(block_preview and block_preview.has_active == true)
+        assert(ws.archived == false)
+
+        local confirm = assert(require("pide.menus").workspace_archive())
+        local text = helpers.buf_text(confirm.buf)
+        assert(text:find("Worker Thread", 1, true), "missing running thread in archive confirm")
+        assert(text:find("run-1", 1, true), "missing active subagent in archive confirm")
+        assert(text:find("npm test", 1, true), "missing active background cmd in archive confirm")
+        confirm.close()
+        assert(ws.archived == false)
+
+        local forced = assert(workspace.archive(ws.id, { force = true }))
+        assert(forced.archived == true)
+      end)
+
+      subagents.active_runs = orig_runs
+      background.active_tasks = orig_bg
+      pide.reset_all()
+      assert(ok, tostring(err))
+    end)
+  end
+)
+
+test("attach_external refuses unloaded managed worktrees without overwriting kind", function()
+  with_repo("ws-ext-managed-guard", function(repo, track)
+    local workspace = require("pide.workspace")
+    local wt_base = track(helpers.make_external_temp_dir("ws-ext-managed-wt"))
+
+    local managed = assert(workspace.create_managed({
+      source_root = repo,
+      name = "Managed Guard",
+      branch = "feat/managed-guard",
+      worktree_base = wt_base,
+      silent = true,
+    }))
+    local managed_root = managed.root
+    workspace.reset()
+
+    local res, err = workspace.attach_external(managed_root, { silent = true })
+    assert(res == nil and type(err) == "string")
+
+    local reopened = assert(workspace.open_managed(managed_root, { silent = true }))
+    assert(reopened.kind == "managed" and reopened.name == "Managed Guard")
+  end)
+end)
+
+test("tabline renders workspace status indicators", function()
+  with_repo("ws-tabline-status", function(repo, track)
+    local ui = require("pide.ui")
+    local workspace = require("pide.workspace")
+    local wt_base = track(helpers.make_external_temp_dir("ws-tab-wt"))
+
+    assert(workspace.open_default(repo, { silent = true }))
+    local managed = assert(workspace.create_managed({
+      source_root = repo,
+      name = "API Work",
+      branch = "feat/api",
+      base_ref = "main",
+      worktree_base = wt_base,
+      silent = true,
+    }))
+    assert(workspace.switch(managed.id))
+
+    vim.fn.writefile({ "one" }, managed.root .. "/one.txt")
+    helpers.git(managed.root, "add", "one.txt")
+    helpers.git(managed.root, "commit", "-m", "one")
+    vim.fn.writefile({ "base" }, repo .. "/base.txt")
+    helpers.git(repo, "add", "base.txt")
+    helpers.git(repo, "commit", "-m", "base")
+    vim.fn.writefile({ "dirty" }, managed.root .. "/dirty.txt")
+
+    local line = ui._render_tabline()
+    assert(line:find("API Work", 1, true), "missing workspace name: " .. line)
+    assert(line:find("feat/api", 1, true), "missing branch: " .. line)
+    assert(line:find("(main)", 1, true), "missing base ref: " .. line)
+    assert(line:find("↑1/↓1", 1, true), "missing ahead/behind indicator: " .. line)
+    assert(line:find("*", 1, true), "missing dirty marker: " .. line)
+
+    local clean_seg = ui.format_workspace_status(managed, {
+      branch = "feat/api",
+      base_ref = "main",
+      ahead = 0,
+      behind = 0,
+      dirty = false,
+    })
+    assert(not clean_seg:find("↑", 1, true) and not clean_seg:find("↓", 1, true))
+    assert(not clean_seg:find("*", 1, true))
+  end)
+end)
+
+test("archiving the sole workspace hides it from tabline rendering", function()
+  with_repo("ws-tabline-sole-archive", function(repo)
+    local ui = require("pide.ui")
+    local workspace = require("pide.workspace")
+
+    local ws = assert(workspace.open_default(repo, { name = "Solo Space", silent = true }))
+    ui.enable()
+    local file = repo .. "/solo.txt"
+    vim.fn.writefile({ "hello" }, file)
+    vim.cmd("edit " .. vim.fn.fnameescape(file))
+
+    local before = ui._render_tabline()
+    assert(before:find("Solo Space", 1, true), "missing active workspace in tabline: " .. before)
+    assert(before:find("solo.txt", 1, true), "missing active file tab in tabline: " .. before)
+
+    assert(workspace.archive(ws.id))
+    assert(workspace.current() == nil)
+    assert(ui.active_ws_id() == nil)
+
+    local after = ui._render_tabline()
+    assert(not after:find("Solo Space", 1, true), "archived workspace still in tabline: " .. after)
+    assert(
+      not after:find("solo.txt", 1, true),
+      "archived workspace tab still in tabline: " .. after
+    )
+    assert(after:find("pide", 1, true), "expected fallback tabline label: " .. after)
+  end)
+end)
+
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)
   if not ok then

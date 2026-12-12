@@ -74,3 +74,32 @@ end, { desc = "Toggle Base/Modified side in PideReview" })
 vim.api.nvim_create_user_command("PidePlan", function()
   require("pide.ui").open_plan_view()
 end, { desc = "Open editable Plan view for active Pide Thread" })
+
+vim.api.nvim_create_user_command("PideWorkspaceAttach", function(command)
+  require("pide.menus").workspace_attach(command.args)
+end, {
+  nargs = "?",
+  complete = "dir",
+  desc = "Attach an existing git worktree or repo as an External workspace",
+})
+
+vim.api.nvim_create_user_command("PideWorkspaceRename", function(command)
+  require("pide.menus").workspace_rename(command.args)
+end, {
+  nargs = "?",
+  desc = "Rename the active Pide workspace display name",
+})
+
+vim.api.nvim_create_user_command("PideWorkspaceArchive", function(command)
+  require("pide.menus").workspace_archive({ force = command.bang })
+end, {
+  bang = true,
+  desc = "Archive the active Pide workspace (with ! to force when tasks are active)",
+})
+
+vim.api.nvim_create_user_command("PideWorkspaceRestore", function(command)
+  require("pide.menus").workspace_restore(command.args)
+end, {
+  nargs = "?",
+  desc = "Restore an archived Pide workspace by id, name, or picker",
+})

@@ -412,9 +412,24 @@ test(
     for _, item in ipairs(menus.list_items()) do
       table.insert(initial_ids, item.id)
     end
+    local expected_initial = table.concat({
+      "new_thread",
+      "fork",
+      "merge",
+      "steer",
+      "interrupt",
+      "compact",
+      "thread_tree",
+      "model",
+      "attach_image",
+      "plan",
+      "workspace_attach",
+      "workspace_rename",
+      "workspace_archive",
+      "workspace_restore",
+    }, ",")
     assert(
-      table.concat(initial_ids, ",")
-        == "new_thread,fork,merge,steer,interrupt,compact,thread_tree,model,attach_image,plan",
+      table.concat(initial_ids, ",") == expected_initial,
       "default menu order changed: " .. table.concat(initial_ids, ",")
     )
 
@@ -469,6 +484,10 @@ test(
       "model",
       "attach_image",
       "plan",
+      "workspace_attach",
+      "workspace_rename",
+      "workspace_archive",
+      "workspace_restore",
       "alpha_action",
       "zeta_action",
     }, ",")
@@ -478,7 +497,7 @@ test(
     )
 
     menus.reset()
-    assert(#menus.list_items() == 10, "reset must restore only the 10 default menu items")
+    assert(#menus.list_items() == 14, "reset must restore only the 14 default menu items")
   end
 )
 

@@ -44,6 +44,7 @@ M.on_tab_closed = tab_session.on_tab_closed
 M.prune_invalid_tabs = tab_session.prune_invalid_tabs
 M.parse_uri = tab_session.parse_uri
 M._render_tabline = tabline.render
+M.format_workspace_status = tabline.format_workspace_status
 M._click_tab = tabline._click_tab
 M._click_thread_chip = tabline._click_thread_chip
 
