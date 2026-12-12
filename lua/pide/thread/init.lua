@@ -2,6 +2,7 @@
 local agent = require("pide.transport_pi")
 local config = require("pide.config")
 local thread_fork = require("pide.thread.fork")
+local thread_plan = require("pide.thread.plan")
 local thread_queue = require("pide.thread.queue")
 local thread_run_binding = require("pide.thread.run_binding")
 local thread_runtime = require("pide.thread.runtime")
@@ -17,6 +18,11 @@ M.THINKING_LEVELS = { "off", "minimal", "low", "medium", "high", "xhigh" }
 M.PHASE1_HISTORY_FORK_ERR = thread_fork.PHASE1_HISTORY_FORK_ERR
 M.resolve_fork_entry_id = thread_fork.resolve_fork_entry_id
 M.run_ephemeral = thread_runtime.run_ephemeral
+M.new_plan = thread_plan.new_plan
+M.validate_plan = thread_plan.validate
+M.find_plan_item = thread_plan.find_item
+M.ready_plan_items = thread_plan.ready_items
+M.normalize_plan = thread_plan.normalize
 M.transcript_format = {
   render_thread_lines = transcript_format.render_thread_lines,
   format_assistant_block = transcript_format.format_assistant_block,
@@ -628,6 +634,44 @@ function M.restore_workspace(ws)
   end
   workspace.refresh_external_changes(ws.root)
   return restored, nil
+end
+
+---@param thread_id string
+---@return PidePlan|nil, string|nil
+function M.get_plan(thread_id)
+  local th = threads[thread_id]
+  if not th then
+    return nil, "unknown thread: " .. tostring(thread_id)
+  end
+  if th.plan == nil then
+    return nil, nil
+  end
+  return thread_plan.normalize(th.plan), nil
+end
+
+---@param thread_id string
+---@param input_plan PidePlan
+---@param opts? { expected_revision?: integer, updated_at?: integer }
+---@return PidePlan|nil, string|nil
+function M.set_plan(thread_id, input_plan, opts)
+  local th, _, err = require_writable_thread(thread_id)
+  if not th then
+    return nil, err
+  end
+
+  local stored, prep_err = thread_plan.prepare_update(th.plan, input_plan, opts)
+  if not stored then
+    return nil, prep_err
+  end
+
+  th.plan = stored
+  persist_workspace(th.ws_id)
+  event_emitter.emit({
+    type = "plan_changed",
+    thread_id = th.id,
+    revision = stored.revision,
+  })
+  return thread_plan.clone(stored), nil
 end
 
 ---@param thread_id string

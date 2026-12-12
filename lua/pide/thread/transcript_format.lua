@@ -1,10 +1,19 @@
 --- Markdown transcript and runtime-evidence formatter for Thread buffers.
+local thread_plan = require("pide.thread.plan")
 local transcript = require("pide.thread.transcript")
 local util = require("pide.util")
 
 local M = {}
 
 M.split_lines = util.split_lines
+
+local PLAN_STATUS_MARKS = {
+  pending = " ",
+  in_progress = "~",
+  delegated = "@",
+  done = "x",
+  dropped = "-",
+}
 
 local function append_lines(dst, src)
   for _, line in ipairs(src) do
@@ -118,18 +127,45 @@ function M.format_message(msg)
   return out
 end
 
+local function append_plan_items(lines, items)
+  for _, item in ipairs(items) do
+    if type(item) == "table" then
+      local mark = PLAN_STATUS_MARKS[item.status] or " "
+      table.insert(lines, string.format("- [%s] %s", mark, tostring(item.title or item.text or "")))
+    elseif type(item) == "string" then
+      table.insert(lines, string.format("- [ ] %s", item))
+    end
+  end
+end
+
+local function append_plan_lines(lines, raw_plan)
+  local plan = thread_plan.normalize(raw_plan)
+  if not plan then
+    return
+  end
+  local goal = type(plan.goal) == "string" and vim.trim(plan.goal) or ""
+  local items = type(plan.items) == "table" and plan.items or {}
+  local loose = type(plan.loose) == "table" and plan.loose or {}
+  if goal == "" and #items == 0 and #loose == 0 then
+    return
+  end
+  table.insert(lines, "## Plan")
+  if goal ~= "" then
+    table.insert(lines, "Goal: " .. goal)
+  end
+  append_plan_items(lines, items)
+  if #loose > 0 then
+    table.insert(lines, "### Loose")
+    append_plan_items(lines, loose)
+  end
+  table.insert(lines, "")
+end
+
 ---@param th table
 ---@return string[]
 function M.render_thread_lines(th)
   local lines = {}
-  if type(th.plan) == "table" and #th.plan > 0 then
-    table.insert(lines, "## Plan")
-    for _, item in ipairs(th.plan) do
-      local mark = item.done and "x" or " "
-      table.insert(lines, string.format("- [%s] %s", mark, tostring(item.title or item.text or "")))
-    end
-    table.insert(lines, "")
-  end
+  append_plan_lines(lines, th.plan)
   if
     type(th.handoff_context) == "string"
     and vim.trim(th.handoff_context) ~= ""

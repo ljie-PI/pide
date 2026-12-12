@@ -1,4 +1,5 @@
 --- Thread schema construction and atomic `.pide/threads.json` persistence.
+local thread_plan = require("pide.thread.plan")
 local workspace = require("pide.workspace")
 
 local M = {}
@@ -21,6 +22,11 @@ function M.build_thread(ws, spec)
   local handoff_injected = nil
   if spec.handoff_context ~= nil then
     handoff_injected = spec.handoff_injected == true
+  end
+  local plan_val = nil
+  if spec.plan ~= nil then
+    plan_val = thread_plan.is_structured(spec.plan) and thread_plan.normalize(spec.plan)
+      or vim.deepcopy(spec.plan)
   end
   return {
     id = spec.id,
@@ -50,7 +56,7 @@ function M.build_thread(ws, spec)
     },
     composer_draft = spec.composer_draft or "",
     composer_refs = spec.composer_refs and vim.deepcopy(spec.composer_refs) or {},
-    plan = spec.plan ~= nil and vim.deepcopy(spec.plan) or nil,
+    plan = plan_val,
     backend_session_id = spec.backend_session_id,
     session_file = spec.session_file,
     leaf_entry_id = spec.leaf_entry_id,
