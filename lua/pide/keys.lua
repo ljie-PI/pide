@@ -50,7 +50,7 @@ M.LEADER_ITEMS = {
   },
   {
     key = "q",
-    label = "Toggle Queue Shelf",
+    label = "Toggle Shelf (Queue / Background)",
     run = function()
       ui.toggle_queue_shelf()
     end,

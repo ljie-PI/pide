@@ -381,7 +381,7 @@ Merge 后仍可对任意来源再次 fork，形成可追踪的工作图。
 不单独设置常驻的“任务（Resources）”侧栏页签，按真实对象语义归位：
 
 - **子代理（Subagents）即关联子 Threads**：由显式 Fork 或拆分 skill 创建的子代理本身就是带 `parent_id` 的 Thread，直接在主区域 Thread 选择器、左导航 Threads 和谱系树中查看与切换，拥有完整 transcript。
-- **后台命令与服务记录在发起 Thread 中**：后台命令不是聊天会话，其启动原因、运行状态、退出码和有界日志链接直接记录在发起 Thread 的消息流、`queue.system` 回传通知或底部 Shelf 终端/队列页中，支持随时查看输出和精确停止，不强行伪装成 chat session。
+- **后台命令与服务记录在发起 Thread 中**：后台命令不是聊天会话，其启动原因、运行状态、退出码和有界日志链接直接记录在发起 Thread 的消息流、`queue.system` 回传通知或底部 Shelf 的 Background 页中，支持随时查看输出和精确停止，不强行伪装成 chat session。
 
 ## 10. PR 与交付
 
@@ -542,7 +542,7 @@ Merge 后仍可对任意来源再次 fork，形成可追踪的工作图。
 │   · Running   │ 12  if claims.exp < ...      │ [x] 草稿 Mod:L7   │
 │  重试 · fix/re │                              │   ↳ 回复: ...     │
 ├───────────────┴──────────────────────────────┴───────────────────┤
-│ 可选底部 Shelf：排队消息 / 诊断（不承载评论列表）                  │
+│ 可选底部 Shelf：Queue ⇄ Background 双页（不承载评论列表）          │
 └──────────────────────────────────────────────────────────────────┘
 ```
 
@@ -588,7 +588,7 @@ Merge 后仍可对任意来源再次 fork，形成可追踪的工作图。
 #### 左侧导航栏与底部 Shelf
 
 - **左导航（`<Space>al`）**：仅展示 Threads，每项包含 Thread 标题、所属 Workspace 和状态（Running / Idle / Unread 等），不显示“当前目标”；点击或 `Enter` 打开对应 Thread Buffer。
-- **底部 Shelf（`<Space>aq`）**：只承载 Queue、终端或诊断。Queue 页展示当前 Thread 的 Steer / Follow-up 待消费项并支持 `r` 撤回回填草稿；评论始终通过右侧评论侧边栏查看。
+- **底部 Shelf（`<Space>aq`，`:PideBackground` 直达 Background 页）**：承载 Queue（`pide://queue/<tab>`）⇄ Background（`pide://background/<tab>`）双页，按 `<Tab>`（或 `1`/`2`）切页，buffer URI 与 winbar 随之变化。Queue 页展示当前 Thread 的 Steer / Follow-up 待消费项并支持 `r` 撤回回填草稿；Background 页展示当前 Workspace 后台命令的运行状态、退出码、启动原因、命令与日志路径，支持 `<CR>` 查看有界日志、`X` 精确停止；评论始终通过右侧评论侧边栏查看。
 
 ### 14.4 Review 布局
 
@@ -617,7 +617,7 @@ Merge 后仍可对任意来源再次 fork，形成可追踪的工作图。
 
 - 评论相关浮窗（查看、编辑）锚定在所评论行附近；发送目标、模型等选择器浮窗居中。均使用 `style = "minimal"` 浮窗，关闭后精确归还焦点；浮窗底部一行简短按键提示（快捷键 + 一两个词）。
 - `<Space>a` 前缀引导（which-key 式）不设置自动消失定时器：执行完整序列、序列不匹配或按 Esc 时才消失。
-- 当前 `<leader>a` 键位共 11 项（`s/S` 合算为 10 项）：`c` 评论、`a` 打开Thread、`s/S` 发送/Steer、`r` 评论栏、`l` 左导航、`q` Queue、`t` Thread Tree、`m` Merge、`M` 模型、`p` 打开 Plan doc。不提供 AI 提问回答、Workspace 选择器、Diff/新旧侧切换等 leader 入口（工作区切换由 tabline 页签完成，Diff 由 `:PideReview` 或 Base 评论定位进入）。
+- 当前 `<leader>a` 键位共 11 项（`s/S` 合算为 10 项）：`c` 评论、`a` 打开Thread、`s/S` 发送/Steer、`r` 评论栏、`l` 左导航、`q` 底部 Shelf（Queue ⇄ Background）、`t` Thread Tree、`m` Merge、`M` 模型、`p` 打开 Plan doc。不提供 AI 提问回答、Workspace 选择器、Diff/新旧侧切换等 leader 入口（工作区切换由 tabline 页签完成，Diff 由 `:PideReview` 或 Base 评论定位进入）。
 - 所有插件专用窗口（评论列表、底部 Shelf、左导航、Thread 上下双窗口）统一启用 Neovim 0.12 `winfixbuf = true`（配合 `winfixwidth` / `winfixheight`），防止 `:e`、`:bnext`、`:cnext` 误替换插件面板，同时严禁覆盖用户带有未保存修改 `[+]` 的编辑窗口。
 
 ## 15. 核心端到端工作流
@@ -702,6 +702,6 @@ Plan：规划结束写入 .pide/plans/，按 Space ap 或执行 :PidePlanReview 
 - 界面全部使用 Neovim 0.12+ 原生 buffer、window、`winbar`、extmark（行号标记、下划线与行级高亮）与 `minimal` 浮窗实现，不依赖任何 HTML 按钮假设；专用窗口启用 `winfixbuf` 保护。
 - 可编辑代码、Diff 与 Plan buffer 仅使用 `<leader>a…` 前缀键，不覆盖任何原生 Vim 操作符或窗口跳转键。
 - `<Space>aa` 在 tabline 以独立 buffer 页签打开「上只读 Markdown transcript + 下可编辑 composer」的 Thread Buffer，与文件 buffer 平级切换、原内容不丢失；transcript 具备普通文件 buffer 的行号、cursorline、`j/k`/`v`/Esc 行为；右侧评论侧边栏仅承载“评论列表”，不设独立“任务”tab。
-- 宽屏和窄屏都通过可切换的右侧评论侧边栏使用评论列表；底部 Shelf 只用于 Queue、终端或诊断。
+- 宽屏和窄屏都通过可切换的右侧评论侧边栏使用评论列表；底部 Shelf 用于 Queue ⇄ Background 双页（队列撤回与后台命令状态、退出码、有界日志及精确停止）。
 - 评论全文的查看与编辑统一使用锚定在评论行附近的浮窗，不使用 virt_lines 或字符画边框；Resolved 折叠保留且可 Reopen，Dismissed 才清理锚点。Review、Plan Review、Thread、Thread Tree 和 Merge 均有明确键盘进入与返回路径。
 - 左导航仅展示 Threads（标题 + 所属 Workspace + Running/Idle 等状态），不显示“当前目标”；`<leader>a` 前缀引导无自动消失定时器，执行完整序列、不匹配或 Esc 时才消失。

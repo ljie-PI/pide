@@ -723,6 +723,100 @@ test("Thread buffer X stops bound subagent run via th.run_id and notifies when i
   end)
 end)
 
+test(
+  "Shelf switches Queue <-> Background via <Tab>/1/2, updates URI/winbar, cleans up TabClosed",
+  function()
+    with_workspace("knf-shelf-pages", function(_, repo)
+      local ui = require("pide.ui")
+
+      vim.cmd("edit " .. vim.fn.fnameescape(repo .. "/app.lua"))
+      local tab1 = vim.api.nvim_get_current_tabpage()
+      local code_win = vim.api.nvim_get_current_win()
+
+      local shelf = assert(ui.toggle_queue_shelf())
+      assert(vim.api.nvim_buf_get_name(shelf.buf) == "pide://queue/" .. tostring(tab1))
+      assert(ui.current_shelf_page() == "queue")
+      assert(vim.wo[shelf.win].winbar:find("[Queue]", 1, true))
+      assert(not vim.wo[shelf.win].winbar:find("[Background]", 1, true))
+      local saved_height = vim.api.nvim_win_get_height(shelf.win)
+
+      local tab_key = vim.api.nvim_replace_termcodes("<Tab>", true, false, true)
+      vim.api.nvim_feedkeys(tab_key, "x", false)
+
+      local bg_shelf = assert(ui.current_queue_shelf())
+      assert(bg_shelf.win == shelf.win)
+      assert(bg_shelf.page == "background")
+      assert(vim.api.nvim_buf_get_name(bg_shelf.buf) == "pide://background/" .. tostring(tab1))
+      assert(vim.wo[bg_shelf.win].winbar:find("[Background]", 1, true))
+      assert(not vim.wo[bg_shelf.win].winbar:find("[Queue]", 1, true))
+      assert(vim.wo[bg_shelf.win].winfixbuf == true and vim.wo[bg_shelf.win].winfixheight == true)
+      assert(vim.api.nvim_win_get_height(bg_shelf.win) == saved_height)
+
+      vim.api.nvim_feedkeys(tab_key, "x", false)
+      local back_queue = assert(ui.current_queue_shelf())
+      assert(back_queue.page == "queue")
+      assert(vim.api.nvim_buf_get_name(back_queue.buf) == "pide://queue/" .. tostring(tab1))
+      assert(vim.wo[back_queue.win].winbar:find("[Queue]", 1, true))
+
+      vim.api.nvim_feedkeys("2", "x", false)
+      assert(ui.current_shelf_page() == "background")
+      vim.api.nvim_feedkeys("1", "x", false)
+      assert(ui.current_shelf_page() == "queue")
+
+      local switched = assert(ui.switch_shelf_page("background"))
+      assert(switched.page == "background")
+      assert(vim.api.nvim_buf_get_name(switched.buf) == "pide://background/" .. tostring(tab1))
+
+      vim.api.nvim_set_current_win(switched.win)
+      vim.api.nvim_feedkeys("q", "x", false)
+      assert(ui.current_queue_shelf() == nil and vim.api.nvim_get_current_win() == code_win)
+
+      vim.cmd("tabnew")
+      local tab2 = vim.api.nvim_get_current_tabpage()
+      local t2_queue = assert(ui.toggle_queue_shelf())
+      local t2_bg = assert(ui.switch_shelf_page("background"))
+      assert(vim.api.nvim_buf_is_valid(t2_queue.buf) and vim.api.nvim_buf_is_valid(t2_bg.buf))
+      vim.cmd("tabclose!")
+      assert(ui.current_queue_shelf(tab2) == nil)
+      assert(not vim.api.nvim_buf_is_valid(t2_queue.buf))
+      assert(not vim.api.nvim_buf_is_valid(t2_bg.buf))
+    end)
+  end
+)
+
+test("ui.push_view and pop_view preserve the active Shelf page", function()
+  with_workspace("knf-shelf-view-stack", function(_, repo)
+    local ui = require("pide.ui")
+
+    vim.cmd("edit " .. vim.fn.fnameescape(repo .. "/app.lua"))
+    local tab = vim.api.nvim_get_current_tabpage()
+    local shelf = assert(ui.open_background_shelf())
+    assert(shelf.page == "background")
+
+    ui.push_view({ kind = "temp", name = "pide://temp", lines = { "temp" } })
+    assert(ui.pop_view())
+
+    local after = assert(ui.current_queue_shelf())
+    assert(after.page == "background")
+    assert(vim.api.nvim_buf_get_name(after.buf) == "pide://background/" .. tostring(tab))
+  end)
+end)
+
+test(":PideBackground opens the Shelf on the Background page", function()
+  with_workspace("knf-cmd-background", function(_, repo)
+    local ui = require("pide.ui")
+
+    vim.cmd("edit " .. vim.fn.fnameescape(repo .. "/app.lua"))
+    local tab = vim.api.nvim_get_current_tabpage()
+
+    vim.cmd("PideBackground")
+    local cmd_shelf = assert(ui.current_queue_shelf())
+    assert(cmd_shelf.page == "background")
+    assert(vim.api.nvim_buf_get_name(cmd_shelf.buf) == "pide://background/" .. tostring(tab))
+    assert(ui.close_queue_shelf())
+  end)
+end)
+
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)
   if not ok then

@@ -139,3 +139,9 @@ end, {
   nargs = "?",
   desc = "Preview, authorize, push, and create a PR for active Pide Workspace",
 })
+
+vim.api.nvim_create_user_command("PideBackground", function()
+  require("pide.ui").open_background_shelf()
+end, {
+  desc = "Open the bottom Shelf on the Background tasks page",
+})

@@ -113,6 +113,10 @@ COMMANDS                                                      *pide-commands*
 :PideSubagent                                                 *:PideSubagent*
     Open the subagent task creation float to configure and spawn a subagent.
 
+:PideBackground                                             *:PideBackground*
+    Open the bottom Shelf on the Background tasks page
+    (`pide://background/<tab>`).
+
 :PideTabNext                                                   *:PideTabNext*
     Switch to the next peer tab in the current Workspace.
 
@@ -161,7 +165,8 @@ guide. Native Vim keys (`c`, `C`, `r`, `gd`, `gt`, `gT`, `gq`, `gw`,
     <leader>aS      Selection quick-ask (Steer, keeps editor focus)
     <leader>ar      Toggle right Comment Dock (`pide://comments`)
     <leader>al      Toggle left Thread Nav (`pide://nav/<tab>`)
-    <leader>aq      Toggle bottom Queue Shelf (`pide://queue/<tab>`)
+    <leader>aq      Toggle bottom Shelf (`pide://queue/<tab>` ⇄
+                    `pide://background/<tab>`)
     <leader>at      Toggle Thread Tree (`pide://tree/<id>`)
     <leader>am      Open 3-step Merge wizard (`pide://merge`)
     <leader>aM      Open Thread-scoped Model & Thinking picker
@@ -197,9 +202,16 @@ Left Thread Nav (`pide://nav/<tab>`):
     X               Stop bound subagent run for selected Thread
     q / <Esc>       Close panel and restore focus
 
-Queue Shelf (`pide://queue/<tab>`):
-    j / k           Move across queued `steering` / `follow_up` prompts
+Bottom Shelf (`pide://queue/<tab>` ⇄ `pide://background/<tab>`):
+    j / k           Move across queued prompts (Queue) or background tasks
+                    (Background)
+    <Tab>           Switch between Queue and Background pages
+    1 / 2           Jump directly to Queue (`1`) or Background (`2`) page
     r               Withdraw selected item back to Composer / comment draft
+                    (Queue page)
+    <CR>            Inspect bounded log output for selected task (Background
+                    page)
+    X               Stop selected running/detached task (Background page)
     q / <Esc>       Close shelf and restore focus
 
 Comment Dock (`pide://comments`):

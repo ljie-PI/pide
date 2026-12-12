@@ -81,6 +81,7 @@ workspace.switch(ws.id)
 | `:PidePlanReview [thread_id]` | Load a generated Plan doc (`.pide/plans/<thread_id>.md`) into the main workspace for review and Plan comments. |
 | `:PidePrCreate [base_ref]` | Run PR preflight, compose a draft, open the PR preview editor (with workspace image media selection and draft/ready toggle), and push/create via `gh` after explicit confirmation (falls back to a GitHub compare URL on failure). |
 | `:PideSubagent` | Open the subagent task creation float. |
+| `:PideBackground` | Open the bottom Shelf directly on the Background tasks page (`pide://background/<tab>`). |
 | `:PideTabNext` | Switch to the next peer tab in the active Workspace. |
 | `:PideTabPrev` | Switch to the previous peer tab in the active Workspace. |
 | `:PideTab <n>` | Switch to peer tab `<n>` in the active Workspace. |
@@ -103,7 +104,7 @@ Pressing `<leader>a` in Normal or Visual mode opens a floating action guide.
 | `<leader>as` / `<leader>aS` | Selection quick-ask (Follow-up / Steer) without leaving the editor |
 | `<leader>ar` | Toggle Comment Dock |
 | `<leader>al` | Toggle Thread Nav panel |
-| `<leader>aq` | Toggle Queue Shelf |
+| `<leader>aq` | Toggle bottom Shelf (Queue / Background) |
 | `<leader>at` | Toggle Thread Tree |
 | `<leader>am` | Open Merge wizard |
 | `<leader>aM` | Open Thread Model & Thinking picker |
@@ -125,7 +126,8 @@ Insert-mode `<CR>` stays a normal newline by default.
 | --- | --- |
 | **Thread transcript** | `i` focus composer · `<Tab>`/`<S-Tab>` switch Thread · `n` new Thread · `a` attach/manage images · `r` withdraw queued prompt · `f` fork · `s` split skill into subagent · `P` open Plan view · `X` stop subagent run · `.` actions menu · `<CR>`/`gf` jump to `file:line` |
 | **Plan view (`pide://plan/<id>`)** | `j`/`k` move · `g` edit goal · `a`/`A` add item/loose item · `e` edit item · `c` edit completion · `x` set status · `b` edit `blocked_by` · `m` move item/loose · `d` remove item · `s` dispatch item to subagent · `S` dispatch all unblocked items · `q`/`<Esc>` back |
-| **Thread Nav / Queue Shelf** | `j`/`k` move · `<CR>` open (Nav) · `X` stop subagent run (Nav) · `r` withdraw (Queue) · `q`/`<Esc>` close |
+| **Thread Nav (`pide://nav/<tab>`)** | `j`/`k` move · `<CR>` open · `X` stop subagent run · `q`/`<Esc>` close |
+| **Bottom Shelf (`pide://queue/<tab>` ⇄ `pide://background/<tab>`)** | `j`/`k` move · `<Tab>`/`1`/`2` switch Queue ⇄ Background · `r` withdraw (Queue) · `<CR>` view bounded log / `X` stop task (Background) · `q`/`<Esc>` close |
 | **Comment Dock** | `j`/`k` move · `<Space>` select · `e` edit/follow-up · `T` target Thread · `s`/`S` batch-send (Follow-up/Steer) · `a` dispatch subagent (combined/fan-out or review finding) · `<CR>` jump & view · `t` open Thread · `r`/`R` resolve/reopen · `d` dismiss · `q`/`<Esc>` close |
 | **Comment float** | `e` edit/follow-up · `r`/`R` resolve/reopen · `t` open Thread · `q`/`<Esc>` close |
 | **`:PideReview` (Base pane)** | `<Tab>` toggle Base/Modified · `]f`/`[f` next/prev file · `a` dispatch fix subagent for review finding · `q` close |
