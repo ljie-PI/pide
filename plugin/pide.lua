@@ -70,3 +70,7 @@ end, { desc = "Close active PideReview diff view" })
 vim.api.nvim_create_user_command("PideReviewToggleSide", function()
   require("pide.review").toggle_side()
 end, { desc = "Toggle Base/Modified side in PideReview" })
+
+vim.api.nvim_create_user_command("PidePlan", function()
+  require("pide.ui").open_plan_view()
+end, { desc = "Open editable Plan view for active Pide Thread" })

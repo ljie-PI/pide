@@ -247,6 +247,15 @@ local function register_default_items()
         ui.open_image_picker(ctx.thread_id)
       end,
     },
+    {
+      id = "plan",
+      label = "Plan view",
+      group = "view",
+      order = 40,
+      handler = function(ctx)
+        ui.open_plan_view({ thread_id = ctx.thread_id })
+      end,
+    },
   }
   for _, spec in ipairs(defaults) do
     M.register_item(spec)

@@ -76,6 +76,7 @@ workspace.switch(ws.id)
 | `:PideReview [file]` | Open uncommitted Git diff review for the active Workspace. |
 | `:PideReviewToggleSide` | Toggle between `Base` and `Modified` sides in `:PideReview`. |
 | `:PideReviewClose` | Close `:PideReview` and restore the previous view. |
+| `:PidePlan` | Open editable Plan view (`pide://plan/<id>`) for the active Thread. |
 | `:PideTabNext` | Switch to the next peer tab in the active Workspace. |
 | `:PideTabPrev` | Switch to the previous peer tab in the active Workspace. |
 | `:PideTab <n>` | Switch to peer tab `<n>` in the active Workspace. |
@@ -112,7 +113,8 @@ Insert-mode `<CR>` stays a normal newline by default.
 
 | View | Keys |
 | --- | --- |
-| **Thread transcript** | `i` focus composer · `<Tab>`/`<S-Tab>` switch Thread · `n` new Thread · `a` attach/manage images · `r` withdraw queued prompt · `f` fork · `.` actions menu · `<CR>`/`gf` jump to `file:line` |
+| **Thread transcript** | `i` focus composer · `<Tab>`/`<S-Tab>` switch Thread · `n` new Thread · `a` attach/manage images · `r` withdraw queued prompt · `f` fork · `P` open Plan view · `.` actions menu · `<CR>`/`gf` jump to `file:line` |
+| **Plan view (`pide://plan/<id>`)** | `j`/`k` move · `g` edit goal · `a`/`A` add item/loose item · `e` edit item · `c` edit completion · `x` set status · `b` edit `blocked_by` · `m` move item/loose · `d` remove item · `q`/`<Esc>` back |
 | **Thread Nav / Queue Shelf** | `j`/`k` move · `<CR>` open (Nav) · `r` withdraw (Queue) · `q`/`<Esc>` close |
 | **Comment Dock** | `j`/`k` move · `<Space>` select · `e` edit/follow-up · `T` target Thread · `s`/`S` batch-send (Follow-up/Steer) · `<CR>` jump & view · `t` open Thread · `r`/`R` resolve/reopen · `d` dismiss · `q`/`<Esc>` close |
 | **Comment float** | `e` edit/follow-up · `r`/`R` resolve/reopen · `t` open Thread · `q`/`<Esc>` close |

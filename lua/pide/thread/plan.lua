@@ -64,6 +64,14 @@ local VALID_STEP_STATUSES = {
 local VISITING = 1
 local VISITED = 2
 
+M.PLAN_STATUS_MARKS = {
+  pending = " ",
+  in_progress = "~",
+  delegated = "@",
+  done = "x",
+  dropped = "-",
+}
+
 local function nil_if_json_null(v)
   if v == vim.NIL then
     return nil
@@ -688,6 +696,65 @@ function M.ready_items(plan)
     end
   end
   return ready
+end
+
+local function format_snapshot_item(item)
+  local mark = M.PLAN_STATUS_MARKS[item.status] or " "
+  local line = string.format("- [%s] %s: %s", mark, tostring(item.id), tostring(item.title))
+  local meta = {}
+  if type(item.blocked_by) == "table" and #item.blocked_by > 0 then
+    table.insert(meta, "blocked_by=" .. table.concat(item.blocked_by, ","))
+  end
+  if item.status == "delegated" then
+    if is_non_empty_string(item.run_id) then
+      table.insert(meta, "run=" .. item.run_id)
+    end
+    if is_non_empty_string(item.thread_id) then
+      table.insert(meta, "thread=" .. item.thread_id)
+    end
+  end
+  if #meta > 0 then
+    line = line .. " (" .. table.concat(meta, ", ") .. ")"
+  end
+  return line
+end
+
+---@param raw any
+---@return string|nil
+function M.format_snapshot(raw)
+  local plan = M.normalize(raw)
+  if not plan then
+    return nil
+  end
+  local lines = { string.format("[Plan rev=%d]", plan.revision) }
+  local goal = type(plan.goal) == "string" and vim.trim(plan.goal) or ""
+  if goal ~= "" then
+    table.insert(lines, "Goal: " .. goal)
+  end
+  for _, item in ipairs(plan.items or {}) do
+    table.insert(lines, format_snapshot_item(item))
+  end
+  if type(plan.loose) == "table" and #plan.loose > 0 then
+    table.insert(lines, "Loose:")
+    for _, item in ipairs(plan.loose) do
+      table.insert(lines, format_snapshot_item(item))
+    end
+  end
+  return table.concat(lines, "\n")
+end
+
+---@param raw any
+---@param text string
+---@return string
+function M.attach_snapshot(raw, text)
+  if type(text) ~= "string" or text:match("^/") then
+    return text
+  end
+  local snapshot = M.format_snapshot(raw)
+  if not snapshot then
+    return text
+  end
+  return snapshot .. "\n\n" .. text
 end
 
 return M

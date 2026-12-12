@@ -1,5 +1,6 @@
 --- Thread user-queue operations and unified 4-path rollback preserving `queue.system`.
 local thread_attachments = require("pide.thread.attachments")
+local thread_plan = require("pide.thread.plan")
 local util = require("pide.util")
 
 local M = {}
@@ -56,6 +57,7 @@ function M.enqueue(th, lane, payload)
     id = "q" .. tostring(queue_seq),
     lane = lane,
     text = payload.text,
+    wire_text = thread_plan.attach_snapshot(th.plan, payload.text),
     refs = payload.refs,
     attachments = thread_attachments.clone_metadata_list(payload.attachments),
     comment_ids = payload.comment_ids,
@@ -98,7 +100,7 @@ end
 function M.pop_matching(th, text)
   for _, lane in ipairs({ "steering", "follow_up" }) do
     local list = th.queue[lane]
-    if #list > 0 and list[1].text == text then
+    if #list > 0 and (list[1].wire_text == text or list[1].text == text) then
       return table.remove(list, 1)
     end
   end
@@ -216,7 +218,6 @@ function M.resync_client(th, rt, emit_rollback)
   if th.status ~= "running" or not rt.pi_streaming or not client:is_alive() then
     return {}
   end
-
   local failed = {}
   local function replay_lane(lane, send_fn)
     local kept = {}
@@ -229,8 +230,9 @@ function M.resync_client(th, rt, emit_rollback)
           vim.log.levels.WARN
         )
       else
+        item.wire_text = thread_plan.attach_snapshot(th.plan, item.text)
         table.insert(kept, item)
-        send_fn(client, item.text, images)
+        send_fn(client, item.wire_text, images)
       end
     end
     th.queue[lane] = kept

@@ -209,6 +209,10 @@ local function wire_thread_events()
       -- Reset streaming tail and re-render once from authoritative get_entries.
       reset_stream_state(entry)
       M.render_thread(entry.thread_id, { preserve_window = true })
+    elseif ev.type == "plan_changed" then
+      if entry.stream_tail_start == nil then
+        M.render_thread(entry.thread_id, { preserve_window = true })
+      end
     end
   end)
 end

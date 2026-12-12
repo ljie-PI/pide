@@ -487,6 +487,7 @@ pr.submit(ws_id, opts)   -- opts: { title, body, draft?: boolean, authorized: bo
 | `:PideAttachImage [path]` | B1-7 | 给当前 Thread 草稿附加图片或打开图片选择浮窗 |
 | `:PideSubagent` | B2-7 | 打开统一「创建子代理任务」浮窗（无参 = 空任务包） |
 | `:PideReviewRun` | B2-8 | 发起 reviewer（缺原始要求来源时拒绝） |
+| `:PidePlan` | B3-0 | 打开当前 Thread 的主区域 plan 可编辑视图 |
 | `:PidePlanReview` | B3-1 | 加载 plan doc 到主工作区 |
 | `:PidePrCreate` | B3-4 | PR 编排（preflight → 预览 → 授权 → `gh`） |
 | `:PideWorkspaceAttach` | B3-5 | External 接管已有 worktree |
@@ -497,18 +498,18 @@ buffer-local 键（现有键位已核实，新增键均未占用）：
 
 | Buffer | 现有键 | 新增键 | 任务 |
 | --- | --- | --- | --- |
-| Thread buffer | `i` `<Tab>` `<S-Tab>` `n` `f` `r` `<CR>` `gf` `.` | `a` 附加/管理 prompt 图片（B1-7）；`s` 拆分 skill 派生子代理；`X` 停止选中 thread 的 run | B1-7 / B2-7 / B2-5 |
+| Thread buffer | `i` `<Tab>` `<S-Tab>` `n` `f` `r` `<CR>` `gf` `.` | `a` 附加/管理 prompt 图片（B1-7）；`P` 打开 plan 视图；`s` 拆分 skill 派生子代理；`X` 停止选中 thread 的 run | B1-7 / B3-0 / B2-7 / B2-5 |
 | Thread Tree | `j` `k` `<Down>` `<Up>` `p` `f` `m` `q` `<Esc>` | `<CR>` / `<Space>` 展开/折叠历史节点；`f` 改为任意节点 fork；`s` 历史节点派生子代理；`X` 停止 | B1-3 / B2-7 / B2-5 |
 | 左导航 Threads | `<CR>` | `X` 停止选中 thread 的 run | B2-5 |
 | Queue Shelf | `r` | `<Tab>` Queue ⇄ Background 切页 | B3-6 |
 | Comment Dock | `<Space>` `e` `T` `s` `S` `<CR>` `t` `r` `R` `d` | `a` 用选中评论打开创建浮窗（合并为一个任务 / 逐条 fan-out） | B2-7 |
-| plan 视图（主区域） | — | 编辑键定稿：B3-0 | B3-0 |
+| plan 视图（主区域） | — | `j` `k` `<Down>` `<Up>` 移动；`g` 编辑目标；`a` 新增结构化条目；`A` 新增 loose 条目；`e` 编辑选中条目；`c` 编辑完成条件；`x` 选择状态；`b` 编辑 `blocked_by`；`m` 在 `items`/`loose` 间移动；`d` 删除条目；`q` `<Esc>` 返回 | B3-0 |
 
 除 `<leader>ap` 外不新增 leader 键；Comment Dock 仍只承载评论列表，子代理入口只打开浮窗。
 
 ### 本节未覆盖（由对应任务定稿并回写）
 
-`start_token` 取值来源（B2-4）、`foreground` 语义（B2-7）、reviewer 输出通道与 `severity` 取值（B2-8）、uncommitted 快照 ID 生成（B2-8）、预算默认值与 `partial` 原因枚举（B2-2）、超 `max_concurrency` 的排队策略（B2-5）、日志上限与轮转（B3-6）、用户编辑与外部变化的检测手段（B3-3）、PR preflight 判定项与授权交互（B3-4）、plan 视图编辑键（B3-0）、primary lineage 默认规则（B1-4）、Nudge 触发条件（B3-2）。
+`start_token` 取值来源（B2-4）、`foreground` 语义（B2-7）、reviewer 输出通道与 `severity` 取值（B2-8）、uncommitted 快照 ID 生成（B2-8）、预算默认值与 `partial` 原因枚举（B2-2）、超 `max_concurrency` 的排队策略（B2-5）、日志上限与轮转（B3-6）、用户编辑与外部变化的检测手段（B3-3）、PR preflight 判定项与授权交互（B3-4）、primary lineage 默认规则（B1-4）、Nudge 触发条件（B3-2）。
 
 ## 状态、所有权、并发、失败与恢复语义
 
