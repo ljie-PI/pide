@@ -201,6 +201,7 @@
 | subagents | `init.lua` / `provider.lua` / `native.lua` / `budget.lua` / `runs.lua` / `registry.lua` | 门面、provider 契约、native 实现、预算监管、run 持久化与对账、活跃 run 注册表 |
 | background | `init.lua` / `runner.lua` / `registry.lua` / `log.lua` | 门面、进程启停、任务注册与只读查询、有界日志 |
 | thread | `run_binding.lua` / `adopt.lua` / `plan.lua` / `plan_patch.lua` / `commit.lua` | `run_id ↔ thread_id ↔ client` 双向绑定表与单写入方命令门控、run ⇄ 子 thread adopt、plan 模型与校验、结构化 patch 应用与 CAS、分步提交归属证明；`queue.lua` 扩展 `enqueue_system` |
+| comments | `fanout.lua` | 跨 workspace fan-out 三方映射、路径归一化、未提交隔离策略与审查闭环纯语义模块（经 `require("pide.comments").fanout` 暴露） |
 | review | `refs.lua` / `run.lua` / `reviewer.lua` | ref↔ref diff 与 blob 只读 buffer、ReviewRun / Finding 与持久化、审查编排与 blast radius（B2-8/B2-9，避免 `review/init.lua` 与 `run.lua` 过重） |
 | merge | `lineage.lua` / `sources.lua` | session JSONL 谱系解析、`MergeSourceRef` 与谱系分组 |
 | pr | `init.lua` / `preflight.lua` / `body.lua` / `preview.lua` / `gh.lua` | PR 编排；rank 50 封闭域，门面 `pide.pr`（见 D28） |
@@ -601,3 +602,65 @@ buffer-local 键（现有键位已核实，新增键均未占用）：
 - **`pi-subagents` 静/运行时探测路径（B2-6）**：静态层查 `pi list` 及 `~/.pi/agent/settings.json`、`<ws>/.pi/settings.json` 的 `packages`/`extensions`；运行时层查 `get_entries`/JSONL 首条 `role == "system"` 的 `toolsAdded`（含 `subagent`/`subagent_supervisor`/`bg_wait`）并监听 `tool_execution_start`（`toolName == "subagent"`）。
 - **结构化围栏输出与解析边界（B3-0 / B2-8）**：B3-0 在 turn 结束提取 `pide-plan-patch` 围栏块——0 块为无变更，>1 块、JSON 解析失败、缺 `expected_revision`/`ops` 或违反 §8 约束时整批拒绝并写 `queue.system`（`kind = "plan_conflict"` 或 `"notice"`），不自动触发重试 turn。B2-8 建议沿用 B3-0 的严格围栏 JSON 解析模式，最终输出通道、解析失败处理与 `severity` 仍由 B2-8 定稿并回写 §7。
 
+### B0-3 跨 Workspace fan-out 语义
+
+纯语义模块位于 `lua/pide/comments/fanout.lua`，经 `require("pide.comments").fanout` 暴露。**交付边界**：B0-3 交付跨 workspace 语义契约与纯映射/隔离策略/审查闭环 API（不改写 `comments/state.lua`、`comments/dispatch.lua` 或 `comments/dock.lua`）；B2-7b（`#160`）负责将该 API 接到实时 `comments/dispatch.lua`（跨 workspace 目标解析、隔离策略判定、闭环元数据落盘）与 `comments/dock.lua`（状态错位提示、`<CR>` 执行 worktree 跳转与回退、`t` 子 thread 跳转）。
+
+#### 1. 三方 Workspace 关系语义表
+
+| 角色 | 标识字段 | 所有权与职责 | 与 D32 的关系 |
+| --- | --- | --- | --- |
+| `source_workspace` | `source_workspace_id` | 评论原始归属 workspace；持有 `C-<id>`、原始快照与 `.pide/comments.json` | 同 `project_id` 约束的基准侧；父 workspace 仅写 `runs-index.json` 索引 |
+| `execution_workspace` | `execution_workspace_id` | 子代理实际运行与修改代码的 workspace（同 workspace 或同 `project_id` 的 Managed worktree） | 持有完整 `runs.json`、子 thread 记录与 Pi session 文件 |
+| `reply_target_workspace` | `reply_target_workspace_id` | **恒等于 `source_workspace`**；子代理回复始终回写源评论，保持 `C-<id>` 唯一身份与消息追加历史 | 与 `execution_workspace` 不同时构成 `cross_workspace = true` |
+
+- **同 Project 守卫**：跨 workspace 时要求两侧均具备非空 `project_id` 且 `source_workspace.project_id == execution_workspace.project_id`（任一缺失或不等均拒绝 `cross_project_workspace`），保证共享 Git 对象库（`git-common-dir`）与相对路径空间。
+- **归属守卫**：若评论携带 `workspace_id`，必须等于 `source_workspace.id`（拒绝 `comment_workspace_mismatch`）。
+
+#### 2. 路径、`base_ref` 与锚点映射规则
+
+- **POSIX 相对路径归一化（`normalize_relative_path`）**：
+  - 统一 `\` → `/`，消除 `.`、重复 `/` 与内部可回退的 `..`（如 `src/nested/../app.lua` → `src/app.lua`）。
+  - 若传入绝对路径（POSIX `/`、Windows `X:/`、UNC `//host/share`），仅当严格落在 `source_workspace.root` 内时剥离根路径得到相对路径；否则拒绝。
+  - 拒绝一切越界或非法路径：`..` 越过根、`source_workspace.root` 外部绝对路径（`path_escape`），以及空串、NUL 字节、根自身（`.` / `./` / root）、尾部 `/` 目录路径、Windows 盘符相对路径 `C:foo`（`invalid_path`）。
+  - 映射目标路径：`source_abs_path = join(source_root, relative_path)`、`execution_abs_path = join(execution_root, relative_path)`。
+- **`base_ref` 保留与映射**：
+  - 符号引用 `"HEAD"` 不视为固定引用（不同 worktree 的 `HEAD` 各自独立）。
+  - `side == "base"`：必须携带固定 commit SHA `comment.base_ref`（缺失或 `"HEAD"` 拒绝 `unpinned_base_ref`），跨 workspace 原样保留（共享 Git 对象库，`base_ref_source = "comment"`）。
+  - `side == "modified"`：优先保留评论固定 `base_ref`，否则依次回退到 `execution_workspace.base_ref`、`source_workspace.base_ref` 或 `nil`。
+  - `base_ref_diverged`（同时适用于 `base` 与 `modified` 两侧）：当且仅当 `mapped_base_ref` 与 `execution_workspace.base_ref` 均为固定引用（非 `nil`、非 `"HEAD"`）且二者不等时为 `true`，供调用方感知基线差异。
+- **锚点映射（`map_comment`）**：
+  - **同 workspace**：`anchor_strategy = "direct"`，直接保留 `range` / `anchor` / `basis`。
+  - **跨 workspace · `side == "base"`**：锚定到不可变 Git blob，`anchor_strategy = "pinned_base_ref"`（`anchor = "anchored"`）；若 `base_unreadable = true` 则标 `base_unreadable` / `outdated`。
+  - **跨 workspace · `side == "modified"`**：
+    - 已提供执行工作区文件内容 `execution_lines`：复用 `comments/relocate.lua` 的 `relocate_comment`（单次 hunk 偏移 + sha256 quote 校验），`anchor_strategy = "relocated"`，产出 `anchored` / `moved` / `outdated`。
+    - 目标文件在执行 worktree 不存在（`execution_file_missing = true`）：`anchor_strategy = "missing_in_execution"`、`anchor = "outdated"`，保留不可变 `snapshot`（仍可凭引用片段派发）。
+    - 尚未物化 worktree（规划阶段未提供 `execution_lines`）：`anchor_strategy = "provisional"`，置 `needs_relocation = (anchor ~= "outdated")`，提示 B2-7/B2-10 在 worktree 创建后复检。
+
+#### 3. 未提交 / 脏 Buffer / 未跟踪文件的 Worktree 隔离策略
+
+结论：**采用确定性禁用隔离（fail-closed）策略，不做自动 patch replay**。Managed worktree 从 `HEAD` 检出，不包含未保存 buffer、未跟踪文件或未提交改动；在并行 fan-out 下向多个 worktree 重放未提交补丁会复制 WIP 状态、遗漏跨文件未提交依赖与未保存 buffer，并在合回源工作区时制造三方冲突。
+
+| 请求模式 | 源文件状态（按优先级判定） | `decision` | `effective_mode` | `reason_code` | 约束与处理 |
+| --- | --- | --- | --- | --- | --- |
+| `worktree`（默认） | 干净已跟踪文件 | `use_worktree` | `worktree` | `nil` | 允许独立 worktree 隔离，`shared_file_warning = false` |
+| `worktree` | 存在未保存 Neovim buffer 修改（`dirty_buffer`） | `disable_isolation` | `current` | `unsaved_dirty_buffer` | 降级当前 workspace + 附共享文件约束；提示先保存/提交再隔离 |
+| `worktree` | 文件未跟踪或仅 workspace 本地存在（`untracked`，含 `.pide/plans/*`） | `disable_isolation` | `current` | `untracked_file` | 降级当前 workspace + 附共享文件约束；提示先提交再隔离 |
+| `worktree` | 已跟踪文件存在未提交改动（`uncommitted`） | `disable_isolation` | `current` | `uncommitted_changes` | 降级当前 workspace + 附共享文件约束；提示先提交再隔离 |
+| `current`（显式） | 任意 | `use_current` | `current` | `explicit_current_workspace` | 按 D17 在任务包附共享文件风险与「不要触碰未提及文件」约束（`downgraded = false`） |
+
+- **批次优先级**：单条 fan-out 按评论独立判定；合并批次只要任一评论命中阻塞条件即整体 `disable_isolation`，主因按 `unsaved_dirty_buffer > untracked_file > uncommitted_changes` 选取，并在 `blockers[]` 中完整保留每条阻塞评论的 `comment_id`、`file`、`code` 与 `reason`。
+
+#### 4. 回复回写后的审查闭环（`build_review_closure`）
+
+子代理在 `execution_workspace`（worktree B）完成修改并将 `[C-<id>]` 回复写回 `reply_target_workspace`（source workspace A）后，A 中的代码仍为修改前状态。为避免回复与代码状态无声错位，回写元数据必须携带审查闭环结构：
+
+- **同 workspace（`cross_workspace = false`）**：`code_state_diverged = false`、`notice = nil`、`primary_jump = "source_file"`；`jump_targets.source_file` 指向源位置，`jump_targets.child_thread`（若有子 thread）提供 `t` 跳转。
+- **跨 workspace（`cross_workspace = true`）**：
+  - `code_state_diverged = true`，附结构化告警 `notice = { level = "warn", code, summary, hint }`，供源 Dock、评论浮窗与通知明确提示改动位于执行 worktree B 而非当前源 workspace A。
+  - 执行 worktree B 可用（`opts.execution_available ~= false`）：`notice.code = "cross_workspace_edits"`，`primary_jump = "execution_file"`，源 Dock `<CR>` 默认跳转到 `jump_targets.execution_file`（`workspace_id`、`workspace_name`、`branch`、`file`、`abs_path`、`line`、`end_line`、`anchor`），直接查看 B 中已修改文件。
+  - 执行 worktree B 不可用（如已归档/移除，调用方传入 `opts.execution_available == false`）：`notice.code = "execution_workspace_unavailable"`，`primary_jump` 回退为 `"source_file"` 且 `jump_targets.execution_file = nil`，提示已回退到源 workspace 文件。
+  - `jump_targets.child_thread = { kind = "child_thread", key = "t", thread_id, workspace_id, run_id }`：当 `child_thread_id` 非空时提供按 `t` 进入执行 worktree B 中子 Thread 审查完整 transcript 与证据；当 `child_thread_id == nil` 时 `jump_targets.child_thread = nil` 且 `notice.hint` 省略 ``press `t` to inspect child thread`` 提示。
+  - 确认解决（`r`）仍作用于 `reply_target_workspace` A 的评论记录，由用户在 B 中核对改动后决定。
+- **持久化字段（`<source_ws>/.pide/comments.json`，由 B2-7b `#160` 接入 `comments/store.lua`）**：
+  - `PideComment` 新增可选 `review_closure` 持久化元数据（或同语义字段：`execution_workspace_id`、`execution_file`、`execution_range = { start_line, end_line }`、`child_thread_id`、`run_id`、`reply_turn_ref`），在跨 workspace 子代理回复落库时写入，后续同/跨 workspace 派发时覆盖更新；重启恢复后源 Dock 据此检测执行 worktree 存活状态（决定 `opts.execution_available`）并重建 `build_review_closure` 告警与 `<CR>`/`t` 跳转目标。
