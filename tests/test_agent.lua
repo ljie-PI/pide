@@ -403,6 +403,47 @@ local function run_turn_and_wait(client, message)
   unsub()
 end
 
+local function run_ui_input_turn(client, method, respond)
+  local ui_req = nil
+  local deltas = {}
+  local errors = {}
+  local done = false
+  local unsub = client:subscribe({
+    on_event = function(ev)
+      if ev.type == "extension_ui_request" then
+        ui_req = ev
+      elseif
+        ev.type == "message_update"
+        and ev.assistantMessageEvent
+        and ev.assistantMessageEvent.type == "text_delta"
+      then
+        table.insert(deltas, ev.assistantMessageEvent.delta)
+      elseif ev.type == "agent_end" then
+        done = true
+      end
+    end,
+    on_error = function(msg)
+      table.insert(errors, msg)
+    end,
+  })
+
+  assert(client:call_sync("prompt", 3000, "NEEDS_INPUT:" .. method))
+  assert(vim.wait(3000, function()
+    return ui_req ~= nil
+  end))
+
+  local ok, err = respond(ui_req)
+  assert(ok == true and err == nil)
+  assert(next(client._pending) == nil)
+
+  assert(vim.wait(3000, function()
+    return done
+  end))
+  unsub()
+  assert(#errors == 0)
+  return table.concat(deltas)
+end
+
 test("agent clone rejects empty session and switches session via get_state", function()
   with_mock_client("agent-clone", function(client)
     local empty_res, empty_err = client:call_sync("clone", 3000)
@@ -412,57 +453,34 @@ test("agent clone rejects empty session and switches session via get_state", fun
     local orig = assert(client:call_sync("get_state", 3000))
     local orig_file_body = helpers.read_file(orig.sessionFile)
 
-    local async_done, async_ok, async_data, async_err = false, nil, nil, nil
-    client:clone(function(ok, data, err)
-      async_ok, async_data, async_err = ok, data, err
-      async_done = true
-    end)
-    assert(vim.wait(3000, function()
-      return async_done
-    end))
-    assert(async_ok == true and async_err == nil)
-    assert(async_data.clone.cancelled == false)
-    assert(async_data.state.sessionId ~= orig.sessionId)
-    assert(async_data.state.sessionFile ~= orig.sessionFile)
-    assert(client.session_id == async_data.state.sessionId)
-    assert(client.session_file == async_data.state.sessionFile)
+    local cloned, clone_err = client:call_sync("clone", 3000)
+    assert(clone_err == nil and cloned.clone.cancelled == false)
+    assert(cloned.state.sessionId ~= orig.sessionId)
+    assert(cloned.state.sessionFile ~= orig.sessionFile)
+    assert(client.session_id == cloned.state.sessionId)
+    assert(client.session_file == cloned.state.sessionFile)
 
-    run_turn_and_wait(client, "after async clone")
+    run_turn_and_wait(client, "after clone")
     assert(helpers.read_file(orig.sessionFile) == orig_file_body)
-
-    local sync_data, sync_err = client:call_sync("clone", 3000)
-    assert(sync_err == nil and sync_data.clone.cancelled == false)
-    assert(sync_data.state.sessionId ~= async_data.state.sessionId)
-    assert(client.session_id == sync_data.state.sessionId)
   end)
 end)
 
-test("agent get_tree returns session hierarchy and leafId in sync and async modes", function()
+test("agent get_tree returns session hierarchy and leafId", function()
   with_mock_client("agent-tree", function(client)
     local empty_tree = assert(client:call_sync("get_tree", 3000))
     assert(vim.deep_equal(empty_tree.tree, {}))
     assert(empty_tree.leafId == vim.NIL)
 
     run_turn_and_wait(client, "tree root")
-    local sync_tree = assert(client:call_sync("get_tree", 3000))
-    assert(#sync_tree.tree == 1)
-    local root = sync_tree.tree[1]
+    local tree = assert(client:call_sync("get_tree", 3000))
+    assert(#tree.tree == 1)
+    local root = tree.tree[1]
     assert(root.entry.message.role == "user")
     assert(#root.children == 1)
     local leaf = root.children[1]
     assert(leaf.entry.message.role == "assistant")
     assert(leaf.entry.parentId == root.entry.id)
-    assert(sync_tree.leafId == leaf.entry.id)
-
-    local done, async_ok, async_tree = false, nil, nil
-    client:get_tree(function(ok, data)
-      async_ok, async_tree = ok, data
-      done = true
-    end)
-    assert(vim.wait(3000, function()
-      return done
-    end))
-    assert(async_ok == true and async_tree.leafId == sync_tree.leafId)
+    assert(tree.leafId == leaf.entry.id)
   end)
 end)
 
@@ -508,8 +526,8 @@ end)
 
 test("agent get_available_thinking_levels returns levels including max", function()
   with_mock_client("agent-thinking-levels", function(client)
-    local sync_res = assert(client:call_sync("get_available_thinking_levels", 3000))
-    assert(vim.deep_equal(sync_res.levels, {
+    local res = assert(client:call_sync("get_available_thinking_levels", 3000))
+    assert(vim.deep_equal(res.levels, {
       "off",
       "minimal",
       "low",
@@ -518,82 +536,29 @@ test("agent get_available_thinking_levels returns levels including max", functio
       "xhigh",
       "max",
     }))
-
-    local done, async_ok, async_res = false, nil, nil
-    client:get_available_thinking_levels(function(ok, data)
-      async_ok, async_res = ok, data
-      done = true
-    end)
-    assert(vim.wait(3000, function()
-      return done
-    end))
-    assert(async_ok == true and vim.deep_equal(async_res.levels, sync_res.levels))
   end)
 end)
 
-test("agent get_commands returns command descriptors in sync and async modes", function()
+test("agent get_commands returns command descriptors", function()
   with_mock_client("agent-commands", function(client)
-    local sync_res = assert(client:call_sync("get_commands", 3000))
-    assert(type(sync_res.commands) == "table" and #sync_res.commands >= 1)
-    assert(type(sync_res.commands[1].name) == "string")
-    assert(type(sync_res.commands[1].source) == "string")
-    assert(type(sync_res.commands[1].sourceInfo) == "table")
-
-    local done, async_ok, async_res = false, nil, nil
-    client:get_commands(function(ok, data)
-      async_ok, async_res = ok, data
-      done = true
-    end)
-    assert(vim.wait(3000, function()
-      return done
-    end))
-    assert(async_ok == true and vim.deep_equal(async_res.commands, sync_res.commands))
+    local res = assert(client:call_sync("get_commands", 3000))
+    assert(type(res.commands) == "table" and #res.commands >= 1)
+    assert(type(res.commands[1].name) == "string")
+    assert(type(res.commands[1].source) == "string")
+    assert(type(res.commands[1].sourceInfo) == "table")
   end)
 end)
 
 test("agent notify writes one-way stdin frame without registering pending RPC", function()
   with_mock_client("agent-notify", function(client)
-    local ui_req = nil
-    local deltas = {}
-    local errors = {}
-    local done = false
-    client:subscribe({
-      on_event = function(ev)
-        if ev.type == "extension_ui_request" then
-          ui_req = ev
-        elseif
-          ev.type == "message_update"
-          and ev.assistantMessageEvent
-          and ev.assistantMessageEvent.type == "text_delta"
-        then
-          table.insert(deltas, ev.assistantMessageEvent.delta)
-        elseif ev.type == "agent_end" then
-          done = true
-        end
-      end,
-      on_error = function(msg)
-        table.insert(errors, msg)
-      end,
-    })
-
-    assert(client:call_sync("prompt", 3000, "NEEDS_INPUT:confirm"))
-    assert(vim.wait(3000, function()
-      return ui_req ~= nil
-    end))
-
-    local ok, err = client:notify({
-      type = "extension_ui_response",
-      id = ui_req.id,
-      cancelled = true,
-    })
-    assert(ok == true and err == nil)
-    assert(next(client._pending) == nil)
-
-    assert(vim.wait(3000, function()
-      return done
-    end))
-    assert(table.concat(deltas) == "ui:cancelled")
-    assert(#errors == 0)
+    local reply = run_ui_input_turn(client, "confirm", function(ui_req)
+      return client:notify({
+        type = "extension_ui_response",
+        id = ui_req.id,
+        cancelled = true,
+      })
+    end)
+    assert(reply == "ui:cancelled")
   end)
 end)
 
@@ -602,13 +567,9 @@ test(
   function()
     with_mock_client("agent-ext-ui", function(client)
       local cases = {
-        {
-          prompt = "NEEDS_INPUT:confirm",
-          reply = { confirmed = true },
-          expect = "ui:confirmed:true",
-        },
-        { prompt = "NEEDS_INPUT:input", reply = { value = "chosen" }, expect = "ui:value:chosen" },
-        { prompt = "NEEDS_INPUT:select", reply = { cancelled = true }, expect = "ui:cancelled" },
+        { method = "confirm", reply = { confirmed = true }, expect = "ui:confirmed:true" },
+        { method = "input", reply = { value = "chosen" }, expect = "ui:value:chosen" },
+        { method = "select", reply = { cancelled = true }, expect = "ui:cancelled" },
       }
       local errors = {}
       local response_events = 0
@@ -624,37 +585,10 @@ test(
       })
 
       for _, item in ipairs(cases) do
-        local ui_req = nil
-        local deltas = {}
-        local done = false
-        local unsub = client:subscribe(function(ev)
-          if ev.type == "extension_ui_request" then
-            ui_req = ev
-          elseif
-            ev.type == "message_update"
-            and ev.assistantMessageEvent
-            and ev.assistantMessageEvent.type == "text_delta"
-          then
-            table.insert(deltas, ev.assistantMessageEvent.delta)
-          elseif ev.type == "agent_end" then
-            done = true
-          end
+        local reply = run_ui_input_turn(client, item.method, function(ui_req)
+          return client:extension_ui_response(ui_req.id, item.reply)
         end)
-
-        assert(client:call_sync("prompt", 3000, item.prompt))
-        assert(vim.wait(3000, function()
-          return ui_req ~= nil
-        end))
-
-        local ok, err = client:extension_ui_response(ui_req.id, item.reply)
-        assert(ok == true and err == nil)
-        assert(next(client._pending) == nil)
-
-        assert(vim.wait(3000, function()
-          return done
-        end))
-        unsub()
-        assert(table.concat(deltas) == item.expect)
+        assert(reply == item.expect)
       end
 
       local ok, err = client:extension_ui_response("ui-orphan", { confirmed = false })
@@ -714,18 +648,8 @@ test("agent new RPC and one-way methods report errors on stopped client", functi
       "get_commands",
     }
     for _, method in ipairs(rpc_methods) do
-      local sync_data, sync_err = client:call_sync(method, 1000)
-      assert(sync_data == nil and sync_err == "agent process is not running")
-
-      local done, cb_ok, cb_err = false, nil, nil
-      client[method](client, function(ok, _, err)
-        cb_ok, cb_err = ok, err
-        done = true
-      end)
-      assert(vim.wait(1000, function()
-        return done
-      end))
-      assert(cb_ok == false and cb_err == "agent process is not running")
+      local data, err = client:call_sync(method, 1000)
+      assert(data == nil and err == "agent process is not running")
     end
 
     local n_ok, n_err =

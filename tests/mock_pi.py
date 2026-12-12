@@ -86,7 +86,6 @@ class MockPi:
         self.entry_seq = 0
         self.children = []
         self.ui_waiters = {}
-        self.ui_responses = []
         self.commands = [
             {
                 "name": "help",
@@ -783,7 +782,6 @@ class MockPi:
             self.respond(req_id, cmd, True, {"commands": list(self.commands)})
         elif cmd == "extension_ui_response":
             with self.lock:
-                self.ui_responses.append(req)
                 ui_id = req.get("id")
                 waiter = self.ui_waiters.get(ui_id)
                 if waiter:

@@ -297,15 +297,23 @@ function Client:compact(cb)
   self:request({ type = "compact" }, cb)
 end
 
-local function request_and_sync_state(client, payload, cb)
-  client:request(payload, function(ok, _, err)
+local function request_and_sync_state(client, payload, result_key, cb)
+  client:request(payload, function(ok, res_data, err)
     if not ok then
       if cb then
         cb(false, nil, err)
       end
       return
     end
-    client:get_state(cb)
+    if not result_key then
+      client:get_state(cb)
+      return
+    end
+    client:get_state(function(st_ok, state, st_err)
+      if cb then
+        cb(st_ok, st_ok and { [result_key] = res_data, state = state } or nil, st_err)
+      end
+    end)
   end)
 end
 
@@ -313,14 +321,19 @@ end
 ---@param model_id string
 ---@param cb? fun(ok: boolean, state: table|nil, err: string|nil)
 function Client:set_model(provider, model_id, cb)
-  request_and_sync_state(self, { type = "set_model", provider = provider, modelId = model_id }, cb)
+  request_and_sync_state(
+    self,
+    { type = "set_model", provider = provider, modelId = model_id },
+    nil,
+    cb
+  )
 end
 
 ---@param level string
 ---@param cb? fun(ok: boolean, state: table|nil, err: string|nil)
 function Client:set_thinking_level(level, cb)
   -- Pi silently rewrites invalid thinking levels; always resync from get_state.
-  request_and_sync_state(self, { type = "set_thinking_level", level = level }, cb)
+  request_and_sync_state(self, { type = "set_thinking_level", level = level }, nil, cb)
 end
 
 ---@param cb? fun(ok: boolean, data: table|nil, err: string|nil)
@@ -351,38 +364,14 @@ end
 ---@param entry_id string
 ---@param cb fun(ok: boolean, data: table|nil, err: string|nil)
 function Client:fork(entry_id, cb)
-  self:request({ type = "fork", entryId = entry_id }, function(ok, fork_data, err)
-    if not ok then
-      if cb then
-        cb(false, nil, err)
-      end
-      return
-    end
-    -- Fork response omits the new session id/file; immediately fetch get_state.
-    self:get_state(function(st_ok, state, st_err)
-      if cb then
-        cb(st_ok, st_ok and { fork = fork_data, state = state } or nil, st_err)
-      end
-    end)
-  end)
+  -- Fork response omits the new session id/file; immediately fetch get_state.
+  request_and_sync_state(self, { type = "fork", entryId = entry_id }, "fork", cb)
 end
 
 ---@param cb? fun(ok: boolean, data: { clone: table|nil, state: table }|nil, err: string|nil)
 function Client:clone(cb)
-  self:request({ type = "clone" }, function(ok, clone_data, err)
-    if not ok then
-      if cb then
-        cb(false, nil, err)
-      end
-      return
-    end
-    -- Clone switches the process session without returning session id/file; resync via get_state.
-    self:get_state(function(st_ok, state, st_err)
-      if cb then
-        cb(st_ok, st_ok and { clone = clone_data, state = state } or nil, st_err)
-      end
-    end)
-  end)
+  -- Clone switches the process session without returning session id/file; resync via get_state.
+  request_and_sync_state(self, { type = "clone" }, "clone", cb)
 end
 
 --- Write a one-way JSONL frame to stdin without expecting an RPC response.
