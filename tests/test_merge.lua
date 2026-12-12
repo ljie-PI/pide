@@ -2199,6 +2199,687 @@ test(
   end
 )
 
+test(
+  "common-prefix merge physically forks primary lineage once without forking secondary groups",
+  function()
+    with_workspace("common-prefix-physical-fork", function(ws_src, repo)
+      local merge = require("pide.merge")
+      local thread = require("pide.thread")
+      local workspace = require("pide.workspace")
+
+      local ws_target = assert(workspace.create_managed({
+        source_root = repo,
+        name = "cp-target",
+        base_ref = "HEAD",
+        silent = true,
+      }))
+      assert(ws_target.project_id == ws_src.project_id and ws_target.id ~= ws_src.id)
+
+      local p_a = write_session_jsonl(ws_src.root .. "/.pide/sessions/cp_pa.jsonl", {
+        type = "session",
+        version = 3,
+        id = "cp-pa",
+        cwd = ws_src.root,
+      }, {
+        msg_entry("p1", nil, "user", "shared root prompt"),
+        msg_entry("p2", "p1", "assistant", "shared architecture baseline"),
+        msg_entry("p3", "p2", "user", "compare caching options"),
+        msg_entry("pa1", "p3", "assistant", "Use Redis cache in cache.lua:10"),
+      })
+      local p_b = write_session_jsonl(ws_src.root .. "/.pide/sessions/cp_pb.jsonl", {
+        type = "session",
+        version = 3,
+        id = "cp-pb",
+        cwd = ws_src.root,
+        parentSession = p_a,
+      }, {
+        msg_entry("p1", nil, "user", "shared root prompt"),
+        msg_entry("p2", "p1", "assistant", "shared architecture baseline"),
+        msg_entry("p3", "p2", "user", "compare caching options"),
+        msg_entry("pb1", "p3", "assistant", "Avoid Redis; use LRU cache in cache.lua:10"),
+      })
+      local s_a = write_session_jsonl(ws_src.root .. "/.pide/sessions/cp_sa.jsonl", {
+        type = "session",
+        version = 3,
+        id = "cp-sa",
+        cwd = ws_src.root,
+      }, {
+        msg_entry("s1", nil, "user", "secondary root"),
+        msg_entry("s2", "s1", "assistant", "secondary shared"),
+        msg_entry("sa1", "s2", "assistant", "Secondary branch A"),
+      })
+      local s_b = write_session_jsonl(ws_src.root .. "/.pide/sessions/cp_sb.jsonl", {
+        type = "session",
+        version = 3,
+        id = "cp-sb",
+        cwd = ws_src.root,
+        parentSession = s_a,
+      }, {
+        msg_entry("s1", nil, "user", "secondary root"),
+        msg_entry("s2", "s1", "assistant", "secondary shared"),
+        msg_entry("sb1", "s2", "assistant", "Secondary branch B"),
+      })
+      local u_only = write_session_jsonl(ws_src.root .. "/.pide/sessions/cp_solo.jsonl", {
+        type = "session",
+        version = 3,
+        id = "cp-solo",
+        cwd = ws_src.root,
+      }, {
+        msg_entry("u1", nil, "assistant", "Unrelated handoff telemetry note"),
+      })
+
+      local tpa = assert(thread.create({ ws_id = ws_src.id, title = "PrimA", session_file = p_a }))
+      local tpb = assert(thread.create({ ws_id = ws_src.id, title = "PrimB", session_file = p_b }))
+      local tsa = assert(thread.create({ ws_id = ws_src.id, title = "SecA", session_file = s_a }))
+      local tsb = assert(thread.create({ ws_id = ws_src.id, title = "SecB", session_file = s_b }))
+      local tu =
+        assert(thread.create({ ws_id = ws_src.id, title = "SoloU", session_file = u_only }))
+
+      local src_sessions_before = list_dir_sorted(ws_src.root .. "/.pide/sessions")
+      local tgt_sessions_before = list_dir_sorted(ws_target.root .. "/.pide/sessions")
+
+      local child, err, info = merge.merge_threads({
+        source_ids = { tpa.id, tpb.id, tsa.id, tsb.id, tu.id },
+        target_ws_id = ws_target.id,
+        provider = "anthropic",
+        model = "claude-opus-4-5",
+        thinking = "high",
+        skip_pi_summary = true,
+        open_tab = false,
+      })
+      assert(child ~= nil, tostring(err))
+      assert(info ~= nil and info.merge_record ~= nil)
+
+      assert(vim.deep_equal(src_sessions_before, list_dir_sorted(ws_src.root .. "/.pide/sessions")))
+      local tgt_sessions_after = list_dir_sorted(ws_target.root .. "/.pide/sessions")
+      assert(#tgt_sessions_after == #tgt_sessions_before + 1)
+
+      local parsed = assert(merge.parse_session_lineage(child.session_file))
+      assert(parsed.cwd == ws_target.root)
+      assert(parsed.parent_session == p_a)
+      assert(vim.deep_equal(entry_ids_of(parsed.non_label_entries), { "p1", "p2", "p3" }))
+      assert(parsed.by_id["pa1"] == nil and parsed.by_id["pb1"] == nil)
+      assert(parsed.by_id["s1"] == nil and parsed.by_id["s2"] == nil)
+      assert(parsed.by_id["sa1"] == nil and parsed.by_id["sb1"] == nil)
+      assert(parsed.by_id["u1"] == nil)
+
+      assert(child.ws_id == ws_target.id and child.target_workspace_id == ws_target.id)
+      assert(child.origin == "merge" and child.strategy == "common_prefix_fork")
+      assert(child.status == "idle" and child.handoff_injected == false)
+      assert(child.parent_id == tpa.id and child.fork_entry_id == "p3")
+      assert(vim.deep_equal(child.parent_ids, { tpa.id, tpb.id, tsa.id, tsb.id, tu.id }))
+      assert(
+        #child.entry_lineage == 1
+          and child.entry_lineage[1].thread_id == tpa.id
+          and child.entry_lineage[1].entry_id == "p3"
+      )
+      local rec = child.merge_record
+      assert(rec.strategy == "common_prefix_fork" and rec.landing_mode == "physical_fork")
+      assert(rec.primary_group_id == "lineage-1")
+      assert(rec.physical_fork_from.thread_id == tpa.id and rec.physical_fork_from.entry_id == "p3")
+      assert(vim.deep_equal(rec.physical_fork_from.prefix_range.entry_ids, { "p1", "p2", "p3" }))
+      assert(rec.group_strategies["lineage-1"] == "common_prefix_fork")
+      assert(rec.group_strategies["lineage-2"] == "structured_reference")
+      assert(rec.group_strategies["lineage-3"] == "handoff")
+      assert(#rec.groups == 3)
+      assert(
+        rec.groups[1].id == "lineage-1"
+          and rec.groups[1].strategy == "common_prefix_fork"
+          and vim.deep_equal(rec.groups[1].included.common_prefix.entry_ids, { "p1", "p2", "p3" })
+          and rec.groups[1].included.referenced_prefix == nil
+          and #rec.groups[1].excluded.deduplicated_prefixes == 1
+      )
+      assert(
+        rec.groups[2].id == "lineage-2"
+          and rec.groups[2].strategy == "structured_reference"
+          and rec.groups[2].included.common_prefix == nil
+          and vim.deep_equal(rec.groups[2].included.referenced_prefix.entry_ids, { "s1", "s2" })
+          and #rec.groups[2].excluded.deduplicated_prefixes == 1
+      )
+      assert(
+        rec.groups[3].id == "lineage-3"
+          and rec.groups[3].strategy == "handoff"
+          and rec.groups[3].common_prefix == nil
+          and #rec.groups[3].included.suffix_ranges == 1
+      )
+    end)
+  end
+)
+
+test("wizard Step 3 lands common-prefix merge via physical fork", function()
+  with_workspace("common-prefix-wizard", function(ws)
+    local merge = require("pide.merge")
+    local thread = require("pide.thread")
+
+    local p_a = write_session_jsonl(ws.root .. "/.pide/sessions/wiz_pa.jsonl", {
+      type = "session",
+      version = 3,
+      id = "wiz-pa",
+      cwd = ws.root,
+    }, {
+      msg_entry("p1", nil, "user", "shared root prompt"),
+      msg_entry("p2", "p1", "assistant", "shared baseline"),
+      msg_entry("p3", "p2", "user", "compare caching"),
+      msg_entry("pa1", "p3", "assistant", "Use Redis"),
+    })
+    local p_b = write_session_jsonl(ws.root .. "/.pide/sessions/wiz_pb.jsonl", {
+      type = "session",
+      version = 3,
+      id = "wiz-pb",
+      cwd = ws.root,
+      parentSession = p_a,
+    }, {
+      msg_entry("p1", nil, "user", "shared root prompt"),
+      msg_entry("p2", "p1", "assistant", "shared baseline"),
+      msg_entry("p3", "p2", "user", "compare caching"),
+      msg_entry("pb1", "p3", "assistant", "Use LRU"),
+    })
+
+    local tpa = assert(thread.create({ ws_id = ws.id, title = "WizA", session_file = p_a }))
+    local tpb = assert(thread.create({ ws_id = ws.id, title = "WizB", session_file = p_b }))
+
+    local wiz = assert(merge.open_wizard({
+      preselect_ids = { tpa.id, tpb.id },
+      silent = true,
+      skip_pi_summary = true,
+    }))
+    vim.api.nvim_feedkeys("\r\r\r", "x", false)
+    local wiz_child = assert(wiz.created_thread)
+    assert(wiz_child.strategy == "common_prefix_fork")
+    assert(wiz_child.merge_record.landing_mode == "physical_fork")
+    local wiz_parsed = assert(merge.parse_session_lineage(wiz_child.session_file))
+    assert(vim.deep_equal(entry_ids_of(wiz_parsed.non_label_entries), { "p1", "p2", "p3" }))
+  end)
+end)
+
+test("physically forked common-prefix merge injects handoff context on first turn", function()
+  with_workspace("common-prefix-first-turn", function(ws)
+    local merge = require("pide.merge")
+    local thread = require("pide.thread")
+
+    local p_a = write_session_jsonl(ws.root .. "/.pide/sessions/ft_pa.jsonl", {
+      type = "session",
+      version = 3,
+      id = "ft-pa",
+      cwd = ws.root,
+    }, {
+      msg_entry("p1", nil, "user", "shared prompt"),
+      msg_entry("p2", "p1", "assistant", "shared baseline"),
+      msg_entry("pa1", "p2", "assistant", "Option A"),
+    })
+    local p_b = write_session_jsonl(ws.root .. "/.pide/sessions/ft_pb.jsonl", {
+      type = "session",
+      version = 3,
+      id = "ft-pb",
+      cwd = ws.root,
+      parentSession = p_a,
+    }, {
+      msg_entry("p1", nil, "user", "shared prompt"),
+      msg_entry("p2", "p1", "assistant", "shared baseline"),
+      msg_entry("pb1", "p2", "assistant", "Option B"),
+    })
+
+    local tpa = assert(thread.create({ ws_id = ws.id, title = "TurnA", session_file = p_a }))
+    local tpb = assert(thread.create({ ws_id = ws.id, title = "TurnB", session_file = p_b }))
+
+    local child, err = merge.merge_threads({
+      source_ids = { tpa.id, tpb.id },
+      skip_pi_summary = true,
+      open_tab = false,
+    })
+    assert(child ~= nil, tostring(err))
+    assert(child.strategy == "common_prefix_fork" and child.handoff_injected == false)
+
+    assert(thread.send(child.id, "Proceed with chosen cache"))
+    wait_idle(child, 4)
+    assert(child.handoff_injected == true)
+  end)
+end)
+
+test(
+  "common-prefix merge falls back to fresh_handoff when physical fork fails on anchors",
+  function()
+    with_workspace("common-prefix-fallback-handoff", function(ws)
+      local merge = require("pide.merge")
+      local thread = require("pide.thread")
+
+      local p_a = write_session_jsonl(ws.root .. "/.pide/sessions/fb_pa.jsonl", {
+        type = "session",
+        version = 3,
+        id = "fb-pa",
+        cwd = ws.root,
+      }, {
+        msg_entry("p1", nil, "user", "shared prompt"),
+        msg_entry("p2", "p1", "assistant", "shared baseline"),
+        msg_entry("pa1", "p2", "assistant", "Option A"),
+      })
+      local p_b = write_session_jsonl(ws.root .. "/.pide/sessions/fb_pb.jsonl", {
+        type = "session",
+        version = 3,
+        id = "fb-pb",
+        cwd = ws.root,
+        parentSession = p_a,
+      }, {
+        msg_entry("p1", nil, "user", "shared prompt"),
+        msg_entry("p2", "p1", "assistant", "shared baseline"),
+        msg_entry("pb1", "p2", "assistant", "Option B"),
+      })
+
+      local tpa = assert(thread.create({ ws_id = ws.id, title = "FallbackA", session_file = p_a }))
+      local tpb = assert(thread.create({ ws_id = ws.id, title = "FallbackB", session_file = p_b }))
+      local analysis = assert(merge.analyze_lineage({ tpa.id, tpb.id }))
+
+      -- Break both anchor sessions after lineage analysis so thread.fork fails on every anchor.
+      write_session_jsonl(p_a, { type = "session", version = 3, id = "fb-pa", cwd = ws.root }, {})
+      write_session_jsonl(p_b, { type = "session", version = 3, id = "fb-pb", cwd = ws.root }, {
+        msg_entry("p2", "missing-parent", "assistant", "broken chain"),
+      })
+
+      local sessions_before = list_dir_sorted(ws.root .. "/.pide/sessions")
+      local child, err, info = merge.merge_threads({
+        source_ids = { tpa.id, tpb.id },
+        lineage_analysis = analysis,
+        skip_pi_summary = true,
+        open_tab = false,
+      })
+      assert(child ~= nil, tostring(err))
+      assert(info ~= nil and info.merge_record ~= nil)
+      assert(vim.deep_equal(list_dir_sorted(ws.root .. "/.pide/sessions"), sessions_before))
+
+      assert(child.strategy == "handoff" and child.session_file == nil)
+      assert(child.parent_id == nil and child.fork_entry_id == nil)
+      assert(vim.deep_equal(child.parent_ids, { tpa.id, tpb.id }))
+
+      local rec = child.merge_record
+      assert(rec.strategy == "handoff" and rec.landing_mode == "fresh_handoff")
+      assert(rec.physical_fork_from == nil)
+      assert(rec.fallback_reason == "broken parentId chain: missing entry missing-parent")
+      assert(rec.group_strategies["lineage-1"] == "structured_reference")
+      assert(rec.included.common_prefix == nil)
+      assert(
+        #rec.included.referenced_prefixes == 1
+          and vim.deep_equal(rec.included.referenced_prefixes[1].entry_ids, { "p1", "p2" })
+      )
+      assert(
+        rec.groups[1].strategy == "structured_reference"
+          and rec.groups[1].included.common_prefix == nil
+          and vim.deep_equal(rec.groups[1].included.referenced_prefix.entry_ids, { "p1", "p2" })
+      )
+    end)
+  end
+)
+
+test(
+  "merge_record persists complete audit fields across threads.json restart for fork and handoff",
+  function()
+    with_workspace("merge-record-persist", function(ws, repo)
+      local comments = require("pide.comments")
+      local merge = require("pide.merge")
+      local thread = require("pide.thread")
+      local workspace = require("pide.workspace")
+
+      local sf = write_session_jsonl(ws.root .. "/.pide/sessions/audit_branches.jsonl", {
+        type = "session",
+        version = 3,
+        id = "audit-branches",
+        cwd = ws.root,
+      }, {
+        msg_entry("e1", nil, "user", "shared audit prompt"),
+        msg_entry("e2", "e1", "assistant", "shared audit baseline"),
+        msg_entry("b1a", "e2", "assistant", "Use Redis cache in cache.lua:14"),
+        msg_entry("b1b", "b1a", "assistant", "Post-cutoff speculative note"),
+        msg_entry("b2a", "e2", "assistant", "Avoid Redis; use LRU cache in cache.lua:14"),
+        msg_entry("b3a", "e2", "assistant", "Unselected third branch"),
+      })
+
+      local th = assert(thread.create({
+        ws_id = ws.id,
+        title = "AuditSource",
+        session_file = sf,
+        leaf_entry_id = "b1b",
+      }))
+      local u1 = assert(thread.create({ ws_id = ws.id, title = "PlainA" }))
+      local u2 = assert(thread.create({ ws_id = ws.id, title = "PlainB" }))
+
+      local c_open = assert(comments.create_comment({
+        ws_id = ws.id,
+        file = "app.lua",
+        start_line = 1,
+        end_line = 2,
+        text = "Keep retry backoff bounded",
+        target_thread_id = th.id,
+      }))
+      local c_closed = assert(comments.create_comment({
+        ws_id = ws.id,
+        file = "app.lua",
+        start_line = 4,
+        end_line = 4,
+        text = "Already fixed",
+      }))
+      assert(comments.mark_sent(c_closed.id, { target_thread_id = th.id }, ws.id))
+      assert(comments.set_resolved(c_closed.id, ws.id))
+
+      local forked_merge, err1 = merge.merge_threads({
+        source_refs = {
+          {
+            thread_id = th.id,
+            branch_leaf_entry_id = "b1b",
+            cutoff_entry_id = "b1a",
+            attachments = {
+              { kind = "plan", id = "p1", path = ".pide/plans/cache.md", revision = "2" },
+              { kind = "artifact", path = "notes/bench.log" },
+            },
+          },
+          {
+            thread_id = th.id,
+            branch_leaf_entry_id = "b2a",
+            attachments = {
+              { kind = "decision", note = "Keep offline JSONL truncation" },
+            },
+          },
+        },
+        title = "AuditForkMerged",
+        provider = "anthropic",
+        model = "claude-opus-4-5",
+        thinking = "high",
+        assumptions = { "Verify TTL defaults before rollout" },
+        skip_pi_summary = true,
+        open_tab = false,
+      })
+      assert(forked_merge ~= nil, tostring(err1))
+
+      local handoff_merge, err2 = merge.merge_threads({
+        source_ids = { u1.id, u2.id },
+        title = "AuditHandoffMerged",
+        skip_pi_summary = true,
+        open_tab = false,
+      })
+      assert(handoff_merge ~= nil, tostring(err2))
+
+      local forked_id = forked_merge.id
+      local handoff_id = handoff_merge.id
+
+      workspace.close_all_stores()
+      helpers.reset_all_modules()
+      pide.setup({
+        agent = { command = { helpers.PYTHON, "-u", MOCK_PI } },
+      })
+
+      local ws_reopened = assert(workspace.open_default(repo, { silent = true }))
+      assert(thread.restore_workspace(ws_reopened))
+
+      local m = assert(thread.get(forked_id))
+      assert(m.parent_id == th.id and m.fork_entry_id == "e2")
+      assert(vim.deep_equal(m.parent_ids, { th.id }))
+      assert(#m.entry_lineage == 1 and m.entry_lineage[1].entry_id == "e2")
+
+      local r = assert(m.merge_record)
+      assert(r.strategy == "common_prefix_fork" and r.landing_mode == "physical_fork")
+      assert(r.primary_group_id == "lineage-1")
+      assert(r.physical_fork_from.thread_id == th.id and r.physical_fork_from.entry_id == "e2")
+      assert(vim.deep_equal(r.physical_fork_from.prefix_range.entry_ids, { "e1", "e2" }))
+      assert(r.group_strategies["lineage-1"] == "common_prefix_fork")
+
+      assert(#r.sources == 2)
+      assert(
+        r.sources[1].thread_id == th.id
+          and r.sources[1].workspace_id == ws.id
+          and r.sources[1].session_file == sf
+          and r.sources[1].branch_leaf_id == "b1b"
+          and r.sources[1].cutoff_entry_id == "b1a"
+          and r.sources[1].group_id == "lineage-1"
+          and r.sources[1].group_role == "primary"
+          and r.sources[1].strategy == "common_prefix_fork"
+      )
+      assert(r.sources[2].branch_leaf_id == "b2a" and r.sources[2].cutoff_entry_id == nil)
+
+      assert(vim.deep_equal(r.included.common_prefix.entry_ids, { "e1", "e2" }))
+      assert(#r.included.suffix_ranges == 2)
+      assert(vim.deep_equal(r.included.suffix_ranges[1].entry_ids, { "b1a" }))
+      assert(vim.deep_equal(r.included.suffix_ranges[2].entry_ids, { "b2a" }))
+      assert(#r.included.attachments == 3)
+      for _, att in ipairs(r.included.attachments) do
+        assert(att.group_id == "lineage-1")
+      end
+      assert(vim.tbl_contains(r.included.unresolved_comment_ids, c_open.id))
+
+      assert(#r.excluded.deduplicated_prefixes == 1)
+      assert(r.excluded.deduplicated_prefixes[1].duplicate_copies_skipped == 1)
+      assert(#r.excluded.truncated_entries == 1)
+      assert(r.excluded.truncated_entries[1].group_id == "lineage-1")
+      assert(vim.deep_equal(r.excluded.truncated_entries[1].entry_ids, { "b1b" }))
+      local saw_unselected_b3, saw_closed_comment = false, false
+      for _, ex in ipairs(r.excluded.excluded_items) do
+        assert(ex.group_id == "lineage-1")
+        if ex.kind == "unselected_branch" and ex.branch_leaf_id == "b3a" then
+          saw_unselected_b3 = true
+        elseif ex.kind == "closed_comment" and ex.id == c_closed.id then
+          saw_closed_comment = true
+        end
+      end
+      assert(saw_unselected_b3 and saw_closed_comment)
+
+      assert(#r.groups == 1 and r.groups[1].id == "lineage-1")
+      assert(#r.groups[1].included.attachments == 3)
+      assert(vim.tbl_contains(r.groups[1].included.unresolved_comment_ids, c_open.id))
+      assert(#r.groups[1].excluded.truncated_entries == 1)
+      assert(#r.groups[1].excluded.excluded_items == 2)
+
+      assert(
+        #r.unresolved_conflicts == 1 and r.unresolved_conflicts[1].status == "pending_decision"
+      )
+      assert(vim.tbl_contains(r.assumptions, "Verify TTL defaults before rollout"))
+      assert(vim.tbl_contains(r.evidence_paths, "cache.lua:14"))
+      assert(vim.tbl_contains(r.evidence_paths, ".pide/plans/cache.md"))
+      assert(vim.tbl_contains(r.evidence_paths, "notes/bench.log"))
+      for _, p in ipairs(r.evidence_paths) do
+        assert(not p:find(ws.root, 1, true), "evidence_paths must be workspace-relative: " .. p)
+      end
+
+      assert(r.target_workspace_id == ws.id)
+      assert(r.backend == "pi" and r.provider == "anthropic")
+      assert(r.model == "claude-opus-4-5" and r.thinking == "high")
+
+      local mh = assert(thread.get(handoff_id))
+      assert(mh.strategy == "handoff" and mh.merge_record ~= nil)
+      assert(mh.merge_record.strategy == "handoff")
+      assert(mh.merge_record.landing_mode == "fresh_handoff")
+      assert(mh.merge_record.primary_group_id == nil and mh.merge_record.physical_fork_from == nil)
+      assert(mh.merge_record.target_workspace_id == ws.id and mh.merge_record.backend == "pi")
+    end)
+  end
+)
+
+test(
+  "common-prefix physical fork preserves source JSONL files, Thread state, and git working trees",
+  function()
+    with_workspace("common-prefix-immutable", function(ws_a, repo)
+      local merge = require("pide.merge")
+      local thread = require("pide.thread")
+      local workspace = require("pide.workspace")
+
+      local ws_b = assert(workspace.create_managed({
+        source_root = repo,
+        name = "cp-imm-b",
+        base_ref = "HEAD",
+        silent = true,
+      }))
+
+      vim.fn.writefile({ "local dirty_a = 1" }, ws_a.root .. "/dirty_a.lua")
+      vim.fn.writefile({ "local dirty_b = 2" }, ws_b.root .. "/dirty_b.lua")
+
+      local fa = write_session_jsonl(ws_a.root .. "/.pide/sessions/imm_a.jsonl", {
+        type = "session",
+        version = 3,
+        id = "imm-a",
+        cwd = ws_a.root,
+      }, {
+        msg_entry("e1", nil, "user", "shared root"),
+        msg_entry("e2", "e1", "assistant", "shared reply"),
+        msg_entry("a1", "e2", "assistant", "branch A"),
+      })
+      local fb = write_session_jsonl(ws_b.root .. "/.pide/sessions/imm_b.jsonl", {
+        type = "session",
+        version = 3,
+        id = "imm-b",
+        cwd = ws_b.root,
+        parentSession = fa,
+      }, {
+        msg_entry("e1", nil, "user", "shared root"),
+        msg_entry("e2", "e1", "assistant", "shared reply"),
+        msg_entry("b1", "e2", "assistant", "branch B"),
+      })
+
+      local sa = assert(thread.create({
+        ws_id = ws_a.id,
+        title = "ImmA",
+        session_file = fa,
+        leaf_entry_id = "a1",
+        composer_draft = "draft A",
+        messages = { { role = "user", text = "shared root", entry_id = "e1" } },
+      }))
+      assert(thread.set_plan(sa.id, {
+        goal = "Keep source plan",
+        items = { { id = "p1", title = "Step A", status = "pending", blocked_by = {} } },
+        loose = {},
+      }))
+      local sb = assert(thread.create({
+        ws_id = ws_b.id,
+        title = "ImmB",
+        session_file = fb,
+        leaf_entry_id = "b1",
+        composer_draft = "draft B",
+        messages = { { role = "user", text = "shared root", entry_id = "e1" } },
+      }))
+
+      local snap = {
+        fa_disk = read_file(fa),
+        fb_disk = read_file(fb),
+        sa_msgs = vim.deepcopy(sa.messages),
+        sb_msgs = vim.deepcopy(sb.messages),
+        sa_draft = sa.composer_draft,
+        sb_draft = sb.composer_draft,
+        sa_plan = vim.deepcopy(sa.plan),
+        a_sessions = list_dir_sorted(ws_a.root .. "/.pide/sessions"),
+        b_sessions = list_dir_sorted(ws_b.root .. "/.pide/sessions"),
+        a_status = git(ws_a.root, "status", "--porcelain"),
+        b_status = git(ws_b.root, "status", "--porcelain"),
+        a_head = git(ws_a.root, "rev-parse", "HEAD"),
+        b_head = git(ws_b.root, "rev-parse", "HEAD"),
+        a_dirty = read_file(ws_a.root .. "/dirty_a.lua"),
+        b_dirty = read_file(ws_b.root .. "/dirty_b.lua"),
+      }
+
+      local merged, err = merge.merge_threads({
+        source_ids = { sa.id, sb.id },
+        create_managed = { name = "cp-imm-target", base_ref = "HEAD", silent = true },
+        skip_pi_summary = true,
+        open_tab = false,
+      })
+      assert(merged ~= nil, tostring(err))
+      assert(merged.strategy == "common_prefix_fork" and merged.plan == nil)
+      assert(merged.composer_draft == "")
+
+      assert(read_file(fa) == snap.fa_disk)
+      assert(read_file(fb) == snap.fb_disk)
+      assert(vim.deep_equal(sa.messages, snap.sa_msgs))
+      assert(vim.deep_equal(sb.messages, snap.sb_msgs))
+      assert(sa.composer_draft == snap.sa_draft and sb.composer_draft == snap.sb_draft)
+      assert(vim.deep_equal(sa.plan, snap.sa_plan))
+      assert(vim.deep_equal(list_dir_sorted(ws_a.root .. "/.pide/sessions"), snap.a_sessions))
+      assert(vim.deep_equal(list_dir_sorted(ws_b.root .. "/.pide/sessions"), snap.b_sessions))
+      assert(git(ws_a.root, "status", "--porcelain") == snap.a_status)
+      assert(git(ws_b.root, "status", "--porcelain") == snap.b_status)
+      assert(git(ws_a.root, "rev-parse", "HEAD") == snap.a_head)
+      assert(git(ws_b.root, "rev-parse", "HEAD") == snap.b_head)
+      assert(read_file(ws_a.root .. "/dirty_a.lua") == snap.a_dirty)
+      assert(read_file(ws_b.root .. "/dirty_b.lua") == snap.b_dirty)
+    end)
+  end
+)
+
+test(
+  "common-prefix merge rejects cross-project sources and targets with zero side effects",
+  function()
+    with_env("common-prefix-cross-project", function(run_dir)
+      local merge = require("pide.merge")
+      local thread = require("pide.thread")
+      local workspace = require("pide.workspace")
+
+      local repo_a = make_git_repo(run_dir, "repo-a")
+      local repo_b = make_git_repo(run_dir, "repo-b")
+      local ws_a = assert(workspace.open_default(repo_a, { silent = true }))
+      local ws_b = assert(workspace.open_default(repo_b, { silent = true }))
+      assert(ws_a.project_id ~= ws_b.project_id)
+
+      local fa1 = write_session_jsonl(ws_a.root .. "/.pide/sessions/xp_a1.jsonl", {
+        type = "session",
+        version = 3,
+        id = "xp-a1",
+        cwd = ws_a.root,
+      }, {
+        msg_entry("e1", nil, "user", "shared"),
+        msg_entry("e2", "e1", "assistant", "reply"),
+        msg_entry("a1", "e2", "assistant", "branch A1"),
+      })
+      local fa2 = write_session_jsonl(ws_a.root .. "/.pide/sessions/xp_a2.jsonl", {
+        type = "session",
+        version = 3,
+        id = "xp-a2",
+        cwd = ws_a.root,
+      }, {
+        msg_entry("e1", nil, "user", "shared"),
+        msg_entry("e2", "e1", "assistant", "reply"),
+        msg_entry("a2", "e2", "assistant", "branch A2"),
+      })
+      local fb1 = write_session_jsonl(ws_b.root .. "/.pide/sessions/xp_b1.jsonl", {
+        type = "session",
+        version = 3,
+        id = "xp-b1",
+        cwd = ws_b.root,
+      }, {
+        msg_entry("e1", nil, "user", "shared"),
+        msg_entry("e2", "e1", "assistant", "reply"),
+        msg_entry("b1", "e2", "assistant", "branch B1"),
+      })
+
+      local ta1 = assert(thread.create({ ws_id = ws_a.id, title = "A1", session_file = fa1 }))
+      local ta2 = assert(thread.create({ ws_id = ws_a.id, title = "A2", session_file = fa2 }))
+      local tb1 = assert(thread.create({ ws_id = ws_b.id, title = "B1", session_file = fb1 }))
+
+      local a_sessions_before = list_dir_sorted(ws_a.root .. "/.pide/sessions")
+      local b_sessions_before = list_dir_sorted(ws_b.root .. "/.pide/sessions")
+
+      local m1, err1 = merge.merge_threads({
+        source_refs = { { thread_id = ta1.id }, { thread_id = tb1.id } },
+        skip_pi_summary = true,
+        open_tab = false,
+      })
+      assert(m1 == nil and err1 == merge.CROSS_PROJECT_ERR)
+
+      local m2, err2 = merge.merge_threads({
+        source_refs = { { thread_id = ta1.id }, { thread_id = ta2.id } },
+        target_ws_id = ws_b.id,
+        skip_pi_summary = true,
+        open_tab = false,
+      })
+      assert(m2 == nil and err2 == merge.CROSS_PROJECT_ERR)
+
+      local m3, err3 = merge.merge_threads({
+        source_refs = { { thread_id = ta1.id }, { thread_id = ta2.id } },
+        create_managed = { source_root = repo_b, name = "bad-cross-wt", silent = true },
+        skip_pi_summary = true,
+        open_tab = false,
+      })
+      assert(m3 == nil and err3 == merge.CROSS_PROJECT_ERR)
+
+      assert(#thread.list(ws_a.id) == 2 and #thread.list(ws_b.id) == 1)
+      assert(vim.deep_equal(list_dir_sorted(ws_a.root .. "/.pide/sessions"), a_sessions_before))
+      assert(vim.deep_equal(list_dir_sorted(ws_b.root .. "/.pide/sessions"), b_sessions_before))
+    end)
+  end
+)
+
 for _, item in ipairs(tests) do
   local ok, err = pcall(item.fn)
   if not ok then

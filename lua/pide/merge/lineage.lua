@@ -381,7 +381,23 @@ local function slice_entries(entries, start_idx, end_idx)
   return out
 end
 
---- Compute longest common prefix (LCP) by `entry.id` and `parentId` across multiple sources.
+local function entry_content_equal(a, b)
+  if type(a) ~= "table" or type(b) ~= "table" or a.type ~= b.type then
+    return false
+  end
+  if a.type == "message" then
+    return vim.deep_equal(a.message, b.message)
+  end
+  local ca = vim.deepcopy(a)
+  local cb = vim.deepcopy(b)
+  ca.parentId = nil
+  cb.parentId = nil
+  ca.timestamp = nil
+  cb.timestamp = nil
+  return vim.deep_equal(ca, cb)
+end
+
+--- Compute longest common prefix (LCP) by `entry.id`, `parentId`, and entry content.
 ---@param resolved_sources table[]
 ---@return table lcp_result
 function M.compute_lcp(resolved_sources)
@@ -440,7 +456,11 @@ function M.compute_lcp(resolved_sources)
         break
       end
       local eparent = normalize_parent_id(entry.parentId)
-      if entry.id ~= ref_id or eparent ~= expected_parent then
+      if
+        entry.id ~= ref_id
+        or eparent ~= expected_parent
+        or not entry_content_equal(entry, ref_entry)
+      then
         all_match = false
         break
       end
@@ -496,14 +516,22 @@ function M.group_sources(resolved_sources)
       or nil
 
     if root_id then
-      local bucket = buckets_by_root[root_id]
+      local bucket = nil
+      for _, cand in ipairs(buckets_by_root[root_id] or {}) do
+        if entry_content_equal(cand.root_entry, root_entry) then
+          bucket = cand
+          break
+        end
+      end
       if not bucket then
         bucket = {
           root_entry_id = root_id,
+          root_entry = root_entry,
           first_source_index = idx,
           sources = {},
         }
-        buckets_by_root[root_id] = bucket
+        buckets_by_root[root_id] = buckets_by_root[root_id] or {}
+        table.insert(buckets_by_root[root_id], bucket)
         table.insert(raw_buckets, bucket)
       end
       table.insert(bucket.sources, src)
