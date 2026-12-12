@@ -277,6 +277,16 @@ test("agent multicast subscribe fans out malformed stdout and stderr errors", fu
   end)
 end)
 
+test("agent spawn rejects unknown leave_policy", function()
+  local agent = require("pide.transport_pi")
+  local bad, bad_err = agent.spawn({
+    command = { helpers.PYTHON, "-V" },
+    no_session = true,
+    leave_policy = "invalid",
+  })
+  assert(bad == nil and bad_err:find("invalid leave_policy", 1, true))
+end)
+
 test("agent leave_policy detach survives VimLeavePre while default stop terminates", function()
   local agent = require("pide.transport_pi")
   helpers.with_workspace({
@@ -284,14 +294,6 @@ test("agent leave_policy detach survives VimLeavePre while default stop terminat
     create_repo = false,
     setup = false,
   }, function(ctx)
-    local bad, bad_err = agent.spawn({
-      command = ctx.cmd,
-      cwd = ctx.run_dir,
-      no_session = true,
-      leave_policy = "invalid",
-    })
-    assert(bad == nil and bad_err:find("invalid leave_policy", 1, true))
-
     local stop_client = assert(agent.spawn({
       command = ctx.cmd,
       cwd = ctx.run_dir,

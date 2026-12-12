@@ -5,10 +5,13 @@ local M = {}
 ---@field prompt? fun(payload: table, opts?: table): any, any
 ---@field steer? fun(payload: table, opts?: table): any, any
 ---@field follow_up? fun(payload: table, opts?: table): any, any
+---@field withdraw_queue_item? fun(payload: { lane: string, index_or_id: integer|string }): any, any
 ---@field abort? fun(): any, any
 ---@field stop? fun(): any, any
 ---@field interrupt? fun(payload: table): any, any
 ---@field compact? fun(): any, any
+---@field set_model? fun(args: string[]): any, any
+---@field set_thinking? fun(args: string[]): any, any
 
 ---@class PideRunBindingInfo
 ---@field run_id string
@@ -210,16 +213,7 @@ function M.gate(thread_id, command, payload, opts)
   end
 
   local res, err = handler(payload, opts)
-  if err ~= nil then
-    return true, nil, err
-  end
-  if res == false then
-    return true, nil, make_gate_error(binding, command)
-  end
-  if res == nil then
-    return true, { routed = true, run_id = binding.run_id, command = command }, nil
-  end
-  return true, res, nil
+  return true, res, err
 end
 
 function M.reset()

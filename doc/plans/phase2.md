@@ -344,7 +344,7 @@ thread.workspace_busy(ws_id)             -- → boolean, reason|nil；reason ∈
 ```
 
 - 绑定表位于 `lua/pide/thread/run_binding.lua`，维护 `by_run` / `by_thread` / `by_client` 三张互斥内存索引表（以 `client.id` 或 client 引用为键），对外返回 `PideRunBindingInfo = { run_id, thread_id, client }` 快照；绑定时订阅 `client` 的 `on_exit` 事件，在 `unbind_run`、client 退出、`thread.reset()` 与重启对账时清理。
-- run 活跃期间由 `run_binding.gate` 门控用户写入入口（`send` / `withdraw_queue_item` / `abort` / `stop` / `interrupt` / `compact` / `set_model` / `set_thinking`）：`controller` 提供同名处理器时路由到该处理器，否则返回 `PideRunGateError = { code = "run_active", run_id, thread_id, command, message }`。
+- run 活跃期间由 `run_binding.gate` 门控用户写入入口：`send` 按模式路由到 `controller.prompt` / `steer` / `follow_up`，`withdraw_queue_item` / `abort` / `stop` / `interrupt` / `compact` / `set_model` / `set_thinking` 路由到 `controller` 同名处理器；未提供对应处理器时返回 `PideRunGateError = { code = "run_active", run_id, thread_id, command, message }`。
 - `workspace_busy` 只固定返回形状；用户编辑、外部进程变化与未知写集合的检测手段定稿：B3-3。
 
 ### 6. background 门面（rank 12）与 `background.json`（B3-6）

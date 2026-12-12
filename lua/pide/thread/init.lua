@@ -453,12 +453,12 @@ function M.compact(thread_id)
   return { rolled = rolled, compacted = true }, nil
 end
 
-local function update_config_field(thread_id, rpc_method, rpc_args, offline_apply)
+local function update_config_field(thread_id, gate_cmd, rpc_method, rpc_args, offline_apply)
   local th, rt, err = require_writable_thread(thread_id)
   if not th then
     return false, err
   end
-  local gated, gate_res, gate_err = thread_run_binding.gate(thread_id, rpc_method, rpc_args)
+  local gated, gate_res, gate_err = thread_run_binding.gate(thread_id, gate_cmd, rpc_args)
   if gated then
     return gate_res ~= nil and gate_res ~= false, gate_err
   end
@@ -478,21 +478,33 @@ end
 ---@param thread_id string
 ---@param provider string
 ---@param model_id string
----@return boolean, string|nil
+---@return boolean, PideRunGateError|string|nil
 function M.set_model(thread_id, provider, model_id)
-  return update_config_field(thread_id, "set_model", { provider, model_id }, function(th)
-    th.provider = provider
-    th.model = model_id
-  end)
+  return update_config_field(
+    thread_id,
+    "set_model",
+    "set_model",
+    { provider, model_id },
+    function(th)
+      th.provider = provider
+      th.model = model_id
+    end
+  )
 end
 
 ---@param thread_id string
 ---@param level string
----@return boolean, string|nil
+---@return boolean, PideRunGateError|string|nil
 function M.set_thinking(thread_id, level)
-  return update_config_field(thread_id, "set_thinking_level", { level }, function(th)
-    th.thinking = level
-  end)
+  return update_config_field(
+    thread_id,
+    "set_thinking",
+    "set_thinking_level",
+    { level },
+    function(th)
+      th.thinking = level
+    end
+  )
 end
 
 local DEFAULT_MODELS = {

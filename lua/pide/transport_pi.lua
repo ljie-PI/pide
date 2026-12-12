@@ -9,16 +9,22 @@ local active_clients = {}
 local client_seq = 0
 local leave_autocmd_id = nil
 
-local function stop_on_leave()
+local function stop_clients(opts, predicate)
   local list = {}
   for _, client in pairs(active_clients) do
-    if client.leave_policy ~= "detach" then
+    if not predicate or predicate(client) then
       table.insert(list, client)
     end
   end
   for _, client in ipairs(list) do
-    pcall(client.stop, client)
+    pcall(client.stop, client, opts)
   end
+end
+
+local function stop_on_leave()
+  stop_clients(nil, function(client)
+    return client.leave_policy ~= "detach"
+  end)
 end
 
 local function ensure_leave_autocmd()
@@ -446,13 +452,7 @@ function M.spawn(opts)
 end
 
 function M.stop_all(opts)
-  local list = {}
-  for _, client in pairs(active_clients) do
-    table.insert(list, client)
-  end
-  for _, client in ipairs(list) do
-    pcall(client.stop, client, opts)
-  end
+  stop_clients(opts)
   active_clients = {}
 end
 

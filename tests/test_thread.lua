@@ -883,6 +883,9 @@ test("run binding rejects unhandled user commands with structured run_active err
 
     local c_res, c_err = thread.compact(th.id)
     assert(c_res == nil and c_err.code == "run_active" and c_err.command == "compact")
+
+    local t_ok, t_err = thread.set_thinking(th.id, "high")
+    assert(t_ok == false and t_err.code == "run_active" and t_err.command == "set_thinking")
   end)
 end)
 
@@ -905,6 +908,10 @@ test("run binding routes handled commands to controller without mutating thread 
           table.insert(routed, { cmd = "stop" })
           return { stopped = true }
         end,
+        set_thinking = function(args)
+          table.insert(routed, { cmd = "set_thinking", level = args[1] })
+          return true
+        end,
       },
     }))
 
@@ -912,7 +919,15 @@ test("run binding routes handled commands to controller without mutating thread 
     assert(steer_res.routed == true and #th.queue.steering == 0)
     local stop_res = assert(thread.stop(th.id))
     assert(stop_res.stopped == true and client:is_alive())
-    assert(#routed == 2 and routed[1].cmd == "steer" and routed[2].cmd == "stop")
+    local thinking_ok, thinking_err = thread.set_thinking(th.id, "high")
+    assert(thinking_ok == true and thinking_err == nil)
+    assert(
+      #routed == 3
+        and routed[1].cmd == "steer"
+        and routed[2].cmd == "stop"
+        and routed[3].cmd == "set_thinking"
+        and routed[3].level == "high"
+    )
   end)
 end)
 
