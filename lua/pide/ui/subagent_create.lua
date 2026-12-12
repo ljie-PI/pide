@@ -287,6 +287,14 @@ function M.build_task_package(input)
     return nil, dk_err
   end
 
+  local isolation_policy = nil
+  if input.isolation_policy ~= nil then
+    if type(input.isolation_policy) ~= "table" then
+      return nil, "isolation_policy must be a table"
+    end
+    isolation_policy = vim.deepcopy(input.isolation_policy)
+  end
+
   local pkg = {
     goal = goal,
     completion = completion,
@@ -302,6 +310,7 @@ function M.build_task_package(input)
     comment_block = comment_block,
     attachments = attachments,
     workspace = ws_spec,
+    isolation_policy = isolation_policy,
     tools = tools,
     skills = skills,
     model = model,
@@ -498,6 +507,8 @@ local function build_initial_state(opts, parent_thread_id, parent_th, fanout_ent
     or util.non_empty(opts.source_branch_leaf_id)
   local source_entry_id = util.non_empty(prefill.source_entry_id)
     or util.non_empty(opts.source_entry_id)
+  local dispatch_mode = opts.dispatch_mode == "fanout" and "fanout"
+    or (opts.dispatch_mode == "combined" and "combined" or nil)
 
   if fanout_entries then
     return {
@@ -526,6 +537,7 @@ local function build_initial_state(opts, parent_thread_id, parent_th, fanout_ent
   end
 
   return {
+    dispatch_mode = dispatch_mode,
     goal = goal,
     completion = util.non_empty(prefill.completion),
     role = role,
@@ -539,6 +551,9 @@ local function build_initial_state(opts, parent_thread_id, parent_th, fanout_ent
     comment_block = util.non_empty(prefill.comment_block),
     attachments = type(prefill.attachments) == "table" and vim.deepcopy(prefill.attachments) or {},
     workspace = ws_spec,
+    isolation_policy = type(prefill.isolation_policy) == "table" and vim.deepcopy(
+      prefill.isolation_policy
+    ) or nil,
     tools = type(prefill.tools) == "table" and vim.deepcopy(prefill.tools) or nil,
     skills = type(prefill.skills) == "table" and vim.deepcopy(prefill.skills) or nil,
     model = util.non_empty(prefill.model),
@@ -549,6 +564,19 @@ local function build_initial_state(opts, parent_thread_id, parent_th, fanout_ent
 end
 
 local FORM_FIELDS = {
+  {
+    key = "dispatch_mode",
+    label = "Dispatch",
+    visible = function(state, form_ctx)
+      return (form_ctx and form_ctx.allow_fanout == true) or state.dispatch_mode ~= nil
+    end,
+    format = function(state)
+      if state.dispatch_mode == "fanout" then
+        return "fanout (1 subagent per comment)"
+      end
+      return "combined (1 subagent for batch)"
+    end,
+  },
   {
     key = "goal",
     label = "Goal",
@@ -688,12 +716,16 @@ local function build_form_lines(state, form_ctx)
   local fields = is_fanout and FANOUT_FORM_FIELDS or FORM_FIELDS
 
   for _, field in ipairs(fields) do
-    local visible = not field.conditional
-    if field.key == "fork_entry_id" then
+    local visible
+    if type(field.visible) == "function" then
+      visible = field.visible(state, form_ctx)
+    elseif field.key == "fork_entry_id" then
       visible = state.context_mode == "fork" or state.fork_entry_id ~= nil
     elseif field.key == "source_branch" then
       visible = util.non_empty(state.source_thread_id) ~= nil
         and thread.get(state.source_thread_id) ~= nil
+    else
+      visible = not field.conditional
     end
     if visible then
       table.insert(
@@ -799,9 +831,15 @@ local function build_fanout_task_input(entry_task, state, dirty_fields, parent_t
   return merged
 end
 
+---@alias PideSubagentPrepareFn fun(pkg: table, ctx: table): (table|nil, table|nil, string|nil)
+---@alias PideSubagentFanoutFn fun(pkg: table, ctx: table): (table[]|nil, table[]|nil, string|nil)
+
 ---@class PideSubagentCreateOpts
 ---@field task? table
 ---@field task_packages? table[]
+---@field dispatch_mode? "combined"|"fanout"
+---@field prepare_combined? PideSubagentPrepareFn
+---@field build_fanout? PideSubagentFanoutFn
 ---@field parent_thread_id? string
 ---@field source_workspace_id? string
 ---@field execution_workspace_id? string
@@ -849,6 +887,7 @@ local function open_form(opts, fanout_entries)
       worktree_ok = supports_worktree(provider_name),
       is_fanout = is_fanout,
       fanout_entries = fanout_entries,
+      allow_fanout = type(opts.build_fanout) == "function",
     }
   end
 
@@ -1215,6 +1254,109 @@ local function open_form(opts, fanout_entries)
     })
   end
 
+  local function submit_built_fanout(pkg, spawn_opts, submit_ctx)
+    local packages, item_metas, build_err = opts.build_fanout(pkg, submit_ctx)
+    if not packages or #packages == 0 then
+      util.notify("Build fan-out subagents failed: " .. tostring(build_err), vim.log.levels.WARN)
+      return nil, build_err or "no fan-out task packages"
+    end
+
+    local runs, spawn_errs = subagents.spawn_fanout(packages, spawn_opts)
+    if not runs or #runs == 0 then
+      local err_msg = type(spawn_errs) == "table"
+          and spawn_errs[1]
+          and tostring(spawn_errs[1].error)
+        or tostring(spawn_errs or "spawn_fanout_failed")
+      util.notify("Spawn fan-out failed: " .. err_msg, vim.log.levels.WARN)
+      return nil, err_msg
+    end
+
+    local failed_indices = {}
+    local all_errors = {}
+    if type(spawn_errs) == "table" then
+      for _, e in ipairs(spawn_errs) do
+        if type(e) == "table" and e.index then
+          failed_indices[e.index] = true
+          table.insert(all_errors, e)
+        end
+      end
+    end
+
+    local adopted_runs = {}
+    local adopted_threads = {}
+    local adopted_items = {}
+    local run_cursor = 0
+    for idx, item_pkg in ipairs(packages) do
+      if not failed_indices[idx] then
+        run_cursor = run_cursor + 1
+        local run = runs[run_cursor]
+        local meta = type(item_metas) == "table" and item_metas[idx] or nil
+        if run then
+          local model_provider, model_id = split_model_spec(item_pkg.model)
+          local child, adopt_err = thread.adopt_run(run.run_id, {
+            parent_thread_id = parent_thread_id,
+            fork_entry_id = item_pkg.fork_entry_id,
+            entry_lineage = opts.entry_lineage,
+            title = (meta and util.non_empty(meta.title)) or derive_title(item_pkg),
+            execution_workspace_id = run.execution_workspace_id,
+            provider = model_provider,
+            model = model_id,
+            thinking = item_pkg.thinking,
+          })
+          if child then
+            table.insert(adopted_runs, run)
+            table.insert(adopted_threads, child)
+            table.insert(adopted_items, {
+              run = run,
+              thread = child,
+              task_package = item_pkg,
+              meta = meta,
+            })
+          else
+            table.insert(all_errors, {
+              index = idx,
+              run_id = run.run_id,
+              error = adopt_err or "adopt_failed",
+            })
+          end
+        end
+      end
+    end
+
+    if #adopted_threads == 0 then
+      local err_msg = all_errors[1] and tostring(all_errors[1].error) or "adopt_failed"
+      util.notify("Adopt fan-out subagents failed: " .. err_msg, vim.log.levels.WARN)
+      return nil, err_msg
+    end
+
+    handle.close({ restore_focus = true })
+
+    if pkg.foreground then
+      tabline.open_thread(adopted_threads[1].id)
+    else
+      util.notify(
+        string.format("Started %d fan-out subagent(s) in background", #adopted_threads),
+        vim.log.levels.INFO
+      )
+    end
+
+    local result = {
+      mode = "fanout",
+      run = adopted_runs[1],
+      runs = adopted_runs,
+      thread = adopted_threads[1],
+      threads = adopted_threads,
+      items = adopted_items,
+      task_package = pkg,
+      task_packages = packages,
+      errors = #all_errors > 0 and all_errors or nil,
+    }
+    if type(opts.on_spawn) == "function" then
+      opts.on_spawn(result)
+    end
+    return result, nil
+  end
+
   local function submit_single()
     local pkg, pkg_err = M.build_task_package(state)
     if not pkg then
@@ -1222,8 +1364,8 @@ local function open_form(opts, fanout_entries)
       return nil, pkg_err
     end
 
-    local exec_ws_id, ws_notice =
-      resolve_execution_workspace(pkg, opts, source_ws, supports_worktree(provider_name))
+    local worktree_ok = supports_worktree(provider_name)
+    local exec_ws_id, ws_notice = resolve_execution_workspace(pkg, opts, source_ws, worktree_ok)
     if ws_notice then
       util.notify(ws_notice, vim.log.levels.WARN)
       pkg.workspace = {
@@ -1238,6 +1380,28 @@ local function open_form(opts, fanout_entries)
       source_workspace_id = source_ws.id,
     })
     spawn_opts.execution_workspace_id = exec_ws_id
+
+    local submit_ctx = {
+      source_ws = source_ws,
+      parent_thread_id = parent_thread_id,
+      execution_workspace_id = exec_ws_id,
+      worktree_ok = worktree_ok,
+    }
+
+    if state.dispatch_mode == "fanout" and type(opts.build_fanout) == "function" then
+      return submit_built_fanout(pkg, spawn_opts, submit_ctx)
+    end
+
+    local combined_meta = nil
+    if type(opts.prepare_combined) == "function" then
+      local prepared_pkg, meta, prep_err = opts.prepare_combined(pkg, submit_ctx)
+      if not prepared_pkg then
+        util.notify("Prepare subagent task failed: " .. tostring(prep_err), vim.log.levels.WARN)
+        return nil, prep_err
+      end
+      pkg = prepared_pkg
+      combined_meta = meta
+    end
 
     local run, spawn_err = subagents.spawn(pkg, spawn_opts)
     if not run then
@@ -1266,7 +1430,9 @@ local function open_form(opts, fanout_entries)
       parent_thread_id = parent_thread_id,
       fork_entry_id = adopt_fork_entry,
       entry_lineage = effective_lineage,
-      title = util.non_empty(opts.title) or derive_title(pkg),
+      title = util.non_empty(opts.title)
+        or (combined_meta and util.non_empty(combined_meta.title))
+        or derive_title(pkg),
       execution_workspace_id = run.execution_workspace_id,
       provider = model_provider,
       model = model_id,
@@ -1287,9 +1453,14 @@ local function open_form(opts, fanout_entries)
     end
 
     local result = {
+      mode = "combined",
       run = run,
+      runs = { run },
       thread = child,
+      threads = { child },
       task_package = pkg,
+      task_packages = { pkg },
+      meta = combined_meta,
     }
     if type(opts.on_spawn) == "function" then
       opts.on_spawn(result)
@@ -1455,6 +1626,13 @@ local function open_form(opts, fanout_entries)
   local field_editors = {
     __submit = function()
       return submit()
+    end,
+    dispatch_mode = function()
+      if type(opts.build_fanout) ~= "function" then
+        return
+      end
+      state.dispatch_mode = state.dispatch_mode == "fanout" and "combined" or "fanout"
+      render("dispatch_mode")
     end,
     goal = function()
       edit_text_field("goal", "Subagent Goal (required)", state.goal, function(text)

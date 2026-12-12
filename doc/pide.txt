@@ -204,9 +204,11 @@ Comment Dock (`pide://comments`):
     e               Edit draft or write multi-line follow-up
     T               Switch target Thread
     s / S           Batch-send selected comments (Follow-up / Steer)
-    a               Dispatch fix subagent for focused review finding comment
-    <CR>            Locate anchor (auto-opens `:PideReview` for Base) & view
-    t               Open target Thread
+    a               Dispatch subagent for selected comments (combined /
+                    fan-out) or focused review finding comment
+    <CR>            Locate anchor (execution worktree for cross-workspace
+                    subagent replies, `:PideReview` for Base) & view
+    t               Open target Thread (or linked subagent child Thread)
     r / R           Mark Resolved / Reopen back to Pending
     d               Dismiss comment (clears extmark & Dock; keeps Thread)
     q / <Esc>       Close Dock and restore focus
@@ -215,7 +217,7 @@ Anchored Comment conversation float:
     e               Edit draft or write multi-line follow-up
     r               Mark Resolved (excluded from future sends)
     R               Reopen Resolved comment back to Pending
-    t               Open comment's target Thread
+    t               Open target Thread (or linked subagent child Thread)
     q / <Esc>       Close conversation float and restore focus
 
 `:PideReview` read-only Base pane (Modified buffer stays clean):

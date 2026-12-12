@@ -103,7 +103,7 @@ function M.render(opts)
   local target_label =
     util.truncate_display_width(opts.target_label or "Active Thread", math.max(8, width - 21))
   local send_line = selected_count > 0
-      and string.format(" Selected: %d  (s send · S steer)", selected_count)
+      and string.format(" Selected: %d  (s send · S steer · a subagent)", selected_count)
     or " Selected: 0  (send disabled · Space)"
 
   local lines = {
@@ -162,6 +162,20 @@ function M.render(opts)
           "     Subagent: " .. util.truncate_display_width(badge_text, math.max(8, width - 16))
         )
       end
+    end
+
+    if type(c.review_closure) == "table" and c.review_closure.cross_workspace == true then
+      local wt_label = c.review_closure.execution_workspace_name
+        or c.review_closure.execution_branch
+        or c.review_closure.execution_workspace_id
+      table.insert(
+        lines,
+        "     ! Worktree: "
+          .. util.truncate_display_width(
+            string.format("%s (<CR> code · t thread)", tostring(wt_label)),
+            math.max(8, width - 18)
+          )
+      )
     end
 
     table.insert(entry_spans, {

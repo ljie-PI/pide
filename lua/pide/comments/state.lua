@@ -7,11 +7,29 @@
 ---@field hash string
 ---@field range PideCommentRange
 
+---@class PideCommentReviewClosure
+---@field execution_workspace_id string
+---@field execution_workspace_root string|nil
+---@field execution_workspace_name string|nil
+---@field execution_branch string|nil
+---@field execution_file string
+---@field execution_range PideCommentRange
+---@field base_ref string|nil
+---@field anchor "anchored"|"moved"|"outdated"|nil
+---@field cross_workspace boolean
+---@field child_thread_id string|nil
+---@field run_id string|nil
+---@field reply_turn_ref string|nil
+
 ---@class PideCommentMessage
 ---@field role "user"|"agent"
 ---@field text string
 ---@field turn_ref string|nil
 ---@field ts integer
+---@field run_id? string|nil
+---@field child_thread_id? string|nil
+---@field execution_workspace_id? string|nil
+---@field execution_workspace_root? string|nil
 
 ---@class PideComment
 ---@field id string
@@ -41,6 +59,7 @@
 ---@field selected boolean
 ---@field target_thread_id string|nil
 ---@field target_label string|nil
+---@field review_closure PideCommentReviewClosure|nil
 
 ---@class PideCommentMarkSentOpts
 ---@field target_thread_id? string
@@ -49,6 +68,7 @@
 ---@field ts? integer
 ---@field ws_id? string
 ---@field await_reply? boolean
+---@field review_closure? PideCommentReviewClosure|false
 
 ---@class PideCommentRollbackDispatch
 ---@field id string
@@ -58,6 +78,7 @@
 ---@field prev_confirmation? "pending"|"resolved"|nil
 ---@field prev_target_thread_id? string|nil
 ---@field prev_target_label? string|nil
+---@field prev_review_closure? PideCommentReviewClosure|nil
 
 ---@class PideCommentFindOpts
 ---@field side? "modified"|"base"
@@ -217,6 +238,20 @@ function M.mark_queued(id, ws_id)
     return false
   end
   c.queued = true
+  c.processing = false
+  return true
+end
+
+---@param id string
+---@param ws_id? string
+---@return boolean
+function M.mark_processing(id, ws_id)
+  local c = M.get(id, ws_id)
+  if not c then
+    return false
+  end
+  c.queued = false
+  c.processing = true
   return true
 end
 
@@ -607,7 +642,16 @@ local function append_message_internal(id, role, msg, ws_id, event_type)
       text = trimmed,
       turn_ref = msg.turn_ref,
       ts = msg.ts or os.time(),
+      run_id = util.non_empty(msg.run_id),
+      child_thread_id = util.non_empty(msg.child_thread_id),
+      execution_workspace_id = util.non_empty(msg.execution_workspace_id),
+      execution_workspace_root = util.non_empty(msg.execution_workspace_root),
     })
+    if msg.review_closure == false then
+      c.review_closure = nil
+    elseif msg.review_closure ~= nil then
+      c.review_closure = vim.deepcopy(msg.review_closure)
+    end
     if role == "agent" then
       c.confirmation = "pending"
     end
@@ -679,12 +723,18 @@ function M.rollback_dispatch(dispatch)
       if dispatch.prev_target_label ~= nil then
         c.target_label = dispatch.prev_target_label
       end
+      c.review_closure = type(dispatch.prev_review_closure) == "table"
+          and vim.deepcopy(dispatch.prev_review_closure)
+        or nil
     else
       c.persisted = "draft"
       c.selected = true
       c.confirmation = nil
       c.target_thread_id = dispatch.prev_target_thread_id
       c.target_label = dispatch.prev_target_label
+      c.review_closure = type(dispatch.prev_review_closure) == "table"
+          and vim.deepcopy(dispatch.prev_review_closure)
+        or nil
     end
     return true
   end)
@@ -728,6 +778,11 @@ function M.mark_sent(id, opts, ws_id)
     end
     if opts.target_label ~= nil then
       c.target_label = opts.target_label
+    end
+    if opts.review_closure == false then
+      c.review_closure = nil
+    elseif opts.review_closure ~= nil then
+      c.review_closure = vim.deepcopy(opts.review_closure)
     end
     return true
   end)

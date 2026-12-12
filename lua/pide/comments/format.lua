@@ -90,6 +90,20 @@ function M.format_view_lines(c)
     table.insert(lines, M.RESOLVED_NOTICE)
   end
 
+  if type(c.review_closure) == "table" and c.review_closure.cross_workspace == true then
+    local wt_name = c.review_closure.execution_workspace_name
+      or c.review_closure.execution_workspace_id
+    local wt_ref = c.review_closure.execution_branch or c.review_closure.execution_workspace_id
+    table.insert(
+      lines,
+      string.format(
+        "Worktree: %s (%s) — source workspace still shows pre-edit code (t child thread)",
+        tostring(wt_name),
+        tostring(wt_ref)
+      )
+    )
+  end
+
   local snap = c.snapshot or { quote = c.quote, range = c.orig_range }
   table.insert(lines, string.format("Snapshot (L%s):", M.format_range(snap.range or c.range)))
   append_indented_lines(lines, snap.quote or "", "> ")

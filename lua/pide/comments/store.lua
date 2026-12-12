@@ -131,6 +131,42 @@ function M.capture_source(
   }
 end
 
+local function normalize_review_closure(raw)
+  if type(raw) ~= "table" then
+    return nil
+  end
+  local exec_ws_id = util.non_empty(nil_if_json_null(raw.execution_workspace_id))
+  local exec_file = util.non_empty(nil_if_json_null(raw.execution_file))
+  if not exec_ws_id or not exec_file then
+    return nil
+  end
+  local raw_range = type(raw.execution_range) == "table" and raw.execution_range or {}
+  local s = math.max(1, math.floor(tonumber(raw_range.start_line) or 1))
+  local e = math.max(s, math.floor(tonumber(raw_range.end_line) or s))
+  local base_ref = util.non_empty(nil_if_json_null(raw.base_ref))
+  if base_ref == "HEAD" then
+    base_ref = nil
+  end
+  local anchor = nil_if_json_null(raw.anchor)
+  if not VALID_ANCHORS[anchor] then
+    anchor = nil
+  end
+  return {
+    execution_workspace_id = exec_ws_id,
+    execution_workspace_root = util.non_empty(nil_if_json_null(raw.execution_workspace_root)),
+    execution_workspace_name = util.non_empty(nil_if_json_null(raw.execution_workspace_name)),
+    execution_branch = util.non_empty(nil_if_json_null(raw.execution_branch)),
+    execution_file = exec_file,
+    execution_range = { start_line = s, end_line = e },
+    base_ref = base_ref,
+    anchor = anchor,
+    cross_workspace = raw.cross_workspace == true,
+    child_thread_id = util.non_empty(nil_if_json_null(raw.child_thread_id)),
+    run_id = util.non_empty(nil_if_json_null(raw.run_id)),
+    reply_turn_ref = util.non_empty(nil_if_json_null(raw.reply_turn_ref)),
+  }
+end
+
 ---@param c PideComment
 ---@return table
 function M.serialize(c)
@@ -141,6 +177,10 @@ function M.serialize(c)
       text = msg.text,
       turn_ref = msg.turn_ref,
       ts = msg.ts,
+      run_id = msg.run_id,
+      child_thread_id = msg.child_thread_id,
+      execution_workspace_id = msg.execution_workspace_id,
+      execution_workspace_root = msg.execution_workspace_root,
     })
   end
   return {
@@ -175,6 +215,7 @@ function M.serialize(c)
     selected = c.selected == true,
     target_thread_id = c.target_thread_id,
     target_label = c.target_label,
+    review_closure = normalize_review_closure(c.review_closure),
   }
 end
 
@@ -233,6 +274,10 @@ function M.normalize_restored(ws, raw)
           text = m.text,
           turn_ref = nil_if_json_null(m.turn_ref),
           ts = tonumber(m.ts) or 0,
+          run_id = util.non_empty(nil_if_json_null(m.run_id)),
+          child_thread_id = util.non_empty(nil_if_json_null(m.child_thread_id)),
+          execution_workspace_id = util.non_empty(nil_if_json_null(m.execution_workspace_id)),
+          execution_workspace_root = util.non_empty(nil_if_json_null(m.execution_workspace_root)),
         })
       end
     end
@@ -290,6 +335,7 @@ function M.normalize_restored(ws, raw)
     selected = raw.selected == true,
     target_thread_id = nil_if_json_null(raw.target_thread_id),
     target_label = nil_if_json_null(raw.target_label),
+    review_closure = normalize_review_closure(nil_if_json_null(raw.review_closure)),
   }
 end
 

@@ -6,6 +6,7 @@ local comment_fanout = require("pide.comments.fanout")
 local comment_float = require("pide.comments.float")
 local comment_relocate = require("pide.comments.relocate")
 local comment_state = require("pide.comments.state")
+local comment_subagent = require("pide.comments.subagent")
 local protocol = require("pide.comments.protocol")
 
 local M = {}
@@ -56,6 +57,12 @@ M.on_change = comment_state.on_change
 M.send_comments = comment_dispatch.send_comments
 M.on_status_change = comment_dispatch.on_status_change
 
+M.dispatch_subagent = comment_subagent.dispatch_subagent
+M.get_review_closure = comment_subagent.get_review_closure
+M.jump_to_subagent_thread = comment_subagent.jump_to_subagent_thread
+M.jump_to_execution_worktree = comment_subagent.jump_to_execution_worktree
+M.on_subagent_status_change = comment_subagent.on_status_change
+
 M.relocate_comment = comment_relocate.relocate_comment
 M.relocate_file = comment_relocate.relocate_file
 M.relocate_workspace = comment_relocate.relocate_workspace
@@ -91,12 +98,14 @@ function M.enable()
   comment_anchors.enable()
   comment_relocate.enable()
   comment_dispatch.enable()
+  comment_subagent.enable()
   comment_dock.enable()
 end
 
 function M.reset()
   comment_float.reset()
   comment_dock.reset()
+  comment_subagent.reset()
   comment_dispatch.reset()
   comment_relocate.reset()
   comment_anchors.reset()

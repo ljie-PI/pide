@@ -796,6 +796,180 @@ test(
   end
 )
 
+test("Dock a opens dispatch mode picker into unified subagent float", function()
+  with_workspace("dock-subagent-picker", {}, function(ws)
+    local comments = require("pide.comments")
+    local ui = require("pide.ui")
+
+    assert(comments.create_comment({
+      ws_id = ws.id,
+      file = "app.lua",
+      start_line = 2,
+      end_line = 2,
+      text = "DOCK_SUBAGENT refactor line 2",
+    }))
+    assert(comments.create_comment({
+      ws_id = ws.id,
+      file = "helper.lua",
+      start_line = 3,
+      end_line = 3,
+      text = "DOCK_SUBAGENT guard nil x",
+    }))
+
+    local st = assert(comments.open_dock())
+    vim.api.nvim_set_current_win(st.win)
+    vim.api.nvim_feedkeys("a", "tx", false)
+
+    local picker = assert(ui.floats.active_floats()[1], "Dock `a` must open dispatch mode picker")
+    local picker_text = helpers.buf_text(picker.buf)
+    assert(picker_text:find("Combined task", 1, true))
+    assert(picker_text:find("Fan-out per comment", 1, true))
+
+    picker.move(1)
+    picker.confirm()
+    local form = assert(ui.floats.active_floats()[1], "picker must open unified subagent float")
+    local form_text = helpers.buf_text(form.buf)
+    assert(form_text:find("fanout", 1, true))
+    assert(form_text:find("comments=2", 1, true))
+    form.cancel()
+  end)
+end)
+
+test("Dock <CR> and t jump to cross-workspace execution worktree and child thread", function()
+  with_workspace("dock-subagent-jump", {
+    rules = {
+      {
+        contains = "DOCK_SUBAGENT",
+        reply = "[C-1] Subagent updated app.lua in worktree.",
+      },
+    },
+  }, function(ws, _, ctx)
+    local comments = require("pide.comments")
+    local ui = require("pide.ui")
+    local workspace = require("pide.workspace")
+
+    local wt_base = ctx.run_dir .. "/worktrees"
+    vim.fn.mkdir(wt_base, "p")
+
+    local c1 = assert(comments.create_comment({
+      ws_id = ws.id,
+      file = "app.lua",
+      start_line = 2,
+      end_line = 2,
+      text = "DOCK_SUBAGENT refactor line 2",
+    }))
+
+    local st = assert(comments.open_dock())
+    local res, err = comments.dispatch_subagent(ws.id, { c1.id }, {
+      mode = "combined",
+      worktree_base = wt_base,
+      silent = true,
+    })
+    assert(res ~= nil and err == nil, tostring(err))
+    wait_for(function()
+      return c1.confirmation == "pending" and #c1.messages == 2
+    end, 8000, "waiting for Dock cross-workspace subagent reply")
+
+    comments.refresh_dock()
+    local dock_text = helpers.buf_text(st.buf)
+    assert(dock_text:find("! Worktree:", 1, true), "Dock must flag cross-workspace worktree edits")
+
+    local cr = vim.api.nvim_replace_termcodes("<CR>", true, false, true)
+    vim.api.nvim_set_current_win(st.win)
+    vim.api.nvim_feedkeys(cr, "tx", false)
+    assert(workspace.current().id == res.run.execution_workspace_id)
+    local view = assert(comments.current_float())
+    assert(view.mode == "view" and view.comment_id == c1.id)
+    assert(helpers.buf_text(view.buf):find("Worktree:", 1, true))
+    view.close({ restore_focus = true })
+
+    assert(workspace.switch(ws.id))
+    st = assert(comments.current_dock())
+    vim.api.nvim_set_current_win(st.win)
+    vim.api.nvim_feedkeys("t", "tx", false)
+    assert(ui.active_thread_id() == res.thread.id)
+    assert(workspace.current().id == res.run.execution_workspace_id)
+  end)
+end)
+
+test(
+  "Dock <CR> jumps to execution_file for base/ref comments and falls back to review_opener",
+  function()
+    with_workspace("dock-base-worktree-jump", {
+      rules = {
+        {
+          contains = "BASE_WORKTREE",
+          reply = "[C-1] Addressed base-side comment in execution worktree.",
+        },
+      },
+    }, function(ws, repo, ctx)
+      local comments = require("pide.comments")
+      local subagents = require("pide.subagents")
+      local workspace = require("pide.workspace")
+
+      local wt_base = ctx.run_dir .. "/worktrees"
+      vim.fn.mkdir(wt_base, "p")
+      local head_sha = helpers.git(repo, "rev-parse", "HEAD")
+
+      local c1 = assert(comments.create_comment({
+        ws_id = ws.id,
+        file = "app.lua",
+        source_type = "diff",
+        side = "base",
+        base_ref = head_sha,
+        start_line = 2,
+        end_line = 2,
+        text = "BASE_WORKTREE verify execution jump",
+      }))
+
+      local review_opener_calls = 0
+      comments.configure({
+        open_review_comment = function()
+          review_opener_calls = review_opener_calls + 1
+          return true
+        end,
+      })
+
+      local res, err = comments.dispatch_subagent(ws.id, { c1.id }, {
+        mode = "combined",
+        worktree_base = wt_base,
+        silent = true,
+      })
+      assert(res ~= nil and err == nil, tostring(err))
+      wait_for(function()
+        return c1.confirmation == "pending" and #c1.messages == 2
+      end, 8000, "waiting for base-side cross-workspace subagent reply")
+
+      local st = assert(comments.open_dock())
+      local cr = vim.api.nvim_replace_termcodes("<CR>", true, false, true)
+      vim.api.nvim_set_current_win(st.win)
+      vim.api.nvim_feedkeys(cr, "tx", false)
+      assert(
+        workspace.current().id == res.run.execution_workspace_id,
+        "Dock <CR> must jump to execution_file for base comments when worktree is available"
+      )
+      assert(
+        review_opener_calls == 0,
+        "review_opener must not run when execution_file is available"
+      )
+      local view = assert(comments.current_float())
+      view.close({ restore_focus = true })
+
+      assert(workspace.switch(ws.id))
+      assert(subagents.get(res.run.run_id).status == "completed")
+      assert(workspace.archive(res.run.execution_workspace_id, { force = true }))
+
+      st = assert(comments.current_dock())
+      vim.api.nvim_set_current_win(st.win)
+      vim.api.nvim_feedkeys(cr, "tx", false)
+      assert(
+        review_opener_calls == 1,
+        "Dock <CR> must fall back to review_opener when worktree is unavailable"
+      )
+    end)
+  end
+)
+
 local ok_all = true
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)
