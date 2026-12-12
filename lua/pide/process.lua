@@ -226,30 +226,82 @@ function M.probe_pid(pid)
   return true
 end
 
+local function read_posix_ps_identity(pid)
+  local ok, res = pcall(function()
+    local cmd = { "ps", "-o", "state=,pgid=,lstart=", "-p", tostring(pid) }
+    return vim.system(cmd, { text = true, env = { LC_ALL = "C" } }):wait(1000)
+  end)
+  if not ok or type(res) ~= "table" or res.code ~= 0 then
+    return nil
+  end
+  local line = vim.trim(res.stdout or "")
+  if line == "" then
+    return nil
+  end
+  local state, pgid_str, lstart = line:match("^(%S+)%s+(%d+)%s+(.+)$")
+  if not state or not lstart then
+    return nil
+  end
+  local pgid = tonumber(pgid_str)
+  local trimmed_lstart = vim.trim(lstart)
+  return {
+    zombie = state:sub(1, 1) == "Z",
+    pgid = M.is_positive_int(pgid) and pgid or nil,
+    start_token = trimmed_lstart ~= "" and ("posix-lstart:" .. trimmed_lstart) or nil,
+  }
+end
+
+---@param pid integer
+---@return { zombie: boolean, pgid: integer|nil, start_token: string|nil }|nil
+function M.read_proc_identity(pid)
+  if not M.is_positive_int(pid) then
+    return nil
+  end
+  if is_windows() then
+    if not M.is_pid_alive(pid) then
+      return nil
+    end
+    local token = read_windows_start_token(pid)
+    if not token then
+      return nil
+    end
+    return {
+      zombie = false,
+      pgid = nil,
+      start_token = token,
+    }
+  end
+  if is_linux() then
+    local stat = read_linux_proc_stat(pid)
+    if not stat then
+      return nil
+    end
+    local token = (type(stat.starttime) == "string" and stat.starttime:match("^%d+$"))
+        and ("linux-proc-stat:" .. stat.starttime)
+      or nil
+    return {
+      zombie = is_dead_linux_state(stat.state),
+      pgid = M.is_positive_int(stat.pgrp) and stat.pgrp or nil,
+      start_token = token,
+    }
+  end
+  if not M.is_pid_alive(pid) then
+    return nil
+  end
+  return read_posix_ps_identity(pid)
+end
+
 ---@param pid integer
 ---@return integer|nil
 function M.read_pgid(pid)
   if not M.is_positive_int(pid) or is_windows() then
     return nil
   end
-  if is_linux() then
-    local stat = read_linux_proc_stat(pid)
-    if not stat or is_dead_linux_state(stat.state) then
-      return nil
-    end
-    return M.is_positive_int(stat.pgrp) and stat.pgrp or nil
+  local ident = M.read_proc_identity(pid)
+  if not ident or ident.zombie then
+    return nil
   end
-  local ok, res = pcall(function()
-    local cmd = { "ps", "-o", "pgid=", "-p", tostring(pid) }
-    return vim.system(cmd, { text = true, env = { LC_ALL = "C" } }):wait(1000)
-  end)
-  if ok and res and res.code == 0 then
-    local pgid = tonumber(vim.trim(res.stdout or ""))
-    if M.is_positive_int(pgid) then
-      return pgid
-    end
-  end
-  return nil
+  return ident.pgid
 end
 
 ---@param pid integer
@@ -261,27 +313,11 @@ function M.read_os_start_token(pid)
   if is_windows() then
     return read_windows_start_token(pid)
   end
-  if is_linux() then
-    local stat = read_linux_proc_stat(pid)
-    if not stat or is_dead_linux_state(stat.state) then
-      return nil, true
-    end
-    if type(stat.starttime) == "string" and stat.starttime:match("^%d+$") then
-      return "linux-proc-stat:" .. stat.starttime, true
-    end
+  local ident = M.read_proc_identity(pid)
+  if not ident or ident.zombie then
     return nil, true
   end
-  local ok, res = pcall(function()
-    local cmd = { "ps", "-o", "lstart=", "-p", tostring(pid) }
-    return vim.system(cmd, { text = true, env = { LC_ALL = "C" } }):wait(1000)
-  end)
-  if ok and res and res.code == 0 then
-    local trimmed = vim.trim(res.stdout or "")
-    if trimmed ~= "" then
-      return "posix-lstart:" .. trimmed, true
-    end
-  end
-  return nil, true
+  return ident.start_token, true
 end
 
 ---@param pid integer|nil
@@ -309,6 +345,54 @@ local function signal_group(pgid, sig)
   if M.is_positive_int(pgid) then
     pcall(uv.kill, -pgid, sig)
   end
+end
+
+---Verify that a persisted OS process identity still belongs to the same live
+---process. Returns `true` when verified alive, `false` when dead or PID-reused,
+---and `nil` when verification cannot be performed (fail-closed).
+---@param identity { pid?: integer, pgid?: integer, host?: string, start_token?: string }
+---@return boolean|nil alive, string|nil reason
+function M.is_process_identity_alive(identity)
+  if type(identity) ~= "table" or not M.is_positive_int(identity.pid) then
+    return false, "invalid_pid"
+  end
+  if type(identity.host) ~= "string" or identity.host == "" then
+    return nil, "missing_host"
+  end
+  if identity.host ~= M.hostname() then
+    return nil, "host_mismatch"
+  end
+  if not M.is_pid_alive(identity.pid) then
+    return false, "not_running"
+  end
+  local live = M.read_proc_identity(identity.pid)
+  if not live then
+    if not M.is_pid_alive(identity.pid) then
+      return false, "not_running"
+    end
+    return nil, "identity_unverifiable"
+  end
+  if live.zombie then
+    return false, "zombie"
+  end
+  if type(identity.start_token) ~= "string" or identity.start_token == "" then
+    return nil, "missing_start_token"
+  end
+  if type(live.start_token) ~= "string" or live.start_token == "" then
+    return nil, "identity_unverifiable"
+  end
+  if live.start_token ~= identity.start_token then
+    return false, "pid_reuse_mismatch"
+  end
+  if not is_windows() then
+    if not M.is_positive_int(identity.pgid) or not M.is_positive_int(live.pgid) then
+      return nil, "missing_pgid"
+    end
+    if live.pgid ~= identity.pgid then
+      return false, "pgid_mismatch"
+    end
+  end
+  return true, nil
 end
 
 -- cmd.exe has no reliable escape for `%` on the command line; expansion risk is
@@ -578,16 +662,123 @@ function M.spawn(plan, opts)
   return spawn_system(plan, opts)
 end
 
+local LOG_FILE_MODE = tonumber("644", 8)
+
+---@class PideRedirectedSpawnOpts
+---@field log_path string
+---@field cwd? string
+---@field env? table<string, string>
+---@field detached? boolean
+---@field on_exit? fun(res: { code: integer, signal: integer })
+
+---Spawn a process with stdout and stderr redirected directly to a log file fd
+---(no Neovim stdio pipes) so POSIX detached children survive Neovim exit/crash.
+---@param plan PideSpawnPlan
+---@param opts PideRedirectedSpawnOpts
+---@return table|nil handle, string|nil err
+function M.spawn_redirected(plan, opts)
+  opts = opts or {}
+  if type(plan) ~= "table" or type(plan.argv) ~= "table" or type(plan.argv[1]) ~= "string" then
+    return nil, "invalid spawn plan"
+  end
+  if type(opts.log_path) ~= "string" or opts.log_path == "" then
+    return nil, "log_path is required"
+  end
+
+  vim.fn.mkdir(vim.fn.fnamemodify(opts.log_path, ":h"), "p")
+  local log_fd, log_err = uv.fs_open(opts.log_path, "a", LOG_FILE_MODE)
+  if not log_fd then
+    return nil, string.format("failed to open log file %s: %s", opts.log_path, tostring(log_err))
+  end
+  local null_path = is_windows() and "NUL" or "/dev/null"
+  local null_fd = uv.fs_open(null_path, "r", 0)
+
+  local handle = new_handle()
+  handle.redirected = true
+  local detached = opts.detached
+  if detached == nil then
+    detached = not is_windows()
+  end
+  handle.detached = detached == true
+  local proc_handle = nil
+
+  local function on_exit(code, signal)
+    handle.exited = true
+    handle.exit_code = code
+    handle.exit_signal = signal
+    if proc_handle and not proc_handle:is_closing() then
+      proc_handle:close()
+    end
+    if opts.on_exit then
+      vim.schedule(function()
+        opts.on_exit({ code = code, signal = signal })
+      end)
+    end
+  end
+
+  local proc, spawn_pid = uv.spawn(plan.argv[1], {
+    args = vim.list_slice(plan.argv, 2),
+    cwd = opts.cwd,
+    env = build_spawn_env(opts.env),
+    detached = handle.detached,
+    verbatim = plan.verbatim == true,
+    hide = true,
+    stdio = { null_fd, log_fd, log_fd },
+  }, on_exit)
+
+  if null_fd then
+    pcall(uv.fs_close, null_fd)
+  end
+  pcall(uv.fs_close, log_fd)
+
+  if not proc then
+    return nil, tostring(spawn_pid)
+  end
+
+  proc_handle = proc
+  -- Unref detached children so Neovim can exit cleanly without blocking on them.
+  if handle.detached then
+    proc:unref()
+  end
+
+  handle.pid = spawn_pid
+  handle.pgid = (not is_windows() and handle.detached) and spawn_pid or nil
+  local ident = M.read_proc_identity(spawn_pid)
+  if ident then
+    handle.start_token = ident.start_token
+    if not is_windows() and handle.detached and M.is_positive_int(ident.pgid) then
+      handle.pgid = ident.pgid
+    end
+  end
+
+  handle.kill = function(_, sig)
+    if not is_windows() and M.is_positive_int(handle.pgid) then
+      signal_group(handle.pgid, sig)
+    else
+      pcall(uv.kill, handle.pid, sig)
+    end
+  end
+  handle.sys = setmetatable({
+    pid = handle.pid,
+    _stdin = nil,
+    _handle = handle,
+  }, VerbatimSys)
+  return handle, nil
+end
+
 local function stop_posix(handle, grace_ms, term_ms, wait_ms)
   local pgid = handle.pgid or handle.pid
   local function group_done()
     return handle.exited and not is_group_alive(pgid)
   end
 
-  -- Close stdin first so Pi can abort and exit cleanly.
-  pcall(handle.sys.write, handle.sys, nil)
+  if not handle.redirected then
+    -- Close stdin first so Pi can abort and exit cleanly.
+    pcall(handle.sys.write, handle.sys, nil)
+  end
 
-  if not vim.wait(grace_ms, group_done, 10) then
+  local ready = handle.redirected and group_done() or vim.wait(grace_ms, group_done, 10)
+  if not ready then
     signal_group(pgid, "sigterm")
     if not vim.wait(term_ms, group_done, 10) then
       signal_group(pgid, "sigkill")
@@ -707,6 +898,64 @@ function M.terminate_pid(pid, pgid, opts)
     end, 10)
   end
   return not M.probe_pid(pid)
+end
+
+---Precisely stop a detached process after verifying its OS process identity.
+---Fails closed without signaling on host mismatch, missing start_token, or PID reuse.
+---@param identity { pid?: integer, pgid?: integer, host?: string, start_token?: string }
+---@param opts? { term_ms?: integer, kill_ms?: integer }
+---@return boolean stopped, string|nil err
+function M.stop_detached(identity, opts)
+  opts = opts or {}
+  local alive, reason = M.is_process_identity_alive(identity)
+  if alive ~= true then
+    return false, reason or "not_running"
+  end
+  if identity.pid == vim.fn.getpid() then
+    return false, "cannot_stop_self"
+  end
+
+  local term_ms = opts.term_ms or 400
+  local kill_ms = opts.kill_ms or 300
+
+  if is_windows() then
+    local function stopped()
+      return not M.is_pid_alive(identity.pid)
+    end
+    kill_windows_tree(identity.pid)
+    if not vim.wait(term_ms, stopped, 10) then
+      pcall(uv.kill, identity.pid, "sigkill")
+      vim.wait(kill_ms, stopped, 10)
+    end
+    if M.is_pid_alive(identity.pid) then
+      return false, "stop_failed"
+    end
+  else
+    local pgid = M.is_positive_int(identity.pgid) and identity.pgid or identity.pid
+    local self_pgid = M.read_pgid(vim.fn.getpid())
+    local use_group = pgid ~= vim.fn.getpid() and pgid ~= self_pgid
+    local function stopped()
+      return not M.probe_pid(identity.pid) and (not use_group or not is_group_alive(pgid))
+    end
+    if use_group then
+      signal_group(pgid, "sigterm")
+    end
+    pcall(uv.kill, identity.pid, "sigterm")
+    if not vim.wait(term_ms, stopped, 10) then
+      if use_group then
+        signal_group(pgid, "sigkill")
+      end
+      pcall(uv.kill, identity.pid, "sigkill")
+      vim.wait(kill_ms, stopped, 10)
+    end
+    if not stopped() then
+      if M.is_process_identity_alive(identity) == true then
+        return false, "stop_failed"
+      end
+    end
+  end
+
+  return true, nil
 end
 
 return M

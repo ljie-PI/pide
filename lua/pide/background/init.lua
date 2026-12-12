@@ -1,71 +1,84 @@
 --- Public background-command facade (L1 rank 12; depends only on L0 and workspace).
-local config = require("pide.config")
-local util = require("pide.util")
+local supervisor = require("pide.background.supervisor")
 
 local M = {}
-
-local NOT_IMPLEMENTED = "background_not_implemented"
-local events = util.new_emitter()
-local settings = nil
 
 ---@param opts? table
 ---@return table
 function M.setup(opts)
-  if type(opts) == "table" then
-    settings = vim.deepcopy(opts)
-  else
-    settings = vim.deepcopy(config.get().background)
-  end
-  return vim.deepcopy(settings)
+  return supervisor.setup(opts)
 end
 
----@param _opts? table
----@return nil, string
-function M.start(_opts)
-  return nil, NOT_IMPLEMENTED
+---@param opts table
+---@return table|nil, string|nil
+function M.start(opts)
+  return supervisor.start(opts)
 end
 
----@param _ws_id? string
+---@param ws_id? string
 ---@return table[]
-function M.list(_ws_id)
-  return {}
+function M.list(ws_id)
+  return supervisor.list(ws_id)
 end
 
----@param _ws_id? string
+---@param ws_id? string
 ---@return table[]
-function M.active_tasks(_ws_id)
-  return {}
+function M.active_tasks(ws_id)
+  return supervisor.active_tasks(ws_id)
 end
 
----@param _task_id? string
+---@param task_id string|nil
 ---@return table|nil
-function M.get(_task_id)
-  return nil
+function M.get(task_id)
+  return supervisor.get(task_id)
 end
 
----@param _task_id? string
----@param _opts? table
----@return nil, string
-function M.output(_task_id, _opts)
-  return nil, NOT_IMPLEMENTED
+---@param task_id string|nil
+---@param opts? { offset?: integer, max_bytes?: integer, tail_lines?: integer }
+---@return table|nil, string|nil
+function M.output(task_id, opts)
+  return supervisor.output(task_id, opts)
 end
 
----@param _task_id? string
----@param _opts? table
----@return boolean, string
-function M.stop(_task_id, _opts)
-  return false, NOT_IMPLEMENTED
+---@param task_id string|nil
+---@param opts? table
+---@return boolean, string|nil
+function M.stop(task_id, opts)
+  return supervisor.stop(task_id, opts)
+end
+
+---@param opts? table
+---@return integer
+function M.stop_all(opts)
+  return supervisor.stop_all(opts)
+end
+
+---@param ws table
+---@return table[], string|nil
+function M.restore_workspace(ws)
+  return supervisor.restore_workspace(ws)
 end
 
 ---@param fn fun(ev: table)
 ---@return fun() unsubscribe
 function M.on_event(fn)
-  return events.on(fn)
+  return supervisor.on_event(fn)
+end
+
+---@param fn fun(active_tasks: table[])
+---@return fun() unsubscribe
+function M.on_flush(fn)
+  return supervisor.on_flush(fn)
+end
+
+---@param tasks? table[]
+---@return string|nil
+function M.format_leave_notice(tasks)
+  return supervisor.format_leave_notice(tasks)
 end
 
 function M.reset()
-  events.clear()
-  settings = nil
+  supervisor.reset()
 end
 
 return M
