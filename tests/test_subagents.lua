@@ -4,6 +4,7 @@ local health = require("pide.health")
 local subagents = require("pide.subagents")
 local thread = require("pide.thread")
 local util = require("pide.util")
+local workspace = require("pide.workspace")
 
 local tests_dir = vim.fn.fnamemodify(debug.getinfo(1, "S").source:gsub("^@", ""), ":p:h")
 local helpers = dofile(tests_dir .. "/helpers.lua")
@@ -12,6 +13,28 @@ local function read_session_header(session_file)
   local lines = vim.fn.readfile(session_file)
   assert(#lines >= 1, "session file must have a header line: " .. tostring(session_file))
   return vim.json.decode(lines[1])
+end
+
+local function read_first_user_prompt(session_file)
+  local lines = vim.fn.readfile(session_file)
+  for i = 2, #lines do
+    local entry = vim.json.decode(lines[i])
+    if
+      type(entry) == "table"
+      and entry.type == "message"
+      and type(entry.message) == "table"
+      and entry.message.role == "user"
+    then
+      local content = entry.message.content
+      if type(content) == "string" then
+        return content
+      end
+      if type(content) == "table" and type(content[1]) == "table" then
+        return content[1].text
+      end
+    end
+  end
+  return nil
 end
 
 local function has_arg(argv, flag)
@@ -142,6 +165,7 @@ test("subagents facade exposes native capabilities, read-only queries, and error
   )
   assert(caps.optional.interrupt == true and caps.optional.resume == false)
   assert(caps.optional.tool_whitelist == true)
+  assert(caps.optional.worktree == true and caps.optional.fan_out == true)
   caps.provider = "mutated"
   assert(subagents.capabilities().provider == "pide", "capabilities must return a fresh table")
 
@@ -505,7 +529,7 @@ test("subagents steer redirects running turn and emits status and result events"
     }, { source_workspace_id = ws.id, parent_thread_id = "th-p" })
     assert(steer_run ~= nil, tostring(err))
     assert(subagents.status(steer_run.run_id) == "running")
-    assert(#subagents.active_runs(ws.id) == 1)
+    assert(#subagents.active_runs(steer_run.execution_workspace_id) == 1)
 
     local ok_steer, steer_err = subagents.steer(steer_run.run_id, "steer final")
     assert(ok_steer == true and steer_err == nil)
@@ -513,7 +537,7 @@ test("subagents steer redirects running turn and emits status and result events"
     wait_status(steer_run.run_id, "completed")
     unsub()
 
-    assert(#subagents.active_runs(ws.id) == 0)
+    assert(#subagents.active_runs(steer_run.execution_workspace_id) == 0)
     local res = subagents.result(steer_run.run_id)
     assert(res ~= nil and res.summary == "steered summary")
 
@@ -538,7 +562,7 @@ test("subagents interrupt aborts running turn into cancelled status", function()
     assert(ok_intr == true and intr_err == nil)
     wait_status(run.run_id, "cancelled")
     assert(subagents.get(run.run_id).reason == "interrupted")
-    assert(#subagents.active_runs(ws.id) == 0)
+    assert(#subagents.active_runs(run.execution_workspace_id) == 0)
   end)
 end)
 
@@ -549,23 +573,27 @@ test("subagents stop cancels active run immediately", function()
       goal = "HOLD:stop-me",
     }, { source_workspace_id = ws.id })
     assert(run ~= nil, tostring(err))
-    assert(#subagents.active_runs(ws.id) == 1)
+    assert(#subagents.active_runs(run.execution_workspace_id) == 1)
 
     local ok_stop, stop_err = subagents.stop(run.run_id)
     assert(ok_stop == true and stop_err == nil)
     assert(subagents.status(run.run_id) == "cancelled")
     assert(subagents.get(run.run_id).reason == "stopped")
-    assert(#subagents.active_runs(ws.id) == 0)
+    assert(#subagents.active_runs(run.execution_workspace_id) == 0)
   end)
 end)
 
 test("subagents stop_all cancels all active runs in workspace", function()
   helpers.with_workspace("subagent-stop-all", function(ctx)
     local ws = ctx.ws
-    local hold_a =
-      assert(subagents.spawn({ goal = "HOLD:batch-a" }, { source_workspace_id = ws.id }))
-    local hold_b =
-      assert(subagents.spawn({ goal = "HOLD:batch-b" }, { source_workspace_id = ws.id }))
+    local hold_a = assert(subagents.spawn({
+      goal = "HOLD:batch-a",
+      workspace = { mode = "current" },
+    }, { source_workspace_id = ws.id }))
+    local hold_b = assert(subagents.spawn({
+      goal = "HOLD:batch-b",
+      workspace = { mode = "current" },
+    }, { source_workspace_id = ws.id }))
     assert(#subagents.active_runs(ws.id) == 2)
 
     local stopped_count = subagents.stop_all({ ws_id = ws.id })
@@ -1258,7 +1286,7 @@ test("max_turns threshold transitions through budget_summarizing to budget_exhau
     assert(#results == 1 and results[1].status == "budget_exhausted" and results[1].partial == true)
     local res = subagents.result(run.run_id)
     assert(res ~= nil and res.partial == true and res.summary == "turns partial summary")
-    assert(#subagents.active_runs(ws.id) == 0)
+    assert(#subagents.active_runs(run.execution_workspace_id) == 0)
   end)
 end)
 
@@ -1294,7 +1322,7 @@ test("single-turn run matching max_turns completes naturally without summarizing
     assert(run.partial == nil and run.reason == nil)
     local res = subagents.result(run.run_id)
     assert(res ~= nil and res.partial == nil and res.summary == "single turn done")
-    assert(#subagents.active_runs(ws.id) == 0)
+    assert(#subagents.active_runs(run.execution_workspace_id) == 0)
   end)
 end)
 
@@ -1509,7 +1537,7 @@ test("budget summary timeout aborts run with summarize_timeout reason", function
       "budget_exhausted",
     }))
     assert(run.partial == true and run.reason == "summarize_timeout")
-    assert(#subagents.active_runs(ws.id) == 0)
+    assert(#subagents.active_runs(run.execution_workspace_id) == 0)
   end)
 end)
 
@@ -1559,7 +1587,7 @@ test(
         "budget_exhausted",
       }))
       assert(run.partial == true and run.reason == "summarize_tool_call")
-      assert(#subagents.active_runs(ws.id) == 0)
+      assert(#subagents.active_runs(run.execution_workspace_id) == 0)
     end)
   end
 )
@@ -1609,7 +1637,7 @@ test("pre-steer tool call before summary steer completes summary cleanly", funct
     local res = subagents.result(run.run_id)
     assert(res ~= nil and res.partial == true and res.summary == "clean pre-steer summary")
     assert(vim.tbl_contains(res.evidence, "pre_steer.lua"))
-    assert(#subagents.active_runs(ws.id) == 0)
+    assert(#subagents.active_runs(run.execution_workspace_id) == 0)
   end)
 end)
 
@@ -1647,7 +1675,7 @@ test("failed budget steer aborts with summarize_steer_unconsumed reason", functi
       "budget_exhausted",
     }))
     assert(run.partial == true and run.reason == "summarize_steer_unconsumed")
-    assert(#subagents.active_runs(ws.id) == 0)
+    assert(#subagents.active_runs(run.execution_workspace_id) == 0)
   end)
 end)
 
@@ -1685,7 +1713,448 @@ test("unconsumed budget steer aborts with summarize_steer_unconsumed reason", fu
       "budget_exhausted",
     }))
     assert(run.partial == true and run.reason == "summarize_steer_unconsumed")
-    assert(#subagents.active_runs(ws.id) == 0)
+    assert(#subagents.active_runs(run.execution_workspace_id) == 0)
+  end)
+end)
+
+test(
+  "default worktree mode creates a Managed worktree from HEAD and records distinct workspace ids",
+  function()
+    helpers.with_workspace("subagent-worktree-default", function(ctx)
+      local ws = ctx.ws
+      local head_sha = helpers.git(ws.root, "rev-parse", "HEAD")
+
+      local run, err = subagents.spawn({
+        goal = "EDIT:isolated.txt:worktree edit",
+      }, { source_workspace_id = ws.id })
+      assert(run ~= nil, tostring(err))
+      assert(run.source_workspace_id == ws.id)
+      assert(run.execution_workspace_id ~= ws.id)
+      assert(run.workspace_resolution.requested_mode == "worktree")
+      assert(run.workspace_resolution.effective_mode == "worktree")
+      assert(run.workspace_resolution.decision == "use_worktree")
+      assert(run.workspace_resolution.created_worktree == true)
+      assert(run.workspace_resolution.shared_file_warning == false)
+      assert(run.workspace_resolution.base_ref == head_sha)
+
+      local exec_ws = workspace.get(run.execution_workspace_id)
+      assert(exec_ws ~= nil and exec_ws.kind == "managed")
+      assert(exec_ws.project_id == ws.project_id)
+      assert(exec_ws.base_ref == head_sha)
+      assert(not util.path_eq(exec_ws.root, ws.root))
+
+      wait_status(run.run_id, "completed")
+      assert(vim.fn.filereadable(exec_ws.root .. "/isolated.txt") == 1)
+      assert(vim.fn.filereadable(ws.root .. "/isolated.txt") == 0)
+      assert(#subagents.list(ws.id) == 1 and #subagents.list(exec_ws.id) == 1)
+    end)
+  end
+)
+
+test(
+  "spawn_fanout creates one distinct Managed worktree per run sharing source workspace",
+  function()
+    helpers.with_workspace("subagent-fanout-worktrees", function(ctx)
+      local ws = ctx.ws
+      local runs, err = subagents.spawn_fanout({
+        { goal = "EDIT:fan1.txt:first", workspace = { mode = "worktree" } },
+        { goal = "EDIT:fan2.txt:second" },
+      }, {
+        source_workspace_id = ws.id,
+        parent_thread_id = "th-fanout",
+      })
+      assert(runs ~= nil and err == nil, vim.inspect(err))
+      assert(#runs == 2)
+      assert(runs[1].source_workspace_id == ws.id and runs[2].source_workspace_id == ws.id)
+      assert(runs[1].execution_workspace_id ~= ws.id and runs[2].execution_workspace_id ~= ws.id)
+      assert(runs[1].execution_workspace_id ~= runs[2].execution_workspace_id)
+
+      local wt1 = workspace.get(runs[1].execution_workspace_id)
+      local wt2 = workspace.get(runs[2].execution_workspace_id)
+      assert(wt1 ~= nil and wt2 ~= nil)
+      assert(wt1.kind == "managed" and wt2.kind == "managed")
+      assert(not util.path_eq(wt1.root, wt2.root))
+      assert(wt1.branch ~= wt2.branch)
+
+      wait_status(runs[1].run_id, "completed")
+      wait_status(runs[2].run_id, "completed")
+      assert(vim.fn.filereadable(wt1.root .. "/fan1.txt") == 1)
+      assert(vim.fn.filereadable(wt2.root .. "/fan1.txt") == 0)
+      assert(vim.fn.filereadable(wt2.root .. "/fan2.txt") == 1)
+      assert(vim.fn.filereadable(wt1.root .. "/fan2.txt") == 0)
+      assert(vim.fn.filereadable(ws.root .. "/fan1.txt") == 0)
+      assert(vim.fn.filereadable(ws.root .. "/fan2.txt") == 0)
+    end)
+  end
+)
+
+test(
+  "explicit current workspace mode runs in source workspace and injects shared-file constraint",
+  function()
+    helpers.with_workspace("subagent-current-workspace", function(ctx)
+      local ws = ctx.ws
+      local ws_count_before = #workspace.list()
+
+      local run, err = subagents.spawn({
+        goal = "inspect app.lua",
+        instructions = "Keep changes minimal",
+        workspace = { mode = "current" },
+      }, { source_workspace_id = ws.id })
+      assert(run ~= nil, tostring(err))
+      assert(run.source_workspace_id == ws.id and run.execution_workspace_id == ws.id)
+      assert(#workspace.list() == ws_count_before)
+      assert(run.workspace_resolution.requested_mode == "current")
+      assert(run.workspace_resolution.effective_mode == "current")
+      assert(run.workspace_resolution.decision == "use_current")
+      assert(run.workspace_resolution.created_worktree == false)
+      assert(run.workspace_resolution.downgraded == false)
+      assert(run.workspace_resolution.shared_file_warning == true)
+
+      wait_status(run.run_id, "completed")
+      local prompt = read_first_user_prompt(run.session_file)
+      assert(type(prompt) == "string")
+      local warn_pos = prompt:find("Shared workspace warning:", 1, true)
+      local rule_pos = prompt:find("Do not touch files not mentioned in this task.", 1, true)
+      local orig_pos = prompt:find("Keep changes minimal", 1, true)
+      assert(warn_pos ~= nil and rule_pos ~= nil and orig_pos ~= nil)
+      assert(warn_pos < orig_pos and rule_pos < orig_pos)
+    end)
+  end
+)
+
+test(
+  "fail-closed isolation downgrade falls back to current workspace with reason and constraint",
+  function()
+    helpers.with_workspace("subagent-fail-closed-downgrade", function(ctx)
+      local ws = ctx.ws
+      local warnings = {}
+      vim.notify = function(msg, level)
+        if level == vim.log.levels.WARN then
+          table.insert(warnings, tostring(msg))
+        end
+      end
+
+      local ws_count_before = #workspace.list()
+      local policy_run, err1 = subagents.spawn({
+        goal = "apply fix to app.lua",
+        workspace = { mode = "worktree" },
+      }, {
+        source_workspace_id = ws.id,
+        isolation_policy = {
+          decision = "disable_isolation",
+          reason_code = "uncommitted_changes",
+          reason = "Worktree isolation disabled: app.lua has uncommitted edits",
+          blockers = { { file = "app.lua", code = "uncommitted_changes" } },
+        },
+      })
+      assert(policy_run ~= nil, tostring(err1))
+      assert(policy_run.source_workspace_id == ws.id and policy_run.execution_workspace_id == ws.id)
+      assert(#workspace.list() == ws_count_before)
+      assert(policy_run.workspace_resolution.requested_mode == "worktree")
+      assert(policy_run.workspace_resolution.effective_mode == "current")
+      assert(policy_run.workspace_resolution.decision == "disable_isolation")
+      assert(policy_run.workspace_resolution.created_worktree == false)
+      assert(policy_run.workspace_resolution.downgraded == true)
+      assert(policy_run.workspace_resolution.shared_file_warning == true)
+      assert(policy_run.workspace_resolution.reason_code == "uncommitted_changes")
+      assert(policy_run.workspace_resolution.reason:find("uncommitted edits", 1, true) ~= nil)
+
+      wait_status(policy_run.run_id, "completed")
+      local policy_prompt = read_first_user_prompt(policy_run.session_file)
+      assert(policy_prompt:find("Shared workspace warning:", 1, true) ~= nil)
+      assert(policy_prompt:find("uncommitted edits", 1, true) ~= nil)
+      assert(policy_prompt:find("Do not touch files not mentioned in this task.", 1, true) ~= nil)
+
+      local files_run, err2 = subagents.spawn({
+        goal = "fix helper.lua",
+      }, {
+        source_workspace_id = ws.id,
+        dirty_files = { "app.lua" },
+        uncommitted_files = { "helper.lua" },
+      })
+      assert(files_run ~= nil, tostring(err2))
+      assert(files_run.source_workspace_id == ws.id and files_run.execution_workspace_id == ws.id)
+      assert(#workspace.list() == ws_count_before)
+      assert(files_run.workspace_resolution.decision == "disable_isolation")
+      assert(files_run.workspace_resolution.effective_mode == "current")
+      assert(files_run.workspace_resolution.downgraded == true)
+      assert(files_run.workspace_resolution.shared_file_warning == true)
+      assert(files_run.workspace_resolution.reason_code == "unsaved_dirty_buffer")
+      assert(#files_run.workspace_resolution.blockers == 2)
+      assert(#warnings >= 2)
+
+      wait_status(files_run.run_id, "completed")
+      local files_prompt = read_first_user_prompt(files_run.session_file)
+      assert(files_prompt:find("Shared workspace warning:", 1, true) ~= nil)
+      assert(files_prompt:find("unsaved buffer edits", 1, true) ~= nil)
+      assert(files_prompt:find("Do not touch files not mentioned in this task.", 1, true) ~= nil)
+    end)
+  end
+)
+
+test(
+  "live source inspection downgrades worktree mode for dirty, untracked, and uncommitted states",
+  function()
+    helpers.with_workspace("subagent-live-inspection", function(ctx)
+      local ws = ctx.ws
+      local warnings = {}
+      vim.notify = function(msg, level)
+        if level == vim.log.levels.WARN then
+          table.insert(warnings, tostring(msg))
+        end
+      end
+
+      vim.fn.mkdir(ws.root .. "/.pide/plans", "p")
+      vim.fn.mkdir(ws.root .. "/.pide/artifacts", "p")
+      vim.fn.writefile({ "# Plan", "- step 1" }, ws.root .. "/.pide/plans/feature.md")
+      vim.fn.writefile({ "artifact-body" }, ws.root .. "/.pide/artifacts/report.md")
+      vim.fn.writefile({ "runtime-note" }, ws.root .. "/.pide/sessions/runtime.tmp")
+
+      local clean_run, clean_err = subagents.spawn({
+        goal = "clean with unreferenced .pide files",
+      }, { source_workspace_id = ws.id })
+      assert(clean_run ~= nil, tostring(clean_err))
+      assert(clean_run.execution_workspace_id ~= ws.id)
+      assert(clean_run.workspace_resolution.decision == "use_worktree")
+      wait_status(clean_run.run_id, "completed")
+
+      local ws_count_before = #workspace.list()
+      local plan_run, plan_err = subagents.spawn({
+        goal = "implement plan",
+        attachments = { { kind = "plan", path = ".pide/plans/feature.md" } },
+      }, { source_workspace_id = ws.id })
+      assert(plan_run ~= nil, tostring(plan_err))
+      assert(plan_run.execution_workspace_id == ws.id)
+      assert(#workspace.list() == ws_count_before)
+      assert(plan_run.workspace_resolution.decision == "disable_isolation")
+      assert(plan_run.workspace_resolution.reason_code == "untracked_file")
+      assert(plan_run.workspace_resolution.shared_file_warning == true)
+      assert(plan_run.workspace_resolution.blockers[1].file == ".pide/plans/feature.md")
+      wait_status(plan_run.run_id, "completed")
+      local plan_prompt = read_first_user_prompt(plan_run.session_file)
+      assert(plan_prompt:find("Shared workspace warning:", 1, true) ~= nil)
+      assert(plan_prompt:find("Do not touch files not mentioned in this task.", 1, true) ~= nil)
+
+      local artifact_run, artifact_err = subagents.spawn({
+        goal = "inspect artifact",
+        attachments = { { kind = "artifact", path = ".pide/artifacts/report.md" } },
+      }, { source_workspace_id = ws.id })
+      assert(artifact_run ~= nil, tostring(artifact_err))
+      assert(artifact_run.execution_workspace_id == ws.id)
+      assert(#workspace.list() == ws_count_before)
+      assert(artifact_run.workspace_resolution.decision == "disable_isolation")
+      assert(artifact_run.workspace_resolution.reason_code == "untracked_file")
+      assert(artifact_run.workspace_resolution.shared_file_warning == true)
+      assert(artifact_run.workspace_resolution.blockers[1].file == ".pide/artifacts/report.md")
+      wait_status(artifact_run.run_id, "completed")
+      local artifact_prompt = read_first_user_prompt(artifact_run.session_file)
+      assert(artifact_prompt:find("Shared workspace warning:", 1, true) ~= nil)
+      assert(artifact_prompt:find("Do not touch files not mentioned in this task.", 1, true) ~= nil)
+
+      local orig_app = vim.fn.readfile(ws.root .. "/app.lua")
+      vim.fn.writefile({ "local a = 99", "return a" }, ws.root .. "/app.lua")
+      local uncomm_run, uncomm_err = subagents.spawn({
+        goal = "edit app.lua",
+      }, { source_workspace_id = ws.id })
+      assert(uncomm_run ~= nil, tostring(uncomm_err))
+      assert(uncomm_run.execution_workspace_id == ws.id)
+      assert(#workspace.list() == ws_count_before)
+      assert(uncomm_run.workspace_resolution.decision == "disable_isolation")
+      assert(uncomm_run.workspace_resolution.effective_mode == "current")
+      assert(uncomm_run.workspace_resolution.downgraded == true)
+      assert(uncomm_run.workspace_resolution.shared_file_warning == true)
+      assert(uncomm_run.workspace_resolution.reason_code == "uncommitted_changes")
+      assert(uncomm_run.workspace_resolution.blockers[1].file == "app.lua")
+      wait_status(uncomm_run.run_id, "completed")
+      local uncomm_prompt = read_first_user_prompt(uncomm_run.session_file)
+      assert(uncomm_prompt:find("Shared workspace warning:", 1, true) ~= nil)
+      assert(uncomm_prompt:find("uncommitted changes", 1, true) ~= nil)
+      assert(uncomm_prompt:find("Do not touch files not mentioned in this task.", 1, true) ~= nil)
+      vim.fn.writefile(orig_app, ws.root .. "/app.lua")
+
+      vim.fn.mkdir(ws.root .. "/notes", "p")
+      vim.fn.writefile({ "scratch" }, ws.root .. "/notes/untracked.lua")
+      local untracked_run, untracked_err = subagents.spawn({
+        goal = "read untracked note",
+      }, { source_workspace_id = ws.id })
+      assert(untracked_run ~= nil, tostring(untracked_err))
+      assert(untracked_run.execution_workspace_id == ws.id)
+      assert(#workspace.list() == ws_count_before)
+      assert(untracked_run.workspace_resolution.decision == "disable_isolation")
+      assert(untracked_run.workspace_resolution.reason_code == "untracked_file")
+      assert(untracked_run.workspace_resolution.shared_file_warning == true)
+      assert(untracked_run.workspace_resolution.blockers[1].file == "notes/untracked.lua")
+      wait_status(untracked_run.run_id, "completed")
+      local untracked_prompt = read_first_user_prompt(untracked_run.session_file)
+      assert(untracked_prompt:find("Shared workspace warning:", 1, true) ~= nil)
+      assert(untracked_prompt:find("untracked", 1, true) ~= nil)
+      vim.fn.delete(ws.root .. "/notes", "rf")
+
+      local buf = vim.fn.bufadd(ws.root .. "/app.lua")
+      vim.fn.bufload(buf)
+      vim.api.nvim_buf_set_lines(buf, 0, 1, false, { "local a = 42 -- unsaved" })
+      assert(vim.bo[buf].modified == true)
+
+      local dirty_ok, dirty_err = pcall(function()
+        local dirty_run, err = subagents.spawn({
+          goal = "check unsaved buffer",
+        }, { source_workspace_id = ws.id })
+        assert(dirty_run ~= nil, tostring(err))
+        assert(dirty_run.execution_workspace_id == ws.id)
+        assert(#workspace.list() == ws_count_before)
+        assert(dirty_run.workspace_resolution.decision == "disable_isolation")
+        assert(dirty_run.workspace_resolution.effective_mode == "current")
+        assert(dirty_run.workspace_resolution.downgraded == true)
+        assert(dirty_run.workspace_resolution.shared_file_warning == true)
+        assert(dirty_run.workspace_resolution.reason_code == "unsaved_dirty_buffer")
+        assert(dirty_run.workspace_resolution.blockers[1].file == "app.lua")
+        wait_status(dirty_run.run_id, "completed")
+        local dirty_prompt = read_first_user_prompt(dirty_run.session_file)
+        assert(dirty_prompt:find("Shared workspace warning:", 1, true) ~= nil)
+        assert(dirty_prompt:find("unsaved buffer edits", 1, true) ~= nil)
+        assert(dirty_prompt:find("Do not touch files not mentioned in this task.", 1, true) ~= nil)
+      end)
+      vim.api.nvim_buf_delete(buf, { force = true })
+      assert(dirty_ok, tostring(dirty_err))
+      assert(#warnings >= 5)
+    end)
+  end
+)
+
+test("spawn rejects conflicting workspace mode and explicit execution workspace", function()
+  helpers.with_workspace("subagent-ws-conflicts", function(ctx)
+    local ws = ctx.ws
+    local existing_wt = assert(workspace.create_managed({
+      source_root = ws.root,
+      name = "prebuilt-wt",
+      branch = "pide/prebuilt-wt",
+      base_ref = "HEAD",
+      silent = true,
+    }))
+
+    local bad1, err1 = subagents.spawn({
+      goal = "conflict current + other ws",
+      workspace = { mode = "current", ws_id = existing_wt.id },
+    }, { source_workspace_id = ws.id })
+    assert(bad1 == nil and type(err1) == "string" and err1:find("conflicting", 1, true) ~= nil)
+
+    local bad2, err2 = subagents.spawn({
+      goal = "conflict current + opts exec ws",
+      workspace = { mode = "current" },
+    }, { source_workspace_id = ws.id, execution_workspace_id = existing_wt.id })
+    assert(bad2 == nil and type(err2) == "string" and err2:find("conflicting", 1, true) ~= nil)
+
+    local bad3, err3 = subagents.spawn({
+      goal = "conflict worktree + source ws",
+      workspace = { mode = "worktree", ws_id = ws.id },
+    }, { source_workspace_id = ws.id })
+    assert(bad3 == nil and type(err3) == "string" and err3:find("conflicting", 1, true) ~= nil)
+  end)
+end)
+
+test(
+  "explicit cross-workspace target reuses prebuilt worktree when clean and downgrades when dirty",
+  function()
+    helpers.with_workspace("subagent-exec-ws-isolation", function(ctx)
+      local ws = ctx.ws
+      local existing_wt = assert(workspace.create_managed({
+        source_root = ws.root,
+        name = "prebuilt-wt",
+        branch = "pide/prebuilt-wt",
+        base_ref = "HEAD",
+        silent = true,
+      }))
+
+      local ok_wt, wt_err = subagents.spawn({
+        goal = "run in prebuilt worktree",
+        workspace = { mode = "worktree", ws_id = existing_wt.id },
+      }, { source_workspace_id = ws.id })
+      assert(ok_wt ~= nil, tostring(wt_err))
+      assert(ok_wt.source_workspace_id == ws.id)
+      assert(ok_wt.execution_workspace_id == existing_wt.id)
+      assert(ok_wt.workspace_resolution.effective_mode == "worktree")
+      assert(ok_wt.workspace_resolution.created_worktree == false)
+      wait_status(ok_wt.run_id, "completed")
+
+      local orig_app = vim.fn.readfile(ws.root .. "/app.lua")
+      vim.fn.writefile({ "local a = 123", "return a" }, ws.root .. "/app.lua")
+      local downgraded_wt, dg_err = subagents.spawn({
+        goal = "cross ws must still check source isolation",
+        workspace = { mode = "worktree", ws_id = existing_wt.id },
+      }, { source_workspace_id = ws.id, silent = true })
+      assert(downgraded_wt ~= nil, tostring(dg_err))
+      assert(downgraded_wt.execution_workspace_id == ws.id)
+      assert(downgraded_wt.workspace_resolution.decision == "disable_isolation")
+      assert(downgraded_wt.workspace_resolution.effective_mode == "current")
+      assert(downgraded_wt.workspace_resolution.downgraded == true)
+      assert(downgraded_wt.workspace_resolution.reason_code == "uncommitted_changes")
+      wait_status(downgraded_wt.run_id, "completed")
+      vim.fn.writefile(orig_app, ws.root .. "/app.lua")
+    end)
+  end
+)
+
+test("per-task isolation_policy overrides batch opts.isolation_policy in spawn_fanout", function()
+  helpers.with_workspace("subagent-policy-precedence", function(ctx)
+    local ws = ctx.ws
+    local policy_runs, policy_err = subagents.spawn_fanout({
+      {
+        goal = "per-task allows worktree",
+        isolation_policy = { decision = "use_worktree", isolation_allowed = true },
+      },
+      {
+        goal = "inherits batch disable_isolation",
+      },
+    }, {
+      source_workspace_id = ws.id,
+      silent = true,
+      isolation_policy = {
+        decision = "disable_isolation",
+        reason_code = "uncommitted_changes",
+        reason = "Batch downgrade",
+      },
+    })
+    assert(policy_runs ~= nil and policy_err == nil, vim.inspect(policy_err))
+    assert(#policy_runs == 2)
+    assert(policy_runs[1].execution_workspace_id ~= ws.id)
+    assert(policy_runs[1].workspace_resolution.decision == "use_worktree")
+    assert(policy_runs[1].workspace_resolution.created_worktree == true)
+    assert(policy_runs[2].execution_workspace_id == ws.id)
+    assert(policy_runs[2].workspace_resolution.decision == "disable_isolation")
+    assert(policy_runs[2].workspace_resolution.downgraded == true)
+    wait_status(policy_runs[1].run_id, "completed")
+    wait_status(policy_runs[2].run_id, "completed")
+  end)
+end)
+
+test("spawn_fanout strips per-task workspace.ws_id without mutating caller input", function()
+  helpers.with_workspace("subagent-fanout-strip-ws-id", function(ctx)
+    local ws = ctx.ws
+    local existing_wt = assert(workspace.create_managed({
+      source_root = ws.root,
+      name = "prebuilt-wt",
+      branch = "pide/prebuilt-wt",
+      base_ref = "HEAD",
+      silent = true,
+    }))
+
+    local pkg_a = { goal = "fan a", workspace = { mode = "worktree", ws_id = existing_wt.id } }
+    local pkg_b = { goal = "fan b", workspace = { ws_id = existing_wt.id } }
+    local fan_runs, fan_err = subagents.spawn_fanout({ pkg_a, pkg_b }, {
+      source_workspace_id = ws.id,
+      execution_workspace_id = existing_wt.id,
+    })
+    assert(fan_runs ~= nil and fan_err == nil, vim.inspect(fan_err))
+    assert(#fan_runs == 2)
+    assert(pkg_a.workspace.ws_id == existing_wt.id, "caller pkg_a.workspace must not be mutated")
+    assert(pkg_b.workspace.ws_id == existing_wt.id, "caller pkg_b.workspace must not be mutated")
+    assert(fan_runs[1].execution_workspace_id ~= existing_wt.id)
+    assert(fan_runs[2].execution_workspace_id ~= existing_wt.id)
+    assert(fan_runs[1].execution_workspace_id ~= fan_runs[2].execution_workspace_id)
+    assert(fan_runs[1].workspace_resolution.created_worktree == true)
+    assert(fan_runs[2].workspace_resolution.created_worktree == true)
+    wait_status(fan_runs[1].run_id, "completed")
+    wait_status(fan_runs[2].run_id, "completed")
   end)
 end)
 

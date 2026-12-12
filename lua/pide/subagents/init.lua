@@ -11,6 +11,8 @@ local detect = require("pide.subagents.detect")
 local native = require("pide.subagents.native")
 local provider = require("pide.subagents.provider")
 local registry = require("pide.subagents.registry")
+local util = require("pide.util")
+local workspace_select = require("pide.subagents.workspace_select")
 
 local M = {}
 
@@ -60,6 +62,58 @@ function M.spawn(task_package, opts)
     fallback_notice = selection.fallback_notice,
     requested_provider = selection.requested,
   })
+end
+
+---@param task_packages table[]
+---@param opts? table
+---@return table[]|nil, table|string|nil
+function M.spawn_fanout(task_packages, opts)
+  if type(task_packages) ~= "table" or #task_packages == 0 then
+    return nil, "task_packages must be a non-empty list"
+  end
+  for idx, pkg in ipairs(task_packages) do
+    if type(pkg) ~= "table" then
+      return nil, string.format("task_packages[%d] must be a table", idx)
+    end
+  end
+
+  opts = opts or {}
+  local source_ws, src_err = workspace_select.resolve_source_workspace(opts)
+  if not source_ws then
+    return nil, src_err
+  end
+
+  local runs = {}
+  local errors = {}
+  for idx, pkg in ipairs(task_packages) do
+    local run_opts = vim.tbl_extend("force", {}, opts)
+    run_opts.source_workspace_id = source_ws.id
+    run_opts.run_id = nil
+
+    local run_pkg = pkg
+    local task_ws = type(pkg.workspace) == "table" and pkg.workspace or {}
+    local requested_mode = util.non_empty(task_ws.mode) or workspace_select.WORKSPACE_MODES.WORKTREE
+    if requested_mode == workspace_select.WORKSPACE_MODES.WORKTREE then
+      run_opts.execution_workspace_id = nil
+      if type(pkg.workspace) == "table" and pkg.workspace.ws_id ~= nil then
+        run_pkg = vim.tbl_extend("force", {}, pkg)
+        run_pkg.workspace = vim.tbl_extend("force", {}, pkg.workspace)
+        run_pkg.workspace.ws_id = nil
+      end
+    end
+
+    local run, err = M.spawn(run_pkg, run_opts)
+    if run then
+      table.insert(runs, run)
+    else
+      table.insert(errors, { index = idx, error = err })
+    end
+  end
+
+  if #errors > 0 then
+    return runs, errors
+  end
+  return runs, nil
 end
 
 ---@param run_id string|nil
@@ -199,6 +253,7 @@ function M.reset()
   budget.reset()
   provider.reset()
   registry.reset()
+  workspace_select.reset()
   settings = nil
 end
 

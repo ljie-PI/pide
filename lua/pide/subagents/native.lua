@@ -6,6 +6,7 @@ local process = require("pide.process")
 local registry = require("pide.subagents.registry")
 local util = require("pide.util")
 local workspace = require("pide.workspace")
+local workspace_select = require("pide.subagents.workspace_select")
 
 local M = {}
 
@@ -94,7 +95,17 @@ local function extract_assistant_text(message, fallback_chunks)
   return table.concat(fallback_chunks or {})
 end
 
-local function build_initial_prompt(task_package)
+local function has_prompt_content(task_package)
+  return util.non_empty(task_package.goal) ~= nil
+    or util.non_empty(task_package.completion) ~= nil
+    or util.non_empty(task_package.instructions) ~= nil
+    or util.non_empty(task_package.comment_block) ~= nil
+end
+
+local function build_initial_prompt(task_package, resolution)
+  if not has_prompt_content(task_package) then
+    return nil, "task_package requires goal, completion, instructions, or comment_block"
+  end
   local parts = {}
   local goal = util.non_empty(task_package.goal)
   if goal then
@@ -104,16 +115,14 @@ local function build_initial_prompt(task_package)
   if completion then
     table.insert(parts, "Completion criteria:\n" .. completion)
   end
-  local instructions = util.non_empty(task_package.instructions)
+  local instructions =
+    workspace_select.apply_instruction_constraints(task_package.instructions, resolution)
   if instructions then
     table.insert(parts, "Instructions:\n" .. instructions)
   end
   local comment_block = util.non_empty(task_package.comment_block)
   if comment_block then
     table.insert(parts, comment_block)
-  end
-  if #parts == 0 then
-    return nil, "task_package requires goal, completion, instructions, or comment_block"
   end
   return table.concat(parts, "\n\n"), nil
 end
@@ -146,35 +155,6 @@ local function resolve_model_opts(task_package, opts)
   end
   local agent_cfg = config.get().agent
   return util.non_empty(agent_cfg.model), util.non_empty(agent_cfg.provider)
-end
-
-local function resolve_workspaces(task_package, opts)
-  local exec_id = opts.execution_workspace_id
-    or (type(task_package.workspace) == "table" and task_package.workspace.ws_id)
-    or opts.source_workspace_id
-  local exec_ws
-  if exec_id then
-    exec_ws = workspace.get(exec_id)
-    if not exec_ws then
-      return nil, nil, "unknown execution workspace: " .. tostring(exec_id)
-    end
-  else
-    exec_ws = workspace.current()
-    if not exec_ws then
-      return nil, nil, "no active workspace"
-    end
-  end
-
-  local source_id = opts.source_workspace_id or exec_ws.id
-  if source_id ~= exec_ws.id and not workspace.get(source_id) then
-    return nil, nil, "unknown source workspace: " .. tostring(source_id)
-  end
-
-  if workspace.is_read_only(exec_ws) then
-    return nil, nil, "read_only"
-  end
-
-  return exec_ws, source_id, nil
 end
 
 local function schedule_client_stop(client)
@@ -407,9 +387,9 @@ function M.capabilities()
       interrupt = true,
       resume = false,
       context_modes = { "fresh" },
-      worktree = false,
+      worktree = true,
       tool_whitelist = true,
-      fan_out = false,
+      fan_out = true,
     },
   }
 end
@@ -426,19 +406,23 @@ function M.spawn(task_package, opts, ctx)
   ctx = ctx or {}
   local settings = ctx.settings or config.get().subagents
 
-  local prompt_text, prompt_err = build_initial_prompt(task_package)
-  if not prompt_text then
-    return nil, prompt_err
-  end
-
-  local exec_ws, source_ws_id, ws_err = resolve_workspaces(task_package, opts)
-  if not exec_ws then
-    return nil, ws_err
+  if not has_prompt_content(task_package) then
+    return nil, "task_package requires goal, completion, instructions, or comment_block"
   end
 
   local budget_cfg, budget_err = budget.resolve(opts, settings)
   if not budget_cfg then
     return nil, budget_err
+  end
+
+  local exec_ws, resolution, ws_err = workspace_select.resolve(task_package, opts)
+  if not exec_ws then
+    return nil, ws_err
+  end
+
+  local prompt_text, prompt_err = build_initial_prompt(task_package, resolution)
+  if not prompt_text then
+    return nil, prompt_err
   end
 
   local isolation = build_isolation_opts(task_package, opts, settings)
@@ -494,8 +478,9 @@ function M.spawn(task_package, opts, ctx)
     reason = nil,
     parent_thread_id = opts.parent_thread_id,
     child_thread_id = nil,
-    source_workspace_id = source_ws_id,
+    source_workspace_id = resolution.source_workspace_id,
     execution_workspace_id = exec_ws.id,
+    workspace_resolution = workspace_select.snapshot(resolution),
     depth = tonumber(opts.depth) or 1,
     parent_run_id = opts.parent_run_id,
     session_file = state.sessionFile or client.session_file or stats.sessionFile,
