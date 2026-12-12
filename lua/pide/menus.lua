@@ -2,6 +2,7 @@
 local thread = require("pide.thread")
 local ui = require("pide.ui")
 local util = require("pide.util")
+local workspace = require("pide.workspace")
 
 local M = {}
 
@@ -147,6 +148,207 @@ function M.register_action(spec)
   M.register_item(spec)
 end
 
+local function build_archive_confirm_items(preview)
+  local items = {
+    {
+      header = true,
+      label = string.format(
+        "Active tasks in %s (%s)",
+        preview.ws.name,
+        workspace.format_active_tasks_summary(preview)
+      ),
+    },
+  }
+  for _, th in ipairs(preview.threads or {}) do
+    table.insert(items, {
+      header = true,
+      label = string.format(
+        "Thread: %s [%s]",
+        tostring(th.title or th.id or "unknown"),
+        tostring(th.status or "running")
+      ),
+    })
+  end
+  for _, run in ipairs(preview.subagents or {}) do
+    local role = run.role and (" (" .. tostring(run.role) .. ")") or ""
+    table.insert(items, {
+      header = true,
+      label = string.format(
+        "Subagent: %s%s [%s]",
+        tostring(run.run_id or run.id or "unknown"),
+        role,
+        tostring(run.status or "running")
+      ),
+    })
+  end
+  for _, bg in ipairs(preview.background or {}) do
+    local cmd = bg.command or bg.cmd or bg.id or "unknown"
+    if type(cmd) == "table" then
+      cmd = table.concat(cmd, " ")
+    end
+    table.insert(items, {
+      header = true,
+      label = string.format("Background: %s [%s]", tostring(cmd), tostring(bg.status or "running")),
+    })
+  end
+  table.insert(items, { action = "cancel", label = "Cancel (keep workspace active)" })
+  table.insert(items, { action = "force", label = "Archive anyway (force)" })
+  return items
+end
+
+---@param path? string
+---@return table|nil, string|nil
+function M.workspace_attach(path)
+  local trimmed = type(path) == "string" and vim.trim(path) or ""
+  if trimmed ~= "" then
+    local ws, err = workspace.attach_external(trimmed)
+    if not ws then
+      util.notify("Attach workspace failed: " .. tostring(err), vim.log.levels.WARN)
+      return nil, err
+    end
+    util.notify(
+      string.format("Attached external workspace: %s (%s)", ws.name, ws.branch or "HEAD"),
+      vim.log.levels.INFO
+    )
+    return ws, nil
+  end
+  return ui.floats.open_input({
+    relative = "editor",
+    title = "Attach External Workspace (path)",
+    initial = vim.fn.getcwd(),
+    on_submit = function(text)
+      M.workspace_attach(text)
+    end,
+  }),
+    nil
+end
+
+---@param new_name? string
+---@return table|nil, string|nil
+function M.workspace_rename(new_name)
+  local ws = workspace.current()
+  if not ws then
+    util.notify("No active workspace", vim.log.levels.WARN)
+    return nil, "no active workspace"
+  end
+  local trimmed = type(new_name) == "string" and vim.trim(new_name) or ""
+  if trimmed ~= "" then
+    local renamed, err = workspace.rename(ws.id, trimmed)
+    if not renamed then
+      util.notify("Rename workspace failed: " .. tostring(err), vim.log.levels.WARN)
+      return nil, err
+    end
+    util.notify("Renamed workspace to: " .. renamed.name, vim.log.levels.INFO)
+    return renamed, nil
+  end
+  return ui.floats.open_input({
+    relative = "editor",
+    title = "Rename Workspace",
+    initial = ws.name,
+    on_submit = function(text)
+      M.workspace_rename(text)
+    end,
+  }),
+    nil
+end
+
+---@param opts? { force?: boolean }
+---@return table|nil, string|nil
+function M.workspace_archive(opts)
+  opts = opts or {}
+  local ws = workspace.current()
+  if not ws then
+    util.notify("No active workspace", vim.log.levels.WARN)
+    return nil, "no active workspace"
+  end
+  local preview, prev_err = workspace.preview_archive(ws.id)
+  if not preview then
+    util.notify("Archive workspace failed: " .. tostring(prev_err), vim.log.levels.WARN)
+    return nil, prev_err
+  end
+  if preview.has_active and opts.force ~= true then
+    util.notify(
+      string.format(
+        "Workspace %q has active tasks: %s",
+        ws.name,
+        workspace.format_active_tasks_summary(preview)
+      ),
+      vim.log.levels.WARN
+    )
+    return ui.floats.open_picker({
+      title = "Archive Workspace · Active Tasks",
+      footer = "j/k move · Enter confirm · Esc cancel",
+      items = build_archive_confirm_items(preview),
+      on_select = function(item)
+        if item.action == "force" then
+          M.workspace_archive({ force = true })
+        end
+      end,
+    }),
+      nil
+  end
+
+  if preview.has_active then
+    util.notify(
+      string.format(
+        "Force-archiving %q with active tasks: %s",
+        ws.name,
+        workspace.format_active_tasks_summary(preview)
+      ),
+      vim.log.levels.WARN
+    )
+  end
+  local archived, err = workspace.archive(ws.id, { force = opts.force == true })
+  if not archived then
+    util.notify("Archive workspace failed: " .. tostring(err), vim.log.levels.WARN)
+    return nil, err
+  end
+  util.notify("Archived workspace: " .. archived.name, vim.log.levels.INFO)
+  return archived, nil
+end
+
+---@param query? string
+---@return table|nil, string|nil
+function M.workspace_restore(query)
+  local archived = workspace.list_archived()
+  if #archived == 0 then
+    util.notify("No archived workspaces", vim.log.levels.INFO)
+    return nil, "no archived workspaces"
+  end
+  local target = type(query) == "string" and vim.trim(query) or ""
+  if target ~= "" then
+    local match = workspace.find_archived(target)
+    if not match then
+      util.notify("Archived workspace not found: " .. target, vim.log.levels.WARN)
+      return nil, "archived workspace not found: " .. target
+    end
+    local restored, err = workspace.restore_archived(match.id)
+    if not restored then
+      util.notify("Restore workspace failed: " .. tostring(err), vim.log.levels.WARN)
+      return nil, err
+    end
+    util.notify("Restored workspace: " .. restored.name, vim.log.levels.INFO)
+    return restored, nil
+  end
+
+  local items = {}
+  for _, ws in ipairs(archived) do
+    table.insert(items, {
+      ws_id = ws.id,
+      label = string.format("%s (%s · %s)", ws.name, ws.kind, ws.branch or "HEAD"),
+    })
+  end
+  return ui.floats.open_picker({
+    title = "Restore Archived Workspace",
+    footer = "j/k move · Enter restore · Esc close",
+    items = items,
+    on_select = function(item)
+      M.workspace_restore(item.ws_id)
+    end,
+  }),
+    nil
+end
+
 local function register_default_items()
   local defaults = {
     {
@@ -252,6 +454,42 @@ local function register_default_items()
       order = 40,
       handler = function(ctx)
         ui.open_plan_view({ thread_id = ctx.thread_id })
+      end,
+    },
+    {
+      id = "workspace_attach",
+      label = "Attach External Workspace",
+      group = "workspace",
+      order = 10,
+      handler = function()
+        M.workspace_attach()
+      end,
+    },
+    {
+      id = "workspace_rename",
+      label = "Rename Workspace",
+      group = "workspace",
+      order = 20,
+      handler = function()
+        M.workspace_rename()
+      end,
+    },
+    {
+      id = "workspace_archive",
+      label = "Archive Workspace",
+      group = "workspace",
+      order = 30,
+      handler = function()
+        M.workspace_archive()
+      end,
+    },
+    {
+      id = "workspace_restore",
+      label = "Restore Archived Workspace",
+      group = "workspace",
+      order = 40,
+      handler = function()
+        M.workspace_restore()
       end,
     },
   }

@@ -27,7 +27,8 @@ local function current_ws_id()
     return ws.id
   end
   local last = last_file_ws_by_tab[current_tab()]
-  if last and workspace.get(last) then
+  local cached = last and workspace.get(last) or nil
+  if cached and not cached.archived then
     return last
   end
   return nil
@@ -292,6 +293,18 @@ local function ensure_enabled()
   })
   listener_disposables.add({
     tab_session.on_tab_closed(prune_closed_tabs),
+    workspace.on_event(function(ev)
+      if ev and ev.type == "workspace_archived" and ev.ws_id then
+        for tab, id in pairs(last_file_ws_by_tab) do
+          if id == ev.ws_id then
+            last_file_ws_by_tab[tab] = nil
+          end
+        end
+      end
+      vim.schedule(function()
+        pcall(vim.cmd, "redrawtabline")
+      end)
+    end),
     thread.on_event(function(ev)
       if ev and ev.type == "status_changed" then
         vim.schedule(function()
@@ -539,7 +552,8 @@ function M.active_ws_id()
     return active_tab.ws_id
   end
   local last_file_ws = last_file_ws_by_tab[tab]
-  if last_file_ws and workspace.get(last_file_ws) then
+  local cached = last_file_ws and workspace.get(last_file_ws) or nil
+  if cached and not cached.archived then
     return last_file_ws
   end
   return ws_id
@@ -602,6 +616,45 @@ function M._click_thread_chip(idx)
   end
 end
 
+local function short_base_label(base_ref)
+  if type(base_ref) ~= "string" or base_ref == "" then
+    return nil
+  end
+  if #base_ref == 40 and base_ref:match("^[0-9a-fA-F]+$") then
+    return base_ref:sub(1, 7)
+  end
+  return base_ref
+end
+
+---@param ws table
+---@param st? table
+---@return string
+function M.format_workspace_status(ws, st)
+  local branch = (st and st.branch) or ws.branch or "HEAD"
+  local parts = { util.escape_statusline(ws.name), "·", util.escape_statusline(branch) }
+
+  local base = short_base_label(st and st.base_ref or ws.base_name or ws.base_ref)
+  if base and base ~= branch then
+    table.insert(parts, "(" .. util.escape_statusline(base) .. ")")
+  end
+
+  local ahead = (st and tonumber(st.ahead)) or 0
+  local behind = (st and tonumber(st.behind)) or 0
+  if ahead > 0 and behind > 0 then
+    table.insert(parts, string.format("↑%d/↓%d", ahead, behind))
+  elseif ahead > 0 then
+    table.insert(parts, string.format("↑%d", ahead))
+  elseif behind > 0 then
+    table.insert(parts, string.format("↓%d", behind))
+  end
+
+  if st and st.dirty then
+    table.insert(parts, "*")
+  end
+
+  return table.concat(parts, " ")
+end
+
 ---@return string
 function M.render()
   local ws = workspace.current()
@@ -623,14 +676,13 @@ function M.render()
   local tab_count = #vim.api.nvim_list_tabpages()
   local cur_tab_nr = vim.fn.tabpagenr()
   local tab_indicator = tab_count > 1 and string.format(" [%d/%d]", cur_tab_nr, tab_count) or ""
-  local right_label = ws
-      and string.format(
-        "%s · %s%s",
-        util.escape_statusline(ws.name),
-        util.escape_statusline(ws.branch or "HEAD"),
-        tab_indicator
-      )
-    or ("pide" .. tab_indicator)
+  local right_label
+  if ws then
+    local st = workspace.get_status(ws.id)
+    right_label = M.format_workspace_status(ws, st) .. tab_indicator
+  else
+    right_label = "pide" .. tab_indicator
+  end
 
   return table.concat(left_parts, "") .. "%#TabLineFill#%=" .. "%#TabLine# " .. right_label .. " "
 end

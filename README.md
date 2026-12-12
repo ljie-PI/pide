@@ -80,6 +80,10 @@ workspace.switch(ws.id)
 | `:PideTabNext` | Switch to the next peer tab in the active Workspace. |
 | `:PideTabPrev` | Switch to the previous peer tab in the active Workspace. |
 | `:PideTab <n>` | Switch to peer tab `<n>` in the active Workspace. |
+| `:PideWorkspaceAttach [path]` | Attach an existing Git worktree or repository as an External Workspace (prompts for `[path]` when omitted). |
+| `:PideWorkspaceRename [name]` | Rename the active Workspace display name without moving its directory (prompts when `[name]` is omitted). |
+| `:PideWorkspaceArchive[!]` | Archive the active Workspace and hide its tab; displays active tasks for confirmation unless `!` is passed. |
+| `:PideWorkspaceRestore [id\|name]` | Restore an archived Workspace by id, display name, or interactive picker. |
 
 ## Keymaps
 
