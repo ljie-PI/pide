@@ -200,7 +200,7 @@
 | L0 | `lua/pide/transport_pi.lua` | 从 `thread/` 下沉的 Pi RPC 传输与 client（含多播订阅） |
 | subagents | `init.lua` / `provider.lua` / `native.lua` / `budget.lua` / `runs.lua` / `registry.lua` | 门面、provider 契约、native 实现、预算监管、run 持久化与对账、活跃 run 注册表 |
 | background | `init.lua` / `runner.lua` / `registry.lua` / `log.lua` | 门面、进程启停、任务注册与只读查询、有界日志 |
-| thread | `adopt.lua` / `plan.lua` / `plan_patch.lua` / `commit.lua` | run ⇄ 子 thread adopt、plan 模型与校验、结构化 patch 应用与 CAS、分步提交归属证明；`queue.lua` 扩展 `enqueue_system` |
+| thread | `run_binding.lua` / `adopt.lua` / `plan.lua` / `plan_patch.lua` / `commit.lua` | `run_id ↔ thread_id ↔ client` 双向绑定表与单写入方命令门控、run ⇄ 子 thread adopt、plan 模型与校验、结构化 patch 应用与 CAS、分步提交归属证明；`queue.lua` 扩展 `enqueue_system` |
 | review | `refs.lua` / `run.lua` / `reviewer.lua` | ref↔ref diff 与 blob 只读 buffer、ReviewRun / Finding 与持久化、审查编排与 blast radius（B2-8/B2-9，避免 `review/init.lua` 与 `run.lua` 过重） |
 | merge | `lineage.lua` / `sources.lua` | session JSONL 谱系解析、`MergeSourceRef` 与谱系分组 |
 | pr | `init.lua` / `preflight.lua` / `body.lua` / `preview.lua` / `gh.lua` | PR 编排；rank 50 封闭域，门面 `pide.pr`（见 D28） |
@@ -332,13 +332,19 @@ thread.enqueue_system(thread_id, payload)  -- payload: { kind, text, source, evi
 ### 5. thread 域新增 API（B0-1 / B2-3 / B2-5 / D19 / D27）
 
 ```lua
-thread.adopt_run(run_id, opts)   -- opts: { parent_thread_id, fork_entry_id?, entry_lineage? } → thread|nil, err；创建子 thread（origin = "subagent"）并写 run_id
-thread.run_binding(run_id)       -- → thread_id|nil（run_id ↔ thread_id ↔ client 绑定表查询）
+thread.bind_run(run_id, thread_id, opts) -- opts?: { client?: table, controller?: PideRunController } → PideRunBindingInfo|nil, err；建立 run_id ↔ thread_id ↔ client 绑定并在传入新 client 时挂接到 Runtime
+thread.unbind_run(run_id)                -- → boolean；解除绑定并交还 thread 命令写入权
+thread.run_binding(run_id)               -- → thread_id|nil, PideRunBindingInfo|nil
+thread.binding_for_thread(thread_id)     -- → run_id|nil, PideRunBindingInfo|nil
+thread.binding_for_client(client)        -- → run_id|nil, PideRunBindingInfo|nil
+thread.abort(thread_id)                  -- → { aborted: true }|nil, PideRunGateError|string|nil（取消当前 turn、不排空用户队列；run 活跃期间受命令门控）
+thread.adopt_run(run_id, opts)           -- opts: { parent_thread_id, fork_entry_id?, entry_lineage? } → thread|nil, err；创建子 thread（origin = "subagent"）并写 run_id
 thread.enqueue_system(thread_id, payload)
-thread.workspace_busy(ws_id)     -- → boolean, reason|nil；reason ∈ background_task | subagent_run | active_thread | user_edit | external_change | unknown_write_set
+thread.workspace_busy(ws_id)             -- → boolean, reason|nil；reason ∈ background_task | subagent_run | active_thread | user_edit | external_change | unknown_write_set
 ```
 
-- 绑定表由 thread 域维护，run 结束、client 退出与重启对账时清理（结构与存放位置定稿：B0-1）。
+- 绑定表位于 `lua/pide/thread/run_binding.lua`，维护 `by_run` / `by_thread` / `by_client` 三张互斥内存索引表（以 `client.id` 或 client 引用为键），对外返回 `PideRunBindingInfo = { run_id, thread_id, client }` 快照；绑定时订阅 `client` 的 `on_exit` 事件，在 `unbind_run`、client 退出、`thread.reset()` 与重启对账时清理。
+- run 活跃期间由 `run_binding.gate` 门控用户写入入口：`send` 按模式路由到 `controller.prompt` / `steer` / `follow_up`，`withdraw_queue_item` / `abort` / `stop` / `interrupt` / `compact` / `set_model` / `set_thinking` 路由到 `controller` 同名处理器；未提供对应处理器时返回 `PideRunGateError = { code = "run_active", run_id, thread_id, command, message }`。
 - `workspace_busy` 只固定返回形状；用户编辑、外部进程变化与未知写集合的检测手段定稿：B3-3。
 
 ### 6. background 门面（rank 12）与 `background.json`（B3-6）

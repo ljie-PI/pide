@@ -9,7 +9,7 @@ local function with_workspace(prefix, fn)
     prefix = prefix or "thread",
     files = { ["app.lua"] = { "initial" } },
   }, function(ctx)
-    fn(ctx.ws, ctx.repo, ctx.run_dir, ctx.on_cleanup)
+    fn(ctx.ws, ctx.repo, ctx.run_dir, ctx.on_cleanup, ctx)
   end)
 end
 
@@ -126,6 +126,24 @@ test("unviewed background thread marks unread on completion and set_viewed retur
 
     assert(thread.set_viewed(th.id, true))
     assert(th.status == "idle")
+  end)
+end)
+
+test("abort stops an unbound running thread while keeping user queues intact", function()
+  with_workspace("th-abort", function(ws)
+    local thread = require("pide.thread")
+    local th = assert(thread.create({ ws_id = ws.id, title = "Abort" }))
+
+    assert(thread.send(th.id, "HOLD:abort"))
+    assert(th.status == "running")
+    assert(thread.send(th.id, { text = "queued follow-up" }))
+    assert(#th.queue.follow_up == 1)
+
+    local res, err = thread.abort(th.id)
+    assert(err == nil and type(res) == "table" and res.aborted == true)
+    assert(th.status == "idle")
+    assert(#th.queue.follow_up == 1 and th.queue.follow_up[1].text == "queued follow-up")
+    assert(#th.queue.steering == 0 and th.composer_draft == "")
   end)
 end)
 
@@ -740,6 +758,269 @@ test(
     end)
   end
 )
+
+test(
+  "run-bound client fans out concurrently to transcript, budget stats observer, and run stop",
+  function()
+    with_workspace("th-multicast-run", function(ws, _, _, on_cleanup, ctx)
+      local agent = require("pide.transport_pi")
+      local thread = require("pide.thread")
+
+      local th = assert(thread.create({ ws_id = ws.id, title = "SubagentRun" }))
+      local client = assert(agent.spawn({
+        command = ctx.cmd,
+        cwd = ws.root,
+        session_dir = ws.root .. "/.pide/sessions",
+      }))
+      on_cleanup("stop run client", function()
+        if client:is_alive() then
+          client:stop({ grace_ms = 50, term_ms = 100 })
+        end
+      end)
+
+      local stats = { input = 0, output = 0, turns = 0 }
+      local stopped_by_observer = false
+      local exit_observed = false
+
+      -- Register observers BEFORE binding so Runtime:attach_client must subscribe, not overwrite.
+      local unsub_budget = client:subscribe(function(ev)
+        if ev.type == "message_end" and type(ev.message) == "table" and ev.message.usage then
+          stats.input = stats.input + (ev.message.usage.input or 0)
+          stats.output = stats.output + (ev.message.usage.output or 0)
+        elseif ev.type == "turn_end" then
+          stats.turns = stats.turns + 1
+        end
+      end)
+
+      local unsub_stopper
+      unsub_stopper = client:subscribe({
+        on_event = function(ev)
+          if
+            not stopped_by_observer
+            and ev.type == "message_update"
+            and ev.assistantMessageEvent
+            and ev.assistantMessageEvent.delta == "holding"
+          then
+            stopped_by_observer = true
+            thread.unbind_run("run-concurrent")
+            client:stop({ grace_ms = 50, term_ms = 100 })
+          end
+        end,
+        on_exit = function()
+          exit_observed = true
+        end,
+      })
+
+      assert(client:call_sync("get_state", 3000))
+      assert(thread.bind_run("run-concurrent", th.id, { client = client }))
+
+      assert(client:call_sync("prompt", 3000, "first step"))
+      assert(vim.wait(3000, function()
+        return th.status == "idle" and #th.messages == 2 and stats.turns == 1
+      end))
+      assert(th.messages[2].text == "echo:first step")
+      assert(stats.input == 10 and stats.output == 5)
+
+      assert(client:call_sync("prompt", 3000, "HOLD:trigger-stop"))
+      assert(vim.wait(3000, function()
+        return stopped_by_observer and exit_observed and thread.run_binding("run-concurrent") == nil
+      end))
+      assert(not client:is_alive())
+
+      unsub_budget()
+      unsub_stopper()
+    end)
+  end
+)
+
+local function spawn_ready_client(ws, on_cleanup, ctx)
+  local agent = require("pide.transport_pi")
+  local client = assert(agent.spawn({
+    command = ctx.cmd,
+    cwd = ws.root,
+    session_dir = ws.root .. "/.pide/sessions",
+  }))
+  on_cleanup("stop test client", function()
+    if client:is_alive() then
+      client:stop({ grace_ms = 50, term_ms = 100 })
+    end
+  end)
+  assert(client:call_sync("get_state", 3000))
+  return client
+end
+
+test(
+  "run binding tracks bidirectional lookups and enforces run, thread, and client uniqueness",
+  function()
+    with_workspace("th-run-unique", function(ws, _, _, on_cleanup, ctx)
+      local thread = require("pide.thread")
+
+      local th = assert(thread.create({ ws_id = ws.id, title = "Bound" }))
+      local other = assert(thread.create({ ws_id = ws.id, title = "Other" }))
+      local client = spawn_ready_client(ws, on_cleanup, ctx)
+
+      local bound = assert(thread.bind_run("run-1", th.id, { client = client }))
+      assert(bound.run_id == "run-1" and bound.thread_id == th.id and bound.client == client)
+
+      local bound_tid, info = thread.run_binding("run-1")
+      assert(bound_tid == th.id and info.client == client)
+      assert(thread.binding_for_thread(th.id) == "run-1")
+      assert(thread.binding_for_client(client) == "run-1")
+
+      assert(thread.bind_run("run-1", other.id) == nil)
+      assert(thread.bind_run("run-dup", th.id) == nil)
+      assert(thread.bind_run("run-dup", other.id, { client = client }) == nil)
+    end)
+  end
+)
+
+test("run binding rejects unhandled user commands with structured run_active errors", function()
+  with_workspace("th-run-reject", function(ws, _, _, on_cleanup, ctx)
+    local thread = require("pide.thread")
+
+    local th = assert(thread.create({ ws_id = ws.id, title = "Gated" }))
+    local client = spawn_ready_client(ws, on_cleanup, ctx)
+    assert(thread.bind_run("run-1", th.id, { client = client }))
+
+    local p_res, p_err = thread.send(th.id, "blocked prompt")
+    assert(
+      p_res == nil
+        and type(p_err) == "table"
+        and p_err.code == "run_active"
+        and p_err.run_id == "run-1"
+        and p_err.thread_id == th.id
+        and p_err.command == "prompt"
+        and tostring(p_err):find("run-1", 1, true)
+    )
+
+    local f_res, f_err = thread.send(th.id, "blocked follow_up", { mode = "follow_up" })
+    assert(f_res == nil and f_err.code == "run_active" and f_err.command == "follow_up")
+
+    local a_res, a_err = thread.abort(th.id)
+    assert(a_res == nil and a_err.code == "run_active" and a_err.command == "abort")
+
+    local c_res, c_err = thread.compact(th.id)
+    assert(c_res == nil and c_err.code == "run_active" and c_err.command == "compact")
+
+    local t_ok, t_err = thread.set_thinking(th.id, "high")
+    assert(t_ok == false and t_err.code == "run_active" and t_err.command == "set_thinking")
+  end)
+end)
+
+test("run binding routes handled commands to controller without mutating thread queues", function()
+  with_workspace("th-run-route", function(ws, _, _, on_cleanup, ctx)
+    local thread = require("pide.thread")
+
+    local th = assert(thread.create({ ws_id = ws.id, title = "Routed" }))
+    local client = spawn_ready_client(ws, on_cleanup, ctx)
+
+    local routed = {}
+    assert(thread.bind_run("run-1", th.id, {
+      client = client,
+      controller = {
+        steer = function(payload)
+          table.insert(routed, { cmd = "steer", text = payload.text })
+          return { routed = true, lane = "steering" }
+        end,
+        stop = function()
+          table.insert(routed, { cmd = "stop" })
+          return { stopped = true }
+        end,
+        set_thinking = function(args)
+          table.insert(routed, { cmd = "set_thinking", level = args[1] })
+          return true
+        end,
+      },
+    }))
+
+    local steer_res = assert(thread.send(th.id, "focus on tests", { steer = true }))
+    assert(steer_res.routed == true and #th.queue.steering == 0)
+    local stop_res = assert(thread.stop(th.id))
+    assert(stop_res.stopped == true and client:is_alive())
+    local thinking_ok, thinking_err = thread.set_thinking(th.id, "high")
+    assert(thinking_ok == true and thinking_err == nil)
+    assert(
+      #routed == 3
+        and routed[1].cmd == "steer"
+        and routed[2].cmd == "stop"
+        and routed[3].cmd == "set_thinking"
+        and routed[3].level == "high"
+    )
+  end)
+end)
+
+test("unbinding a run clears lookups and hands client ownership back to the thread", function()
+  with_workspace("th-run-unbind", function(ws, _, _, on_cleanup, ctx)
+    local thread = require("pide.thread")
+
+    local th = assert(thread.create({ ws_id = ws.id, title = "Handback" }))
+    local client = spawn_ready_client(ws, on_cleanup, ctx)
+
+    assert(thread.bind_run("run-1", th.id, { client = client }))
+    assert(thread.unbind_run("run-1") == true)
+    assert(thread.unbind_run("run-1") == false)
+    assert(thread.run_binding("run-1") == nil)
+    assert(thread.binding_for_thread(th.id) == nil)
+    assert(thread.binding_for_client(client) == nil)
+
+    local handed = assert(thread.send(th.id, "after handback"))
+    assert(handed.immediate == true)
+    assert(vim.wait(3000, function()
+      return th.status == "idle" and #th.messages == 2
+    end))
+    assert(th.messages[2].text == "echo:after handback")
+  end)
+end)
+
+test("replacing a thread client isolates the new run binding when the old client exits", function()
+  with_workspace("th-run-replace", function(ws, _, _, on_cleanup, ctx)
+    local thread = require("pide.thread")
+
+    local th = assert(thread.create({ ws_id = ws.id, title = "Replace" }))
+    local client1 = spawn_ready_client(ws, on_cleanup, ctx)
+    local client2 = spawn_ready_client(ws, on_cleanup, ctx)
+
+    assert(thread.bind_run("run-1", th.id, { client = client1 }))
+    assert(thread.unbind_run("run-1") == true)
+    assert(thread.bind_run("run-2", th.id, { client = client2 }))
+    assert(thread.run_binding("run-2") == th.id)
+
+    local old_exited = false
+    client1:subscribe({
+      on_exit = function()
+        old_exited = true
+      end,
+    })
+    client1:stop({ grace_ms = 50, term_ms = 100 })
+    assert(vim.wait(3000, function()
+      return old_exited
+    end))
+    assert(thread.run_binding("run-2") == th.id and client2:is_alive())
+  end)
+end)
+
+test("bound client exit clears the run binding and lets the thread resume sending", function()
+  with_workspace("th-run-exit", function(ws, _, _, on_cleanup, ctx)
+    local thread = require("pide.thread")
+
+    local th = assert(thread.create({ ws_id = ws.id, title = "ExitCleanup" }))
+    local client = spawn_ready_client(ws, on_cleanup, ctx)
+
+    assert(thread.bind_run("run-exit", th.id, { client = client }))
+    client:stop({ grace_ms = 50, term_ms = 100 })
+    assert(vim.wait(3000, function()
+      return thread.run_binding("run-exit") == nil
+    end))
+    assert(thread.binding_for_thread(th.id) == nil)
+    assert(thread.binding_for_client(client) == nil)
+
+    assert(thread.send(th.id, "after exit"))
+    assert(vim.wait(3000, function()
+      return th.status == "idle" and #th.messages == 2
+    end))
+    assert(th.messages[2].text == "echo:after exit")
+  end)
+end)
 
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)
