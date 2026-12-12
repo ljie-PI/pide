@@ -1020,6 +1020,372 @@ test("more menu registers and opens Review scope picker", function()
   end)
 end)
 
+test(
+  "review finding builds valid PideTaskPackage and routes through unified ui.open_subagent_create",
+  function()
+    with_workspace("rev-subagent-pkg", function(ws, repo)
+      local review = require("pide.review")
+      local thread = require("pide.thread")
+      local ui = require("pide.ui")
+
+      local sha_a = git(repo, "rev-parse", "HEAD")
+      vim.fn.writefile(
+        { "local a = 1", "local b = 42", "local c = 3", "return a + b + c" },
+        repo .. "/app.lua"
+      )
+      git(repo, "add", "app.lua")
+      git(repo, "commit", "-m", "commit B")
+      local sha_b = git(repo, "rev-parse", "HEAD")
+
+      local parent = assert(thread.create({ ws_id = ws.id, title = "ReviewParent" }))
+      local run = assert(review.create_review_run({
+        ws_id = ws.id,
+        thread_id = parent.id,
+        requirement = {
+          kind = "issue",
+          ref = "#166",
+          path = "doc/plans/phase2.md",
+          revision = "r2",
+        },
+        scope = { kind = "refs", base_ref = sha_a, head_ref = sha_b },
+        axes = { standards = true, spec = true },
+      }))
+      local finding = assert(review.add_finding(run.review_run_id, {
+        comment_id = "C-12",
+        file = "app.lua",
+        side = "modified",
+        range = { start_line = 2, end_line = 3 },
+        severity = "must_fix",
+        evidence = {
+          kind = "file_line",
+          ref = "app.lua:2-3",
+          text = "local b = 42\nlocal c = 3",
+        },
+        summary = "Validate numeric bounds before sum",
+      }))
+
+      local create_opts, opts_err =
+        review.build_finding_subagent_opts(ws.id, run.review_run_id, finding.finding_id)
+      assert(create_opts ~= nil and opts_err == nil, tostring(opts_err))
+      assert(create_opts.parent_thread_id == parent.id)
+      assert(create_opts.source_workspace_id == ws.id)
+      assert(vim.deep_equal(create_opts.files, { "app.lua" }))
+      assert(create_opts.source.kind == "review_finding")
+      assert(create_opts.source.review_run_id == run.review_run_id)
+      assert(create_opts.source.finding_id == finding.finding_id)
+      assert(create_opts.source.comment_id == "C-12")
+
+      local pkg, pkg_err = ui.build_task_package(create_opts.task)
+      assert(pkg ~= nil and pkg_err == nil, tostring(pkg_err))
+      assert(pkg.role == "worker")
+      assert(pkg.context_mode == "fresh")
+      assert(pkg.goal:find("[must_fix]", 1, true))
+      assert(pkg.goal:find("app.lua:2-3", 1, true))
+      assert(pkg.goal:find("Validate numeric bounds before sum", 1, true))
+      assert(pkg.instructions:find(run.review_run_id, 1, true))
+      assert(pkg.instructions:find(finding.finding_id, 1, true))
+      assert(pkg.instructions:find("app.lua:2-3", 1, true))
+      assert(pkg.instructions:find("local b = 42", 1, true))
+      assert(vim.deep_equal(pkg.comment_ids, { "C-12" }))
+      assert(#pkg.attachments >= 2)
+      assert(pkg.attachments[1].kind == "artifact")
+      assert(pkg.attachments[1].id == finding.finding_id)
+      assert(pkg.attachments[1].path == "app.lua")
+      assert(pkg.attachments[1].note:find("review_run_id=" .. run.review_run_id, 1, true))
+      assert(pkg.attachments[1].note:find("severity=must_fix", 1, true))
+      assert(pkg.attachments[2].kind == "comment" and pkg.attachments[2].id == "C-12")
+
+      local form, form_err =
+        review.dispatch_finding_subagent(ws.id, run.review_run_id, finding.finding_id)
+      assert(form ~= nil and form_err == nil, tostring(form_err))
+      assert(form.is_open())
+      local state = form.get_state()
+      assert(state.role == "worker")
+      assert(state.goal == pkg.goal)
+      assert(vim.deep_equal(state.comment_ids, { "C-12" }))
+      assert(#state.attachments == #pkg.attachments)
+      form.cancel()
+      assert(not form.is_open())
+    end)
+  end
+)
+
+test(
+  "dispatching finding subagent persists traceability, reverse lookup, and restores across restart",
+  function()
+    with_workspace("rev-subagent-trace", function(ws1, repo, ctx)
+      local review = require("pide.review")
+      local subagents = require("pide.subagents")
+      local thread = require("pide.thread")
+
+      local sha_a = git(repo, "rev-parse", "HEAD")
+      vim.fn.writefile(
+        { "local a = 1", "local b = 77", "local c = 3", "return a + b + c" },
+        repo .. "/app.lua"
+      )
+      git(repo, "add", "app.lua")
+      git(repo, "commit", "-m", "commit B")
+      local sha_b = git(repo, "rev-parse", "HEAD")
+
+      local parent = assert(thread.create({ ws_id = ws1.id, title = "ReviewOrigin" }))
+      local run = assert(review.create_review_run({
+        ws_id = ws1.id,
+        thread_id = parent.id,
+        run_id = "reviewer-run-1",
+        axes = { standards = true, spec = false },
+        scope = { kind = "refs", base_ref = sha_a, head_ref = sha_b },
+      }))
+      local finding = assert(review.add_finding(run.review_run_id, {
+        file = "app.lua",
+        side = "modified",
+        range = { start_line = 2, end_line = 2 },
+        severity = "should_fix",
+        evidence = { kind = "file_line", ref = "app.lua:2", text = "local b = 77" },
+        summary = "Avoid magic constant 77",
+      }))
+
+      local form1 = assert(
+        review.dispatch_finding_subagent(
+          ws1.id,
+          run.review_run_id,
+          finding.finding_id,
+          { workspace = { mode = "current", ws_id = ws1.id } }
+        )
+      )
+      local res1, err1 = form1.submit()
+      assert(res1 ~= nil and err1 == nil, tostring(err1))
+      assert(res1.run ~= nil and res1.thread ~= nil)
+      assert(res1.finding ~= nil and res1.dispatch_err == nil)
+
+      local form2 = assert(
+        review.dispatch_finding_subagent(
+          ws1.id,
+          run.review_run_id,
+          finding.finding_id,
+          { workspace = { mode = "current", ws_id = ws1.id } }
+        )
+      )
+      local res2, err2 = form2.submit()
+      assert(res2 ~= nil and err2 == nil, tostring(err2))
+      assert(res2.run.run_id ~= res1.run.run_id)
+
+      subagents.stop_all()
+
+      local dispatches =
+        review.get_finding_dispatches(ws1.id, run.review_run_id, finding.finding_id)
+      assert(#dispatches == 2)
+      assert(dispatches[1].run_id == res1.run.run_id)
+      assert(dispatches[1].thread_id == res1.thread.id)
+      assert(dispatches[2].run_id == res2.run.run_id)
+      assert(dispatches[2].thread_id == res2.thread.id)
+
+      local by_run1 = assert(review.find_by_run_id(ws1.id, res1.run.run_id))
+      assert(by_run1.kind == "finding_dispatch")
+      assert(by_run1.review_run.review_run_id == run.review_run_id)
+      assert(by_run1.finding.finding_id == finding.finding_id)
+      assert(by_run1.dispatch.thread_id == res1.thread.id)
+
+      local by_run2 = assert(review.find_by_run_id(ws1.id, res2.run.run_id))
+      assert(by_run2.kind == "finding_dispatch")
+      assert(by_run2.finding.finding_id == finding.finding_id)
+      assert(by_run2.dispatch.thread_id == res2.thread.id)
+
+      local by_reviewer = assert(review.find_by_run_id(ws1.id, "reviewer-run-1"))
+      assert(by_reviewer.kind == "reviewer_run")
+      assert(by_reviewer.review_run.review_run_id == run.review_run_id)
+
+      local disk_raw = table.concat(vim.fn.readfile(repo .. "/.pide/reviews.json"), "\n")
+      local disk = vim.json.decode(disk_raw)
+      local disk_f = disk.findings[finding.finding_id]
+      assert(disk_f.dispatched_run_id == res2.run.run_id)
+      assert(disk_f.dispatched_thread_id == res2.thread.id)
+      assert(type(disk_f.dispatched_at) == "number")
+      assert(#disk_f.dispatched_runs == 2)
+
+      ctx.restart()
+      local review2 = require("pide.review")
+      local workspace2 = require("pide.workspace")
+      local ws2 = assert(workspace2.open_default(repo, { silent = true }))
+
+      local restored_dispatches =
+        review2.get_finding_dispatches(ws2.id, run.review_run_id, finding.finding_id)
+      assert(#restored_dispatches == 2)
+      assert(restored_dispatches[1].run_id == res1.run.run_id)
+      assert(restored_dispatches[2].run_id == res2.run.run_id)
+
+      local restored_lookup = assert(review2.find_by_run_id(ws2.id, res1.run.run_id))
+      assert(restored_lookup.kind == "finding_dispatch")
+      assert(restored_lookup.review_run.review_run_id == run.review_run_id)
+      assert(restored_lookup.finding.finding_id == finding.finding_id)
+      assert(restored_lookup.dispatch.thread_id == res1.thread.id)
+
+      local restored_reviewer = assert(review2.find_by_run_id(ws2.id, "reviewer-run-1"))
+      assert(restored_reviewer.kind == "reviewer_run")
+      assert(restored_reviewer.review_run.review_run_id == run.review_run_id)
+    end)
+  end
+)
+
+test(
+  "finding subagent dispatch surfaces in findings picker, Comment Dock, and :PideReview",
+  function()
+    with_workspace("rev-subagent-ui", function(ws, repo)
+      local comments = require("pide.comments")
+      local review = require("pide.review")
+      local thread = require("pide.thread")
+      local ui = require("pide.ui")
+
+      local sha_a = git(repo, "rev-parse", "HEAD")
+      vim.fn.writefile(
+        { "local a = 1", "local b = 77", "local c = 3", "return a + b + c" },
+        repo .. "/app.lua"
+      )
+      git(repo, "add", "app.lua")
+      git(repo, "commit", "-m", "commit B")
+      local sha_b = git(repo, "rev-parse", "HEAD")
+
+      local parent = assert(thread.create({ ws_id = ws.id, title = "ReviewOrigin" }))
+      local run = assert(review.create_review_run({
+        ws_id = ws.id,
+        thread_id = parent.id,
+        axes = { standards = true, spec = false },
+        scope = { kind = "refs", base_ref = sha_a, head_ref = sha_b },
+      }))
+      local linked_comment = assert(comments.create_comment({
+        ws_id = ws.id,
+        file = "app.lua",
+        source_type = "diff",
+        side = "modified",
+        base_ref = sha_a,
+        target_ref = sha_b,
+        start_line = 2,
+        end_line = 2,
+        text = "Avoid magic constant 77",
+        review_run_id = run.review_run_id,
+        origin = "reviewer",
+      }))
+      local finding = assert(review.add_finding(run.review_run_id, {
+        comment_id = linked_comment.id,
+        file = "app.lua",
+        side = "modified",
+        range = { start_line = 2, end_line = 2 },
+        severity = "should_fix",
+        evidence = { kind = "file_line", ref = "app.lua:2", text = "local b = 77" },
+        summary = "Avoid magic constant 77",
+      }))
+
+      assert(review.record_finding_dispatch(ws.id, run.review_run_id, finding.finding_id, {
+        run_id = "subrun-1",
+        thread_id = "thread-first-001",
+        role = "worker",
+      }))
+      assert(review.record_finding_dispatch(ws.id, run.review_run_id, finding.finding_id, {
+        run_id = "subrun-2",
+        thread_id = "thread-second-002",
+        role = "worker",
+      }))
+
+      local picker = assert(review.open_findings_picker({ ws_id = ws.id }))
+      local picker_text = table.concat(vim.api.nvim_buf_get_lines(picker.buf, 0, -1, false), "\n")
+      assert(picker_text:find("run:subrun-2", 1, true))
+      assert(picker_text:find("th:thread-second-002", 1, true))
+      assert(picker_text:find("(+1)", 1, true))
+      picker.close()
+
+      local badge = assert(review.format_comment_dispatch_badge(linked_comment))
+      assert(badge:find("run:subrun-2", 1, true))
+      assert(badge:find("th:thread-second-002", 1, true))
+      assert(badge:find("(+1)", 1, true))
+
+      local dock_st = assert(comments.open_dock())
+      local dock_text = table.concat(vim.api.nvim_buf_get_lines(dock_st.buf, 0, -1, false), "\n")
+      assert(dock_text:find("Subagent: th:thread-sec", 1, true))
+      vim.api.nvim_set_current_win(dock_st.win)
+      vim.api.nvim_feedkeys("a", "tx", false)
+      local dock_float = assert(ui.floats.active_floats()[1])
+      assert(dock_float.get_state().goal:find("Avoid magic constant 77", 1, true))
+      dock_float.close()
+      comments.close_dock()
+
+      review.set_columns_override(140)
+      local snap = assert(review.open({
+        ws_id = ws.id,
+        scope = { kind = "refs", base_ref = sha_a, head_ref = sha_b },
+        silent = true,
+      }))
+      vim.api.nvim_set_current_win(snap.mod_win)
+      vim.api.nvim_win_set_cursor(snap.mod_win, { 2, 0 })
+      vim.api.nvim_feedkeys("a", "tx", false)
+      local rev_float = assert(ui.floats.active_floats()[1])
+      assert(rev_float.get_state().goal:find("Avoid magic constant 77", 1, true))
+      rev_float.close()
+      review.close()
+    end)
+  end
+)
+
+test("read-only workspace guard prevents persisting finding dispatch records", function()
+  with_workspace("rev-subagent-readonly", function(ws, repo)
+    local review = require("pide.review")
+
+    local run = assert(review.create_review_run({
+      ws_id = ws.id,
+      thread_id = "th-ro",
+      axes = { standards = true, spec = false },
+    }))
+    local finding = assert(review.add_finding(run.review_run_id, {
+      file = "app.lua",
+      range = { start_line = 1, end_line = 1 },
+      severity = "nit",
+      evidence = { kind = "file_line", ref = "app.lua:1" },
+      summary = "Prefer explicit return",
+    }))
+
+    local before_raw = table.concat(vim.fn.readfile(repo .. "/.pide/reviews.json"), "\n")
+
+    ws.read_only = true
+    local ro_rec, ro_rec_err =
+      review.record_finding_dispatch(ws.id, run.review_run_id, finding.finding_id, {
+        run_id = "run-blocked",
+        thread_id = "th-blocked",
+        role = "worker",
+      })
+    assert(ro_rec == nil and ro_rec_err == "workspace is read-only")
+
+    local ro_form, ro_form_err = review.dispatch_finding_subagent(
+      ws.id,
+      run.review_run_id,
+      finding.finding_id,
+      { silent = true }
+    )
+    assert(ro_form == nil and ro_form_err == "workspace is read-only")
+
+    local create_opts = assert(
+      review.build_finding_subagent_opts(
+        ws.id,
+        run.review_run_id,
+        finding.finding_id,
+        { silent = true }
+      )
+    )
+    local synthetic_result = {
+      run = { run_id = "run-callback-blocked", role = "worker" },
+      thread = { id = "th-callback-blocked" },
+      task_package = create_opts.task,
+    }
+    create_opts.on_spawn(synthetic_result)
+    assert(synthetic_result.finding == nil)
+    assert(synthetic_result.dispatch_err == "workspace is read-only")
+
+    assert(#review.get_finding_dispatches(ws.id, run.review_run_id, finding.finding_id) == 0)
+    assert(review.find_by_run_id(ws.id, "run-blocked") == nil)
+    assert(review.find_by_run_id(ws.id, "run-callback-blocked") == nil)
+    assert(table.concat(vim.fn.readfile(repo .. "/.pide/reviews.json"), "\n") == before_raw)
+
+    ws.read_only = false
+  end)
+end)
+
 local ok_all = true
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)

@@ -68,6 +68,12 @@ local function configure_comments()
     open_review_comment = function(c)
       return require("pide.review").open_for_comment(c)
     end,
+    dispatch_review_comment = function(c)
+      return require("pide.review").dispatch_comment_finding_subagent(c)
+    end,
+    format_review_badge = function(c)
+      return require("pide.review").format_comment_dispatch_badge(c)
+    end,
   })
 end
 

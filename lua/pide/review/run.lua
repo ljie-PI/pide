@@ -452,4 +452,195 @@ function M.list_findings(review_run_id_or_opts, ws_id)
   return out
 end
 
+---@param finding_id string
+---@param ws_id? string
+---@return PideFinding|nil
+function M.get_finding(finding_id, ws_id)
+  local finding = run_store.find_finding_location(finding_id, ws_id)
+  return finding and vim.deepcopy(finding) or nil
+end
+
+---@param comment_id string
+---@param ws_id? string
+---@param review_run_id? string
+---@return PideFinding|nil, PideReviewRun|nil, string|nil
+function M.find_finding_by_comment_id(comment_id, ws_id, review_run_id)
+  local cid = trim_non_empty(comment_id)
+  if not cid then
+    return nil, nil, nil
+  end
+  local expected_run_id = trim_non_empty(review_run_id)
+  for _, item in ipairs(run_store.iter_stores(ws_id)) do
+    local st = item.store
+    for _, fid in ipairs(st.finding_order) do
+      local f = st.findings[fid]
+      if
+        f
+        and f.comment_id == cid
+        and (not expected_run_id or f.review_run_id == expected_run_id)
+      then
+        local run = st.runs[f.review_run_id]
+        return vim.deepcopy(f), run and vim.deepcopy(run) or nil, item.ws_id
+      end
+    end
+  end
+  return nil, nil, nil
+end
+
+---@param ws_id string|nil
+---@param review_run_id string
+---@param finding_id string
+---@param dispatch table
+---@return PideFinding|nil, string|nil
+function M.record_finding_dispatch(ws_id, review_run_id, finding_id, dispatch)
+  local run, st, found_ws_id = run_store.find_run_location(review_run_id, ws_id)
+  if not run or not st then
+    return nil, "unknown review run: " .. tostring(review_run_id)
+  end
+
+  local ws = workspace.get(found_ws_id)
+  if not ws then
+    return nil, "unknown workspace: " .. tostring(found_ws_id)
+  end
+  if workspace.is_read_only(ws) then
+    return nil, "workspace is read-only"
+  end
+
+  local existing = st.findings[finding_id]
+  if not existing or existing.review_run_id ~= run.review_run_id then
+    return nil, "unknown finding: " .. tostring(finding_id)
+  end
+
+  local entry, entry_err = run_store.validate_dispatch(dispatch)
+  if not entry then
+    return nil, entry_err
+  end
+
+  local next_finding = vim.deepcopy(existing)
+  local runs = type(next_finding.dispatched_runs) == "table" and next_finding.dispatched_runs or {}
+  local replaced = false
+  for i, prev in ipairs(runs) do
+    if prev.run_id == entry.run_id then
+      runs[i] = {
+        run_id = entry.run_id,
+        thread_id = entry.thread_id or prev.thread_id,
+        role = entry.role or prev.role,
+        created_at = prev.created_at or entry.created_at,
+      }
+      entry = runs[i]
+      replaced = true
+      break
+    end
+  end
+  if not replaced then
+    table.insert(runs, entry)
+  end
+
+  local latest = runs[#runs]
+  next_finding.dispatched_runs = runs
+  next_finding.dispatched_run_id = latest.run_id
+  next_finding.dispatched_thread_id = latest.thread_id
+  next_finding.dispatched_at = latest.created_at
+
+  st.findings[finding_id] = next_finding
+  local ok, write_err = run_store.persist(ws, st)
+  if not ok then
+    st.findings[finding_id] = existing
+    return nil, write_err
+  end
+
+  return vim.deepcopy(next_finding), nil
+end
+
+---@param ws_id string|nil
+---@param review_run_id string|nil
+---@param finding_id string
+---@return PideFindingDispatch[]
+function M.get_finding_dispatches(ws_id, review_run_id, finding_id)
+  local finding = run_store.find_finding_location(finding_id, ws_id)
+  if not finding then
+    return {}
+  end
+  local expected_run_id = trim_non_empty(review_run_id)
+  if expected_run_id and finding.review_run_id ~= expected_run_id then
+    return {}
+  end
+  if type(finding.dispatched_runs) ~= "table" then
+    return {}
+  end
+  return vim.deepcopy(finding.dispatched_runs)
+end
+
+---@param ws_id string|nil
+---@param run_id string
+---@return table|nil
+function M.find_by_run_id(ws_id, run_id)
+  local rid = trim_non_empty(run_id)
+  if not rid then
+    return nil
+  end
+  local stores = run_store.iter_stores(ws_id)
+  for _, item in ipairs(stores) do
+    local st = item.store
+    for _, fid in ipairs(st.finding_order) do
+      local f = st.findings[fid]
+      if f then
+        local matched_dispatch = nil
+        if type(f.dispatched_runs) == "table" then
+          for _, d in ipairs(f.dispatched_runs) do
+            if d.run_id == rid then
+              matched_dispatch = d
+              break
+            end
+          end
+        end
+        if not matched_dispatch and f.dispatched_run_id == rid then
+          matched_dispatch = {
+            run_id = rid,
+            thread_id = f.dispatched_thread_id,
+            role = nil,
+            created_at = f.dispatched_at or 0,
+          }
+        end
+        if matched_dispatch then
+          local review_run = st.runs[f.review_run_id]
+          return {
+            kind = "finding_dispatch",
+            ws_id = item.ws_id,
+            review_run_id = f.review_run_id,
+            finding_id = f.finding_id,
+            run_id = matched_dispatch.run_id,
+            thread_id = matched_dispatch.thread_id,
+            review_run = review_run and vim.deepcopy(review_run) or nil,
+            finding = vim.deepcopy(f),
+            dispatch = vim.deepcopy(matched_dispatch),
+          }
+        end
+      end
+    end
+  end
+
+  for _, item in ipairs(stores) do
+    local st = item.store
+    for _, rev_id in ipairs(st.run_order) do
+      local run = st.runs[rev_id]
+      if run and run.run_id == rid then
+        return {
+          kind = "reviewer_run",
+          ws_id = item.ws_id,
+          review_run_id = run.review_run_id,
+          finding_id = nil,
+          run_id = run.run_id,
+          thread_id = run.thread_id,
+          review_run = vim.deepcopy(run),
+          finding = nil,
+          dispatch = nil,
+        }
+      end
+    end
+  end
+
+  return nil
+end
+
 return M

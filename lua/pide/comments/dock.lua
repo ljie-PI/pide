@@ -113,6 +113,7 @@ local function render_dock(st)
     width = width,
     is_sendable = comment_state.is_sendable,
     runtime_status = comment_state.runtime_status,
+    review_badge = comment_state.get_review_badge_formatter(),
   })
 
   st.entries = entries
@@ -413,6 +414,21 @@ local function action_dismiss_comment(st)
   end
 end
 
+local function action_dispatch_subagent(st)
+  local c = focused_comment(st)
+  if not c then
+    return
+  end
+  local dispatcher = comment_state.get_review_dispatcher()
+  if type(dispatcher) == "function" then
+    local handle, err = dispatcher(c)
+    if handle or err then
+      return
+    end
+  end
+  util.notify("Focused comment is not linked to a review finding", vim.log.levels.INFO)
+end
+
 local DOCK_KEYMAPS = {
   {
     "<Down>",
@@ -446,6 +462,7 @@ local DOCK_KEYMAPS = {
   { "r", action_resolve_comment },
   { "R", action_reopen_comment },
   { "d", action_dismiss_comment },
+  { "a", action_dispatch_subagent },
 }
 
 local function dock_buf_name(tab)

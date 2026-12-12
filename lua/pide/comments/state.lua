@@ -77,9 +77,13 @@
 
 ---@alias PideReviewOpenResult { win: integer, buf: integer }|boolean|nil
 ---@alias PideReviewOpener fun(c: PideComment, ws?: table): PideReviewOpenResult, string|nil
+---@alias PideReviewDispatcher fun(c: PideComment): table|nil, string|nil
+---@alias PideReviewBadgeFormatter fun(c: PideComment): string|nil
 
 ---@class PideCommentsConfig
 ---@field open_review_comment? PideReviewOpener
+---@field dispatch_review_comment? PideReviewDispatcher
+---@field format_review_badge? PideReviewBadgeFormatter
 
 --- Per-workspace `[C-<id>]` comment state, in-flight tracking, CRUD mutations, and change events.
 local comment_store = require("pide.comments.store")
@@ -97,6 +101,8 @@ local VALID_ANCHORS = { anchored = true, moved = true, outdated = true }
 local VALID_ROLES = { user = true, agent = true }
 local ALLOWED_CONFIG_FIELDS = {
   open_review_comment = true,
+  dispatch_review_comment = true,
+  format_review_badge = true,
 }
 
 local store_by_ws = {}
@@ -123,6 +129,16 @@ end
 ---@return PideReviewOpener|nil
 function M.get_review_opener()
   return config.open_review_comment
+end
+
+---@return PideReviewDispatcher|nil
+function M.get_review_dispatcher()
+  return config.dispatch_review_comment
+end
+
+---@return PideReviewBadgeFormatter|nil
+function M.get_review_badge_formatter()
+  return config.format_review_badge
 end
 
 ---@param thread_id string

@@ -5,6 +5,7 @@ local review_refs = require("pide.review.refs")
 local review_run = require("pide.review.run")
 local review_scope_ui = require("pide.review.scope_ui")
 local review_session = require("pide.review.session")
+local review_subagent = require("pide.review.subagent")
 local ui = require("pide.ui")
 local util = require("pide.util")
 local workspace = require("pide.workspace")
@@ -39,8 +40,19 @@ M.get_review_run = review_run.get_review_run
 M.list_review_runs = review_run.list_review_runs
 M.update_review_run = review_run.update_review_run
 M.add_finding = review_run.add_finding
+M.get_finding = review_run.get_finding
 M.list_findings = review_run.list_findings
+M.record_finding_dispatch = review_run.record_finding_dispatch
+M.get_finding_dispatches = review_run.get_finding_dispatches
+M.find_by_run_id = review_run.find_by_run_id
 M.restore_workspace = review_run.restore_workspace
+
+M.format_finding_dispatch_badge = review_subagent.format_dispatch_badge
+M.format_comment_dispatch_badge = review_subagent.format_comment_dispatch_badge
+M.build_finding_subagent_opts = review_subagent.build_finding_subagent_opts
+M.dispatch_finding_subagent = review_subagent.dispatch_finding_subagent
+M.dispatch_comment_finding_subagent = review_subagent.dispatch_comment_finding_subagent
+M.open_findings_picker = review_subagent.open_findings_picker
 
 local function has_visible_review()
   for _, session in pairs(active_reviews) do
@@ -96,6 +108,20 @@ local function bind_readonly_keys(tab)
           M.prev_file(tab)
         end,
         desc = "Previous changed file",
+      },
+      {
+        "a",
+        function()
+          local snap = M.current(tab)
+          local cur_entry = snap and snap.files and snap.files[snap.file_idx] or nil
+          local cur_line = vim.api.nvim_win_get_cursor(0)[1]
+          review_subagent.open_for_review_buffer(
+            snap and snap.ws_id or nil,
+            cur_entry and cur_entry.path or nil,
+            cur_line
+          )
+        end,
+        desc = "Dispatch fix subagent for review finding",
       },
     })
   end
