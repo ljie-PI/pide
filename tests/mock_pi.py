@@ -189,10 +189,20 @@ class MockPi:
         with open(self.session_file, "a", encoding="utf-8") as f:
             f.write(json.dumps(entry) + "\n")
 
-    def _append_entry(self, role, text, persist=True):
+    def _append_entry(self, role, text, persist=True, images=None):
         self.entry_seq += 1
         parent_id = self.entries[-1]["id"] if self.entries else None
         eid = f"e{self.entry_seq}"
+        content = [{"type": "text", "text": text}]
+        if images:
+            for img in images:
+                content.append(
+                    {
+                        "type": "image",
+                        "data": img["data"],
+                        "mimeType": img["mimeType"],
+                    }
+                )
         entry = {
             "type": "message",
             "id": eid,
@@ -200,7 +210,7 @@ class MockPi:
             "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "message": {
                 "role": role,
-                "content": [{"type": "text", "text": text}],
+                "content": content,
             },
         }
         self.entries.append(entry)
@@ -337,6 +347,41 @@ class MockPi:
             },
         }
 
+    def _validate_images(self, images):
+        if images is None:
+            return [], None
+        if not isinstance(images, list):
+            return None, "invalid images: expected list"
+        out = []
+        for item in images:
+            if (
+                not isinstance(item, dict)
+                or item.get("type") != "image"
+                or not isinstance(item.get("data"), str)
+                or not isinstance(item.get("mimeType"), str)
+                or not item.get("mimeType")
+            ):
+                return None, "invalid image block"
+            out.append(
+                {
+                    "type": "image",
+                    "data": item["data"],
+                    "mimeType": item["mimeType"],
+                }
+            )
+        return out, None
+
+    def _parse_message_request(self, req_id, cmd, req):
+        msg = req.get("message")
+        if not isinstance(msg, str):
+            self.respond(req_id, cmd, False, error="missing message")
+            return None, None
+        images, img_err = self._validate_images(req.get("images"))
+        if img_err:
+            self.respond(req_id, cmd, False, error=img_err)
+            return None, None
+        return msg, images
+
     def emit(self, obj):
         raw = json.dumps(obj) + "\n"
         with self.write_lock:
@@ -349,8 +394,13 @@ class MockPi:
             sys.stdout.flush()
 
     def state_data(self):
+        model_input = ["text"] if "text-only" in self.model_id else ["text", "image"]
         data = {
-            "model": {"id": self.model_id, "provider": self.provider},
+            "model": {
+                "id": self.model_id,
+                "provider": self.provider,
+                "input": model_input,
+            },
             "thinkingLevel": self.thinking,
             "isStreaming": self.is_streaming,
             "isCompacting": self.is_compacting,
@@ -401,16 +451,17 @@ class MockPi:
                 return spec["default"]
         return f"echo:{message}"
 
-    def _run_turn(self, message):
+    def _run_turn(self, message, images=None):
         self.abort_event.clear()
         with self.lock:
             self.is_streaming = True
-            self._append_entry("user", message)
+            entry = self._append_entry("user", message, images=images)
 
+        user_content = entry["message"]["content"] if images else message
         self.emit({"type": "agent_start"})
         self.emit({"type": "turn_start"})
-        self.emit({"type": "message_start", "message": {"role": "user", "content": message}})
-        self.emit({"type": "message_end", "message": {"role": "user", "content": message}})
+        self.emit({"type": "message_start", "message": {"role": "user", "content": user_content}})
+        self.emit({"type": "message_end", "message": {"role": "user", "content": user_content}})
 
         if message.startswith("SPAWN_CHILD:"):
             # Grandchild inherits stdout pipe to verify group-kill-then-wait.
@@ -669,17 +720,17 @@ class MockPi:
         )
         self.emit({"type": "turn_end"})
 
-        next_msg = None
+        next_item = None
         with self.lock:
             if self.queue_steering:
-                next_msg = self.queue_steering.pop(0)
+                next_item = self.queue_steering.pop(0)
             elif self.queue_follow_up:
-                next_msg = self.queue_follow_up.pop(0)
+                next_item = self.queue_follow_up.pop(0)
             else:
                 self.is_streaming = False
 
-        if next_msg is not None and not self.abort_event.is_set():
-            self._run_turn(next_msg)
+        if next_item is not None and not self.abort_event.is_set():
+            self._run_turn(next_item["message"], next_item.get("images"))
         else:
             self.emit({"type": "agent_end"})
 
@@ -706,28 +757,25 @@ class MockPi:
             leaf = self.entries[-1]["id"] if self.entries else None
             self.respond(req_id, cmd, True, {"entries": entries, "leafId": leaf})
         elif cmd == "prompt":
-            msg = req.get("message")
-            if not isinstance(msg, str):
-                self.respond(req_id, cmd, False, error="missing message")
+            msg, images = self._parse_message_request(req_id, cmd, req)
+            if msg is None:
                 return
             self.respond(req_id, cmd, True)
-            t = threading.Thread(target=self._run_turn, args=(msg,), daemon=True)
+            t = threading.Thread(target=self._run_turn, args=(msg, images), daemon=True)
             t.start()
         elif cmd == "steer":
-            msg = req.get("message")
-            if not isinstance(msg, str):
-                self.respond(req_id, cmd, False, error="missing message")
+            msg, images = self._parse_message_request(req_id, cmd, req)
+            if msg is None:
                 return
             with self.lock:
-                self.queue_steering.append(msg)
+                self.queue_steering.append({"message": msg, "images": images})
             self.respond(req_id, cmd, True)
         elif cmd == "follow_up":
-            msg = req.get("message")
-            if not isinstance(msg, str):
-                self.respond(req_id, cmd, False, error="missing message")
+            msg, images = self._parse_message_request(req_id, cmd, req)
+            if msg is None:
                 return
             with self.lock:
-                self.queue_follow_up.append(msg)
+                self.queue_follow_up.append({"message": msg, "images": images})
             self.respond(req_id, cmd, True)
         elif cmd == "abort":
             self.abort_event.set()
@@ -736,8 +784,8 @@ class MockPi:
             self.respond(req_id, cmd, True)
         elif cmd == "clear_queue":
             with self.lock:
-                st = list(self.queue_steering)
-                fu = list(self.queue_follow_up)
+                st = [item["message"] for item in self.queue_steering]
+                fu = [item["message"] for item in self.queue_follow_up]
                 self.queue_steering.clear()
                 self.queue_follow_up.clear()
             self.respond(req_id, cmd, True, {"steering": st, "followUp": fu})

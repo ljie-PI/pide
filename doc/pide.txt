@@ -63,6 +63,10 @@ COMMANDS                                                      *pide-commands*
     `--steer`, steer a running Thread. When focus is inside an open Comment
     or Merge summary editor float, `:PideSend` saves that editor instead.
 
+:PideAttachImage [path]                                   *:PideAttachImage*
+    Attach an image file (`png`, `jpg`/`jpeg`, `gif`, `webp`) to the active
+    Thread draft, or open the image picker float when `[path]` is omitted.
+
 :PideReview [file]                                              *:PideReview*
     Open uncommitted Git diff review for the active Workspace. Uses a wide
     side-by-side `Base | Modified` layout (`indent-heuristic`, `inline:char`)
@@ -120,6 +124,7 @@ Thread transcript (`pide://thread/<id>`, does not bind `q`):
     i               Focus Composer and enter Insert mode
     <Tab>/<S-Tab>   Cycle next / previous Thread in Workspace
     n               Create new Thread
+    a               Attach or manage prompt image attachments
     r               Withdraw head queued user prompt into Composer
     f               Fork from current node
     .               Open Thread Actions (`⋯`) menu

@@ -729,6 +729,96 @@ test("process resolve_command wraps .cmd shims in a verbatim cmd.exe plan", func
   assert(direct.argv[5] == [==[""C:\x\pi.cmd""]==], vim.inspect(direct.argv))
 end)
 
+test("agent prompt, steer, and follow_up send images[] and store image blocks", function()
+  local agent = require("pide.transport_pi")
+  helpers.with_workspace({
+    prefix = "agent-images",
+    create_repo = false,
+    setup = false,
+  }, function(ctx)
+    local rules_path = ctx.run_dir .. "/rules.json"
+    vim.fn.writefile({
+      vim.json.encode({
+        rules = {
+          { contains = "first-img", delay_ms = 180, reply = "ok-first" },
+          { contains = "steer-img", reply = "ok-steer" },
+          { contains = "follow-img", reply = "ok-follow" },
+        },
+      }),
+    }, rules_path)
+    local cmd = { helpers.PYTHON, "-u", helpers.MOCK_PI, "--reply-rules", rules_path }
+    local client = assert(agent.spawn({
+      command = cmd,
+      cwd = ctx.run_dir,
+      session_dir = ctx.run_dir .. "/sessions",
+    }))
+    ctx.on_cleanup("stop mock agent", function()
+      if client:is_alive() then
+        client:stop({ grace_ms = 50, term_ms = 100 })
+      end
+    end)
+
+    local done = false
+    client:subscribe(function(ev)
+      if ev.type == "agent_end" then
+        done = true
+      end
+    end)
+
+    local img_png = { type = "image", data = vim.base64.encode("png-1"), mimeType = "image/png" }
+    local img_jpg = { type = "image", data = vim.base64.encode("jpg-2"), mimeType = "image/jpeg" }
+    local img_webp = {
+      type = "image",
+      data = vim.base64.encode("webp-3"),
+      mimeType = "image/webp",
+    }
+
+    assert(client:call_sync("prompt", 3000, "first-img", { img_png }))
+    assert(client:call_sync("follow_up", 3000, "follow-img", { img_webp }))
+    assert(client:call_sync("steer", 3000, "steer-img", { img_jpg }))
+
+    assert(vim.wait(4000, function()
+      return done
+    end))
+
+    local data = assert(client:call_sync("get_entries", 3000, nil))
+    local user_entries = {}
+    for _, entry in ipairs(data.entries) do
+      if entry.message and entry.message.role == "user" then
+        table.insert(user_entries, entry.message.content)
+      end
+    end
+    assert(#user_entries == 3)
+    assert(user_entries[1][1].text == "first-img")
+    assert(
+      user_entries[1][2].type == "image"
+        and user_entries[1][2].mimeType == "image/png"
+        and user_entries[1][2].data == img_png.data
+    )
+    assert(user_entries[2][1].text == "steer-img")
+    assert(
+      user_entries[2][2].type == "image"
+        and user_entries[2][2].mimeType == "image/jpeg"
+        and user_entries[2][2].data == img_jpg.data
+    )
+    assert(user_entries[3][1].text == "follow-img")
+    assert(
+      user_entries[3][2].type == "image"
+        and user_entries[3][2].mimeType == "image/webp"
+        and user_entries[3][2].data == img_webp.data
+    )
+
+    done = false
+    assert(client:call_sync("prompt", 3000, "plain-text", {}))
+    assert(vim.wait(3000, function()
+      return done
+    end))
+    local after = assert(client:call_sync("get_entries", 3000, nil))
+    local last_user = after.entries[#after.entries - 1].message.content
+    assert(#last_user == 1 and last_user[1].type == "text")
+  end)
+end)
+
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)
   if not ok then

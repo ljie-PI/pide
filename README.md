@@ -72,6 +72,7 @@ workspace.switch(ws.id)
 | Command | Description |
 | --- | --- |
 | `:PideSend[!] [--steer\|--interrupt] [text]` | Send composer draft (or inline `[text]`) to the active Thread; `!` or `--interrupt` aborts and re-prompts; `--steer` steers a running turn. Also saves an active Comment or Merge summary editor. |
+| `:PideAttachImage [path]` | Attach an image file (`png`, `jpg`/`jpeg`, `gif`, `webp`) to the active Thread draft, or open the image picker when `[path]` is omitted. |
 | `:PideReview [file]` | Open uncommitted Git diff review for the active Workspace. |
 | `:PideReviewToggleSide` | Toggle between `Base` and `Modified` sides in `:PideReview`. |
 | `:PideReviewClose` | Close `:PideReview` and restore the previous view. |
@@ -111,7 +112,7 @@ Insert-mode `<CR>` stays a normal newline by default.
 
 | View | Keys |
 | --- | --- |
-| **Thread transcript** | `i` focus composer · `<Tab>`/`<S-Tab>` switch Thread · `n` new Thread · `r` withdraw queued prompt · `f` fork · `.` actions menu · `<CR>`/`gf` jump to `file:line` |
+| **Thread transcript** | `i` focus composer · `<Tab>`/`<S-Tab>` switch Thread · `n` new Thread · `a` attach/manage images · `r` withdraw queued prompt · `f` fork · `.` actions menu · `<CR>`/`gf` jump to `file:line` |
 | **Thread Nav / Queue Shelf** | `j`/`k` move · `<CR>` open (Nav) · `r` withdraw (Queue) · `q`/`<Esc>` close |
 | **Comment Dock** | `j`/`k` move · `<Space>` select · `e` edit/follow-up · `T` target Thread · `s`/`S` batch-send (Follow-up/Steer) · `<CR>` jump & view · `t` open Thread · `r`/`R` resolve/reopen · `d` dismiss · `q`/`<Esc>` close |
 | **Comment float** | `e` edit/follow-up · `r`/`R` resolve/reopen · `t` open Thread · `q`/`<Esc>` close |

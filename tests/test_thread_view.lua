@@ -271,6 +271,90 @@ test(
   end
 )
 
+test(
+  "transcript_format renders inline type=='image' content blocks as summaries without base64",
+  function()
+    local thread = require("pide.thread")
+    local raw_b64 = vim.base64.encode("SECRET_RAW_BASE64_PAYLOAD_1234567890")
+    local lines = thread.transcript_format.render_thread_lines({
+      messages = {
+        {
+          role = "user",
+          content = {
+            { type = "text", text = "check screenshot" },
+            { type = "image", data = raw_b64, mimeType = "image/png", name = "bug.png" },
+          },
+        },
+        {
+          role = "user",
+          text = "normalized entry",
+          images = {
+            { mime_type = "image/webp" },
+          },
+        },
+        {
+          role = "toolResult",
+          tool_name = "read",
+          content = {
+            { type = "image", data = raw_b64, mimeType = "image/jpeg" },
+          },
+        },
+      },
+    })
+    local joined = table.concat(lines, "\n")
+    assert(joined:find("[image: image/png / bug.png]", 1, true))
+    assert(joined:find("[image: image/webp]", 1, true))
+    assert(joined:find("[image: image/jpeg]", 1, true))
+    assert(not joined:find(raw_b64, 1, true), "transcript must never render raw base64")
+    assert(thread.transcript_format.summarize_tool_result({
+      content = { { type = "image", data = raw_b64, mimeType = "image/gif" } },
+    }) == "[image: image/gif]")
+  end
+)
+
+test(
+  ":PideAttachImage, image picker, winbar badge, and :PideSend work end-to-end with draft images",
+  function()
+    with_workspace("tv-attach-ui", function(_, repo)
+      local thread = require("pide.thread")
+      local ui = require("pide.ui")
+      local uv = vim.uv
+
+      local img_path = repo .. "/screen.png"
+      local fd = assert(uv.fs_open(img_path, "w", 420))
+      assert(uv.fs_write(fd, "\137PNG\r\n\26\n\0\0\0\rIHDR", 0))
+      uv.fs_close(fd)
+
+      local th = assert(ui.open_thread())
+      local layout = assert(ui.current_thread_windows())
+
+      vim.cmd("PideAttachImage " .. vim.fn.fnameescape(img_path))
+      assert(#thread.draft_attachments(th.id) == 1)
+      ui.refresh_winbars()
+      assert(vim.wo[layout.cwin].winbar:find("Img:1", 1, true))
+
+      local picker = assert(ui.open_image_picker(th.id))
+      assert(picker.is_open())
+      local picker_lines = table.concat(vim.api.nvim_buf_get_lines(picker.buf, 0, -1, false), "\n")
+      assert(picker_lines:find("[attached] screen.png", 1, true))
+      picker.close()
+
+      ui.buffers.set_composer_text(th.id, "inspect screenshot")
+      vim.cmd("PideSend")
+      helpers.wait_for(function()
+        return th.status == "idle" and #th.messages == 2
+      end, 3000)
+
+      assert(#thread.draft_attachments(th.id) == 0)
+      assert(th.messages[1].images and th.messages[1].images[1].mime_type == "image/png")
+      local tbuf = assert(ui.buffers.get_buffers(th.id)).tbuf
+      local rendered = table.concat(vim.api.nvim_buf_get_lines(tbuf, 0, -1, false), "\n")
+      assert(rendered:find("[image: image/png]", 1, true))
+      assert(not vim.wo[layout.cwin].winbar:find("Img:", 1, true))
+    end)
+  end
+)
+
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)
   if not ok then

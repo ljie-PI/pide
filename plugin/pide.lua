@@ -25,6 +25,24 @@ end, {
   desc = "Send prompt to active Pide thread or save active comment/merge editor",
 })
 
+vim.api.nvim_create_user_command("PideAttachImage", function(command)
+  local path = vim.trim(command.args or "")
+  if path == "" then
+    require("pide.ui").open_image_picker()
+    return
+  end
+  local att, err = require("pide.ui").attach_image(path)
+  if not att then
+    require("pide.util").notify("PideAttachImage failed: " .. tostring(err), vim.log.levels.WARN)
+    return
+  end
+  require("pide.util").notify("Attached image: " .. att.name, vim.log.levels.INFO)
+end, {
+  nargs = "?",
+  complete = "file",
+  desc = "Attach an image file or open the image picker for the active Pide Thread",
+})
+
 vim.api.nvim_create_user_command("PideTabNext", function()
   require("pide.ui").cycle_tab(1)
 end, { desc = "Switch to next Pide workspace tab" })

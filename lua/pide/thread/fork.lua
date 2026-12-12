@@ -109,6 +109,7 @@ local function build_child_spec(source, opts, fork_entry_id, overrides)
     messages = source.messages or {},
     composer_draft = source.composer_draft or "",
     composer_refs = source.composer_refs or {},
+    draft_attachments = source.draft_attachments or {},
     plan = source.plan,
     handoff_context = source.handoff_context,
     handoff_injected = handoff_injected,

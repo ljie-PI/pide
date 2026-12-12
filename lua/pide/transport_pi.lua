@@ -264,22 +264,39 @@ function Client:get_entries(since_id, cb)
   end)
 end
 
----@param message string
----@param cb? fun(ok: boolean, data: any, err: string|nil)
-function Client:prompt(message, cb)
-  self:request({ type = "prompt", message = message }, cb)
+local function send_message_request(client, cmd_type, message, images_or_cb, cb)
+  local images = nil
+  if type(images_or_cb) == "function" then
+    cb = images_or_cb
+  elseif type(images_or_cb) == "table" then
+    images = images_or_cb
+  end
+  local payload = { type = cmd_type, message = message }
+  if type(images) == "table" and #images > 0 then
+    payload.images = images
+  end
+  client:request(payload, cb)
 end
 
 ---@param message string
+---@param images_or_cb? table[]|fun(ok: boolean, data: any, err: string|nil)
 ---@param cb? fun(ok: boolean, data: any, err: string|nil)
-function Client:steer(message, cb)
-  self:request({ type = "steer", message = message }, cb)
+function Client:prompt(message, images_or_cb, cb)
+  send_message_request(self, "prompt", message, images_or_cb, cb)
 end
 
 ---@param message string
+---@param images_or_cb? table[]|fun(ok: boolean, data: any, err: string|nil)
 ---@param cb? fun(ok: boolean, data: any, err: string|nil)
-function Client:follow_up(message, cb)
-  self:request({ type = "follow_up", message = message }, cb)
+function Client:steer(message, images_or_cb, cb)
+  send_message_request(self, "steer", message, images_or_cb, cb)
+end
+
+---@param message string
+---@param images_or_cb? table[]|fun(ok: boolean, data: any, err: string|nil)
+---@param cb? fun(ok: boolean, data: any, err: string|nil)
+function Client:follow_up(message, images_or_cb, cb)
+  send_message_request(self, "follow_up", message, images_or_cb, cb)
 end
 
 ---@param cb? fun(ok: boolean, data: any, err: string|nil)
