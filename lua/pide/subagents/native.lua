@@ -1,5 +1,6 @@
 --- Native `"pide"` subagent provider backed by L0 Pi RPC sessions.
 local agent = require("pide.transport_pi")
+local budget = require("pide.subagents.budget")
 local config = require("pide.config")
 local process = require("pide.process")
 local registry = require("pide.subagents.registry")
@@ -189,12 +190,17 @@ local function schedule_client_stop(client)
   end)
 end
 
-local function finalize_run(run, handle, status, reason, before_emit)
+local function finalize_run(run, handle, status, reason, opts, before_emit)
   if handle.terminal then
     return
   end
   handle.terminal = true
   handles[run.run_id] = nil
+
+  if handle.budget_monitor then
+    handle.budget_monitor:dispose()
+    handle.budget_monitor = nil
+  end
 
   if handle.unsub then
     local unsub = handle.unsub
@@ -202,11 +208,14 @@ local function finalize_run(run, handle, status, reason, before_emit)
     pcall(unsub)
   end
 
-  local now = os.time()
-  run.status = status
-  run.reason = reason
-  run.ended_at = now
-  run.updated_at = now
+  local ok_tr = registry.transition(run, status, {
+    reason = reason,
+    partial = opts and opts.partial or nil,
+  })
+  if not ok_tr then
+    return
+  end
+
   run.result = {
     summary = handle.last_assistant_text,
     evidence = vim.deepcopy(handle.evidence),
@@ -221,7 +230,7 @@ local function finalize_run(run, handle, status, reason, before_emit)
 end
 
 local function finalize_and_stop(run, handle, status, reason, stop_opts)
-  finalize_run(run, handle, status, reason, function()
+  finalize_run(run, handle, status, reason, nil, function()
     if handle.client and handle.client:is_alive() then
       pending_stops[handle.client] = nil
       pcall(handle.client.stop, handle.client, merge_stop_opts(stop_opts))
@@ -229,8 +238,18 @@ local function finalize_and_stop(run, handle, status, reason, stop_opts)
   end)
 end
 
-local function finalize_deferred(run, handle, status, reason)
-  finalize_run(run, handle, status, reason, function()
+local function finalize_abort_and_stop(run, handle, status, reason, opts)
+  finalize_run(run, handle, status, reason, opts, function()
+    if handle.client and handle.client:is_alive() then
+      pending_stops[handle.client] = nil
+      pcall(handle.client.abort, handle.client)
+      pcall(handle.client.stop, handle.client, merge_stop_opts(opts and opts.stop_opts))
+    end
+  end)
+end
+
+local function finalize_deferred(run, handle, status, reason, opts)
+  finalize_run(run, handle, status, reason, opts, function()
     if handle.rpc_in_flight == 0 then
       schedule_client_stop(handle.client)
     end
@@ -252,6 +271,18 @@ local function call_client_sync(handle, method, timeout_ms, ...)
   return ok, err
 end
 
+local function finalize_agent_end(run, handle)
+  if handle.stop_requested then
+    finalize_deferred(run, handle, "cancelled", handle.stop_reason or "stopped")
+  elseif handle.failed_error then
+    finalize_deferred(run, handle, "failed", handle.failed_error)
+  elseif handle.aborted then
+    finalize_deferred(run, handle, "cancelled", "interrupted")
+  else
+    finalize_deferred(run, handle, "completed", nil)
+  end
+end
+
 local function attach_client_events(run, handle, exec_root)
   handle.unsub = handle.client:subscribe({
     on_event = function(ev)
@@ -262,8 +293,12 @@ local function attach_client_events(run, handle, exec_root)
         handle.aborted = true
       end
       if ev.type == "message_start" then
-        if type(ev.message) == "table" and ev.message.role == "assistant" then
-          handle.stream_text = {}
+        if type(ev.message) == "table" then
+          if ev.message.role == "assistant" then
+            handle.stream_text = {}
+          elseif handle.budget_monitor then
+            handle.budget_monitor:on_message(ev.message)
+          end
         end
       elseif ev.type == "message_update" then
         local ame = ev.assistantMessageEvent
@@ -271,6 +306,9 @@ local function attach_client_events(run, handle, exec_root)
           table.insert(handle.stream_text, ame.delta)
         end
       elseif ev.type == "tool_execution_start" then
+        if handle.budget_monitor and handle.budget_monitor:on_tool_execution_start() then
+          return
+        end
         if type(ev.args) == "table" then
           add_evidence(handle, ev.args.path)
         end
@@ -279,19 +317,27 @@ local function attach_client_events(run, handle, exec_root)
           add_evidence(handle, ev.result.path)
         end
       elseif ev.type == "message_end" then
-        if type(ev.message) == "table" and ev.message.role == "assistant" then
-          local text = extract_assistant_text(ev.message, handle.stream_text)
-          if text ~= "" then
-            handle.last_assistant_text = text
-            for _, cite in ipairs(workspace.extract_citations(text, exec_root)) do
-              add_evidence(handle, cite.label or cite.path)
+        if type(ev.message) == "table" then
+          if ev.message.role == "assistant" then
+            local text = extract_assistant_text(ev.message, handle.stream_text)
+            if text ~= "" then
+              handle.last_assistant_text = text
+              for _, cite in ipairs(workspace.extract_citations(text, exec_root)) do
+                add_evidence(handle, cite.label or cite.path)
+              end
             end
+            if ev.message.stopReason == "error" then
+              handle.failed_error = util.non_empty(ev.message.errorMessage) or "assistant error"
+            elseif ev.message.stopReason == "aborted" then
+              handle.aborted = true
+            end
+          elseif handle.budget_monitor then
+            handle.budget_monitor:on_message(ev.message)
           end
-          if ev.message.stopReason == "error" then
-            handle.failed_error = util.non_empty(ev.message.errorMessage) or "assistant error"
-          elseif ev.message.stopReason == "aborted" then
-            handle.aborted = true
-          end
+        end
+      elseif ev.type == "turn_end" then
+        if handle.budget_monitor then
+          handle.budget_monitor:on_turn_end()
         end
       elseif ev.type == "aborted" then
         handle.aborted = true
@@ -299,19 +345,13 @@ local function attach_client_events(run, handle, exec_root)
         handle.failed_error = util.non_empty(ev.error) or util.non_empty(ev.message) or "pi error"
         finalize_deferred(run, handle, "failed", handle.failed_error)
       elseif ev.type == "agent_end" then
-        local status = "completed"
-        local reason = nil
-        if handle.stop_requested then
-          status = "cancelled"
-          reason = handle.stop_reason or "stopped"
-        elseif handle.failed_error then
-          status = "failed"
-          reason = handle.failed_error
-        elseif handle.aborted then
-          status = "cancelled"
-          reason = "interrupted"
+        if handle.stop_requested or handle.failed_error or handle.aborted then
+          finalize_agent_end(run, handle)
+        elseif handle.budget_monitor and handle.budget_monitor:on_agent_end() then
+          return
+        else
+          finalize_agent_end(run, handle)
         end
-        finalize_deferred(run, handle, status, reason)
       end
     end,
     on_error = function(msg)
@@ -396,6 +436,11 @@ function M.spawn(task_package, opts, ctx)
     return nil, ws_err
   end
 
+  local budget_cfg, budget_err = budget.resolve(opts, settings)
+  if not budget_cfg then
+    return nil, budget_err
+  end
+
   local isolation = build_isolation_opts(task_package, opts, settings)
   local model, model_provider = resolve_model_opts(task_package, opts)
   local thinking = util.non_empty(task_package.thinking)
@@ -438,7 +483,7 @@ function M.spawn(task_package, opts, ctx)
     return nil, "failed to capture baseline session stats: " .. tostring(stats_err)
   end
 
-  local tokens = type(stats.tokens) == "table" and stats.tokens or {}
+  budget_cfg.baseline = budget.capture_baseline(stats)
   local now = os.time()
   local run = {
     run_id = util.non_empty(opts.run_id) or ("run-" .. util.unique_token()),
@@ -458,18 +503,7 @@ function M.spawn(task_package, opts, ctx)
     pgid = client.pgid,
     host = process.hostname(),
     start_token = util.unique_token(),
-    budget = {
-      max_turns = opts.max_turns ~= nil and opts.max_turns or settings.max_turns,
-      max_wall_ms = opts.max_wall_ms ~= nil and opts.max_wall_ms or settings.max_wall_ms,
-      max_tokens = opts.max_tokens ~= nil and opts.max_tokens or settings.max_tokens,
-      max_cost_usd = opts.max_cost_usd ~= nil and opts.max_cost_usd or settings.max_cost_usd,
-      summary_timeout_ms = opts.budget_summary_timeout_ms or settings.budget_summary_timeout_ms,
-      baseline = {
-        tokens_total = tonumber(tokens.total) or 0,
-        cost = tonumber(stats.cost) or 0,
-        assistant_messages = tonumber(stats.assistantMessages) or 0,
-      },
-    },
+    budget = budget_cfg,
     dedupe_key = task_package.dedupe_key or opts.dedupe_key,
     result = nil,
     created_at = now,
@@ -485,6 +519,7 @@ function M.spawn(task_package, opts, ctx)
     run_id = run.run_id,
     client = client,
     unsub = nil,
+    budget_monitor = nil,
     stream_text = {},
     last_assistant_text = nil,
     evidence = {},
@@ -497,13 +532,51 @@ function M.spawn(task_package, opts, ctx)
     rpc_in_flight = 0,
     terminal = false,
   }
+  handle.budget_monitor = budget.new_monitor(run, {
+    get_session_stats = function(cb)
+      if handle.terminal or not handle.client or not handle.client:is_alive() then
+        cb(false, nil)
+        return
+      end
+      handle.client:get_session_stats(cb)
+    end,
+    steer = function(text, cb)
+      if handle.terminal or not handle.client or not handle.client:is_alive() then
+        cb(false, nil, "run process is not alive")
+        return
+      end
+      handle.client:steer(text, cb)
+    end,
+    on_enter_summarizing = function(limit_name)
+      if handle.terminal then
+        return
+      end
+      local ok_tr = registry.transition(run, "budget_summarizing", { reason = limit_name })
+      if ok_tr then
+        registry.emit_status(run, limit_name)
+      end
+    end,
+    on_exhausted = function(reason, abort_needed)
+      if abort_needed then
+        finalize_abort_and_stop(run, handle, "budget_exhausted", reason, { partial = true })
+      else
+        finalize_deferred(run, handle, "budget_exhausted", reason, { partial = true })
+      end
+    end,
+    on_deferred_agent_end = function()
+      if handle.terminal then
+        return
+      end
+      finalize_agent_end(run, handle)
+    end,
+  })
   handles[run.run_id] = handle
   registry.put(run)
   attach_client_events(run, handle, exec_ws.root)
 
   -- Transition to running before prompt RPC so fast completions emit running -> completed in order.
-  run.status = "running"
-  run.updated_at = os.time()
+  registry.transition(run, "running")
+  handle.budget_monitor:start()
   registry.emit_status(run)
 
   local ok_prompt, rpc_err = call_client_sync(handle, "prompt", timeout_ms, prompt_text)
@@ -529,9 +602,12 @@ function M.steer(run_id, text)
   if type(text) ~= "string" or vim.trim(text) == "" then
     return false, "steer text must be a non-empty string"
   end
-  local _, handle, err = resolve_active_handle(run_id)
+  local run, handle, err = resolve_active_handle(run_id)
   if not handle then
     return false, err
+  end
+  if run.status == "budget_summarizing" then
+    return false, "run is summarizing due to budget limit"
   end
   local ok, rpc_err = call_client_sync(handle, "steer", DEFAULT_TIMEOUT_MS, text)
   if not ok then
@@ -568,11 +644,9 @@ function M.stop(run_id, opts)
   end
   local handle = handles[run.run_id]
   if not handle then
-    run.status = "cancelled"
-    run.reason = opts.reason or "stopped"
-    run.ended_at = os.time()
-    run.updated_at = run.ended_at
-    registry.emit_status(run, run.reason)
+    local reason = opts.reason or "stopped"
+    registry.transition(run, "cancelled", { reason = reason })
+    registry.emit_status(run, reason)
     registry.emit_result(run)
     return true, nil
   end
@@ -598,6 +672,10 @@ end
 
 function M.reset()
   for _, handle in pairs(handles) do
+    if handle.budget_monitor then
+      handle.budget_monitor:dispose()
+      handle.budget_monitor = nil
+    end
     if handle.unsub then
       pcall(handle.unsub)
     end
@@ -606,6 +684,7 @@ function M.reset()
     end
   end
   handles = {}
+  budget.reset()
 
   local to_stop = {}
   for client in pairs(pending_stops) do

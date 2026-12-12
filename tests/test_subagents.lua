@@ -48,6 +48,67 @@ local function wait_status(run_id, expected, timeout_ms)
   )
 end
 
+local function write_seeded_session(ws, name, turns)
+  local sessions_dir = ws.root .. "/.pide/sessions"
+  vim.fn.mkdir(sessions_dir, "p")
+  local path = sessions_dir .. "/" .. name .. ".jsonl"
+  local lines = {
+    vim.json.encode({
+      type = "session",
+      id = name,
+      cwd = ws.root,
+      timestamp = "2026-01-01T00:00:00Z",
+    }),
+  }
+  local seq = 0
+  local parent = vim.NIL
+  for i, turn in ipairs(turns) do
+    seq = seq + 1
+    local uid = "e" .. seq
+    table.insert(
+      lines,
+      vim.json.encode({
+        type = "message",
+        id = uid,
+        parentId = parent,
+        message = { role = "user", content = { { type = "text", text = "prior " .. i } } },
+      })
+    )
+    seq = seq + 1
+    local aid = "e" .. seq
+    table.insert(
+      lines,
+      vim.json.encode({
+        type = "message",
+        id = aid,
+        parentId = uid,
+        message = {
+          role = "assistant",
+          content = { { type = "text", text = "reply " .. i } },
+          usage = {
+            input = turn.tokens or 0,
+            output = 0,
+            cacheRead = 0,
+            cacheWrite = 0,
+            cost = { total = turn.cost or 0 },
+          },
+        },
+      })
+    )
+    parent = aid
+  end
+  vim.fn.writefile(lines, path)
+  return path
+end
+
+local function status_names(events)
+  local out = {}
+  for _, ev in ipairs(events) do
+    table.insert(out, ev.status)
+  end
+  return out
+end
+
 local tests = {}
 local function test(name, fn)
   table.insert(tests, { name = name, fn = fn })
@@ -1067,6 +1128,566 @@ test(
     assert(found_absent)
   end
 )
+
+test("subagents spawn rejects invalid budget options", function()
+  helpers.with_workspace("subagent-budget-invalid", function(ctx)
+    local ws = ctx.ws
+    local bad_turns, err_turns = subagents.spawn(
+      { goal = "invalid max_turns" },
+      { source_workspace_id = ws.id, budget = { max_turns = 0 } }
+    )
+    assert(bad_turns == nil and type(err_turns) == "string")
+
+    local bad_table, err_table = subagents.spawn(
+      { goal = "invalid budget type" },
+      { source_workspace_id = ws.id, budget = "not-a-table" }
+    )
+    assert(bad_table == nil and type(err_table) == "string")
+  end)
+end)
+
+test(
+  "delta budget metering subtracts pre-existing baseline without falsely triggering limits",
+  function()
+    helpers.with_workspace({
+      prefix = "subagent-budget-delta",
+      reply_rules = {
+        rules = {
+          {
+            contains = "within delta",
+            reply = "completed under budget",
+            tokens = 100,
+            cost = 0.01,
+          },
+        },
+      },
+    }, function(ctx)
+      local ws = ctx.ws
+      local seeded = write_seeded_session(ws, "budget-delta", {
+        { tokens = 150, cost = 0.02 },
+        { tokens = 150, cost = 0.02 },
+      })
+
+      subagents.setup({ max_turns = 10, max_tokens = 9999, max_wall_ms = 60000 })
+
+      local statuses = {}
+      local unsub = subagents.on_event(function(ev)
+        if ev.type == "run_status" then
+          table.insert(statuses, ev)
+        end
+      end)
+
+      local run, err = subagents.spawn({
+        goal = "within delta",
+      }, {
+        source_workspace_id = ws.id,
+        session_file = seeded,
+        budget = {
+          max_turns = 2,
+          max_tokens = 200,
+          max_cost_usd = 0.03,
+          max_wall_ms = false,
+        },
+      })
+      assert(run ~= nil, tostring(err))
+      wait_status(run.run_id, "completed")
+      unsub()
+
+      assert(vim.deep_equal(run.budget.baseline, {
+        tokens_total = 300,
+        cost = 0.04,
+        assistant_messages = 2,
+      }))
+      assert(run.budget.max_turns == 2 and run.budget.max_tokens == 200)
+      assert(run.budget.max_cost_usd == 0.03 and run.budget.max_wall_ms == nil)
+      assert(run.budget.summary_timeout_ms == 30000)
+      assert(run.partial == nil)
+      assert(vim.deep_equal(status_names(statuses), { "running", "completed" }))
+      assert(subagents.result(run.run_id).summary == "completed under budget")
+    end)
+  end
+)
+
+test("max_turns threshold transitions through budget_summarizing to budget_exhausted", function()
+  helpers.with_workspace({
+    prefix = "subagent-budget-turns",
+    reply_rules = {
+      rules = {
+        {
+          contains = "multi-turn task",
+          turns = {
+            { reply = "turn 1", delay_ms = 20 },
+            { reply = "turn 2", delay_ms = 20 },
+            { reply = "turn 3", delay_ms = 350 },
+            { reply = "turn 4", delay_ms = 350 },
+          },
+        },
+        { contains = "[pide budget limit reached]", reply = "turns partial summary" },
+      },
+    },
+  }, function(ctx)
+    local ws = ctx.ws
+    local statuses = {}
+    local results = {}
+    local unsub = subagents.on_event(function(ev)
+      if ev.type == "run_status" then
+        table.insert(statuses, ev)
+      elseif ev.type == "run_result" then
+        table.insert(results, ev)
+      end
+    end)
+
+    local run, err = subagents.spawn({
+      goal = "multi-turn task",
+    }, {
+      source_workspace_id = ws.id,
+      budget = { max_turns = 2, summary_timeout_ms = 3000 },
+    })
+    assert(run ~= nil, tostring(err))
+    wait_status(run.run_id, "budget_exhausted")
+    unsub()
+
+    assert(vim.deep_equal(status_names(statuses), {
+      "running",
+      "budget_summarizing",
+      "budget_exhausted",
+    }))
+    assert(statuses[2].reason == "max_turns")
+    assert(statuses[3].reason == "max_turns")
+    assert(run.partial == true and run.reason == "max_turns")
+    assert(#results == 1 and results[1].status == "budget_exhausted" and results[1].partial == true)
+    local res = subagents.result(run.run_id)
+    assert(res ~= nil and res.partial == true and res.summary == "turns partial summary")
+    assert(#subagents.active_runs(ws.id) == 0)
+  end)
+end)
+
+test("single-turn run matching max_turns completes naturally without summarizing", function()
+  helpers.with_workspace({
+    prefix = "subagent-budget-exact-turns",
+    reply_rules = {
+      rules = {
+        { contains = "single turn task", reply = "single turn done" },
+        { contains = "[pide budget limit reached]", reply = "unexpected summary" },
+      },
+    },
+  }, function(ctx)
+    local ws = ctx.ws
+    local statuses = {}
+    local unsub = subagents.on_event(function(ev)
+      if ev.type == "run_status" then
+        table.insert(statuses, ev)
+      end
+    end)
+
+    local run, err = subagents.spawn({
+      goal = "single turn task",
+    }, {
+      source_workspace_id = ws.id,
+      budget = { max_turns = 1, summary_timeout_ms = 3000 },
+    })
+    assert(run ~= nil, tostring(err))
+    wait_status(run.run_id, "completed")
+    unsub()
+
+    assert(vim.deep_equal(status_names(statuses), { "running", "completed" }))
+    assert(run.partial == nil and run.reason == nil)
+    local res = subagents.result(run.run_id)
+    assert(res ~= nil and res.partial == nil and res.summary == "single turn done")
+    assert(#subagents.active_runs(ws.id) == 0)
+  end)
+end)
+
+test("external steer is rejected while run is in budget_summarizing", function()
+  helpers.with_workspace({
+    prefix = "subagent-budget-steer-reject",
+    reply_rules = {
+      rules = {
+        { contains = "slow steer reject task", delay_ms = 250, reply = "initial reply" },
+        { contains = "[pide budget limit reached]", reply = "summary after reject" },
+      },
+    },
+  }, function(ctx)
+    local ws = ctx.ws
+    local steer_ok = nil
+    local steer_err = nil
+    local unsub = subagents.on_event(function(ev)
+      if ev.type == "run_status" and ev.status == "budget_summarizing" then
+        steer_ok, steer_err = subagents.steer(ev.run_id, "external steer blocked")
+      end
+    end)
+
+    local run, err = subagents.spawn({
+      goal = "slow steer reject task",
+    }, {
+      source_workspace_id = ws.id,
+      budget = { max_wall_ms = 50, summary_timeout_ms = 3000 },
+    })
+    assert(run ~= nil, tostring(err))
+    wait_status(run.run_id, "budget_exhausted")
+    unsub()
+
+    assert(steer_ok == false and type(steer_err) == "string")
+    assert(run.partial == true and run.reason == "max_wall_ms")
+    assert(subagents.result(run.run_id).summary == "summary after reject")
+  end)
+end)
+
+test("max_wall_ms threshold transitions through budget_summarizing to budget_exhausted", function()
+  helpers.with_workspace({
+    prefix = "subagent-budget-wall",
+    reply_rules = {
+      rules = {
+        { contains = "slow wall task", delay_ms = 300, reply = "initial slow reply" },
+        { contains = "[pide budget limit reached]", reply = "wall partial summary" },
+      },
+    },
+  }, function(ctx)
+    local ws = ctx.ws
+    local statuses = {}
+    local unsub = subagents.on_event(function(ev)
+      if ev.type == "run_status" then
+        table.insert(statuses, ev)
+      end
+    end)
+
+    local run, err = subagents.spawn({
+      goal = "slow wall task",
+    }, {
+      source_workspace_id = ws.id,
+      budget = { max_wall_ms = 70, summary_timeout_ms = 3000 },
+    })
+    assert(run ~= nil, tostring(err))
+    wait_status(run.run_id, "budget_exhausted")
+    unsub()
+
+    assert(vim.deep_equal(status_names(statuses), {
+      "running",
+      "budget_summarizing",
+      "budget_exhausted",
+    }))
+    assert(run.partial == true and run.reason == "max_wall_ms")
+    assert(subagents.result(run.run_id).summary == "wall partial summary")
+  end)
+end)
+
+test(
+  "max_tokens threshold triggers budget_summarizing on delta tokens and exhausts cleanly",
+  function()
+    helpers.with_workspace({
+      prefix = "subagent-budget-tokens",
+      reply_rules = {
+        rules = {
+          {
+            contains = "token heavy task",
+            turns = {
+              { reply = "step 1", tokens = 100, delay_ms = 20 },
+              { reply = "step 2", tokens = 200, delay_ms = 20 },
+              { reply = "step 3", tokens = 100, delay_ms = 350 },
+            },
+          },
+          { contains = "[pide budget limit reached]", reply = "tokens partial summary" },
+        },
+      },
+    }, function(ctx)
+      local ws = ctx.ws
+      local seeded = write_seeded_session(ws, "budget-tokens", {
+        { tokens = 500, cost = 0.01 },
+      })
+      local statuses = {}
+      local unsub = subagents.on_event(function(ev)
+        if ev.type == "run_status" then
+          table.insert(statuses, ev)
+        end
+      end)
+
+      local run, err = subagents.spawn({
+        goal = "token heavy task",
+      }, {
+        source_workspace_id = ws.id,
+        session_file = seeded,
+        budget = { max_tokens = 250, summary_timeout_ms = 3000 },
+      })
+      assert(run ~= nil, tostring(err))
+      wait_status(run.run_id, "budget_exhausted")
+      unsub()
+
+      assert(vim.deep_equal(status_names(statuses), {
+        "running",
+        "budget_summarizing",
+        "budget_exhausted",
+      }))
+      assert(run.partial == true and run.reason == "max_tokens")
+      assert(subagents.result(run.run_id).summary == "tokens partial summary")
+    end)
+  end
+)
+
+test(
+  "max_cost_usd threshold triggers budget_summarizing on delta cost and exhausts cleanly",
+  function()
+    helpers.with_workspace({
+      prefix = "subagent-budget-cost",
+      reply_rules = {
+        rules = {
+          {
+            contains = "cost heavy task",
+            turns = {
+              { reply = "step 1", tokens = 50, cost = 0.01, delay_ms = 20 },
+              { reply = "step 2", tokens = 50, cost = 0.01, delay_ms = 20 },
+              { reply = "step 3", tokens = 50, cost = 0.01, delay_ms = 350 },
+            },
+          },
+          { contains = "[pide budget limit reached]", reply = "cost partial summary" },
+        },
+      },
+    }, function(ctx)
+      local ws = ctx.ws
+      local seeded = write_seeded_session(ws, "budget-cost", {
+        { tokens = 200, cost = 0.04 },
+      })
+      local statuses = {}
+      local unsub = subagents.on_event(function(ev)
+        if ev.type == "run_status" then
+          table.insert(statuses, ev)
+        end
+      end)
+
+      local run, err = subagents.spawn({
+        goal = "cost heavy task",
+      }, {
+        source_workspace_id = ws.id,
+        session_file = seeded,
+        budget = { max_cost_usd = 0.02, summary_timeout_ms = 3000 },
+      })
+      assert(run ~= nil, tostring(err))
+      wait_status(run.run_id, "budget_exhausted")
+      unsub()
+
+      assert(vim.deep_equal(status_names(statuses), {
+        "running",
+        "budget_summarizing",
+        "budget_exhausted",
+      }))
+      assert(run.partial == true and run.reason == "max_cost_usd")
+      assert(subagents.result(run.run_id).summary == "cost partial summary")
+    end)
+  end
+)
+
+test("budget summary timeout aborts run with summarize_timeout reason", function()
+  helpers.with_workspace({
+    prefix = "subagent-budget-timeout",
+    reply_rules = {
+      rules = {
+        { contains = "timeout task", delay_ms = 200, reply = "initial step" },
+        { contains = "[pide budget limit reached]", delay_ms = 3000, reply = "too late" },
+      },
+    },
+  }, function(ctx)
+    local ws = ctx.ws
+    local statuses = {}
+    local unsub = subagents.on_event(function(ev)
+      if ev.type == "run_status" then
+        table.insert(statuses, ev)
+      end
+    end)
+
+    local run, err = subagents.spawn({
+      goal = "timeout task",
+    }, {
+      source_workspace_id = ws.id,
+      budget = { max_wall_ms = 50, summary_timeout_ms = 250 },
+    })
+    assert(run ~= nil, tostring(err))
+    wait_status(run.run_id, "budget_exhausted")
+    unsub()
+
+    assert(vim.deep_equal(status_names(statuses), {
+      "running",
+      "budget_summarizing",
+      "budget_exhausted",
+    }))
+    assert(run.partial == true and run.reason == "summarize_timeout")
+    assert(#subagents.active_runs(ws.id) == 0)
+  end)
+end)
+
+test(
+  "tool call during budget_summarizing aborts immediately with summarize_tool_call reason",
+  function()
+    helpers.with_workspace({
+      prefix = "subagent-budget-tool-call",
+      reply_rules = {
+        rules = {
+          {
+            contains = "tool during summary",
+            turns = {
+              { reply = "step 1", delay_ms = 20 },
+              { reply = "step 2", delay_ms = 350 },
+            },
+          },
+          {
+            contains = "[pide budget limit reached]",
+            tool_call = { name = "write", path = "forbidden.txt", delay_ms = 500 },
+            reply = "should not finish",
+          },
+        },
+      },
+    }, function(ctx)
+      local ws = ctx.ws
+      local statuses = {}
+      local unsub = subagents.on_event(function(ev)
+        if ev.type == "run_status" then
+          table.insert(statuses, ev)
+        end
+      end)
+
+      local run, err = subagents.spawn({
+        goal = "tool during summary",
+      }, {
+        source_workspace_id = ws.id,
+        budget = { max_turns = 1, summary_timeout_ms = 3000 },
+      })
+      assert(run ~= nil, tostring(err))
+      wait_status(run.run_id, "budget_exhausted")
+      unsub()
+
+      assert(vim.deep_equal(status_names(statuses), {
+        "running",
+        "budget_summarizing",
+        "budget_exhausted",
+      }))
+      assert(run.partial == true and run.reason == "summarize_tool_call")
+      assert(#subagents.active_runs(ws.id) == 0)
+    end)
+  end
+)
+
+test("pre-steer tool call before summary steer completes summary cleanly", function()
+  helpers.with_workspace({
+    prefix = "subagent-budget-pre-steer-tool",
+    reply_rules = {
+      rules = {
+        {
+          contains = "pre-steer tool task",
+          delay_ms = 200,
+          tool_call = { name = "read", path = "pre_steer.lua", delay_ms = 20 },
+          reply = "original turn done",
+        },
+        {
+          contains = "[pide budget limit reached]",
+          reply = "clean pre-steer summary",
+        },
+      },
+    },
+  }, function(ctx)
+    local ws = ctx.ws
+    local statuses = {}
+    local unsub = subagents.on_event(function(ev)
+      if ev.type == "run_status" then
+        table.insert(statuses, ev)
+      end
+    end)
+
+    local run, err = subagents.spawn({
+      goal = "pre-steer tool task",
+    }, {
+      source_workspace_id = ws.id,
+      budget = { max_wall_ms = 40, summary_timeout_ms = 3000 },
+    })
+    assert(run ~= nil, tostring(err))
+    wait_status(run.run_id, "budget_exhausted")
+    unsub()
+
+    assert(vim.deep_equal(status_names(statuses), {
+      "running",
+      "budget_summarizing",
+      "budget_exhausted",
+    }))
+    assert(run.partial == true and run.reason == "max_wall_ms")
+    local res = subagents.result(run.run_id)
+    assert(res ~= nil and res.partial == true and res.summary == "clean pre-steer summary")
+    assert(vim.tbl_contains(res.evidence, "pre_steer.lua"))
+    assert(#subagents.active_runs(ws.id) == 0)
+  end)
+end)
+
+test("failed budget steer aborts with summarize_steer_unconsumed reason", function()
+  helpers.with_workspace({
+    prefix = "subagent-budget-steer-fail",
+    reply_rules = {
+      fail_steer = true,
+      rules = {
+        { contains = "fail steer task", delay_ms = 300, reply = "never completes" },
+      },
+    },
+  }, function(ctx)
+    local ws = ctx.ws
+    local statuses = {}
+    local unsub = subagents.on_event(function(ev)
+      if ev.type == "run_status" then
+        table.insert(statuses, ev)
+      end
+    end)
+
+    local run, err = subagents.spawn({
+      goal = "fail steer task",
+    }, {
+      source_workspace_id = ws.id,
+      budget = { max_wall_ms = 40, summary_timeout_ms = 3000 },
+    })
+    assert(run ~= nil, tostring(err))
+    wait_status(run.run_id, "budget_exhausted")
+    unsub()
+
+    assert(vim.deep_equal(status_names(statuses), {
+      "running",
+      "budget_summarizing",
+      "budget_exhausted",
+    }))
+    assert(run.partial == true and run.reason == "summarize_steer_unconsumed")
+    assert(#subagents.active_runs(ws.id) == 0)
+  end)
+end)
+
+test("unconsumed budget steer aborts with summarize_steer_unconsumed reason", function()
+  helpers.with_workspace({
+    prefix = "subagent-budget-steer-unconsumed",
+    reply_rules = {
+      ignore_steer = true,
+      rules = {
+        { contains = "ignore steer task", delay_ms = 250, reply = "done without steer" },
+      },
+    },
+  }, function(ctx)
+    local ws = ctx.ws
+    local statuses = {}
+    local unsub = subagents.on_event(function(ev)
+      if ev.type == "run_status" then
+        table.insert(statuses, ev)
+      end
+    end)
+
+    local run, err = subagents.spawn({
+      goal = "ignore steer task",
+    }, {
+      source_workspace_id = ws.id,
+      budget = { max_wall_ms = 40, summary_timeout_ms = 3000 },
+    })
+    assert(run ~= nil, tostring(err))
+    wait_status(run.run_id, "budget_exhausted")
+    unsub()
+
+    assert(vim.deep_equal(status_names(statuses), {
+      "running",
+      "budget_summarizing",
+      "budget_exhausted",
+    }))
+    assert(run.partial == true and run.reason == "summarize_steer_unconsumed")
+    assert(#subagents.active_runs(ws.id) == 0)
+  end)
+end)
 
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)

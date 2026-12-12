@@ -1,13 +1,8 @@
 --- Active and completed subagent run registry and lifecycle event emitter.
+local budget = require("pide.subagents.budget")
 local util = require("pide.util")
 
 local M = {}
-
-local ACTIVE_STATUSES = {
-  queued = true,
-  running = true,
-  budget_summarizing = true,
-}
 
 local runs_by_id = {}
 local run_order = {}
@@ -44,7 +39,21 @@ end
 ---@param status string|nil
 ---@return boolean
 function M.is_active_status(status)
-  return ACTIVE_STATUSES[status] == true
+  return budget.is_active_status(status)
+end
+
+---@param status string|nil
+---@return boolean
+function M.is_terminal_status(status)
+  return budget.is_terminal_status(status)
+end
+
+---@param run table
+---@param to_status string
+---@param opts? { reason?: string|nil, partial?: boolean|nil }
+---@return boolean, string|nil
+function M.transition(run, to_status, opts)
+  return budget.transition(run, to_status, opts)
 end
 
 ---@param run table
