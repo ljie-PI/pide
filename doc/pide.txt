@@ -234,6 +234,9 @@ Call `setup()` to initialize keymaps, hooks, and optional overrides: >lua
       },
       subagents = {
         provider = "pide",
+        extensions = nil,
+        tools = nil,
+        exclude_tools = nil,
         max_depth = 2,
         max_concurrency = 4,
         max_spawns_per_thread = 16,
@@ -253,13 +256,16 @@ automatically). `agent.thinking` accepts `"off"`, `"minimal"`, `"low"`,
 `"medium"`, `"high"`, `"xhigh"`, or `"max"`. `agent.models` provides optional
 offline `{ provider = "...", id = "..." }` choices for the model picker.
 
-`subagents.provider` selects `"pide"` or `"pi-subagents"`.
-`subagents.max_depth`, `max_concurrency`, and `max_spawns_per_thread` set
-positive integer run limits. Optional `max_turns`, `max_wall_ms`,
-`max_tokens` (positive integers) and `max_cost_usd` (positive number) cap
-per-run budgets (`nil` disables a cap), and `budget_summary_timeout_ms` sets
-the summary timeout in milliseconds after a budget cap is reached.
-`background.log_cap_bytes` sets the per-task retained output cap in bytes.
+`subagents.provider` selects `"pide"` or `"pi-subagents"`. Optional
+`subagents.extensions`, `tools`, and `exclude_tools` accept string lists for
+explicit Pi extensions, tool allowlists, and excluded tools on native
+subagents. `subagents.max_depth`, `max_concurrency`, and
+`max_spawns_per_thread` set positive integer run limits. Optional `max_turns`,
+`max_wall_ms`, `max_tokens` (positive integers) and `max_cost_usd` (positive
+number) cap per-run budgets (`nil` disables a cap), and
+`budget_summary_timeout_ms` sets the summary timeout in milliseconds after a
+budget cap is reached. `background.log_cap_bytes` sets the per-task retained
+output cap in bytes.
 
 ==============================================================================
 STORAGE & WORKSPACES                                            *pide-storage*
@@ -284,5 +290,6 @@ Run `:checkhealth pide` to verify:
 - Neovim 0.12 or newer
 - `git` executable availability
 - Configured `agent.command` (`pi`) executable availability
+- Configured `subagents.provider` availability (warns on fallback)
 
 vim:tw=78:ts=8:noet:ft=help:norl:

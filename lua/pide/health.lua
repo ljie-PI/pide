@@ -1,4 +1,4 @@
---- `:checkhealth pide` verification for Neovim 0.12+, git, and Pi CLI availability.
+--- `:checkhealth pide` verification for Neovim 0.12+, git, Pi CLI, and subagent provider.
 local M = {}
 
 function M.check()
@@ -24,6 +24,21 @@ function M.check()
     vim.health.ok(string.format("Pi agent command: %s", plan.display))
   else
     vim.health.warn(string.format("Pi agent executable not found: %s", tostring(err)))
+  end
+
+  local subagents = require("pide.subagents")
+  local caps = subagents.capabilities()
+  if not caps.available or caps.fallback_notice then
+    vim.health.warn(
+      caps.fallback_notice
+        or string.format(
+          "Subagent provider %q is unavailable (%s)",
+          tostring(caps.provider),
+          tostring(caps.reason or "unavailable")
+        )
+    )
+  else
+    vim.health.ok(string.format("Subagent provider: %s", tostring(caps.provider)))
   end
 end
 

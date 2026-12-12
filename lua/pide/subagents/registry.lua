@@ -1,0 +1,183 @@
+--- Active and completed subagent run registry and lifecycle event emitter.
+local util = require("pide.util")
+
+local M = {}
+
+local ACTIVE_STATUSES = {
+  queued = true,
+  running = true,
+  budget_summarizing = true,
+}
+
+local runs_by_id = {}
+local run_order = {}
+local by_exec_ws = {}
+local by_source_ws = {}
+local events = util.new_emitter()
+
+local function index_add(index, ws_id, run_id)
+  if type(ws_id) ~= "string" or ws_id == "" then
+    return
+  end
+  local bucket = index[ws_id]
+  if not bucket then
+    bucket = {}
+    index[ws_id] = bucket
+  end
+  bucket[run_id] = true
+end
+
+local function index_remove(index, ws_id, run_id)
+  if type(ws_id) ~= "string" or ws_id == "" then
+    return
+  end
+  local bucket = index[ws_id]
+  if not bucket then
+    return
+  end
+  bucket[run_id] = nil
+  if next(bucket) == nil then
+    index[ws_id] = nil
+  end
+end
+
+---@param status string|nil
+---@return boolean
+function M.is_active_status(status)
+  return ACTIVE_STATUSES[status] == true
+end
+
+---@param run table
+---@return table
+function M.put(run)
+  assert(type(run) == "table", "registry.put expects a run table")
+  assert(
+    type(run.run_id) == "string" and run.run_id ~= "",
+    "registry.put expects a non-empty run_id"
+  )
+
+  local existing = runs_by_id[run.run_id]
+  if existing then
+    index_remove(by_exec_ws, existing.execution_workspace_id, run.run_id)
+    index_remove(by_source_ws, existing.source_workspace_id, run.run_id)
+  else
+    table.insert(run_order, run.run_id)
+  end
+
+  runs_by_id[run.run_id] = run
+  index_add(by_exec_ws, run.execution_workspace_id, run.run_id)
+  index_add(by_source_ws, run.source_workspace_id, run.run_id)
+  return run
+end
+
+---@param run_id string|nil
+---@return table|nil
+function M.get(run_id)
+  if type(run_id) ~= "string" or run_id == "" then
+    return nil
+  end
+  return runs_by_id[run_id]
+end
+
+---@param ws_id? string
+---@return table[]
+function M.list(ws_id)
+  local out = {}
+  if ws_id == nil then
+    for _, id in ipairs(run_order) do
+      local run = runs_by_id[id]
+      if run then
+        table.insert(out, run)
+      end
+    end
+    return out
+  end
+
+  local exec_bucket = by_exec_ws[ws_id]
+  local source_bucket = by_source_ws[ws_id]
+  if not exec_bucket and not source_bucket then
+    return out
+  end
+
+  for _, id in ipairs(run_order) do
+    if (exec_bucket and exec_bucket[id]) or (source_bucket and source_bucket[id]) then
+      local run = runs_by_id[id]
+      if run then
+        table.insert(out, run)
+      end
+    end
+  end
+  return out
+end
+
+---@param ws_id? string
+---@return table[]
+function M.active_runs(ws_id)
+  local out = {}
+  if ws_id == nil then
+    for _, id in ipairs(run_order) do
+      local run = runs_by_id[id]
+      if run and M.is_active_status(run.status) then
+        table.insert(out, run)
+      end
+    end
+    return out
+  end
+
+  local exec_bucket = by_exec_ws[ws_id]
+  if not exec_bucket then
+    return out
+  end
+
+  for _, id in ipairs(run_order) do
+    if exec_bucket[id] then
+      local run = runs_by_id[id]
+      if run and M.is_active_status(run.status) then
+        table.insert(out, run)
+      end
+    end
+  end
+  return out
+end
+
+---@param run table
+---@param reason? string
+function M.emit_status(run, reason)
+  events.emit({
+    type = "run_status",
+    run_id = run.run_id,
+    status = run.status,
+    reason = reason or run.reason,
+  })
+end
+
+---@param run table
+function M.emit_result(run)
+  local res = run.result or {}
+  events.emit({
+    type = "run_result",
+    run_id = run.run_id,
+    parent_thread_id = run.parent_thread_id,
+    status = run.status,
+    summary = res.summary,
+    evidence = vim.deepcopy(res.evidence or {}),
+    dedupe_key = run.dedupe_key,
+    partial = run.partial,
+  })
+end
+
+---@param fn fun(ev: table)
+---@return fun() unsubscribe
+function M.on_event(fn)
+  return events.on(fn)
+end
+
+function M.reset()
+  runs_by_id = {}
+  run_order = {}
+  by_exec_ws = {}
+  by_source_ws = {}
+  events.clear()
+end
+
+return M

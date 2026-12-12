@@ -41,6 +41,24 @@ local function ensure_leave_autocmd()
   })
 end
 
+local function append_csv_flag(cmd, flag, value)
+  if type(value) == "table" then
+    local items = {}
+    for _, item in ipairs(value) do
+      if type(item) == "string" and item ~= "" then
+        table.insert(items, item)
+      end
+    end
+    if #items > 0 then
+      table.insert(cmd, flag)
+      table.insert(cmd, table.concat(items, ","))
+    end
+  elseif type(value) == "string" and value ~= "" then
+    table.insert(cmd, flag)
+    table.insert(cmd, value)
+  end
+end
+
 local function build_command(opts)
   local cmd = config.normalize_command(opts.command or config.get().agent.command or { "pi" })
   table.insert(cmd, "--mode")
@@ -67,6 +85,19 @@ local function build_command(opts)
   if opts.no_tools then
     table.insert(cmd, "--no-tools")
   end
+  if opts.no_extensions then
+    table.insert(cmd, "-ne")
+  end
+  if type(opts.extensions) == "table" then
+    for _, ext in ipairs(opts.extensions) do
+      if type(ext) == "string" and ext ~= "" then
+        table.insert(cmd, "-e")
+        table.insert(cmd, ext)
+      end
+    end
+  end
+  append_csv_flag(cmd, "--exclude-tools", opts.exclude_tools)
+  append_csv_flag(cmd, "--tools", opts.tools)
   if type(opts.model) == "string" and opts.model ~= "" then
     local has_provider = type(opts.provider) == "string" and opts.provider ~= ""
     local model_arg = has_provider and (opts.provider .. "/" .. opts.model) or opts.model

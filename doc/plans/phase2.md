@@ -279,6 +279,8 @@ subagents.on_event(fn)                -- → unsubscribe；fn(ev)
 ---@class PideRunRecord
 ---@field run_id string
 ---@field provider "pide"|"pi-subagents"
+---@field requested_provider string|nil
+---@field fallback_notice string|nil
 ---@field role "worker"|"reviewer"
 ---@field status "queued"|"running"|"budget_summarizing"|"completed"|"failed"|"cancelled"|"budget_exhausted"
 ---@field partial boolean|nil
