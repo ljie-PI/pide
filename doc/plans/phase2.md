@@ -22,7 +22,7 @@
 - **D3 provider 契约**：`spawn(task_package, opts) → run`、`status`、`steer`、`interrupt`、`stop`、`resume`、`result(run)`、事件订阅、`capabilities()`。**核心能力**：spawn / status / stop / result / **steer** / 预算与深度并发上限 / 去重键（steer 是核心，因为 PRD §8.3 要求预算触顶必须先内部 Steer 总结）。**可选能力**：interrupt、resume、上下文模式（fresh/fork/压缩）、独立 worktree、工具白名单、并行 fan-out。核心缺失即 provider 不可用。
 - **D4 provider 选择**：配置 `subagents.provider = "pide" | "pi-subagents"`，默认 `pide`；spawn 时绑定到 run，运行中不切换；不可用时回退 native 并在创建时与 health 明确提示，不静默降级。
 - **D5 run 状态机与预算**：`queued → running → completed | failed | cancelled | budget_exhausted`，触顶路径插入 `budget_summarizing`。**预算按 delta 计量**：spawn 后立即取一次 `get_session_stats` 作为基线，fork/resume 出来的 session 其 stats 含历史用量，必须减去基线。**触顶流程**：原 turn 结束 → 发内部 Steer 要求总结 → 进入 `budget_summarizing` 等待总结 turn → 总结完成即 `budget_exhausted` + `partial`；**总结超时（`budget_summary_timeout_ms`）、Steer 未被消费、或总结 turn 再次调用工具**时直接最终 abort 并标 `partial` + `summarize_timeout`/`summarize_tool_call` 原因。阈值字段 `max_turns` / `max_wall_ms` / `max_tokens` / `max_cost_usd` 与默认值见 B2-0（未配置即不启用该项）。run 状态与 thread 状态的映射见 D27。
-- **D6 结果回传**：subagents 只发 `run_result` 事件（`run_id`、`parent_thread_id`、状态、摘要、证据路径、去重键、`partial` 标记），不持有 thread 句柄；**thread 域订阅该事件并调用自己的 `enqueue_system(th, payload)` 写入父 thread 的 `queue.system`**；后台命令走同一通道（thread 订阅 background 事件）。**投递与触发分离：写入本身不产生模型调用**；状态查询（run registry、事件、`get_session_stats`、进程判活）也不需要 LLM。消费方式与 RPC 选择由 B0-2 spike 决定（当前倾向：pide 在下一次要发送 prompt 时把未投递 system 项折叠进该 prompt）。
+- **D6 结果回传**：subagents 只发 `run_result` 事件（`run_id`、`parent_thread_id`、状态、摘要、证据路径、去重键、`partial` 标记），不持有 thread 句柄；**thread 域订阅该事件并调用自己的 `enqueue_system(thread_id, payload)` 写入父 thread 的 `queue.system`**；后台命令走同一通道（thread 订阅 background 事件）。**投递与触发分离：写入本身不产生模型调用**；状态查询（run registry、事件、`get_session_stats`、进程判活）也不需要 LLM。消费协议已定稿（见 `### B0-2 system 投递协议`）：复用既有非斜杠出站用户轮次 RPC（`prompt` / `steer` / `follow_up`，`role = "user"`），将未投递 `queue.system` 项折叠进 `<pide-system-updates version="1">` 头部，在匹配 `message_end` 后标已投递。
 - **D7 会话与持久化布局**：子会话与 thread session **同处 `<ws>/.pide/sessions/` 的同级文件**（Pi 以 UUID 命名，`thread/fork.lua:52-79` 按文件名或 header `id` 匹配、非递归 `globpath` 正好覆盖），不使用 `<run>/` 嵌套目录，也不需要改 `fork.lua` 或给 merge 解析器加目录特判。run 元数据位置与双记录一致性见 D32。重启后未完成 run 的恢复见 D31。
 - **D8 硬限制**：`subagents.max_depth = 2`、`max_concurrency = 4`、`max_spawns_per_thread = 16`；预算按 run 独立计量，不共享父 run 预算。
 - **D9 绑定失败**：adopt 失败立即 stop run 并回收，记 `failed`，不留孤儿进程；父 thread 不存在时结果只写 run 记录并标 `orphaned`，事件仍发出但 thread 域不投递。
@@ -41,7 +41,7 @@
 - **D22 Workspace 生命周期**：External（接管已有 worktree，不移动/重命名/回收）、rename / archive / restore、状态展示（branch、base、ahead/behind、未提交变更）；**从已有或合并 thread 创建 Managed worktree**，携带 handoff 摘要与来源链接、当前 plan/task-spec、相关 comments、未解决冲突、假设与完成条件，新 worktree 中创建执行 thread，原 thread 作为设计来源保持不变；**归档前必须展示仍在运行的 thread、子代理与后台命令**；**PRD §4.3「Agent 请求在 side workspace 中执行、由用户授权后创建并启动新 thread」纳入本任务**。**UI 入口**：PRD §14.3 规定左导航仅承载 Threads、§14.6 不设 Workspace 选择器 leader 键且工作区切换由 tabline 完成，因此状态展示与 rename/archive/restore/External 挂载走 **tabline + Ex 命令 + Thread 上下文菜单**，不放左导航、不新增 leader 键。
 - **D23 后台命令**：pide 自建进程监管（复用 `lua/pide/process.lua`），归属 thread + workspace，`start/list/output/stop`、有界日志与退出状态、精确停止（按任务 id，不按进程名）；结果摘要按 D6 通道写发起 thread 的 `queue.system`，不伪装成 chat session；**呈现**：底部 `shelf` 面板新增 Background 页——现有 `ui/nav.lua:204` 是单页 Queue Shelf（URI `pide://queue/<tab>`、winbar ` Queue Shelf `），需定义 Queue ⇄ Background 切页（buffer-local 键 + URI/winbar 变化）；按 PRD §9.2，后台命令的启动原因、运行状态、退出码与日志链接记录在发起 thread 的消息流、`queue.system` 回传通知或 Shelf 页中。**需同步修订 PRD §14.3 与 `doc/ui.html:722,2822`（原型把 Shelf 固定为 Queue）**。所属域见 D28，崩溃与退出恢复见 D31，持久化与恢复语义见 B3-6。
 - **D24 transport 归属与事件分发**（定案）：**`lua/pide/thread/transport_pi.lua` 下沉为 L0 模块 `lua/pide/transport_pi.lua`**——它只 require `pide.config` 与 `pide.process`（`:2-3`），下沉在依赖上合法；下沉后 thread 与 subagents 平等依赖 L0，subagents 不再需要注入 spawn 工厂，也可移除 `tests/test_agent.lua` 对 `pide.thread.transport_pi` 的白盒豁免。**必须同步**：`tests/arch_guard.lua` 的 `KNOWN_MODULES`（增 `pide.transport_pi = entry("L0", "transport")`）、`WHITEBOX_TEST_ALLOWLIST`、相关 require 路径，以及 AGENTS.md 的架构说明（L0 新增 transport）。**事件分发**：client 目前只有单回调字段（`:337`）与单一分发点（`:110`），`Runtime:attach_client` 直接覆盖三个回调（`runtime.lua:351`，赋值 `:354`）——改为多播订阅（`subscribe(fn) → unsubscribe`），Runtime 订阅而非覆盖。**唯一命令写入方**：run 活跃期间由 thread 域门控（thread 依赖 subagents，可查到该 thread 绑定的活跃 run），用户侧 steer/abort/stop 需路由到 run 监管器或被拒绝。**绑定表** `run_id ↔ thread_id ↔ client` 由 thread 域维护。
-- **D25 system 投递协议**（阻塞 B2）：`queue.system` 目前只有持久化结构、没有任何生产与消费实现——`thread/queue.lua:48` 的 `enqueue` 只支持 `steering`/`follow_up`，`:30` 的 `has_dedupe_key` 只扫这两条 lane，`:67` 的 `remove_item` 拒绝其他 lane，`:104` 的 `drain_user_queues` 仅保证 system 不被排空。投递 RPC、payload、消息角色、父 thread 在 idle / running / needs_input / failed 下的行为、RPC 已接受但持久化前崩溃的去重、以及子代理与后台命令是否共用同一协议，全部由 B0-2 spike 用真实 Pi 确定后再实现；thread 域需新增 `enqueue_system` 与 system lane 去重。
+- **D25 system 投递协议**（已定稿，见 `### B0-2 system 投递协议`）：`queue.system` 目前仅有持久化结构、无生产与消费实现；投递协议、去重、用户队列隔离与崩溃对账均已在 B0-2 定稿，由 B2-3 新增 `enqueue_system` 与消费链路。
 - **D26 跨 Workspace fan-out 语义**（阻塞 B2）：现有 dispatch 明确拒绝跨 workspace 目标（`comments/dispatch.lua:112-125`，报错在 `:123`），因此「状态机与回复解析完全复用」对 worktree 隔离的 fan-out 不成立。必须显式区分评论所属 source workspace、子代理执行的 workspace、回复回写哪个 workspace 的评论，以及文件相对路径、base_ref 与锚点如何映射。**审查闭环**：子代理在执行 worktree B 改完并把回复回写源 workspace A 的评论后，用户在 A 的 Dock 按 `Enter` 看到的是 A 的旧代码——必须定义提示与跳转（跳到执行 worktree 的对应文件，或按 `t` 进入子 thread 审查），不能让回复与代码状态无声错位。
 - **D27 run ⇄ 子 Thread adopt**（阻塞 B2）：PRD §9.2 要求子代理**即关联子 Thread**（带 `parent_id`，在主区域 Thread 选择器、左导航与谱系树中可查看切换，拥有完整 transcript）。run 不是平行于 thread 的第二套模型：**spawn 成功即由 thread 域创建子 thread 记录**（`parent_id`、`fork_entry_id`、`entry_lineage`、`origin = "subagent"`，并新增 `run_id` 字段——`thread/store.lua:30-60` 目前没有该字段），run 与 thread 双向绑定；**状态映射**：run `queued`→thread `idle`（未启动）、`running`→`running`、`budget_summarizing`→`running`、`completed`→`unread`、`failed`→`failed`、`cancelled`→`interrupted`、`budget_exhausted`→`unread` + 结果标 `partial`；transcript 以 thread 记录 + Pi session 为事实来源，run 只持有预算与监管状态；adopt 失败按 D9 处理。
 - **D28 新增功能的域归属、rank 与注册**：**transport** 归 L0（`lua/pide/transport_pi.lua`）。**background** 独立域 rank 12（低于 subagents 15 与 thread 20），只依赖 L0 与 workspace；被 ui（30）读取、被 thread（20）依赖（独占检查、事件订阅写 `queue.system`）。**subagents** rank 15。**pr** 是 **rank 50 的封闭域**（与 L4 同层）：目录 `lua/pide/pr/` + `init.lua` 门面，子模块 preflight / body / preview / gh；`arch_guard` 登记 `DOMAINS`、`DOMAIN_RANK.pr = 50`、`KNOWN_MODULES` 门面条目（Rule 4b 已删除，无需登记域内边）。rank 50 的效果：L4 可 require `pide.pr` 门面但不能 require 其内部模块（Rule 2）；pr 不能 require 任何 L4 模块（`dst.domain == "L4"` 即违规）；pr 可依赖 review / merge（40）及以下所有域，review / merge 不能反向依赖 pr。**连带约束**：pr 的入口（Ex 命令、`⋯` 菜单项）必须在 L4 侧注册（`plugin/pide.lua`、`menus.lua`）并通过 `pide.pr` 门面调用，pr 内部不得 require `pide.menus` / `pide.keys` / `pide`。**注册时机在 B3-4**（B1-0 只重排 rank，不写入 `DOMAINS`）。**Plans** 数据在 `thread.plan`（thread 域），plan doc 与 Plan 评论归 comments 域。**Reviewer** 是 subagents 的一种角色 run；ReviewRun / Finding 与 diff 范围归 review 域。**注册要求**：新域必须改 `tests/arch_guard.lua` 的 `DOMAINS`、`DOMAIN_RANK`、`KNOWN_MODULES`（门面条目），并在 `lua/pide/init.lua:55` 的 `ensure_registered()`（现顺序 `workspace → thread → ui → comments → review → merge → menus → keys`，`:61-82`）中按依赖顺序注册：`workspace → background → subagents → thread → ui → comments → review → merge → pr → menus → keys`。
@@ -127,7 +127,7 @@
 
 **B0-1 transport 下沉与事件分发**（阻塞 B1-1 与 B2）：把 `lua/pide/thread/transport_pi.lua` 下沉为 L0 `lua/pide/transport_pi.lua`；同步 `tests/arch_guard.lua` 的 `KNOWN_MODULES`（增 `pide.transport_pi = entry("L0", "transport")`）、移除 `tests/test_agent.lua` 的白盒豁免、更新所有 require 路径与 AGENTS.md 架构说明；client 增加多播订阅（`subscribe(fn) → unsubscribe`），`Runtime:attach_client` 改为订阅而非覆盖；定义 run 活跃期间的唯一命令写入方（thread 域门控）与用户侧发送的路由/拒绝规则；建立 `run_id ↔ thread_id ↔ client` 绑定表（thread 域维护）；给 `agent.spawn` 增加 `leave_policy = "stop" | "detach"` 并改造 `transport_pi.lua:12-24` 的 `PideAgentLeave`（当前在 `VimLeavePre` 无条件 `M.stop_all()`），使 `VimLeavePre` 不对 detached run 显式调用 `stop()`（退出行为与恢复约束见 D31、B0-4）。验收：守卫与 `make check` / `make test` 全绿；新增测试覆盖「同时更新 transcript、统计预算、停止 run」的并发场景、run 结束后 client 归属切换，以及 `leave_policy = "detach"` 时 `VimLeavePre` 不显式调用 `stop()`。
 
-**B0-2 system 投递协议 spike**（阻塞 B2）：用真实 Pi 确定投递 RPC、payload 与消息角色；父 thread 在 idle / running / needs_input / failed 下的投递行为；「写入不触发模型调用」与「下一个合适步骤被 Agent 接收」如何同时成立（当前倾向：pide 在下一次要发 prompt 时把未投递 system 项折叠进该 prompt）；RPC 已接受但持久化前崩溃的去重策略；子代理与后台命令是否共用同一协议。结论写入本文件或 issue。验收：协议、payload、去重与各状态行为都有明确结论。
+**B0-2 system 投递协议 spike**（已完成）：已基于真实 Pi 1.8.0 定稿 `queue.system` 投递协议、状态行为、崩溃对账与共用载荷规范，详见 `### B0-2 system 投递协议`；后续由 B2-3 实现。
 
 **B0-3 跨 Workspace fan-out 语义**（阻塞 B2）：定义评论所属 source workspace、子代理执行 workspace、回复回写 workspace 三者的关系，以及文件相对路径、base_ref 与锚点映射规则；处理「Managed worktree 以 HEAD 创建、源工作区未提交修改与未保存 buffer 不会带过去」——对 uncommitted Diff 评论的 worktree 隔离必须显式选择：在执行 workspace 重放未提交改动（patch apply）、或对这类评论禁用 worktree 隔离并说明原因；**定义修改落地后的审查闭环**（回复回写源 workspace 后，用户在源 Dock 看到的是旧代码，必须提示并可跳转到执行 worktree 或子 thread）。验收：语义表、映射规则与审查闭环写入本文件，并有对应单测。
 
@@ -159,7 +159,7 @@
 
 **B2-2 run 状态机与预算监管**：实现 D5 的状态集合（含 `budget_summarizing`）与 delta 计量（turn 计数、wall-clock、`get_session_stats` 阈值减基线），触顶先内部 Steer 总结，总结超时或总结 turn 再次调用工具时最终 abort，结果标 `partial` 并记录原因。验收：单测覆盖各阈值触顶路径、delta 计量、`partial` 与总结超时路径。
 
-**B2-3 结果回传**（按 D6）：subagents 发 `run_result` 事件；thread 域订阅并调用新增的 `enqueue_system(th, payload)` 写 `queue.system`（含去重键，system lane 去重需覆盖 `queue.lua:30` 现有只扫 user lane 的实现）、标记未投递、在父 thread 下一个合适步骤消费、投递后标记已读；用户队列操作不得影响 system 项（`remove_item` 继续拒绝 system lane）。验收：单测覆盖事件→写入链路、投递时机、去重、`Clear queue` 不影响 system、崩溃窗口。
+**B2-3 结果回传**（按 D6）：subagents 发 `run_result` 事件；thread 域订阅并调用新增的 `enqueue_system(thread_id, payload)` 写 `queue.system`，按 `### B0-2 system 投递协议` 实现入队去重、出站折叠、消费确认、用户队列隔离与崩溃对账（模块落位见「新增子模块边界」的 `thread/system_delivery.lua` 与 `queue.lua`，`runtime.lua` 仅保留薄生命周期钩子）。验收：单测覆盖事件→写入链路、投递时机、去重、`Clear queue` 不影响 system、`needs_input` 恢复/覆写与崩溃窗口。
 
 **B2-4 持久化与恢复**（按 D31/D32）：`runs.json` 读写（`Store:read_json` / `write_json` / `write_json_debounced`），记录 `source_workspace_id` / `execution_workspace_id` / `parent_thread_id` / pid / pgid / host / 启动标识；父 workspace 写索引条目；按 D32 顺序写入并对账，重启恢复与残留进程标注按 D31 执行；只读 workspace 拒绝写入。验收：单测覆盖重启恢复、双记录对账、只读拒绝，**外加真实崩溃恢复测试**（真实起进程、杀掉宿主、重启对账）。
 
@@ -200,7 +200,7 @@
 | L0 | `lua/pide/transport_pi.lua` | 从 `thread/` 下沉的 Pi RPC 传输与 client（含多播订阅） |
 | subagents | `init.lua` / `provider.lua` / `native.lua` / `budget.lua` / `runs.lua` / `registry.lua` | 门面、provider 契约、native 实现、预算监管、run 持久化与对账、活跃 run 注册表 |
 | background | `init.lua` / `runner.lua` / `registry.lua` / `log.lua` | 门面、进程启停、任务注册与只读查询、有界日志 |
-| thread | `run_binding.lua` / `adopt.lua` / `plan.lua` / `plan_patch.lua` / `commit.lua` | `run_id ↔ thread_id ↔ client` 双向绑定表与单写入方命令门控、run ⇄ 子 thread adopt、plan 模型与校验、结构化 patch 应用与 CAS、分步提交归属证明；`queue.lua` 扩展 `enqueue_system` |
+| thread | `run_binding.lua` / `adopt.lua` / `system_delivery.lua` / `plan.lua` / `plan_patch.lua` / `commit.lua` | `run_id ↔ thread_id ↔ client` 双向绑定表与单写入方命令门控、run ⇄ 子 thread adopt、`queue.system` 信封构造/折叠/消费确认与崩溃对账（`queue.lua` 负责 lane 读写、去重、队列隔离与 `resync_client`；`runtime.lua` 仅保留薄生命周期钩子）、plan 模型与校验、结构化 patch 应用与 CAS、分步提交归属证明 |
 | comments | `fanout.lua` | 跨 workspace fan-out 三方映射、路径归一化、未提交隔离策略与审查闭环纯语义模块（经 `require("pide.comments").fanout` 暴露） |
 | review | `refs.lua` / `run.lua` / `reviewer.lua` | ref↔ref diff 与 blob 只读 buffer、ReviewRun / Finding 与持久化、审查编排与 blast radius（B2-8/B2-9，避免 `review/init.lua` 与 `run.lua` 过重） |
 | merge | `lineage.lua` / `sources.lua` | session JSONL 谱系解析、`MergeSourceRef` 与谱系分组 |
@@ -325,10 +325,8 @@ subagents.on_event(fn)                -- → unsubscribe；fn(ev)
 thread.enqueue_system(thread_id, payload)  -- payload: { kind, text, source, evidence?, partial?, dedupe_key } → item|nil, err
 ```
 
-- 去重：`dedupe_key` 命中未投递的 system 项时返回既有项、不新增；`queue.has_dedupe_key`（`thread/queue.lua:30`）扩到 system lane 且只扫未投递项。
-- 用户侧操作不触碰 system：`remove_item`（`:67`）继续拒绝 system lane，`drain_user_queues`（`:104`）保持不排空 system。
 - 持久化随 `threads.json` 的 `queue.system`（`thread/store.lua` 的 `serialize` 已整体带 `queue`）。
-- 消费方式（折叠进下一条 prompt 或独立 RPC）由 B0-2 定稿；投递后置 `delivered = true` 与 `delivered_at`。
+- 投递协议、入队去重（`queue.find_system_by_dedupe_key`）、用户队列隔离、模块落位与崩溃对账规范均已定稿，见 `### B0-2 system 投递协议`。
 
 ### 5. thread 域新增 API（B0-1 / B2-3 / B2-5 / D19 / D27）
 
@@ -528,7 +526,7 @@ buffer-local 键（现有键位已核实，新增键均未占用）：
 
 ## 风险与待验证
 
-- B0-2 的 system 投递协议未验证，结论可能改变 B2-3 与 B3-6 的实现。
+- B0-2 已定稿（见 `### B0-2 system 投递协议`）：Pi 1.8.0 RPC 无静默注入能力，采用宿主侧出站轮次折叠；`running` 态无待发排队或新用户交互时 system 项在下一条出站用户轮次送达。
 - **RPC 子代理不具备宿主退出后存活能力**：已由 B0-4 确认并按 D31 收窄为只读恢复（与文件重定向后台命令 B3-6 分层处理）。
 - 未来升级 Pi 主版本可能改变 RPC、JSONL 或 CLI flags 行为契约，升级时需复测对应探针。
 - ref↔ref 锚点模型（D34）会改动评论 schema 与序列化；与既有重定位逻辑（`comments/relocate.lua`）的兼容性需在 B2-8 验证。
@@ -539,7 +537,7 @@ buffer-local 键（现有键位已核实，新增键均未占用）：
 
 ## 交接说明
 
-1. 顺序：**B0 四项必须先完成**（B0-1 阻塞 B1-1 与 B2；B0-4 已完成，阻塞项解除；B0-2/B0-3 阻塞 B2）；随后 B1 → B2 → B3 依次推进。每段合入后 `make test` 与 `make check` 必须全绿。
+1. 顺序：B0 四项前置工作均已完成；随后 B1 → B2 → B3 依次推进。每段合入后 `make test` 与 `make check` 必须全绿。
 2. B0-4 已完成（见文末结论），历史 Fork 采用离线 JSONL 截断退路且三条硬指标全部满足，B1-3 无需下调验收；下游按 B0-4 契约直接实施。
 3. B2-0 之前不要把 `subagents` / `background` 写入 `DOMAINS`（closed 检查会要求 `init.lua`），B3-4 之前不要写入 `pr`；B2-0 必须同时交付 background 的只读查询，否则 B3-3/B3-5 无法验收。
 4. 新域注册顺序按 D28（`ensure_registered()` 依赖顺序 + `arch_guard` 的 `DOMAINS`/`DOMAIN_RANK`/`KNOWN_MODULES`）；transport 下沉后同步 AGENTS.md 的架构说明。
@@ -664,3 +662,80 @@ buffer-local 键（现有键位已核实，新增键均未占用）：
   - 确认解决（`r`）仍作用于 `reply_target_workspace` A 的评论记录，由用户在 B 中核对改动后决定。
 - **持久化字段（`<source_ws>/.pide/comments.json`，由 B2-7b `#160` 接入 `comments/store.lua`）**：
   - `PideComment` 新增可选 `review_closure` 持久化元数据（或同语义字段：`execution_workspace_id`、`execution_file`、`execution_range = { start_line, end_line }`、`child_thread_id`、`run_id`、`reply_turn_ref`），在跨 workspace 子代理回复落库时写入，后续同/跨 workspace 派发时覆盖更新；重启恢复后源 Dock 据此检测执行 worktree 存活状态（决定 `opts.execution_available`）并重建 `build_review_closure` 告警与 `<CR>`/`t` 跳转目标。
+
+### B0-2 system 投递协议
+
+#### Pi 1.8.0 实证结果
+
+基于 Pi 1.8.0（`docs/rpc-commands.md`、`docs/session-format.md`、`docs/message-types.md` 及真实 `pi --mode rpc` 探测）：
+
+- **无静默注入 RPC**：RPC 模式命令集不存在不触发模型调用的上下文注入命令（`send_custom_message`、`append_entry`、`append_message`、`notify`、`system_message` 均返回 `Unknown command`）。`session.sendCustomMessage({ triggerTurn: false / deliverAs: "nextTurn" })` 仅限 SDK 与 Extension，受全局不变量 2 限制不得向主 thread 注入 pide 自有 extension。
+- **`bash` RPC 不适用**：会执行真实 shell 并写入 `role = "bashExecution"`（转成 `Ran \`...\``），不可用于结构化系统通知。
+- **直接用 `steer` / `follow_up` 推送 system 项违反三项不变量**：
+  1. `clear_queue` 会无差别清空 Pi 内存中的全部 `steering` 与 `followUp` 队列，导致用户侧撤回（`resync_client`）、`stop`、`interrupt`、`compact` 清除 system 项；
+  2. `follow_up`（空闲态或运行态）以及运行态 `steer`（即使当前 turn 无工具调用）都会额外触发一次 LLM 调用，违反 D6「写入不触发模型调用」；
+  3. 空闲态 `steer` / `follow_up` 仅驻留内存、不写 `session.jsonl`（`get_entries` 不含该消息），进程退出即丢失。
+- **消息角色与落盘时机**：`prompt`、`steer`、`follow_up` 均写入 `SessionMessageEntry`（`message.role = "user"`，`content = [{ type = "text", text = ... }]`）。Pi 在 `message_end`（`role = "user"`）时同步将消息追加并落盘到 `session.jsonl`（首轮即建文件，随后立即 `abort` 亦已落盘）；`role = "system"` 专用于 Pi 内部系统提示词与工具增量补丁，`role = "custom"` 仅限 extension。
+- **斜杠命令处理**：`prompt` 收到以 `/` 开头的文本时优先匹配 extension 命令（返回 `disposition = "handled"`，不启轮次、不落盘）以及 `/skill:`、`/template` 展开。
+
+#### 1. 投递 RPC、折叠信封与消息角色
+
+- **投递 RPC 与角色**：复用既有非斜杠出站用户轮次 RPC（非流式态 `prompt`，运行态排队 `steer` / `follow_up`），以 `role = "user"` 写入 `SessionMessageEntry`；不引入独立 system RPC。
+- **折叠信封**：发送非斜杠用户消息前，按 `th.queue.system` 插入序（FIFO）收集全部 `delivered ~= true` 且尚未挂载到 `in_flight_system_ids`（`Runtime` 上的纯运行期字段，不持久化，与 `Runtime.in_flight_prompt_text`（`runtime.lua:444`）对齐，**仅**用于 `Runtime:start_prompt` 的未排队直发轮次；排队用户项仅通过各自的 `item.folded_system_ids` 追踪已挂载 ID，不写入 `in_flight_system_ids`；在匹配 `message_end`、`abort`、RPC 失败、`disposition = "handled"` 及 `client.on_exit` 时清空）或更高执行优先级待发用户项 `folded_system_ids` 的条目，生成如下信封并置于 `wire_text` 起始处（顺序：信封 → 未注入的 `handoff_context` → 用户正文）：
+
+```text
+<pide-system-updates version="1">
+pide-system-keys: ["<dedupe_key_1>","<dedupe_key_2>"]
+[<kind> | <source.domain>:<source_id> | id=<item.id> | partial=<true|false>]
+<item.text>
+Evidence:
+- <evidence[1]>
+</pide-system-updates>
+
+<handoff_context (if not yet injected), followed by \n\n---\n\n>
+<user_text>
+```
+
+- **信封格式约束**：
+  - 第 2 行 `pide-system-keys: <JSON 数组>` 由 `vim.json.encode` 生成单行字符串数组，锚定于消息字节 0（Lua 匹配模式 `^<pide%-system%-updates version="1">\npide%-system%-keys: ([^\n]+)\n`）；
+  - `<source_id>` 取 `source.run_id or source.task_id or source.thread_id or "-"`；`partial` 仅在非 `nil` 时输出；`Evidence:` 仅在 `#evidence > 0` 时输出；
+  - `item.text` 中若含字面 `</pide-system-updates>`，转义为 `<\/pide-system-updates>`；崩溃对账仅解析锚定的第 2 行 JSON 数组，不扫描正文。
+- **斜杠命令守卫**：用户输入匹配 `^/` 时不折叠 `queue.system`，保留未投递项至下一次普通轮次。
+- **用户队列隔离与优先级重折**：`steer` / `follow_up` 队列项保持 `item.text` 为原始用户输入（撤回回填 `composer_draft` 不含信封），独立保存 `item.wire_text`（供 `pop_matching` 与 `message_end` 精确匹配）与 `item.folded_system_ids`。以下四种情形调用 `resync_client` 清空 Pi 队列，先剥离所有待发用户项上既有的 `folded_system_ids` 与信封（将 `wire_text` 还原为原始 `item.text`），再将尚未挂载到 `in_flight_system_ids` 的未投递 `queue.system` 项按执行优先级（`steering` 先于 `follow_up`，同 lane 按 FIFO）重新折叠进最高优先级待发非斜杠用户项的 `wire_text` 与 `folded_system_ids` 后重放：
+  1. `withdraw_queue_item` 撤回排队项；
+  2. `follow_up` 已有条目持有 `folded_system_ids` 时新入队非斜杠 `steer`（确保优先执行的 `steer` 作为 Agent 的下一步始终先收到待投递 system 项）；
+  3. 父 thread 处于 `running` 态且 Pi 队列中**已存在**待发非斜杠用户项（`steering` / `follow_up`）时 `enqueue_system` 新入队未投递项（重写既有排队项不新增轮次、不触发额外模型调用，既符合 D6 又保证 Agent 在下一步即收到该更新）；
+  4. `extension_ui_response` 使父 thread 从 `needs_input` 恢复 `running`，且同时存在未挂载的未投递 `queue.system` 项与既有待发非斜杠用户项（`steering` / `follow_up`）时（确保 `needs_input` 期间入队的 system 更新随既有排队项送达 Pi）。
+  `stop` / `interrupt` / `compact` 的 `drain_user_queues` 不触碰 `queue.system`。
+- **`needs_input` 用户覆写路径（`thread.send`）**：`thread.send` 在 `needs_input` 下调用 `rt:abort(false)` 会保留 `th.queue` 与 Pi 内存队列并转 `idle` 再执行 `start_prompt`。当 `th.queue` 中存在既有待发用户项时，须先剥离排队项上过期的 `folded_system_ids` / `wire_text` 并清空 Pi 侧旧队列（防止旧信封在重放前被消费），随后 `start_prompt`（非斜杠时）作为最高优先级轮次将全部未投递 `queue.system` 项挂载到 `in_flight_system_ids`，并在进入 `running`（`pi_streaming = true`）后调用 `resync_client`（排除 `in_flight_system_ids` 中的条目，仅对剩余未挂载项重折并重放队列至 Pi），确保 system 项绝不重复投递；若 `start_prompt` 失败或返回 `disposition = "handled"`，则 `in_flight_system_ids` 清空且排队项维持干净的 `item.text`。
+
+#### 2. 父 Thread 各状态下的行为
+
+`thread.enqueue_system` 在所有状态下均**不触发模型调用轮次**——写 `th.queue.system`（`delivered = false`）、同步持久化 `threads.json` 并发出队列变更事件，永不调用 `ensure_client` 或 `prompt`，不改变 `th.status`（只读 workspace 返回 `nil, "read_only"`；父 thread 不存在返回 `nil, "unknown thread"`，见 D9）。当不存在需要重折的既有排队用户项时为**零 RPC**；仅当父 thread 处于 `running` 态且 Pi 队列中已有待发非斜杠用户项时，调用 `resync_client` 重折并重放既有队列（仅改写已排队项，不新增模型调用）。差异仅在投递时机：
+
+| 父 Thread 状态 | 投递时机 |
+| --- | --- |
+| `idle`（含 `unread` / `interrupted`） | 下一次普通 `prompt`（`Runtime:start_prompt`）折叠投递 |
+| `running` | 若 Pi 队列中**已有**待发非斜杠 `steer` / `follow_up`，`enqueue_system` 立即调用 `resync_client` 将新项重折进最高优先级排队项；若后续运行期间用户显式发非斜杠 `steer` / `follow_up`，按 §1 优先级规则折叠进 `wire_text`；若运行期间无任何非斜杠排队用户项，则保留至运行结束后由下一次普通 `prompt` 折叠投递 |
+| `needs_input` | 不取消 `pending_ui_request`（期间 `enqueue_system` 零 RPC）；用户应答 `extension_ui_response` 恢复 `running` 时，若同时存在未挂载的未投递 `queue.system` 项与既有待发非斜杠用户项，立即调用 `resync_client`（§1 触发条件 4）将新更新重折进最高优先级排队项，否则按 `running` 规则在后续轮次投递；若用户直接调用 `thread.send` 覆写（`rt:abort(false)` 保留队列转 `idle` 再 `start_prompt`），按 §1 剥离既有排队项的过期 `folded_system_ids` 并清空 Pi 旧队列，待 `start_prompt` 挂载 `in_flight_system_ids` 并进入 `running` 后经 `resync_client` 排除 `in_flight_system_ids` 重放队列，避免重复投递 |
+| `failed` | 不自动重试；用户发送恢复 `prompt`（`thread.send` 在 `failed` 下直接走 `start_prompt`）时折叠投递 |
+
+#### 3. 投递门控与消费确认
+
+- **统一出站折叠门控**：所有非斜杠出站用户轮次（用户 `prompt` / `steer` / `follow_up`、评论投递、计划 Nudge）均经同一折叠入口挂载待投递 `queue.system` 项，保证 Agent 在下一步必然收到。
+- **消费确认点**：仅在 Pi 发出匹配 `wire_text` 的 `message_end`（`role = "user"`）时将对应条目（匹配 `Runtime:start_prompt` 的 `in_flight_prompt_text` 时取 `in_flight_system_ids` 并将其清空；匹配 `pop_matching` 弹出的排队用户项时取该项 `item.folded_system_ids`）置 `delivered = true`、`delivered_at = os.time()` 并同步写盘 `threads.json`；RPC 失败、`abort`、扩展拦截返回 `disposition = "handled"`、`client.on_exit` 或消费前撤回均维持 `delivered = false`（`abort`、RPC 失败、`disposition = "handled"` 与 `client.on_exit` 同时清空 `in_flight_system_ids`）。
+- **模块落位（遵循「新增子模块边界」）**：信封构造/转义、出站折叠、消费确认与崩溃对账逻辑集中在新建的 `lua/pide/thread/system_delivery.lua`（不依赖 `queue.lua`，避免域内环）；`lua/pide/thread/queue.lua` 负责 lane 读写、去重（见 §4）、用户队列隔离与 `resync_client` 重放；`lua/pide/thread/runtime.lua` 仅保留薄生命周期钩子（维护 `in_flight_system_ids` 并在 `start_prompt`、`message_end`、`abort`、`client.on_exit`、`reconcile` 转发调用），不吸收阶段二投递与对账逻辑。
+
+#### 4. 崩溃窗口去重策略
+
+- **崩溃窗口**：Pi 在 `message_end`（`role = "user"`）同步将含折叠信封的 `user` 消息落盘至 `session.jsonl`，pide 尚未将 `delivered = true` 写入 `threads.json` 即崩溃。
+- **恢复对账**：`thread.restore_workspace` 及重连 `reconcile` 加载 Pi 会话历史（`get_entries` 或离线读取 `session_file`）后，按 §1 定义的锚定头部模式扫描所有 `role = "user"` 消息起始处并解码 JSON 数组，得到已提交 `dedupe_key` 集合；对 `th.queue.system` 中 `delivered == false` 且命中该集合的条目，补标 `delivered = true`，并将 `delivered_at` 解析为整数 Unix 秒（优先解析 Pi 的 ISO-8601 字符串 `entry.timestamp`，解析失败时回退至 `entry.message.timestamp` 换算为整数秒，如毫秒时间戳 `math.floor(ts / 1000)`，仍不可用则回退 `os.time()`），以匹配 `PideSystemQueueItem.delivered_at`（`integer|nil`）schema；随后同步落盘 `threads.json`，再允许新 prompt 发出。
+- **边界闭环**：崩溃早于 Pi 写 `session.jsonl` 时，重启后下次 prompt 正常补投（不丢）；崩溃晚于 Pi 写 `session.jsonl` 时，对账命中并补标 `delivered = true`，不再重复投递（不重）。
+- **入队幂等（system lane 单独去重）**：`th.queue.system` 保留已投递项的 `dedupe_key`；`thread/queue.lua` 新增专用的 `find_system_by_dedupe_key(th, key)` 扫描 `th.queue.system` 全部保留项（含未投递与已投递）并返回 `item|nil` 供 `enqueue_system` 判重，命中时直接返回既有项、不新增。返回布尔值的 `has_dedupe_key`（`:30`）保持仅扫描 user lane（`steering` / `follow_up`）供 `thread.send` 使用，不与 system lane 交叉冲突；`remove_item`（`:67`）继续拒绝 system lane，`drain_user_queues`（`:104`）保持不排空 system。
+
+#### 5. `run_result` 与 `background_result` 共用协议结论
+
+**完全共用同一协议**：`run_result`、`background_result`（以及 `plan_conflict`、`notice`）复用上述 `thread.enqueue_system`、`PideSystemQueueItem` schema、折叠信封、状态行为、`message_end` 确认点与崩溃对账，无协议分叉。两类事件的必填 `payload.dedupe_key` 均由 thread 域事件订阅者在构造 `payload` 并调用 `enqueue_system(thread_id, payload)` 前填充：优先使用非空 `ev.dedupe_key`（见「跨域接口契约」§2、§6），为空或 `nil` 时按下述各事件规则回退。仅载荷字段取值不同：
+
+- `run_result`：`kind = "run_result"`、`source = { domain = "subagents", run_id = <run_id>, thread_id = <child_thread_id?> }`、`partial = <boolean|nil>`、`evidence = <证据路径列表>`、`dedupe_key` 回退为 `"run_result:" .. run_id`。
+- `background_result`：`kind = "background_result"`、`source = { domain = "background", task_id = <task_id> }`、`partial = nil`、`evidence = { log_path }`、`dedupe_key` 回退为 `"background_result:" .. task_id`。
