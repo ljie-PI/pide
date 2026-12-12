@@ -523,7 +523,7 @@ buffer-local 键（现有键位已核实，新增键均未占用）：
 
 - B0-2 的 system 投递协议未验证，结论可能改变 B2-3 与 B3-6 的实现。
 - **RPC 子代理不具备宿主退出后存活能力**：已由 B0-4 确认并按 D31 收窄为只读恢复（与文件重定向后台命令 B3-6 分层处理）。
-- B0-4 已核实 Pi 1.8.0 全部目标能力契约（历史 Fork 走离线 JSONL 截断且满足三条硬指标，不触发 D11 验收下调；JSONL v3 header、`id`/`parentId` 与 `label` 结构已验证）；若未来升级 Pi 主版本导致 RPC/JSONL 契约变化，需复测探针。
+- 未来升级 Pi 主版本可能改变 RPC、JSONL 或 CLI flags 行为契约，升级时需复测对应探针。
 - ref↔ref 锚点模型（D34）会改动评论 schema 与序列化；与既有重定位逻辑（`comments/relocate.lua`）的兼容性需在 B2-8 验证。
 - 多个谱系组只有一组能物理 fork（D33）；若 primary lineage 选择不当会造成上下文重复或丢失，需在 B1-4 给出可解释的默认规则（默认取公共前缀最长的一组，其余组结构化引用）。
 - prompt 附件（images[]）在 TUI 下的选图/编码成本未知，按 D30 允许降级。
@@ -554,7 +554,7 @@ buffer-local 键（现有键位已核实，新增键均未占用）：
 
 ### B0-4 Pi 能力面统一 spike 结论
 
-验证基线：Pi `1.8.0`（`@earendil-works/pi-coding-agent`），以真实 `pi --mode rpc` 探针结合源码（`dist/modes/rpc/rpc-mode.js`、`dist/core/agent-session-runtime.js`、`dist/core/session-manager.js`、`dist/core/agent-session.js`、`dist/core/output-guard.js`、`dist/utils/image-process.js`、`dist/utils/image-resize-core.js`）核实行为契约。
+验证基线：Pi `1.8.0`（`@earendil-works/pi-coding-agent`），以真实 `pi --mode rpc` 探针核实行为契约。
 
 #### 能力判定总表
 
@@ -566,12 +566,12 @@ buffer-local 键（现有键位已核实，新增键均未占用）：
 | `get_entries` RPC | **可用** | 返回 `{ entries: SessionEntry[], leafId: string\|null }`；`since` 不存在返回 `success=false, error="Entry not found: ..."`。注意其返回跨全部分支的按写入顺序展平列表，**不是**当前叶节点路径；分支/谱系遍历须按 `parentId` 从目标 leaf 逆向回溯。 |
 | `get_session_stats` RPC | **可用** | 返回 `{ sessionFile, sessionId, userMessages, assistantMessages, toolCalls, toolResults, totalMessages, tokens: { input, output, cacheRead, cacheWrite, total }, cost, contextUsage?: { tokens: number\|null, contextWindow: number, percent: number\|null } }`。聚合全部条目（含已 compact 历史、`usage`/`compaction`/`branch_summary`/`toolResult`）；fork/截断后的子 session 打开即可采样历史基线做 delta 计量。刚 compact 且尚无新 assistant 回复时 `contextUsage.tokens` 与 `percent` 为 `null`。 |
 | `get_commands` RPC（检测 `pi-subagents`） | **需退路** | 返回 `{ commands: [{ name, description?, source: "extension"\|"prompt"\|"skill", sourceInfo }] }`，**不含工具列表**。默认配置下可检出 `pi-subagents` 注册的扩展命令（`source="extension"`，`sourceInfo.source="npm:pi-subagents"` 或 `sourceInfo.path` 含 `pi-subagents`，如 `subagents`/`subagents-doctor`/`subagents-stop`/`subagents-fleet`），但若用户关闭 `enableSlashCommands` 或处于 `PI_SUBAGENT_CHILD=1` 环境则为空。须结合静态配置与运行时工具层三层检测（见下方实测协议细则）。 |
-| `get_available_thinking_levels` RPC | **可用** | 返回 `{ levels: ThinkingLevel[] }`，按当前模型 `thinkingLevelMap` 动态过滤 7 级 `["off","minimal","low","medium","high","xhigh","max"]`：支持 `max` 的模型（如 `gpt-6.1-sol`）含 `max`，不支持的模型自动省略（如 `gemini-3.8-flash` 返回 `low/medium/high`），非推理模型返回 `["off"]`，无模型时返回全量 7 级。切换模型后须重新拉取。 |
+| `get_available_thinking_levels` RPC | **可用** | 返回 `{ levels: ThinkingLevel[] }`，按当前模型 `thinkingLevelMap` 动态过滤 7 级 `["off","minimal","low","medium","high","xhigh","max"]`：支持 `max` 的模型含 `max`，不支持的模型自动省略对应档位，非推理模型返回 `["off"]`，无模型时返回全量 7 级。切换模型后须重新拉取。 |
 | 工具隔离 flags（`-xt` vs `-ne`+`-e`） | **需退路** | **单用 `--exclude-tools`/`-xt` 不足以隔离 `pi-subagents`**：`pi-subagents` 0.90.0 除 `subagent`/`contact_supervisor`/`subagent_supervisor` 外还注册非 `subagent*` 前缀且可改名的工具（默认 `bg_wait`），且 `-xt` 不禁用其 19 个斜杠命令、`before_agent_start` 钩子与后台 watcher。**采用 `-ne`（可选显式 `-e <path>` / `-e builtin:mcp` 白名单）为主、`--tools`/`--exclude-tools` 为辅**：`-ne` 彻底阻断发现扩展与内置扩展，保留内建工具（`read`/`bash`/`edit`/`write`）与 skills。 |
 | Prompt `images[]` 附件 | **可用** | `prompt`/`steer`/`follow_up` 均接受 `images: [{ type="image", data="<纯base64>", mimeType }]`。原生支持 `image/png`、`image/jpeg`（含 `image/jpg`）、`image/gif`、`image/webp`，其他格式尝试转 PNG。默认自动缩放（`maxWidth=2000`、`maxHeight=2000`、`maxBytes=4.5 MiB base64 (4,718,592 B)`、`jpegQuality=80`，或取模型 `inputLimits.images.resize`）；转换/压限失败不报 RPC 错，而是静默省略并向文本追加 `[Image omitted: ...]`。归一化后的 base64 **内联存于 session JSONL**；**`clear_queue` 仅返回文本数组（不含 `images`）**，撤回回填须由 pide 本地持久化附件元数据。 |
-| 崩溃恢复前提（stdio 断开后继续写 session） | **Pi 侧缺口** | `pi --mode rpc` 在 **stdin EOF**（`rpc-mode.js:489`）立即执行 `shutdown()` → `session.abort()` + 杀追踪子进程 → `exit(0)`（实测 ~0.06s，运行中 bash 被杀，JSONL 写中止记录）；在 **stdout EPIPE**（`output-guard.js:61`）直接 `process.exit(1)`（实测 ~0.11s，不跑 `dispose()`，JSONL 仅保留到上一条已落盘消息）；宿主 `SIGKILL` 即使对 POSIX detached 子进程也会因管道立即关闭而在 ~0.10s 内终止 Pi。**对 D31 语义修正**：RPC 子代理在宿主退出/崩溃后无法继续跑完 in-flight turn，重启对账退化为只读历史并标「未完成」（仍保留 pid/pgid/host/start_token 探测以处理退出卡死残留进程）；文件重定向 stdio 的后台命令（B3-6）不受此缺口影响，POSIX 下正常存活。 |
+| 崩溃恢复前提（stdio 断开后继续写 session） | **Pi 侧缺口** | `pi --mode rpc` 在 **stdin EOF** 时立即执行 `shutdown()` → `session.abort()` + 杀追踪子进程 → `exit(0)`（运行中 bash 被杀，JSONL 写中止记录）；在 **stdout EPIPE** 时直接 `process.exit(1)`（不跑 `dispose()`，JSONL 仅保留到上一条已落盘消息）；宿主 `SIGKILL` 即使对 POSIX detached 子进程也会因管道立即关闭而终止 Pi。按 D31，RPC 子代理在宿主退出/崩溃后无法继续跑完 in-flight turn，重启恢复为只读历史并标「未完成」（仍保留 `pid`/`pgid`/`host`/`start_token` 探测以处理退出卡死残留进程）；文件重定向 stdio 的后台命令（B3-6）不受此缺口影响，POSIX 下正常存活。 |
 | `extension_ui_request` / `extension_ui_response` 协议 | **可用** | 9 个方法严格分两类：**阻塞对话框 4 个**（`select`/`confirm`/`input`/`editor`）须回 `extension_ui_response`（有 `timeout` 时 Pi 到期自动取消，`editor` 无 `timeout`）；**单向通知 5 个**（`notify`/`setStatus`/`setWidget`/`setTitle`/`set_editor_text`）不期望应答、不得置 `needs_input`。`extension_ui_response` 是**无回执的单向 stdin JSONL 帧**（Pi 不发 `type="response"`）。 |
-| 结构化 plan patch 输出可靠性（D18，无扩展） | **可用** | 无需自定义 Pi extension 或改写系统提示词：在 prompt 中附 `[Plan rev=N]` 快照与单行 `pide-plan-patch` 围栏 JSON 协议，在 `gemini-3.8-flash` 与 `gpt-6.1-sol` 覆盖建计划、增量更新+loose、多 op、CAS 冲突重试、普通问答不误报共 12 轮验证 **12/12 通过**，零误报。 |
+| 结构化 plan patch 输出可靠性（D18，无扩展） | **可用** | 无需自定义 Pi extension 或改写系统提示词：在 prompt 中附 `[Plan rev=N]` 快照与单行 `pide-plan-patch` 围栏 JSON 协议，跨模型覆盖建计划、增量更新+loose、多 op、CAS 冲突重试与普通问答不误报场景共 12 轮验证 **12/12 通过**，零误报。 |
 
 #### 历史节点 Fork 三条硬指标判定（D11）
 
