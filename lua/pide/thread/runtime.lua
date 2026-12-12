@@ -2,6 +2,7 @@
 local agent = require("pide.transport_pi")
 local config = require("pide.config")
 local thread_attachments = require("pide.thread.attachments")
+local thread_plan = require("pide.thread.plan")
 local thread_queue = require("pide.thread.queue")
 local thread_store = require("pide.thread.store")
 local transcript = require("pide.thread.transcript")
@@ -454,12 +455,12 @@ function Runtime:start_prompt(payload)
   end
 
   local th = self.thread
-  local prompt_text = payload.text
+  local prompt_text = thread_plan.attach_snapshot(th.plan, payload.text)
   local injecting_handoff = type(th.handoff_context) == "string"
     and vim.trim(th.handoff_context) ~= ""
     and th.handoff_injected ~= true
   if injecting_handoff then
-    prompt_text = th.handoff_context .. "\n\n---\n\n" .. payload.text
+    prompt_text = th.handoff_context .. "\n\n---\n\n" .. prompt_text
   end
 
   self.run_gen = self.run_gen + 1

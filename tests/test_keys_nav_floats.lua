@@ -414,7 +414,7 @@ test(
     end
     assert(
       table.concat(initial_ids, ",")
-        == "new_thread,fork,merge,steer,interrupt,compact,thread_tree,model,attach_image",
+        == "new_thread,fork,merge,steer,interrupt,compact,thread_tree,model,attach_image,plan",
       "default menu order changed: " .. table.concat(initial_ids, ",")
     )
 
@@ -468,6 +468,7 @@ test(
       "thread_tree",
       "model",
       "attach_image",
+      "plan",
       "alpha_action",
       "zeta_action",
     }, ",")
@@ -477,7 +478,7 @@ test(
     )
 
     menus.reset()
-    assert(#menus.list_items() == 9, "reset must restore only the 9 default menu items")
+    assert(#menus.list_items() == 10, "reset must restore only the 10 default menu items")
   end
 )
 

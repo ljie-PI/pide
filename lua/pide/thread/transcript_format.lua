@@ -7,14 +7,6 @@ local M = {}
 
 M.split_lines = util.split_lines
 
-local PLAN_STATUS_MARKS = {
-  pending = " ",
-  in_progress = "~",
-  delegated = "@",
-  done = "x",
-  dropped = "-",
-}
-
 local function append_lines(dst, src)
   for _, line in ipairs(src) do
     table.insert(dst, line)
@@ -181,45 +173,144 @@ function M.format_message(msg)
   return out
 end
 
-local function append_plan_items(lines, items)
-  for _, item in ipairs(items) do
-    if type(item) == "table" then
-      local mark = PLAN_STATUS_MARKS[item.status] or " "
-      table.insert(lines, string.format("- [%s] %s", mark, tostring(item.title or item.text or "")))
-    elseif type(item) == "string" then
-      table.insert(lines, string.format("- [ ] %s", item))
+---@param item table|string
+---@param opts? { detailed?: boolean }
+---@return string
+local function format_plan_item(item, opts)
+  opts = opts or {}
+  if type(item) == "string" then
+    return string.format("- [ ] %s", item)
+  end
+  if type(item) ~= "table" then
+    return "- [ ]"
+  end
+  local mark = thread_plan.PLAN_STATUS_MARKS[item.status] or " "
+  local title = tostring(item.title or item.text or "")
+  if not opts.detailed then
+    return string.format("- [%s] %s", mark, title)
+  end
+  local parts = { string.format("- [%s]", mark) }
+  if type(item.id) == "string" and item.id ~= "" then
+    table.insert(parts, "[" .. item.id .. "]")
+  end
+  table.insert(parts, title)
+  if type(item.completion) == "string" and vim.trim(item.completion) ~= "" then
+    table.insert(parts, "(done: " .. vim.trim(item.completion) .. ")")
+  end
+  if type(item.blocked_by) == "table" and #item.blocked_by > 0 then
+    table.insert(parts, "[blocked_by: " .. table.concat(item.blocked_by, ", ") .. "]")
+  end
+  if item.status == "delegated" or item.run_id or item.thread_id then
+    local del_parts = {}
+    if type(item.run_id) == "string" and item.run_id ~= "" then
+      table.insert(del_parts, "run:" .. item.run_id)
+    end
+    if type(item.thread_id) == "string" and item.thread_id ~= "" then
+      table.insert(del_parts, "thread:" .. item.thread_id)
+    end
+    if #del_parts > 0 then
+      table.insert(parts, "[" .. table.concat(del_parts, " · ") .. "]")
+    end
+  end
+  return table.concat(parts, " ")
+end
+
+local function append_plan_items(lines, items, opts, meta, bucket)
+  for idx, item in ipairs(items) do
+    local row = #lines + 1
+    table.insert(lines, format_plan_item(item, opts))
+    if meta and type(item) == "table" and type(item.id) == "string" and item.id ~= "" then
+      meta.rows_by_line[row] = {
+        id = item.id,
+        bucket = bucket,
+        index = idx,
+        item = item,
+      }
+      meta.row_by_id[item.id] = row
     end
   end
 end
 
-local function append_plan_lines(lines, raw_plan)
+---@class PideFormattedPlanMeta
+---@field rows_by_line table<integer, table>
+---@field row_by_id table<string, integer>
+---@field plan PidePlan|nil
+
+---@param raw_plan any
+---@param opts? { detailed?: boolean, title?: string, empty_hint?: string }
+---@return string[], PideFormattedPlanMeta
+function M.format_plan_lines(raw_plan, opts)
+  opts = opts or {}
   local plan = thread_plan.normalize(raw_plan)
+  local meta = {
+    rows_by_line = {},
+    row_by_id = {},
+    plan = plan,
+  }
+  local lines = {}
+
+  if not opts.detailed then
+    if not plan then
+      return lines, meta
+    end
+    local goal = type(plan.goal) == "string" and vim.trim(plan.goal) or ""
+    local items = type(plan.items) == "table" and plan.items or {}
+    local loose = type(plan.loose) == "table" and plan.loose or {}
+    if goal == "" and #items == 0 and #loose == 0 then
+      return lines, meta
+    end
+    table.insert(lines, "## Plan")
+    if goal ~= "" then
+      table.insert(lines, "Goal: " .. goal)
+    end
+    append_plan_items(lines, items, opts, meta, "items")
+    if #loose > 0 then
+      table.insert(lines, "### Loose")
+      append_plan_items(lines, loose, opts, meta, "loose")
+    end
+    table.insert(lines, "")
+    return lines, meta
+  end
+
+  local title_suffix = type(opts.title) == "string" and opts.title ~= "" and (" · " .. opts.title)
+    or ""
+  local rev_tag = plan and string.format(" [rev=%d]", plan.revision) or " [no plan]"
+  table.insert(lines, "## Plan" .. title_suffix .. rev_tag)
+
   if not plan then
-    return
+    table.insert(lines, "Goal: (none)")
+    table.insert(lines, "")
+    table.insert(lines, opts.empty_hint or "  (no plan yet)")
+    return lines, meta
   end
+
   local goal = type(plan.goal) == "string" and vim.trim(plan.goal) or ""
-  local items = type(plan.items) == "table" and plan.items or {}
-  local loose = type(plan.loose) == "table" and plan.loose or {}
-  if goal == "" and #items == 0 and #loose == 0 then
-    return
-  end
-  table.insert(lines, "## Plan")
-  if goal ~= "" then
-    table.insert(lines, "Goal: " .. goal)
-  end
-  append_plan_items(lines, items)
-  if #loose > 0 then
-    table.insert(lines, "### Loose")
-    append_plan_items(lines, loose)
-  end
+  table.insert(lines, "Goal: " .. (goal ~= "" and goal or "(none)"))
   table.insert(lines, "")
+  table.insert(lines, "### Items")
+  local items = type(plan.items) == "table" and plan.items or {}
+  if #items == 0 then
+    table.insert(lines, "  (no items)")
+  else
+    append_plan_items(lines, items, opts, meta, "items")
+  end
+
+  local loose = type(plan.loose) == "table" and plan.loose or {}
+  if #loose > 0 then
+    table.insert(lines, "")
+    table.insert(lines, "### Loose")
+    append_plan_items(lines, loose, opts, meta, "loose")
+  end
+
+  return lines, meta
 end
 
 ---@param th table
 ---@return string[]
 function M.render_thread_lines(th)
   local lines = {}
-  append_plan_lines(lines, th.plan)
+  local plan_lines = M.format_plan_lines(th.plan)
+  append_lines(lines, plan_lines)
   if
     type(th.handoff_context) == "string"
     and vim.trim(th.handoff_context) ~= ""

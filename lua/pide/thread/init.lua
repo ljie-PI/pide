@@ -18,12 +18,14 @@ local M = {}
 M.THINKING_LEVELS = { "off", "minimal", "low", "medium", "high", "xhigh" }
 M.resolve_fork_entry_id = thread_fork.resolve_fork_entry_id
 M.run_ephemeral = thread_runtime.run_ephemeral
+M.PLAN_STATUS_MARKS = thread_plan.PLAN_STATUS_MARKS
 M.new_plan = thread_plan.new_plan
 M.validate_plan = thread_plan.validate
 M.find_plan_item = thread_plan.find_item
 M.ready_plan_items = thread_plan.ready_items
 M.normalize_plan = thread_plan.normalize
 M.transcript_format = {
+  format_plan_lines = transcript_format.format_plan_lines,
   render_thread_lines = transcript_format.render_thread_lines,
   format_assistant_block = transcript_format.format_assistant_block,
   format_live_tools = transcript_format.format_live_tools,
@@ -368,10 +370,11 @@ function M.send(thread_id, input, opts)
     local lane = (opts.steer or opts.mode == "steer") and "steering" or "follow_up"
     local item = thread_queue.enqueue(th, lane, payload)
     if rt.client and rt.client:is_alive() then
+      local wire = item.wire_text or item.text
       if lane == "steering" then
-        rt.client:steer(item.text, images)
+        rt.client:steer(wire, images)
       else
-        rt.client:follow_up(item.text, images)
+        rt.client:follow_up(wire, images)
       end
     end
     persist_workspace(th.ws_id)
@@ -707,11 +710,24 @@ function M.get_plan(thread_id)
 end
 
 ---@param thread_id string
+---@return string|nil, string|nil
+function M.format_plan_snapshot(thread_id)
+  local th = threads[thread_id]
+  if not th then
+    return nil, "unknown thread: " .. tostring(thread_id)
+  end
+  if th.plan == nil then
+    return nil, nil
+  end
+  return thread_plan.format_snapshot(th.plan), nil
+end
+
+---@param thread_id string
 ---@param input_plan PidePlan
 ---@param opts? { expected_revision?: integer, updated_at?: integer }
 ---@return PidePlan|nil, string|nil
 function M.set_plan(thread_id, input_plan, opts)
-  local th, _, err = require_writable_thread(thread_id)
+  local th, rt, err = require_writable_thread(thread_id)
   if not th then
     return nil, err
   end
@@ -722,7 +738,20 @@ function M.set_plan(thread_id, input_plan, opts)
   end
 
   th.plan = stored
+  local rolled_queue = false
+  if
+    not thread_run_binding.is_bound(thread_id)
+    and th.status == "running"
+    and rt.pi_streaming
+    and (#th.queue.steering > 0 or #th.queue.follow_up > 0)
+  then
+    local failed = thread_queue.resync_client(th, rt, comment_rollback_emitter.emit)
+    rolled_queue = #failed > 0
+  end
   persist_workspace(th.ws_id)
+  if rolled_queue then
+    event_emitter.emit({ type = "queue_changed", thread_id = th.id })
+  end
   event_emitter.emit({
     type = "plan_changed",
     thread_id = th.id,

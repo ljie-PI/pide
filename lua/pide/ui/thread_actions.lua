@@ -15,6 +15,12 @@ local M = {}
 local attached_tbufs = {}
 local attached_cbufs = {}
 local nav_by_thread = {}
+local open_plan_fn = nil
+
+---@param fn fun(opts?: { thread_id?: string })
+function M.set_open_plan(fn)
+  open_plan_fn = fn
+end
 
 local function cycle_workspace_thread(thread_id, delta)
   local th = thread.get(thread_id)
@@ -140,6 +146,12 @@ function M.attach(thread_id, nav)
     vim.keymap.set("n", "a", function()
       ui_attachments.open_picker(thread_id)
     end, vim.tbl_extend("force", t_opts, { desc = "Attach or manage Pide prompt images" }))
+
+    vim.keymap.set("n", "P", function()
+      if type(open_plan_fn) == "function" then
+        open_plan_fn({ thread_id = thread_id })
+      end
+    end, vim.tbl_extend("force", t_opts, { desc = "Open Pide Plan view" }))
   end
 
   if not attached_cbufs[cbuf] then

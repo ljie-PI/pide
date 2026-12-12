@@ -1,0 +1,631 @@
+--- Editable main-area Plan view (`pide://plan/<thread_id>`) over `view_stack`.
+local floats = require("pide.ui.floats")
+local list = require("pide.ui.list")
+local panel = require("pide.ui.panel")
+local tabline = require("pide.ui.tabline")
+local thread = require("pide.thread")
+local util = require("pide.util")
+local view_stack = require("pide.ui.view_stack")
+local workspace = require("pide.workspace")
+
+local M = {}
+
+local EDITABLE_STATUSES = { "pending", "in_progress", "done", "dropped" }
+local EMPTY_PLAN_HINT =
+  "  (no plan yet — press g to set goal, a to add item, A to add loose item)"
+
+local open_views = {}
+local listeners_bound = false
+local listener_disposables = util.new_disposables()
+
+local function is_view_visible(st)
+  return st ~= nil
+    and st.frame ~= nil
+    and st.frame.win ~= nil
+    and st.frame.buf ~= nil
+    and vim.api.nvim_win_is_valid(st.frame.win)
+    and vim.api.nvim_buf_is_valid(st.frame.buf)
+    and vim.api.nvim_win_get_buf(st.frame.win) == st.frame.buf
+end
+
+local function build_winbar(th, plan)
+  local tid = th and th.id or ""
+  local title = th and (th.title or th.id) or ""
+  local rev = plan and plan.revision or 0
+  local keys_hint =
+    "g goal · a/A add · e edit · c done · x status · b deps · m move · d del · q back"
+  return string.format(
+    " pide://plan/%s · %s · rev=%d · %s ",
+    util.escape_statusline(tid),
+    util.escape_statusline(title),
+    rev,
+    keys_hint
+  )
+end
+
+local function nearest_item_row(rows_by_line, prev_row)
+  local rows = list.sorted_keys(rows_by_line)
+  if #rows == 0 then
+    return nil
+  end
+  if prev_row then
+    for _, row in ipairs(rows) do
+      if row >= prev_row then
+        return row
+      end
+    end
+    return rows[#rows]
+  end
+  return rows[1]
+end
+
+local function render_state(st, focus_id)
+  if not st or not st.frame or not vim.api.nvim_buf_is_valid(st.frame.buf) then
+    return
+  end
+  local th = thread.get(st.thread_id)
+  if not th then
+    return
+  end
+  local plan = thread.get_plan(st.thread_id)
+  local visible = is_view_visible(st)
+  local prev_row = visible and vim.api.nvim_win_get_cursor(st.frame.win)[1] or nil
+  local prev_entry = prev_row and st.rows_by_line[prev_row] or nil
+  local wanted_id = focus_id or (prev_entry and prev_entry.id) or nil
+
+  local lines, meta = thread.transcript_format.format_plan_lines(plan, {
+    detailed = true,
+    title = th.title or th.id,
+    empty_hint = EMPTY_PLAN_HINT,
+  })
+  st.rows_by_line = meta.rows_by_line
+  st.row_by_id = meta.row_by_id
+  st.revision = plan and plan.revision or 0
+
+  util.write_readonly_lines(st.frame.buf, lines)
+
+  local winbar = build_winbar(th, plan)
+  if st.frame.win_opts then
+    st.frame.win_opts.winbar = winbar
+  end
+  if visible then
+    vim.wo[st.frame.win].winbar = winbar
+    local target_row = (wanted_id and st.row_by_id[wanted_id])
+      or nearest_item_row(st.rows_by_line, prev_row)
+    if target_row then
+      pcall(vim.api.nvim_win_set_cursor, st.frame.win, { target_row, 0 })
+    end
+  end
+end
+
+local function refresh_for_thread(thread_id)
+  for tab, st in pairs(open_views) do
+    if
+      vim.api.nvim_tabpage_is_valid(tab)
+      and st.frame
+      and vim.api.nvim_buf_is_valid(st.frame.buf)
+    then
+      if not thread_id or st.thread_id == thread_id then
+        render_state(st)
+      end
+    else
+      open_views[tab] = nil
+    end
+  end
+end
+
+local function ensure_live_refresh()
+  if listeners_bound then
+    return
+  end
+  listener_disposables.add(thread.on_event(function(ev)
+    if ev and ev.type == "plan_changed" then
+      local function refresh()
+        refresh_for_thread(ev.thread_id)
+      end
+      if vim.in_fast_event() then
+        vim.schedule(refresh)
+      else
+        refresh()
+      end
+    end
+  end))
+  listeners_bound = true
+end
+
+local function focused_entry(st)
+  if not is_view_visible(st) then
+    return nil
+  end
+  local row = vim.api.nvim_win_get_cursor(st.frame.win)[1]
+  return st.rows_by_line[row]
+end
+
+local function move_selection(st, delta)
+  if not is_view_visible(st) then
+    return
+  end
+  list.move_cursor(st.frame.win, list.sorted_keys(st.rows_by_line), delta)
+end
+
+local function check_writable(st)
+  local th = thread.get(st.thread_id)
+  if not th then
+    util.notify("Unknown Thread: " .. tostring(st.thread_id), vim.log.levels.WARN)
+    return nil
+  end
+  if workspace.is_read_only(th.ws_id) then
+    util.notify("Workspace is read-only", vim.log.levels.WARN)
+    return nil
+  end
+  return th
+end
+
+local function parse_title_and_completion(text)
+  local raw_title, raw_completion = text:match("^(.-)|(.*)$")
+  if raw_title then
+    local title = vim.trim(raw_title)
+    local completion = vim.trim(raw_completion)
+    return title, completion ~= "" and completion or nil
+  end
+  return vim.trim(text), nil
+end
+
+local function parse_blocked_by(text)
+  local out = {}
+  local seen = {}
+  for token in tostring(text or ""):gmatch("[^,]+") do
+    local id = vim.trim(token)
+    if id ~= "" and not seen[id] then
+      seen[id] = true
+      table.insert(out, id)
+    end
+  end
+  return out
+end
+
+local function next_item_id(plan, prefix)
+  local used = {}
+  for _, list_items in ipairs({ plan.items or {}, plan.loose or {} }) do
+    for _, item in ipairs(list_items) do
+      if type(item) == "table" and type(item.id) == "string" then
+        used[item.id] = true
+      end
+    end
+  end
+  local n = 1
+  while used[prefix .. tostring(n)] do
+    n = n + 1
+  end
+  return prefix .. tostring(n)
+end
+
+local function apply_plan_mutation(st, expected_rev, mutate_fn, fallback_focus_id)
+  if not check_writable(st) then
+    return nil, "read_only"
+  end
+  local cur_plan = thread.get_plan(st.thread_id)
+  local draft = cur_plan and vim.deepcopy(cur_plan) or thread.new_plan({})
+  local next_focus, mut_err = mutate_fn(draft)
+  if mut_err then
+    util.notify("Plan update failed: " .. tostring(mut_err), vim.log.levels.WARN)
+    return nil, mut_err
+  end
+  local saved, err = thread.set_plan(st.thread_id, draft, {
+    expected_revision = expected_rev,
+  })
+  if not saved then
+    util.notify("Plan update failed: " .. tostring(err), vim.log.levels.WARN)
+    return nil, err
+  end
+  render_state(st, next_focus or fallback_focus_id)
+  return saved, nil
+end
+
+local function current_revision(st)
+  local cur_plan = thread.get_plan(st.thread_id)
+  return cur_plan and cur_plan.revision or 0
+end
+
+local function edit_goal(st)
+  if not check_writable(st) then
+    return
+  end
+  local cur_plan = thread.get_plan(st.thread_id)
+  local expected_rev = cur_plan and cur_plan.revision or 0
+  floats.open_input({
+    relative = "editor",
+    title = "Edit Plan Goal",
+    initial = cur_plan and cur_plan.goal or "",
+    allow_empty = true,
+    on_submit = function(text)
+      apply_plan_mutation(st, expected_rev, function(draft)
+        draft.goal = text
+        return nil, nil
+      end)
+    end,
+  })
+end
+
+local function add_item(st, loose)
+  if not check_writable(st) then
+    return
+  end
+  local expected_rev = current_revision(st)
+  floats.open_input({
+    relative = "editor",
+    title = loose and "Add Loose Item (title | completion)" or "Add Plan Item (title | completion)",
+    on_submit = function(text)
+      local title, completion = parse_title_and_completion(text)
+      if title == "" then
+        util.notify("Plan item title cannot be empty", vim.log.levels.WARN)
+        return
+      end
+      apply_plan_mutation(st, expected_rev, function(draft)
+        local id = next_item_id(draft, loose and "l" or "p")
+        local bucket = loose and draft.loose or draft.items
+        table.insert(bucket, {
+          id = id,
+          title = title,
+          completion = completion,
+          status = "pending",
+          blocked_by = {},
+          run_id = nil,
+          thread_id = nil,
+          steps = {},
+        })
+        return id, nil
+      end)
+    end,
+  })
+end
+
+local function require_selected_item(st)
+  if not check_writable(st) then
+    return nil, nil
+  end
+  local entry = focused_entry(st)
+  if not entry then
+    util.notify("No plan item selected", vim.log.levels.WARN)
+    return nil, nil
+  end
+  return entry, current_revision(st)
+end
+
+local function mutate_selected_item(st, fn, opts)
+  opts = opts or {}
+  local entry = opts.entry
+  local expected_rev = opts.expected_rev
+  if not entry then
+    entry, expected_rev = require_selected_item(st)
+    if not entry then
+      return nil, "no_selection"
+    end
+  elseif expected_rev == nil then
+    expected_rev = current_revision(st)
+  end
+  return apply_plan_mutation(st, expected_rev, function(draft)
+    local item, bucket, idx = thread.find_plan_item(draft, entry.id)
+    if not item or not bucket or not idx then
+      return nil, "plan item not found: " .. entry.id
+    end
+    local mut_err = fn(draft, item, bucket, idx)
+    if mut_err then
+      return nil, mut_err
+    end
+    return entry.id, nil
+  end, entry.id)
+end
+
+local function edit_item(st)
+  local entry, expected_rev = require_selected_item(st)
+  if not entry then
+    return
+  end
+  local cur_item = entry.item
+  local initial = cur_item.title or ""
+  if type(cur_item.completion) == "string" and vim.trim(cur_item.completion) ~= "" then
+    initial = initial .. " | " .. cur_item.completion
+  end
+  floats.open_input({
+    relative = "editor",
+    title = string.format("Edit Item [%s] (title | completion)", entry.id),
+    initial = initial,
+    on_submit = function(text)
+      local title, completion = parse_title_and_completion(text)
+      if title == "" then
+        util.notify("Plan item title cannot be empty", vim.log.levels.WARN)
+        return
+      end
+      mutate_selected_item(st, function(_, target)
+        target.title = title
+        target.completion = completion
+      end, { entry = entry, expected_rev = expected_rev })
+    end,
+  })
+end
+
+local function edit_completion(st)
+  local entry, expected_rev = require_selected_item(st)
+  if not entry then
+    return
+  end
+  floats.open_input({
+    relative = "editor",
+    title = string.format("Edit Completion [%s]", entry.id),
+    initial = entry.item.completion or "",
+    allow_empty = true,
+    on_submit = function(text)
+      mutate_selected_item(st, function(_, target)
+        target.completion = text ~= "" and text or nil
+      end, { entry = entry, expected_rev = expected_rev })
+    end,
+  })
+end
+
+local function edit_status(st)
+  local entry, expected_rev = require_selected_item(st)
+  if not entry then
+    return
+  end
+  local items = {}
+  for _, status in ipairs(EDITABLE_STATUSES) do
+    local mark = thread.PLAN_STATUS_MARKS[status] or " "
+    local active = status == entry.item.status and " *" or ""
+    table.insert(items, {
+      id = status,
+      label = string.format("[%s] %s%s", mark, status, active),
+    })
+  end
+  floats.open_picker({
+    title = string.format("Set Status [%s]", entry.id),
+    footer = "j/k move · Enter apply · Esc close",
+    items = items,
+    on_select = function(choice)
+      mutate_selected_item(st, function(_, target)
+        target.status = choice.id
+      end, { entry = entry, expected_rev = expected_rev })
+    end,
+  })
+end
+
+local function edit_blocked_by(st)
+  local entry, expected_rev = require_selected_item(st)
+  if not entry then
+    return
+  end
+  local initial = table.concat(entry.item.blocked_by or {}, ", ")
+  floats.open_input({
+    relative = "editor",
+    title = string.format("Edit blocked_by [%s] (comma-separated IDs)", entry.id),
+    initial = initial,
+    allow_empty = true,
+    on_submit = function(text)
+      local deps = parse_blocked_by(text)
+      mutate_selected_item(st, function(_, target)
+        target.blocked_by = deps
+      end, { entry = entry, expected_rev = expected_rev })
+    end,
+  })
+end
+
+local function move_item_bucket(st)
+  mutate_selected_item(st, function(draft, _, bucket, idx)
+    local src = bucket == "items" and draft.items or draft.loose
+    local dst = bucket == "items" and draft.loose or draft.items
+    table.insert(dst, table.remove(src, idx))
+  end)
+end
+
+local function prune_dependency(items_list, removed_id)
+  for _, item in ipairs(items_list or {}) do
+    if type(item.blocked_by) == "table" and #item.blocked_by > 0 then
+      local kept = {}
+      for _, dep_id in ipairs(item.blocked_by) do
+        if dep_id ~= removed_id then
+          table.insert(kept, dep_id)
+        end
+      end
+      item.blocked_by = kept
+    end
+  end
+end
+
+local function remove_item(st)
+  mutate_selected_item(st, function(draft, item, bucket, idx)
+    local src = bucket == "items" and draft.items or draft.loose
+    table.remove(src, idx)
+    prune_dependency(draft.items, item.id)
+    prune_dependency(draft.loose, item.id)
+  end)
+end
+
+local function bind_plan_keys(st, tab)
+  local function back()
+    view_stack.pop_view(tab)
+  end
+  panel.bind_buf_keys(st.frame.buf, {
+    {
+      "j",
+      function()
+        move_selection(st, 1)
+      end,
+      desc = "Next plan item",
+    },
+    {
+      "<Down>",
+      function()
+        move_selection(st, 1)
+      end,
+      desc = "Next plan item",
+    },
+    {
+      "k",
+      function()
+        move_selection(st, -1)
+      end,
+      desc = "Previous plan item",
+    },
+    {
+      "<Up>",
+      function()
+        move_selection(st, -1)
+      end,
+      desc = "Previous plan item",
+    },
+    {
+      "g",
+      function()
+        edit_goal(st)
+      end,
+      desc = "Edit plan goal",
+    },
+    {
+      "a",
+      function()
+        add_item(st, false)
+      end,
+      desc = "Add structured plan item",
+    },
+    {
+      "A",
+      function()
+        add_item(st, true)
+      end,
+      desc = "Add loose plan item",
+    },
+    {
+      "e",
+      function()
+        edit_item(st)
+      end,
+      desc = "Edit selected plan item",
+    },
+    {
+      "c",
+      function()
+        edit_completion(st)
+      end,
+      desc = "Edit selected item completion",
+    },
+    {
+      "x",
+      function()
+        edit_status(st)
+      end,
+      desc = "Set selected item status",
+    },
+    {
+      "b",
+      function()
+        edit_blocked_by(st)
+      end,
+      desc = "Edit selected item blocked_by",
+    },
+    {
+      "m",
+      function()
+        move_item_bucket(st)
+      end,
+      desc = "Move item between items and loose",
+    },
+    {
+      "d",
+      function()
+        remove_item(st)
+      end,
+      desc = "Remove selected plan item",
+    },
+    { "q", back, desc = "Back to previous view" },
+    { "<Esc>", back, desc = "Back to previous view" },
+  })
+end
+
+---@param opts? { thread_id?: string }
+---@return table|nil, string|nil
+function M.open(opts)
+  opts = opts or {}
+  local th = tabline.resolve_active_thread({ thread_id = opts.thread_id })
+  if not th then
+    util.notify("No active Thread for Plan view", vim.log.levels.WARN)
+    return nil, "no active thread"
+  end
+
+  local tab = vim.api.nvim_get_current_tabpage()
+  local existing = open_views[tab]
+  local top = view_stack.top(tab)
+  if existing and top == existing.frame and is_view_visible(existing) then
+    existing.thread_id = th.id
+    render_state(existing)
+    vim.api.nvim_set_current_win(existing.frame.win)
+    return existing, nil
+  end
+
+  ensure_live_refresh()
+
+  local st = {
+    thread_id = th.id,
+    revision = 0,
+    rows_by_line = {},
+    row_by_id = {},
+    frame = nil,
+  }
+
+  local plan = thread.get_plan(th.id)
+  st.frame = view_stack.push_view({
+    kind = "plan",
+    name = "pide://plan/" .. th.id,
+    filetype = "markdown",
+    winbar = build_winbar(th, plan),
+    cursorline = true,
+    number = false,
+    wrap = false,
+    on_pop = function()
+      if open_views[tab] == st then
+        open_views[tab] = nil
+      end
+    end,
+  })
+  open_views[tab] = st
+  render_state(st)
+  bind_plan_keys(st, tab)
+  return st, nil
+end
+
+---@param opts? { thread_id?: string }
+---@return table|nil, string|nil
+function M.toggle(opts)
+  opts = opts or {}
+  local tab = vim.api.nvim_get_current_tabpage()
+  local existing = open_views[tab]
+  local top = view_stack.top(tab)
+  if
+    existing
+    and top == existing.frame
+    and is_view_visible(existing)
+    and (not opts.thread_id or existing.thread_id == opts.thread_id)
+  then
+    view_stack.pop_view(tab)
+    return nil, nil
+  end
+  return M.open(opts)
+end
+
+---@param tab? integer
+---@return table|nil
+function M.current(tab)
+  local t = tab or vim.api.nvim_get_current_tabpage()
+  local st = open_views[t]
+  if is_view_visible(st) then
+    return st
+  end
+  return nil
+end
+
+function M.reset()
+  listener_disposables.dispose()
+  listeners_bound = false
+  open_views = {}
+end
+
+return M

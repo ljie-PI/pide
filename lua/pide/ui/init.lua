@@ -5,6 +5,7 @@ local panel = require("pide.ui.panel")
 local citations = require("pide.ui.citations")
 local floats = require("pide.ui.floats")
 local nav = require("pide.ui.nav")
+local plan_view = require("pide.ui.plan_view")
 local selection_ask = require("pide.ui.selection_ask")
 local send_keys = require("pide.ui.send_keys")
 local tab_session = require("pide.ui.tab_session")
@@ -18,12 +19,15 @@ local views = require("pide.ui.views")
 
 local M = {}
 
+thread_actions.set_open_plan(plan_view.open)
+
 function M.enable()
   tabline.enable()
 end
 
 function M.reset()
   ui_actions.reset()
+  plan_view.reset()
   thread_tree.reset()
   view_stack.reset()
   nav.reset()
@@ -149,6 +153,28 @@ M.open_selection_ask = selection_ask.open
 M.capture_selection_ref = selection_ask.capture_ref
 M.open_thread_tree = thread_tree.open
 M.toggle_thread_tree = thread_tree.toggle
+M.open_plan_view = plan_view.open
+M.toggle_plan_view = plan_view.toggle
+
+---@param tab? integer
+---@return table|nil
+function M.current_plan_view(tab)
+  local st = plan_view.current(tab)
+  if not st then
+    return nil
+  end
+  return {
+    thread_id = st.thread_id,
+    revision = st.revision,
+    frame = st.frame and {
+      win = st.frame.win,
+      buf = st.frame.buf,
+      kind = st.frame.kind,
+    } or nil,
+    row_by_id = st.row_by_id and vim.deepcopy(st.row_by_id) or nil,
+    rows_by_line = st.rows_by_line and vim.deepcopy(st.rows_by_line) or nil,
+  }
+end
 
 ---@param tab? integer
 ---@return table|nil

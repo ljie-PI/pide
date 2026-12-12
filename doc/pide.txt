@@ -80,6 +80,9 @@ COMMANDS                                                      *pide-commands*
     Close the active `:PideReview` and restore the pre-entry view and
     `diffopt`.
 
+:PidePlan                                                         *:PidePlan*
+    Open the editable Plan view (`pide://plan/<id>`) for the active Thread.
+
 :PideTabNext                                                   *:PideTabNext*
     Switch to the next peer tab in the current Workspace.
 
@@ -127,6 +130,7 @@ Thread transcript (`pide://thread/<id>`, does not bind `q`):
     a               Attach or manage prompt image attachments
     r               Withdraw head queued user prompt into Composer
     f               Fork from current node
+    P               Open editable Plan view (`pide://plan/<id>`)
     .               Open Thread Actions (`⋯`) menu
     <CR> / gf       Jump to `file:line` citation under cursor
 
@@ -163,6 +167,18 @@ Anchored Comment conversation float:
     <Tab>           Toggle Base / Modified side
     ]f / [f         Next / previous changed file
     q               Close `:PideReview`
+
+Plan view (`pide://plan/<id>`):
+    j / k           Move across plan items
+    g               Edit plan goal
+    a / A           Add structured / loose plan item
+    e               Edit selected item title and completion
+    c               Edit selected item completion
+    x               Set selected item status
+    b               Edit selected item `blocked_by` dependencies
+    m               Move selected item between items and loose
+    d               Remove selected plan item
+    q / <Esc>       Pop view stack back to previous view
 
 Thread Tree (`pide://tree/<id>`):
     j / k           Move across Thread and history nodes
