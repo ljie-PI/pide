@@ -479,6 +479,7 @@ test(
       "workspace_rename",
       "workspace_archive",
       "workspace_restore",
+      "workspace_handoff",
       "create_pr",
     }, ",")
     assert(
@@ -544,6 +545,7 @@ test(
       "workspace_rename",
       "workspace_archive",
       "workspace_restore",
+      "workspace_handoff",
       "create_pr",
       "alpha_action",
       "zeta_action",
@@ -554,7 +556,7 @@ test(
     )
 
     menus.reset()
-    assert(#menus.list_items() == 18, "reset must restore only the 18 default menu items")
+    assert(#menus.list_items() == 19, "reset must restore only the 19 default menu items")
   end
 )
 

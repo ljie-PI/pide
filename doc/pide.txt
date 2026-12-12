@@ -134,6 +134,14 @@ COMMANDS                                                      *pide-commands*
 :PideWorkspaceRestore [id|name]                       *:PideWorkspaceRestore*
     Restore an archived Workspace by id, display name, or interactive picker.
 
+:PideWorktreeHandoff [branch]                         *:PideWorktreeHandoff*
+    Create a Managed worktree from the active (or merged) Thread, carrying
+    structured handoff context (summary & source links, current plan,
+    related comments, unresolved conflicts, assumptions, and completion
+    criteria) into a dedicated execution Thread while keeping the source
+    Thread unchanged. Prompts for `[branch]` when omitted. Also available
+    in the Thread Actions `⋯` menu.
+
 ==============================================================================
 KEYMAPS                                                        *pide-keymaps*
 
@@ -332,6 +340,7 @@ Each Workspace stores state atomically under `<workspace>/.pide/`:
     .pide/threads.json    Persisted Thread metadata, queues, and lineage
     .pide/comments.json   Persisted `[C-<id>]` comments and relocation basis
     .pide/reviews.json    Persisted ReviewRun records, baselines, and Findings
+    .pide/handoff.json    Persisted worktree context handoff package
     .pide/lock            Single-writer PID lockfile
     .pide/sessions/       Pi JSONL session files
     .pide/artifacts/      Workspace metadata (e.g. Managed worktree info)
@@ -340,6 +349,27 @@ Each Workspace stores state atomically under `<workspace>/.pide/`:
 `.pide/` is automatically added to Git's local `info/exclude` so it never
 pollutes `git status`. Opening a Workspace already locked by another live
 Neovim process degrades cleanly to read-only mode with a warning.
+
+SIDE WORKSPACE REQUESTS ~
+                                                    *pide-side-workspace*
+An assistant turn can request execution in an isolated Managed worktree by
+emitting a fenced `pide-side-workspace-request` block in JSON or `key: value`
+format: >markdown
+
+    ```pide-side-workspace-request
+    branch: feat/my-task
+    reason: Isolate implementation work
+    initial_prompt: Implement the planned changes
+    assumptions:
+      - Keep main branch untouched
+    ```
+<
+Supported fields: `name`, `branch`, `path`, `base_ref`, `reason`, `goal`,
+`summary`, `task`, `initial_prompt`, `title`, `start`, `open`, `assumptions`,
+`acceptance_criteria`, `done_criteria`, `unresolved_conflicts`, and
+`conflicts`. Requests open a confirmation prompt defaulting to Cancel; the
+worktree and execution Thread are created and started only after explicit
+approval.
 
 ==============================================================================
 HEALTH CHECK                                                     *pide-health*

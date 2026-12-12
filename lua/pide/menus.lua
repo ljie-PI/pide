@@ -349,6 +349,54 @@ function M.workspace_restore(query)
     nil
 end
 
+---@param branch? string
+---@param opts? table
+---@return table|nil, string|nil
+function M.worktree_handoff(branch, opts)
+  opts = opts or {}
+  local th = (util.non_empty(opts.source_thread_id) and thread.get(opts.source_thread_id))
+    or ui.resolve_active_thread({ thread_id = opts.thread_id })
+  if not th then
+    util.notify("No active Thread for worktree handoff", vim.log.levels.WARN)
+    return nil, "no active thread"
+  end
+
+  local trimmed = type(branch) == "string" and vim.trim(branch) or ""
+  if trimmed ~= "" then
+    local handoff_opts = vim.tbl_extend("force", opts, {
+      source_thread_id = th.id,
+      branch = trimmed,
+    })
+    local res, err = require("pide.merge").handoff_to_worktree(handoff_opts)
+    if not res then
+      util.notify("Worktree handoff failed: " .. tostring(err), vim.log.levels.WARN)
+      return nil, err
+    end
+    util.notify(
+      string.format(
+        "Created Managed worktree %s (%s) with execution Thread %s",
+        res.workspace.name,
+        res.worktree.branch or "HEAD",
+        res.thread.title
+      ),
+      vim.log.levels.INFO
+    )
+    return res, nil
+  end
+
+  local slug = (th.title or th.id):lower():gsub("[^a-z0-9]+", "-"):gsub("^%-+", ""):gsub("%-+$", "")
+  local initial_branch = "pide/" .. (slug ~= "" and slug or "handoff")
+  return ui.floats.open_input({
+    relative = "editor",
+    title = "Handoff Thread to Managed Worktree (branch)",
+    initial = initial_branch,
+    on_submit = function(text)
+      M.worktree_handoff(text, opts)
+    end,
+  }),
+    nil
+end
+
 local function register_default_items()
   local defaults = {
     {
@@ -521,6 +569,15 @@ local function register_default_items()
       order = 40,
       handler = function()
         M.workspace_restore()
+      end,
+    },
+    {
+      id = "workspace_handoff",
+      label = "Handoff Thread to Managed Worktree",
+      group = "workspace",
+      order = 50,
+      handler = function(ctx)
+        M.worktree_handoff(nil, { thread_id = ctx.thread_id })
       end,
     },
     {

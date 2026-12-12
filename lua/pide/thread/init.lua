@@ -264,6 +264,7 @@ function M.create(opts)
     target_workspace_id = opts.target_workspace_id,
     handoff_context = opts.handoff_context,
     handoff_injected = opts.handoff_injected,
+    handoff_package = opts.handoff_package,
     merge_record = opts.merge_record,
     provider = provider,
     model = model,
@@ -1167,6 +1168,34 @@ function M.sync_plan_doc(thread_id, opts)
     return nil, err
   end
   return thread_plan_doc.sync(th, persist_workspace, event_emitter.emit, opts)
+end
+
+---@param thread_id string
+---@param opts? { handoff_context?: string, handoff_package?: table, handoff_injected?: boolean }
+---@return table|nil, string|nil
+function M.update_handoff(thread_id, opts)
+  local th, _, err = require_writable_thread(thread_id)
+  if not th then
+    return nil, err
+  end
+  opts = opts or {}
+  if opts.handoff_context ~= nil then
+    th.handoff_context = opts.handoff_context
+    if opts.handoff_injected ~= nil then
+      th.handoff_injected = opts.handoff_injected == true
+    elseif th.handoff_injected == nil then
+      th.handoff_injected = false
+    end
+  elseif opts.handoff_injected ~= nil then
+    th.handoff_injected = opts.handoff_injected == true
+  end
+  if opts.handoff_package ~= nil then
+    th.handoff_package = type(opts.handoff_package) == "table"
+        and vim.deepcopy(opts.handoff_package)
+      or nil
+  end
+  persist_workspace(th.ws_id)
+  return th, nil
 end
 
 ---@param thread_id string

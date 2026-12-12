@@ -88,6 +88,7 @@ workspace.switch(ws.id)
 | `:PideWorkspaceRename [name]` | Rename the active Workspace display name without moving its directory (prompts when `[name]` is omitted). |
 | `:PideWorkspaceArchive[!]` | Archive the active Workspace and hide its tab; displays active tasks for confirmation unless `!` is passed. |
 | `:PideWorkspaceRestore [id\|name]` | Restore an archived Workspace by id, display name, or interactive picker. |
+| `:PideWorktreeHandoff [branch]` | Create a Managed worktree from the active Thread carrying a structured handoff context (summary, source links, plan, comments, conflicts, assumptions, acceptance criteria) and open a dedicated execution Thread. |
 
 ## Keymaps
 

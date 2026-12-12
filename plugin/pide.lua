@@ -125,6 +125,13 @@ end, {
   desc = "Restore an archived Pide workspace by id, name, or picker",
 })
 
+vim.api.nvim_create_user_command("PideWorktreeHandoff", function(command)
+  require("pide.menus").worktree_handoff(command.args)
+end, {
+  nargs = "?",
+  desc = "Create a Managed worktree with context handoff from the active Pide Thread",
+})
+
 vim.api.nvim_create_user_command("PidePrCreate", function(command)
   local base_ref = vim.trim(command.args or "")
   require("pide.pr").create(base_ref ~= "" and { base_ref = base_ref } or nil)
