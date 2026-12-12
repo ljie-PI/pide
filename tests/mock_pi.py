@@ -61,7 +61,8 @@ def parse_args(argv):
 
 
 class MockPi:
-    VALID_THINKING = {"off", "minimal", "low", "medium", "high", "xhigh", "max"}
+    THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+    VALID_THINKING = set(THINKING_LEVELS)
 
     def __init__(self, opts):
         self.lock = threading.Lock()
@@ -77,12 +78,23 @@ class MockPi:
         )
         self.is_streaming = False
         self.is_compacting = False
+        self.post_compaction_pending = False
         self.abort_event = threading.Event()
         self.queue_steering = []
         self.queue_follow_up = []
         self.entries = []
         self.entry_seq = 0
         self.children = []
+        self.ui_waiters = {}
+        self.ui_responses = []
+        self.commands = [
+            {
+                "name": "help",
+                "description": "Show available commands",
+                "source": "prompt",
+                "sourceInfo": {"source": "builtin"},
+            }
+        ]
         self.reply_rules = opts["reply_rules"]
 
         fork_arg = opts["fork"]
@@ -193,9 +205,138 @@ class MockPi:
             },
         }
         self.entries.append(entry)
+        if role == "assistant":
+            self.post_compaction_pending = False
         if persist:
             self._persist_entry(entry)
         return entry
+
+    def _build_tree(self):
+        with self.lock:
+            entries = list(self.entries)
+        leaf_id = entries[-1]["id"] if entries else None
+        nodes_by_id = {}
+        labels = {}
+        for entry in entries:
+            eid = entry.get("id")
+            if eid is not None:
+                nodes_by_id[eid] = {"entry": entry, "children": []}
+            if entry.get("type") == "label" and entry.get("targetId"):
+                labels[entry["targetId"]] = (entry.get("label"), entry.get("timestamp"))
+
+        roots = []
+        for entry in entries:
+            eid = entry.get("id")
+            if eid is None:
+                continue
+            node = nodes_by_id[eid]
+            if eid in labels:
+                label_text, label_ts = labels[eid]
+                if label_text is not None:
+                    node["label"] = label_text
+                    if label_ts is not None:
+                        node["labelTimestamp"] = label_ts
+            pid = entry.get("parentId")
+            if pid and pid in nodes_by_id:
+                nodes_by_id[pid]["children"].append(node)
+            else:
+                roots.append(node)
+        return {"tree": roots, "leafId": leaf_id}
+
+    def _session_stats(self):
+        with self.lock:
+            entries = list(self.entries)
+            session_file = self.session_file
+            session_id = self.session_id
+            post_compaction = self.post_compaction_pending
+
+        user_messages = 0
+        assistant_messages = 0
+        tool_calls = 0
+        tool_results = 0
+        total_messages = 0
+        input_tokens = 0
+        output_tokens = 0
+        cache_read = 0
+        cache_write = 0
+        cost = 0.0
+        last_ctx_tokens = None
+        context_window = 200000
+
+        for entry in entries:
+            etype = entry.get("type")
+            if etype == "compaction":
+                last_ctx_tokens = None
+                continue
+            if etype != "message":
+                continue
+            total_messages += 1
+            msg = entry.get("message") or {}
+            role = msg.get("role")
+            if role == "user":
+                user_messages += 1
+            elif role == "assistant":
+                assistant_messages += 1
+                content = msg.get("content")
+                if isinstance(content, list):
+                    for block in content:
+                        if isinstance(block, dict) and block.get("type") == "toolCall":
+                            tool_calls += 1
+                usage = msg.get("usage")
+                if not isinstance(usage, dict):
+                    usage = {
+                        "input": 10,
+                        "output": 5,
+                        "cacheRead": 0,
+                        "cacheWrite": 0,
+                        "cost": {"total": 0.0015},
+                    }
+                inp = usage.get("input", 0) or 0
+                out = usage.get("output", 0) or 0
+                cr = usage.get("cacheRead", 0) or 0
+                cw = usage.get("cacheWrite", 0) or 0
+                input_tokens += inp
+                output_tokens += out
+                cache_read += cr
+                cache_write += cw
+                u_cost = usage.get("cost")
+                if isinstance(u_cost, dict):
+                    cost += float(u_cost.get("total", 0) or 0)
+                elif isinstance(u_cost, (int, float)):
+                    cost += float(u_cost)
+                last_ctx_tokens = inp + out + cr + cw
+            elif role == "toolResult":
+                tool_results += 1
+
+        if post_compaction or last_ctx_tokens is None:
+            ctx_tokens = None
+            ctx_percent = None
+        else:
+            ctx_tokens = last_ctx_tokens
+            ctx_percent = round((ctx_tokens / context_window) * 100.0, 4)
+
+        return {
+            "sessionFile": session_file,
+            "sessionId": session_id,
+            "userMessages": user_messages,
+            "assistantMessages": assistant_messages,
+            "toolCalls": tool_calls,
+            "toolResults": tool_results,
+            "totalMessages": total_messages,
+            "tokens": {
+                "input": input_tokens,
+                "output": output_tokens,
+                "cacheRead": cache_read,
+                "cacheWrite": cache_write,
+                "total": input_tokens + output_tokens + cache_read + cache_write,
+            },
+            "cost": round(cost, 6),
+            "contextUsage": {
+                "tokens": ctx_tokens,
+                "contextWindow": context_window,
+                "percent": ctx_percent,
+            },
+        }
 
     def emit(self, obj):
         raw = json.dumps(obj) + "\n"
@@ -319,21 +460,6 @@ class MockPi:
             self.emit({"type": "agent_end"})
             return
 
-        if message.startswith("NEEDS_INPUT:"):
-            self.emit(
-                {
-                    "type": "extension_ui_request",
-                    "id": "ui-1",
-                    "method": "confirm",
-                    "title": "Confirm action?",
-                }
-            )
-            while not self.abort_event.is_set():
-                time.sleep(0.02)
-            with self.lock:
-                self.is_streaming = False
-            return
-
         if message.startswith("ERROR:"):
             err_msg = message.split(":", 1)[1] or "provider error"
             with self.lock:
@@ -353,7 +479,46 @@ class MockPi:
             self.emit({"type": "agent_end"})
             return
 
-        if message.startswith("BASH:"):
+        if message.startswith("NEEDS_INPUT:"):
+            method = message.split(":", 1)[1] or "confirm"
+            ui_id = "ui-1"
+            wait_ev = threading.Event()
+            slot = {"response": None}
+            with self.lock:
+                self.ui_waiters[ui_id] = (wait_ev, slot)
+            self.emit(
+                {
+                    "type": "extension_ui_request",
+                    "id": ui_id,
+                    "method": method,
+                    "title": "Confirm action?",
+                }
+            )
+            while not self.abort_event.is_set() and not wait_ev.is_set():
+                time.sleep(0.02)
+            with self.lock:
+                self.ui_waiters.pop(ui_id, None)
+            if self.abort_event.is_set() or slot["response"] is None:
+                with self.lock:
+                    self.is_streaming = False
+                return
+            resp = slot["response"]
+            if resp.get("cancelled") is True:
+                reply_text = "ui:cancelled"
+            elif "confirmed" in resp:
+                reply_text = f"ui:confirmed:{'true' if resp['confirmed'] else 'false'}"
+            elif "value" in resp:
+                reply_text = f"ui:value:{resp['value']}"
+            else:
+                reply_text = "ui:unknown"
+            self.emit({"type": "message_start", "message": {"role": "assistant", "content": []}})
+            self.emit(
+                {
+                    "type": "message_update",
+                    "assistantMessageEvent": {"type": "text_delta", "delta": reply_text},
+                }
+            )
+        elif message.startswith("BASH:"):
             cmd_str = message.split(":", 1)[1] or "echo ok"
             self.entry_seq += 1
             parent_id = self.entries[-1]["id"] if self.entries else None
@@ -586,8 +751,47 @@ class MockPi:
             self.emit({"type": "compaction_start"})
             with self.lock:
                 self.is_compacting = False
+                self.post_compaction_pending = True
             self.emit({"type": "compaction_end"})
             self.respond(req_id, cmd, True, {"summary": "compacted"})
+        elif cmd == "clone":
+            with self.lock:
+                if self.no_session or not self.session_file or not self.entries:
+                    self.respond(
+                        req_id,
+                        cmd,
+                        False,
+                        error="This session has not been saved yet. Send a message first.",
+                    )
+                    return
+                old_session_file = self.session_file
+                self.session_id = str(uuid.uuid4())
+                self.session_file = os.path.join(
+                    self.session_dir, f"mock_{self.session_id}.jsonl"
+                )
+                self._write_header(parent_session=old_session_file)
+                for entry in self.entries:
+                    self._persist_entry(entry)
+            self.respond(req_id, cmd, True, {"cancelled": False})
+        elif cmd == "get_tree":
+            self.respond(req_id, cmd, True, self._build_tree())
+        elif cmd == "get_session_stats":
+            self.respond(req_id, cmd, True, self._session_stats())
+        elif cmd == "get_available_thinking_levels":
+            self.respond(req_id, cmd, True, {"levels": list(self.THINKING_LEVELS)})
+        elif cmd == "get_commands":
+            self.respond(req_id, cmd, True, {"commands": list(self.commands)})
+        elif cmd == "extension_ui_response":
+            with self.lock:
+                self.ui_responses.append(req)
+                ui_id = req.get("id")
+                waiter = self.ui_waiters.get(ui_id)
+                if waiter:
+                    wait_ev, slot = waiter
+                    slot["response"] = req
+                    wait_ev.set()
+            # One-way frame: Pi does not emit an RPC type="response".
+            return
         elif cmd == "set_model":
             provider = req.get("provider")
             model_id = req.get("modelId")

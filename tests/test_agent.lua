@@ -389,6 +389,354 @@ test("agent leave_policy detach survives VimLeavePre while default stop terminat
   end)
 end)
 
+local function run_turn_and_wait(client, message)
+  local done = false
+  local unsub = client:subscribe(function(ev)
+    if ev.type == "agent_end" then
+      done = true
+    end
+  end)
+  assert(client:call_sync("prompt", 3000, message))
+  assert(vim.wait(3000, function()
+    return done
+  end))
+  unsub()
+end
+
+test("agent clone rejects empty session and switches session via get_state", function()
+  with_mock_client("agent-clone", function(client)
+    local empty_res, empty_err = client:call_sync("clone", 3000)
+    assert(empty_res == nil and empty_err:find("not been saved", 1, true))
+
+    run_turn_and_wait(client, "before clone")
+    local orig = assert(client:call_sync("get_state", 3000))
+    local orig_file_body = helpers.read_file(orig.sessionFile)
+
+    local async_done, async_ok, async_data, async_err = false, nil, nil, nil
+    client:clone(function(ok, data, err)
+      async_ok, async_data, async_err = ok, data, err
+      async_done = true
+    end)
+    assert(vim.wait(3000, function()
+      return async_done
+    end))
+    assert(async_ok == true and async_err == nil)
+    assert(async_data.clone.cancelled == false)
+    assert(async_data.state.sessionId ~= orig.sessionId)
+    assert(async_data.state.sessionFile ~= orig.sessionFile)
+    assert(client.session_id == async_data.state.sessionId)
+    assert(client.session_file == async_data.state.sessionFile)
+
+    run_turn_and_wait(client, "after async clone")
+    assert(helpers.read_file(orig.sessionFile) == orig_file_body)
+
+    local sync_data, sync_err = client:call_sync("clone", 3000)
+    assert(sync_err == nil and sync_data.clone.cancelled == false)
+    assert(sync_data.state.sessionId ~= async_data.state.sessionId)
+    assert(client.session_id == sync_data.state.sessionId)
+  end)
+end)
+
+test("agent get_tree returns session hierarchy and leafId in sync and async modes", function()
+  with_mock_client("agent-tree", function(client)
+    local empty_tree = assert(client:call_sync("get_tree", 3000))
+    assert(vim.deep_equal(empty_tree.tree, {}))
+    assert(empty_tree.leafId == vim.NIL)
+
+    run_turn_and_wait(client, "tree root")
+    local sync_tree = assert(client:call_sync("get_tree", 3000))
+    assert(#sync_tree.tree == 1)
+    local root = sync_tree.tree[1]
+    assert(root.entry.message.role == "user")
+    assert(#root.children == 1)
+    local leaf = root.children[1]
+    assert(leaf.entry.message.role == "assistant")
+    assert(leaf.entry.parentId == root.entry.id)
+    assert(sync_tree.leafId == leaf.entry.id)
+
+    local done, async_ok, async_tree = false, nil, nil
+    client:get_tree(function(ok, data)
+      async_ok, async_tree = ok, data
+      done = true
+    end)
+    assert(vim.wait(3000, function()
+      return done
+    end))
+    assert(async_ok == true and async_tree.leafId == sync_tree.leafId)
+  end)
+end)
+
+test("agent get_session_stats aggregates usage and clears contextUsage after compact", function()
+  with_mock_client("agent-stats", function(client)
+    local initial = assert(client:call_sync("get_session_stats", 3000))
+    assert(type(initial.sessionId) == "string" and initial.sessionId ~= "")
+    assert(type(initial.sessionFile) == "string" and initial.sessionFile ~= "")
+    assert(initial.userMessages == 0 and initial.assistantMessages == 0)
+    assert(initial.totalMessages == 0 and initial.tokens.total == 0 and initial.cost == 0)
+    assert(initial.contextUsage.tokens == vim.NIL and initial.contextUsage.percent == vim.NIL)
+    assert(initial.contextUsage.contextWindow > 0)
+
+    run_turn_and_wait(client, "TOOL:read")
+    local done, async_ok, stats = false, nil, nil
+    client:get_session_stats(function(ok, data)
+      async_ok, stats = ok, data
+      done = true
+    end)
+    assert(vim.wait(3000, function()
+      return done
+    end))
+    assert(async_ok == true)
+    assert(stats.userMessages == 1 and stats.assistantMessages == 2)
+    assert(stats.toolCalls == 1 and stats.toolResults == 1 and stats.totalMessages == 4)
+    assert(stats.tokens.input > 0 and stats.tokens.output > 0)
+    assert(
+      stats.tokens.total
+        == stats.tokens.input
+          + stats.tokens.output
+          + stats.tokens.cacheRead
+          + stats.tokens.cacheWrite
+    )
+    assert(stats.cost > 0)
+    assert(type(stats.contextUsage.tokens) == "number" and stats.contextUsage.tokens > 0)
+    assert(type(stats.contextUsage.percent) == "number" and stats.contextUsage.percent > 0)
+
+    assert(client:call_sync("compact", 3000))
+    local compacted = assert(client:call_sync("get_session_stats", 3000))
+    assert(compacted.contextUsage.tokens == vim.NIL and compacted.contextUsage.percent == vim.NIL)
+  end)
+end)
+
+test("agent get_available_thinking_levels returns levels including max", function()
+  with_mock_client("agent-thinking-levels", function(client)
+    local sync_res = assert(client:call_sync("get_available_thinking_levels", 3000))
+    assert(vim.deep_equal(sync_res.levels, {
+      "off",
+      "minimal",
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max",
+    }))
+
+    local done, async_ok, async_res = false, nil, nil
+    client:get_available_thinking_levels(function(ok, data)
+      async_ok, async_res = ok, data
+      done = true
+    end)
+    assert(vim.wait(3000, function()
+      return done
+    end))
+    assert(async_ok == true and vim.deep_equal(async_res.levels, sync_res.levels))
+  end)
+end)
+
+test("agent get_commands returns command descriptors in sync and async modes", function()
+  with_mock_client("agent-commands", function(client)
+    local sync_res = assert(client:call_sync("get_commands", 3000))
+    assert(type(sync_res.commands) == "table" and #sync_res.commands >= 1)
+    assert(type(sync_res.commands[1].name) == "string")
+    assert(type(sync_res.commands[1].source) == "string")
+    assert(type(sync_res.commands[1].sourceInfo) == "table")
+
+    local done, async_ok, async_res = false, nil, nil
+    client:get_commands(function(ok, data)
+      async_ok, async_res = ok, data
+      done = true
+    end)
+    assert(vim.wait(3000, function()
+      return done
+    end))
+    assert(async_ok == true and vim.deep_equal(async_res.commands, sync_res.commands))
+  end)
+end)
+
+test("agent notify writes one-way stdin frame without registering pending RPC", function()
+  with_mock_client("agent-notify", function(client)
+    local ui_req = nil
+    local deltas = {}
+    local errors = {}
+    local done = false
+    client:subscribe({
+      on_event = function(ev)
+        if ev.type == "extension_ui_request" then
+          ui_req = ev
+        elseif
+          ev.type == "message_update"
+          and ev.assistantMessageEvent
+          and ev.assistantMessageEvent.type == "text_delta"
+        then
+          table.insert(deltas, ev.assistantMessageEvent.delta)
+        elseif ev.type == "agent_end" then
+          done = true
+        end
+      end,
+      on_error = function(msg)
+        table.insert(errors, msg)
+      end,
+    })
+
+    assert(client:call_sync("prompt", 3000, "NEEDS_INPUT:confirm"))
+    assert(vim.wait(3000, function()
+      return ui_req ~= nil
+    end))
+
+    local ok, err = client:notify({
+      type = "extension_ui_response",
+      id = ui_req.id,
+      cancelled = true,
+    })
+    assert(ok == true and err == nil)
+    assert(next(client._pending) == nil)
+
+    assert(vim.wait(3000, function()
+      return done
+    end))
+    assert(table.concat(deltas) == "ui:cancelled")
+    assert(#errors == 0)
+  end)
+end)
+
+test(
+  "agent extension_ui_response sends confirmed, value, and cancelled replies without RPC response",
+  function()
+    with_mock_client("agent-ext-ui", function(client)
+      local cases = {
+        {
+          prompt = "NEEDS_INPUT:confirm",
+          reply = { confirmed = true },
+          expect = "ui:confirmed:true",
+        },
+        { prompt = "NEEDS_INPUT:input", reply = { value = "chosen" }, expect = "ui:value:chosen" },
+        { prompt = "NEEDS_INPUT:select", reply = { cancelled = true }, expect = "ui:cancelled" },
+      }
+      local errors = {}
+      local response_events = 0
+      client:subscribe({
+        on_event = function(ev)
+          if ev.type == "response" then
+            response_events = response_events + 1
+          end
+        end,
+        on_error = function(msg)
+          table.insert(errors, msg)
+        end,
+      })
+
+      for _, item in ipairs(cases) do
+        local ui_req = nil
+        local deltas = {}
+        local done = false
+        local unsub = client:subscribe(function(ev)
+          if ev.type == "extension_ui_request" then
+            ui_req = ev
+          elseif
+            ev.type == "message_update"
+            and ev.assistantMessageEvent
+            and ev.assistantMessageEvent.type == "text_delta"
+          then
+            table.insert(deltas, ev.assistantMessageEvent.delta)
+          elseif ev.type == "agent_end" then
+            done = true
+          end
+        end)
+
+        assert(client:call_sync("prompt", 3000, item.prompt))
+        assert(vim.wait(3000, function()
+          return ui_req ~= nil
+        end))
+
+        local ok, err = client:extension_ui_response(ui_req.id, item.reply)
+        assert(ok == true and err == nil)
+        assert(next(client._pending) == nil)
+
+        assert(vim.wait(3000, function()
+          return done
+        end))
+        unsub()
+        assert(table.concat(deltas) == item.expect)
+      end
+
+      local ok, err = client:extension_ui_response("ui-orphan", { confirmed = false })
+      assert(ok == true and err == nil)
+      assert(next(client._pending) == nil)
+      assert(type(client:call_sync("get_state", 3000)) == "table")
+      assert(response_events == 0 and #errors == 0)
+    end)
+  end
+)
+
+test("agent notify and extension_ui_response reject invalid arguments", function()
+  with_mock_client("agent-oneway-invalid", function(client)
+    local nil_ok, nil_err = client:notify(nil)
+    assert(nil_ok == false and type(nil_err) == "string" and nil_err ~= "")
+
+    local bad_notifies = {
+      "not-a-table",
+      {},
+      { type = "" },
+      { type = "extension_ui_response", bad = function() end },
+    }
+    for _, payload in ipairs(bad_notifies) do
+      local ok, err = client:notify(payload)
+      assert(ok == false and type(err) == "string" and err ~= "")
+    end
+
+    local bad_ui_calls = {
+      { "", { cancelled = true } },
+      { 123, { cancelled = true } },
+      { "ui-1", nil },
+      { "ui-1", {} },
+      { "ui-1", { value = 42 } },
+      { "ui-1", { confirmed = "yes" } },
+      { "ui-1", { cancelled = false } },
+      { "ui-1", { value = "ok", confirmed = true } },
+      { "ui-1", { extra = true } },
+    }
+    for _, args in ipairs(bad_ui_calls) do
+      local ok, err = client:extension_ui_response(args[1], args[2])
+      assert(ok == false and type(err) == "string" and err ~= "")
+    end
+    assert(next(client._pending) == nil)
+  end)
+end)
+
+test("agent new RPC and one-way methods report errors on stopped client", function()
+  with_mock_client("agent-dead-methods", function(client)
+    client:stop({ grace_ms = 50, term_ms = 100 })
+    assert(not client:is_alive())
+
+    local rpc_methods = {
+      "clone",
+      "get_tree",
+      "get_session_stats",
+      "get_available_thinking_levels",
+      "get_commands",
+    }
+    for _, method in ipairs(rpc_methods) do
+      local sync_data, sync_err = client:call_sync(method, 1000)
+      assert(sync_data == nil and sync_err == "agent process is not running")
+
+      local done, cb_ok, cb_err = false, nil, nil
+      client[method](client, function(ok, _, err)
+        cb_ok, cb_err = ok, err
+        done = true
+      end)
+      assert(vim.wait(1000, function()
+        return done
+      end))
+      assert(cb_ok == false and cb_err == "agent process is not running")
+    end
+
+    local n_ok, n_err =
+      client:notify({ type = "extension_ui_response", id = "ui-1", cancelled = true })
+    assert(n_ok == false and n_err == "agent process is not running")
+
+    local ui_ok, ui_err = client:extension_ui_response("ui-1", { cancelled = true })
+    assert(ui_ok == false and ui_err == "agent process is not running")
+  end)
+end)
+
 test("process classify_probe keeps permission-denied targets alive", function()
   assert(process.classify_probe(true, nil))
   assert(process.classify_probe(nil, "EPERM"))

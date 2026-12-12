@@ -323,9 +323,29 @@ function Client:set_thinking_level(level, cb)
   request_and_sync_state(self, { type = "set_thinking_level", level = level }, cb)
 end
 
----@param cb fun(ok: boolean, data: table|nil, err: string|nil)
+---@param cb? fun(ok: boolean, data: table|nil, err: string|nil)
 function Client:get_available_models(cb)
   self:request({ type = "get_available_models" }, cb)
+end
+
+---@param cb? fun(ok: boolean, data: table|nil, err: string|nil)
+function Client:get_available_thinking_levels(cb)
+  self:request({ type = "get_available_thinking_levels" }, cb)
+end
+
+---@param cb? fun(ok: boolean, data: table|nil, err: string|nil)
+function Client:get_tree(cb)
+  self:request({ type = "get_tree" }, cb)
+end
+
+---@param cb? fun(ok: boolean, data: table|nil, err: string|nil)
+function Client:get_session_stats(cb)
+  self:request({ type = "get_session_stats" }, cb)
+end
+
+---@param cb? fun(ok: boolean, data: table|nil, err: string|nil)
+function Client:get_commands(cb)
+  self:request({ type = "get_commands" }, cb)
 end
 
 ---@param entry_id string
@@ -345,6 +365,97 @@ function Client:fork(entry_id, cb)
       end
     end)
   end)
+end
+
+---@param cb? fun(ok: boolean, data: { clone: table|nil, state: table }|nil, err: string|nil)
+function Client:clone(cb)
+  self:request({ type = "clone" }, function(ok, clone_data, err)
+    if not ok then
+      if cb then
+        cb(false, nil, err)
+      end
+      return
+    end
+    -- Clone switches the process session without returning session id/file; resync via get_state.
+    self:get_state(function(st_ok, state, st_err)
+      if cb then
+        cb(st_ok, st_ok and { clone = clone_data, state = state } or nil, st_err)
+      end
+    end)
+  end)
+end
+
+--- Write a one-way JSONL frame to stdin without expecting an RPC response.
+---@param payload table
+---@return boolean, string|nil
+function Client:notify(payload)
+  if type(payload) ~= "table" then
+    return false, "notify payload must be a table"
+  end
+  if type(payload.type) ~= "string" or payload.type == "" then
+    return false, "notify payload.type must be a non-empty string"
+  end
+  if not self:is_alive() then
+    return false, "agent process is not running"
+  end
+
+  local ok_enc, encoded = pcall(vim.json.encode, payload)
+  if not ok_enc then
+    return false, tostring(encoded)
+  end
+
+  local ok_write, write_err = pcall(self._proc.sys.write, self._proc.sys, encoded .. "\n")
+  if not ok_write then
+    return false, tostring(write_err)
+  end
+  return true, nil
+end
+
+---@param id string
+---@param reply { value?: string, confirmed?: boolean, cancelled?: boolean }
+---@return boolean, string|nil
+function Client:extension_ui_response(id, reply)
+  if type(id) ~= "string" or id == "" then
+    return false, "extension_ui_response id must be a non-empty string"
+  end
+  if type(reply) ~= "table" then
+    return false, "extension_ui_response reply must be a table"
+  end
+
+  local payload = {
+    type = "extension_ui_response",
+    id = id,
+  }
+  local field_count = 0
+  for key, val in pairs(reply) do
+    if key == "value" then
+      if type(val) ~= "string" then
+        return false, "extension_ui_response reply.value must be a string"
+      end
+      payload.value = val
+      field_count = field_count + 1
+    elseif key == "confirmed" then
+      if type(val) ~= "boolean" then
+        return false, "extension_ui_response reply.confirmed must be a boolean"
+      end
+      payload.confirmed = val
+      field_count = field_count + 1
+    elseif key == "cancelled" then
+      if val ~= true then
+        return false, "extension_ui_response reply.cancelled must be true"
+      end
+      payload.cancelled = true
+      field_count = field_count + 1
+    else
+      return false, "unknown extension_ui_response reply field: " .. tostring(key)
+    end
+  end
+  if field_count ~= 1 then
+    return false,
+      "extension_ui_response reply must specify exactly one of value, confirmed, or cancelled"
+  end
+
+  return self:notify(payload)
 end
 
 ---@param opts? { grace_ms?: integer, term_ms?: integer, wait_ms?: integer }
