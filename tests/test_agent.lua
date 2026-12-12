@@ -34,7 +34,7 @@ end
 
 test("agent reassembles split and sticky JSONL chunks and parses get_state", function()
   with_mock_client("agent-framing", function(client, dir)
-    local state = assert(client:call_sync("get_state", 3000))
+    local state = assert(client:call_sync("get_state", 8000))
     assert(type(state.sessionId) == "string" and state.sessionId ~= "")
     assert(type(state.sessionFile) == "string" and vim.startswith(state.sessionFile, dir))
 

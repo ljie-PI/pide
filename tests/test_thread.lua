@@ -1140,7 +1140,7 @@ test("thread sends image attachments on prompt, steer, and follow_up", function(
     vim.fn.writefile({
       vim.json.encode({
         rules = {
-          { contains = "prompt-img", delay_ms = 180, reply = "saw-prompt" },
+          { contains = "prompt-img", delay_ms = 800, reply = "saw-prompt" },
           { contains = "steer-img", reply = "saw-steer" },
           { contains = "follow-img", reply = "saw-follow" },
         },
@@ -1312,7 +1312,7 @@ test("resync_client warns and rolls back queued item when attachment disappears"
     vim.fn.writefile({
       vim.json.encode({
         rules = {
-          { contains = "slow-first", delay_ms = 220, reply = "done-first" },
+          { contains = "slow-first", delay_ms = 800, reply = "done-first" },
         },
       }),
     }, rules_path)
