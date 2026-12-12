@@ -402,6 +402,138 @@ test(
   end
 )
 
+test(
+  "menus registry supports idempotent registration, deterministic ordering, and reset",
+  function()
+    local menus = require("pide.menus")
+    menus.reset()
+
+    local initial_ids = {}
+    for _, item in ipairs(menus.list_items()) do
+      table.insert(initial_ids, item.id)
+    end
+    assert(
+      table.concat(initial_ids, ",")
+        == "new_thread,fork,merge,steer,interrupt,compact,thread_tree,model",
+      "default menu order changed: " .. table.concat(initial_ids, ",")
+    )
+
+    menus.register_item({
+      id = "zeta_action",
+      label = "Zeta",
+      group = "z_custom",
+      handler = function() end,
+    })
+    menus.register_action({
+      id = "alpha_action",
+      label = "Alpha",
+      group = "a_custom",
+      handler = function() end,
+    })
+    menus.register_item({
+      id = "split_skill",
+      key = "s",
+      label = "Split skill",
+      group = "thread",
+      order = 25,
+      handler = function() end,
+    })
+    -- Re-register idempotently with updated label; position and count must stay stable.
+    menus.register_item({
+      id = "split_skill",
+      key = "s",
+      label = "Split skill (updated)",
+      group = "thread",
+      order = 25,
+      handler = function() end,
+    })
+
+    local ids = {}
+    local split_label = nil
+    for _, item in ipairs(menus.list_items()) do
+      table.insert(ids, item.id)
+      if item.id == "split_skill" then
+        split_label = item.label
+      end
+    end
+    assert(split_label == "Split skill (updated)")
+    local expected_ids = table.concat({
+      "new_thread",
+      "fork",
+      "split_skill",
+      "merge",
+      "steer",
+      "interrupt",
+      "compact",
+      "thread_tree",
+      "model",
+      "alpha_action",
+      "zeta_action",
+    }, ",")
+    assert(
+      table.concat(ids, ",") == expected_ids,
+      "unexpected deterministic menu order: " .. table.concat(ids, ",")
+    )
+
+    menus.reset()
+    assert(#menus.list_items() == 8, "reset must restore only the 8 default menu items")
+  end
+)
+
+test("menus open_more_menu filters via when predicate and dispatches key shortcut", function()
+  with_workspace("knf-menus-ext", function(ws)
+    local menus = require("pide.menus")
+    local thread = require("pide.thread")
+    local ui = require("pide.ui")
+
+    local th = assert(thread.create({ ws_id = ws.id, title = "MenuTarget" }))
+    assert(ui.open_thread(th.id))
+
+    local calls = {}
+    menus.register_item({
+      id = "only_named",
+      key = "x",
+      label = "Custom X",
+      group = "subagents",
+      when = function(ctx)
+        return ctx.thread and ctx.thread.title == "MenuTarget"
+      end,
+      handler = function(ctx)
+        table.insert(calls, "x:" .. tostring(ctx.thread_id))
+      end,
+    })
+    menus.register_item({
+      id = "hidden_item",
+      key = "h",
+      label = "Hidden H",
+      group = "subagents",
+      when = function()
+        return false
+      end,
+      handler = function()
+        table.insert(calls, "h")
+      end,
+    })
+
+    local handle = assert(menus.open_more_menu(th.id))
+    local text = helpers.buf_text(handle.buf)
+    assert(text:find("[x] Custom X", 1, true), "visible keyed item must render in menu")
+    assert(not text:find("Hidden H", 1, true), "when=false item must be filtered out")
+
+    vim.api.nvim_feedkeys("x", "x", false)
+    assert(not handle.is_open(), "shortcut key must close menu")
+    assert(table.concat(calls, ",") == "x:" .. th.id, "shortcut key must invoke handler with ctx")
+
+    -- Legacy register_action(id, fn) overrides an existing item handler without adding a row.
+    menus.register_action("new_thread", function(ctx)
+      table.insert(calls, "override:" .. tostring(ctx.thread_id))
+    end)
+    local handle2 = assert(menus.open_more_menu(th.id))
+    handle2.confirm()
+    assert(calls[2] == "override:" .. th.id)
+  end)
+end)
+
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)
   if not ok then

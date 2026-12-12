@@ -59,6 +59,16 @@ local function ensure_registered()
   registered = true
 
   register_module("workspace", "pide.workspace")
+  register_module("background", "pide.background", {
+    enable = function(m, cfg)
+      m.setup(cfg.background)
+    end,
+  })
+  register_module("subagents", "pide.subagents", {
+    enable = function(m, cfg)
+      m.setup(cfg.subagents)
+    end,
+  })
   register_module("thread", "pide.thread")
   register_module("ui", "pide.ui", {
     enable = function(m)

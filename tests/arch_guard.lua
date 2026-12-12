@@ -1,7 +1,16 @@
 --- Static architecture guard engine (Rules 1-3, 4a) and Lua tokenizer.
 local M = {}
 
-local DOMAINS = { "workspace", "thread", "ui", "comments", "review", "merge" }
+local DOMAINS = {
+  "workspace",
+  "background",
+  "subagents",
+  "thread",
+  "ui",
+  "comments",
+  "review",
+  "merge",
+}
 
 local ALLOWED_VLUA_FACADES = {
   ["pide.ui"] = true,
@@ -49,6 +58,8 @@ local KNOWN_MODULES = {
   ["pide.health"] = entry("L4", "health"),
   ["plugin.pide"] = entry("L4", "plugin"),
   ["pide.workspace"] = entry("workspace", "init"),
+  ["pide.background"] = entry("background", "init"),
+  ["pide.subagents"] = entry("subagents", "init"),
   ["pide.thread"] = entry("thread", "init"),
   ["pide.ui"] = entry("ui", "init"),
   ["pide.comments"] = entry("comments", "init"),
@@ -664,13 +675,52 @@ function M.run_self_tests()
       and DOMAIN_RANK.pr == DOMAIN_RANK.L4,
     "DOMAIN_RANK must preserve the Phase 2 layer ordering"
   )
-  for _, domain in ipairs({ "background", "subagents", "pr" }) do
-    assert(not DOMAIN_SET[domain], domain .. " must not be registered in DOMAINS yet")
+  for _, domain in ipairs({ "background", "subagents" }) do
+    assert(DOMAIN_SET[domain], domain .. " must be registered in DOMAINS")
+    local internal = classify_module("pide." .. domain .. ".sub")
     assert(
-      classify_module("pide." .. domain .. ".sub") == nil,
-      "unregistered domain " .. domain .. " must not classify internal modules"
+      internal and internal.domain == domain and internal.is_internal,
+      "registered domain " .. domain .. " must classify internal modules"
     )
   end
+  assert(not DOMAIN_SET["pr"], "pr must not be registered in DOMAINS yet")
+  assert(
+    classify_module("pide.pr.sub") == nil,
+    "unregistered domain pr must not classify internal modules"
+  )
+
+  local r3_b2_errs = check_snapshot({
+    ["lua/pide/background/init.lua"] = 'local t = require("pide.thread")\n'
+      .. 'local c = require("pide.comments")\n'
+      .. 'local s = require("pide.subagents")\n',
+    ["lua/pide/subagents/init.lua"] = 'local t = require("pide.thread")\n'
+      .. 'local c = require("pide.comments")\n',
+  }, partial)
+  assert(
+    #r3_b2_errs == 5,
+    "rule3 must block background/subagents -> thread/comments and background -> subagents"
+  )
+
+  local r3_b2_ok = check_snapshot({
+    ["lua/pide/background/init.lua"] = 'local w = require("pide.workspace")\n'
+      .. 'local u = require("pide.util")\n',
+    ["lua/pide/subagents/init.lua"] = 'local w = require("pide.workspace")\n'
+      .. 'local b = require("pide.background")\n'
+      .. 'local t = require("pide.transport_pi")\n',
+    ["lua/pide/thread/init.lua"] = 'local b = require("pide.background")\n'
+      .. 'local s = require("pide.subagents")\n',
+  }, partial)
+  assert(#r3_b2_ok == 0, "thread must be allowed to require subagents and background")
+
+  local r2_b2_errs = check_snapshot({
+    ["lua/pide/thread/init.lua"] = 'local n = require("pide.subagents.native")\n'
+      .. 'local r = require("pide.background.runner")\n',
+    ["tests/test_subagents.lua"] = 'local n = require("pide.subagents.native")\n',
+  }, partial)
+  assert(
+    #r2_b2_errs == 3,
+    "rule2 must block external and test penetration into background and subagents internals"
+  )
 
   local closed_errs = check_snapshot({})
   assert(#closed_errs == #DOMAINS, "default check must require all closed domains")
