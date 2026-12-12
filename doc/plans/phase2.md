@@ -199,7 +199,7 @@
 | --- | --- | --- |
 | L0 | `lua/pide/transport_pi.lua` | 从 `thread/` 下沉的 Pi RPC 传输与 client（含多播订阅） |
 | subagents | `init.lua` / `autonomy.lua` / `detect.lua` / `provider.lua` / `native.lua` / `workspace_select.lua` / `budget.lua` / `limits.lua` / `runs.lua` / `registry.lua` | 门面、非交互子代理自治策略与 `extension_ui_request` 分类/风险评估/自动应答、`pi-subagents` 三层检测与外部委派工具识别、provider 契约、native 实现、workspace 选择与 worktree 隔离、预算监管、D8 硬限制与并发 FIFO 排队、run 持久化与对账、活跃 run 注册表 |
-| background | `init.lua` / `runner.lua` / `registry.lua` / `log.lua` | 门面、进程启停、任务注册与只读查询、有界日志 |
+| background | `init.lua` / `supervisor.lua` / `store.lua` / `logs.lua` | 门面、进程监管/精确启停/退出策略/重启对账与 `detached_running` 监控、`background.json` 原子持久化与关闭钩子、有界日志文件管理与读取 |
 | thread | `attachments.lua` / `run_binding.lua` / `pi_subagents.lua` / `adopt.lua` / `ui_requests.lua` / `system_delivery.lua` / `usage.lua` / `plan.lua` / `plan_doc.lua` / `plan_steps.lua` / `plan_patch.lua` / `commit.lua` | 图片附件 MIME 校验、base64 编码、Pi `images[]` 载荷构造与模型能力校验；`run_id ↔ thread_id ↔ client` 双向绑定表与单写入方命令门控、`pi-subagents` 线程侧观测/client 探测与离线状态汇总、run ⇄ 子 thread adopt、`extension_ui_request` 线程侧通知/对话分发与 `respond_ui` 应答处理（`runtime.lua` 仅保留单行调用钩子）、`queue.system` 信封构造/折叠/消费确认与崩溃对账（`queue.lua` 负责 lane 读写、去重、队列隔离与 `resync_client`；`runtime.lua` 仅保留薄生命周期钩子）、`get_session_stats` 用量归一化与按需刷新、plan 模型与校验、plan doc Markdown 生成/原子写入与修订历史追踪、步骤执行记录与 Nudge 状态分流、结构化 patch 应用与 CAS、分步提交归属证明 |
 | comments | `fanout.lua` | 跨 workspace fan-out 三方映射、路径归一化、未提交隔离策略与审查闭环纯语义模块（经 `require("pide.comments").fanout` 暴露） |
 | review | `refs.lua` / `snapshot.lua` / `run_store.lua` / `run.lua` / `scope_ui.lua` / `subagent.lua` / `reviewer.lua` | ref↔ref diff 与 blob 只读 buffer、临时 `GIT_INDEX_FILE` 快照提交、`reviews.json` 持久化与 schema 校验、ReviewRun / Finding 生命周期与派发追溯、范围参数解析与选择浮窗、review finding 子代理任务包与派发入口、单 run Standards+Spec reviewer 编排 / 结构化输出解析 / finding 落评论与 blast radius（B2-8/B2-9，避免 `review/init.lua` 与 `run.lua` 过重） |
@@ -442,13 +442,18 @@ thread.workspace_busy(ws_id)             -- → boolean, reason|nil；reason ∈
 ### 6. background 门面（rank 12）与 `background.json`（B3-6）
 
 ```lua
-background.start(opts)           -- opts: { ws_id, thread_id, command = string[], cwd?, reason, dedupe_key?, log_cap_bytes? } → task|nil, err
-background.list(ws_id)           -- → task[]
-background.get(task_id)          -- → task|nil
-background.output(task_id, opts) -- opts: { offset?: integer, max_bytes?: integer } → string|nil, err
-background.stop(task_id, opts)   -- → boolean, err
-background.active_tasks(ws_id)   -- → task[]（B2-0 骨架即提供）
-background.on_event(fn)          -- → unsubscribe
+background.setup(opts?)               -- 合并配置、注册 workspace.on_open 自动恢复与 VimLeavePre 钩子 → settings
+background.start(opts)                -- opts: { ws_id?, parent_thread_id?|thread_id?, command = string|string[], cwd?, reason, dedupe_key?, env?, log_cap_bytes?, task_id? } → task|nil, err
+background.list(ws_id?)               -- → PideBackgroundTask[]
+background.active_tasks(ws_id?)       -- → PideBackgroundTask[]（status ∈ { "running", "detached_running" }）
+background.get(task_id)               -- → PideBackgroundTask|nil
+background.output(task_id, opts?)     -- opts: { offset?: integer, max_bytes?: integer, tail_lines?: integer } → PideBackgroundOutput|nil, err
+background.stop(task_id, opts?)       -- → boolean, err
+background.stop_all(opts?)            -- opts?: { ws_id?: string, ... } → integer
+background.restore_workspace(ws)      -- 读取 background.json 并探测遗留进程，更新持久化记录 → PideBackgroundTask[], err|nil
+background.on_event(fn)               -- → unsubscribe
+background.on_flush(fn)               -- → unsubscribe
+background.format_leave_notice(tasks?) -- → string|nil
 ```
 
 `<ws>/.pide/background.json`：`{ version = 1, tasks = { [task_id] = PideBackgroundTask } }`
@@ -457,24 +462,48 @@ background.on_event(fn)          -- → unsubscribe
 ---@class PideBackgroundTask
 ---@field task_id string
 ---@field ws_id string
----@field thread_id string
+---@field workspace_root string
+---@field thread_id string|nil
+---@field parent_thread_id string|nil
 ---@field command string[]
 ---@field cwd string
 ---@field reason string
----@field status "running"|"exited"|"failed"|"stopped"|"lost"
+---@field status "running"|"completed"|"failed"|"stopped"|"detached_running"|"exited"
 ---@field pid integer|nil
 ---@field pgid integer|nil
 ---@field host string|nil
 ---@field start_token string|nil
----@field log_path string        -- workspace 相对路径
 ---@field exit_code integer|nil
----@field exit_signal integer|nil
----@field dedupe_key string|nil
+---@field signal integer|nil
+---@field log_path string        -- workspace 相对路径：.pide/background/<task_id>.log
+---@field log_cap_bytes integer
+---@field log_truncated boolean
 ---@field started_at integer
 ---@field ended_at integer|nil
+---@field dedupe_key string|nil
+---@field recovered boolean
+
+---@class PideBackgroundOutput
+---@field task_id string
+---@field ws_id string
+---@field reason string
+---@field status string
+---@field exit_code integer|nil
+---@field signal integer|nil
+---@field log_path string
+---@field text string
+---@field offset integer
+---@field next_offset integer
+---@field size integer
+---@field truncated boolean
 ```
 
-事件：`ev.type == "background_result"`，payload `{ task_id, ws_id, thread_id, status, exit_code, summary, evidence = { log_path }, dedupe_key }`；thread 域订阅后经 `enqueue_system`（`kind = "background_result"`）回传。日志上限与轮转策略定稿：B3-6。
+- **日志上限与轮转策略（定稿：B3-6）**：
+  - 每任务独立日志路径 `<ws>/.pide/background/<task_id>.log`（相对路径 `log_path = ".pide/background/<task_id>.log"`）。
+  - 进程经 `process.spawn_redirected`（`uv.spawn`）启动：stdout 与 stderr 直接重定向到以追加模式（`O_APPEND`）打开的日志文件 fd、stdin 重定向到 `/dev/null`（Windows 为 `NUL`），POSIX 下 `detached = true` 且 `proc:unref()`，不持有任何 Neovim 管道，宿主正常退出或崩溃后不触发 SIGPIPE/EPIPE、进程继续存活并写日志；Windows 下 `detached = false` 保留在 libuv Job Object 内防孤儿树（见 D31）。
+  - 上限由 `task.log_cap_bytes`（默认 `config.get().background.log_cap_bytes = 1048576` = 1 MiB）约束，采用**原地尾部截断（in-place tail truncation）**在运行期定时（unref 定时器）、进程退出与可写 workspace 的 `output()` 读取时保留末尾最多 `log_cap_bytes` 字节，不重命名文件、不中断运行中子进程的追加 fd，截断后置 `log_truncated = true`；只读 workspace 下绝不写盘或修改日志。`background.output` 同样按 `log_cap_bytes` 上限有界读取，支持 `offset` / `max_bytes` / `tail_lines` 并始终返回 `reason`、`status`、`exit_code` 与 `log_path`。
+  - 重启恢复与防 PID 重用：启动时采集 OS 进程标识（Linux `/proc/<pid>/stat` starttime + pgrp、macOS/BSD `ps` lstart + pgid、Windows `Get-Process` StartTime FileTimeUtc）写入 `start_token` / `pgid` / `host`；`restore_workspace(ws)` 对持久化 `"running"` 任务探活——仍存活标 `"detached_running"`（可查日志、按 `task_id` 精确停止，并由 unref 轮询定时器在可写 workspace 下持续执行 `log_cap_bytes` 截断、进程退出后自动收敛为 `"exited"` 落盘并派发 `background_result`），已终止或 PID 已被复用标终态（`"completed"` / `"failed"` / `"exited"`，`recovered = true`）并落盘；`stop(task_id)` 对 `detached_running` 任务必须校验 `host` + `start_token` + `pgid`，失配或缺失时 fail-closed 拒绝发信号。
+- 事件：`ev.type == "background_result"`，payload `{ task_id, ws_id, thread_id, parent_thread_id, status, exit_code, signal, reason, log_path, evidence = { log_path }, summary, dedupe_key }`；thread 域订阅后经 `enqueue_system`（`kind = "background_result"`）写入发起 thread 的 `queue.system`，不触发额外模型调用。
 
 ### 7. `reviews.json`：ReviewRun 与 Finding（B2-8；D34）
 
@@ -681,7 +710,7 @@ merge.request_side_workspace(opts, cb)           -- fail-closed 授权弹窗（�
 
 ### 本节未覆盖（由对应任务定稿并回写）
 
-日志上限与轮转（B3-6）、用户编辑与外部变化的检测手段（B3-3）。
+用户编辑与外部变化的检测手段（B3-3）。
 
 ## 状态、所有权、并发、失败与恢复语义
 

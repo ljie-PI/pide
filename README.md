@@ -180,7 +180,7 @@ require("pide").setup({
 - `subagents.max_depth` / `max_concurrency` / `max_spawns_per_thread`: Positive integer limits for subagent nesting depth, concurrent runs (excess spawns queue in FIFO order), and total spawns per Thread. On exit, Neovim flushes state and reports any still-active runs; on restart, restored subagent runs and child Threads load offline as read-only history without auto-restarting (incomplete runs are marked failed, and surviving detached processes can be stopped with `X`).
 - `subagents.max_turns` / `max_wall_ms` / `max_tokens` / `max_cost_usd`: Optional per-run budget caps (positive integers, or positive number for `max_cost_usd`; `nil` disables a cap).
 - `subagents.budget_summary_timeout_ms`: Timeout in milliseconds for summarizing a run after it reaches a budget cap.
-- `background.log_cap_bytes`: Maximum buffered output size in bytes retained per background command (default `1048576`).
+- `background.log_cap_bytes`: Maximum on-disk log size in bytes retained per background command under `.pide/background/` (default `1048576`).
 
 For full help inside Neovim, run `:help pide`.
 

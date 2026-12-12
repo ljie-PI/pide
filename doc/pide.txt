@@ -333,23 +333,25 @@ inspected or stopped with `X`. Optional `max_turns`,
 number) cap per-run budgets (`nil` disables a cap), and
 `budget_summary_timeout_ms` sets the summary timeout in milliseconds after a
 budget cap is reached. `background.log_cap_bytes` sets the per-task retained
-output cap in bytes.
+log cap in bytes under `.pide/background/`.
 
 ==============================================================================
 STORAGE & WORKSPACES                                            *pide-storage*
 
 Each Workspace stores state atomically under `<workspace>/.pide/`:
 
-    .pide/threads.json    Persisted Thread metadata, queues, and lineage
-    .pide/runs.json       Persisted subagent run records for this Workspace
-    .pide/runs-index.json Source Workspace index of spawned subagent runs
-    .pide/comments.json   Persisted `[C-<id>]` comments and relocation basis
-    .pide/reviews.json    Persisted ReviewRun records, baselines, and Findings
-    .pide/handoff.json    Persisted worktree context handoff package
-    .pide/lock            Single-writer PID lockfile
-    .pide/sessions/       Pi JSONL session files
-    .pide/artifacts/      Workspace metadata (e.g. Managed worktree info)
-    .pide/plans/          Generated Markdown plan docs (`<thread_id>.md`)
+    .pide/threads.json      Persisted Thread metadata, queues, and lineage
+    .pide/runs.json         Persisted subagent run records for this Workspace
+    .pide/runs-index.json   Source Workspace index of spawned subagent runs
+    .pide/comments.json     Persisted `[C-<id>]` comments and relocation basis
+    .pide/reviews.json      Persisted ReviewRun records, baselines, and Findings
+    .pide/handoff.json      Persisted worktree context handoff package
+    .pide/background.json   Persisted background command records and process IDs
+    .pide/lock              Single-writer PID lockfile
+    .pide/sessions/         Pi JSONL session files
+    .pide/artifacts/        Workspace metadata (e.g. Managed worktree info)
+    .pide/plans/            Generated Markdown plan docs (`<thread_id>.md`)
+    .pide/background/       Bounded per-task background command logs (`<id>.log`)
 
 `.pide/` is automatically added to Git's local `info/exclude` so it never
 pollutes `git status`. Opening a Workspace already locked by another live
