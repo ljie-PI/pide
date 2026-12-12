@@ -198,9 +198,9 @@
 | 域 | 新增子模块 | 职责 |
 | --- | --- | --- |
 | L0 | `lua/pide/transport_pi.lua` | 从 `thread/` 下沉的 Pi RPC 传输与 client（含多播订阅） |
-| subagents | `init.lua` / `provider.lua` / `native.lua` / `budget.lua` / `runs.lua` / `registry.lua` | 门面、provider 契约、native 实现、预算监管、run 持久化与对账、活跃 run 注册表 |
+| subagents | `init.lua` / `detect.lua` / `provider.lua` / `native.lua` / `budget.lua` / `runs.lua` / `registry.lua` | 门面、`pi-subagents` 三层检测与外部委派工具识别、provider 契约、native 实现、预算监管、run 持久化与对账、活跃 run 注册表 |
 | background | `init.lua` / `runner.lua` / `registry.lua` / `log.lua` | 门面、进程启停、任务注册与只读查询、有界日志 |
-| thread | `attachments.lua` / `run_binding.lua` / `adopt.lua` / `system_delivery.lua` / `usage.lua` / `plan.lua` / `plan_steps.lua` / `plan_patch.lua` / `commit.lua` | 图片附件 MIME 校验、base64 编码、Pi `images[]` 载荷构造与模型能力校验；`run_id ↔ thread_id ↔ client` 双向绑定表与单写入方命令门控、run ⇄ 子 thread adopt、`queue.system` 信封构造/折叠/消费确认与崩溃对账（`queue.lua` 负责 lane 读写、去重、队列隔离与 `resync_client`；`runtime.lua` 仅保留薄生命周期钩子）、`get_session_stats` 用量归一化与按需刷新、plan 模型与校验、步骤执行记录与 Nudge 状态分流、结构化 patch 应用与 CAS、分步提交归属证明 |
+| thread | `attachments.lua` / `run_binding.lua` / `pi_subagents.lua` / `adopt.lua` / `system_delivery.lua` / `usage.lua` / `plan.lua` / `plan_steps.lua` / `plan_patch.lua` / `commit.lua` | 图片附件 MIME 校验、base64 编码、Pi `images[]` 载荷构造与模型能力校验；`run_id ↔ thread_id ↔ client` 双向绑定表与单写入方命令门控、`pi-subagents` 线程侧观测/client 探测与离线状态汇总、run ⇄ 子 thread adopt、`queue.system` 信封构造/折叠/消费确认与崩溃对账（`queue.lua` 负责 lane 读写、去重、队列隔离与 `resync_client`；`runtime.lua` 仅保留薄生命周期钩子）、`get_session_stats` 用量归一化与按需刷新、plan 模型与校验、步骤执行记录与 Nudge 状态分流、结构化 patch 应用与 CAS、分步提交归属证明 |
 | comments | `fanout.lua` | 跨 workspace fan-out 三方映射、路径归一化、未提交隔离策略与审查闭环纯语义模块（经 `require("pide.comments").fanout` 暴露） |
 | review | `refs.lua` / `run.lua` / `reviewer.lua` | ref↔ref diff 与 blob 只读 buffer、ReviewRun / Finding 与持久化、审查编排与 blast radius（B2-8/B2-9，避免 `review/init.lua` 与 `run.lua` 过重） |
 | merge | `lineage.lua` / `sources.lua` | session JSONL 谱系解析、`MergeSourceRef` 与谱系分组 |
@@ -260,6 +260,9 @@ subagents.stop_all(opts)              -- → integer（停止数量）
 subagents.resume(run_id)              -- → run|nil, err（可选能力）
 subagents.result(run_id)              -- → { summary?: string, evidence: string[], partial?: boolean }|nil
 subagents.capabilities()              -- → table（provider 能力声明）
+subagents.detect_pi_subagents(opts)   -- → PidePiSubagentsDetection（{ enabled, sources, details }；三层检测：静态配置/扩展、`pi list`、`get_commands`/session `toolsAdded`/运行期工具事件）
+subagents.is_external_delegation_tool(tool_name) -- → boolean（匹配 `pi-subagents` 外部委派工具名）
+subagents.RESERVED_EXTERNAL_TOOL_PATTERNS        -- string[]（保留外部工具命名模式：`subagent*`、`contact_supervisor`、`structured_output`、`bg_wait`，避让 D10 工具名冲突）
 subagents.on_event(fn)                -- → unsubscribe；fn(ev)
 ```
 
@@ -330,7 +333,7 @@ thread.enqueue_system(thread_id, payload)  -- payload: { kind, text, source, evi
 - 持久化随 `threads.json` 的 `queue.system`（`thread/store.lua` 的 `serialize` 已整体带 `queue`）。
 - 投递协议、入队去重（`queue.find_system_by_dedupe_key`）、用户队列隔离、模块落位与崩溃对账规范均已定稿，见 `### B0-2 system 投递协议`。
 
-### 5. thread 域新增 API（B0-1 / B1-3 / B2-3 / B2-5 / D19 / D27）
+### 5. thread 域新增 API（B0-1 / B1-3 / B2-3 / B2-5 / B2-6 / D19 / D27）
 
 ```lua
 thread.bind_run(run_id, thread_id, opts) -- opts?: { client?: table, controller?: PideRunController } → PideRunBindingInfo|nil, err；建立 run_id ↔ thread_id ↔ client 绑定并在传入新 client 时挂接到 Runtime
@@ -342,6 +345,8 @@ thread.abort(thread_id)                  -- → { aborted: true }|nil, PideRunGa
 thread.get_history_entries(thread_id)    -- → table[]|nil, err；离线读取指定 thread 当前分支的有序规范化消息（附最新 label，不启动 Pi；无 session 文件时回退 thread.messages）
 thread.adopt_run(run_id, opts)           -- opts: { parent_thread_id, fork_entry_id?, entry_lineage? } → thread|nil, err；创建子 thread（origin = "subagent"）并写 run_id
 thread.enqueue_system(thread_id, payload)
+thread.workspace_pi_subagents_status(ws_id, opts) -- → PidePiSubagentsDetection；汇总 workspace 静态/运行期缓存/session JSONL 与离线消息的 `pi-subagents` 检测状态（不启动 Pi）
+thread.pi_subagents_status(thread_id, opts)       -- → PidePiSubagentsDetection；查询指定 thread 所属 workspace 的 `pi-subagents` 检测状态
 thread.workspace_busy(ws_id)             -- → boolean, reason|nil；reason ∈ background_task | subagent_run | active_thread | user_edit | external_change | unknown_write_set
 ```
 

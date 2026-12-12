@@ -1,4 +1,5 @@
 --- Markdown transcript and runtime-evidence formatter for Thread buffers.
+local subagents = require("pide.subagents")
 local thread_plan = require("pide.thread.plan")
 local transcript = require("pide.thread.transcript")
 local util = require("pide.util")
@@ -6,6 +7,15 @@ local util = require("pide.util")
 local M = {}
 
 M.split_lines = util.split_lines
+
+local EXTERNAL_DELEGATION_BADGE = " [external delegation]"
+
+local function external_delegation_badge(flag, tool_name)
+  if flag == true or subagents.is_external_delegation_tool(tool_name) then
+    return EXTERNAL_DELEGATION_BADGE
+  end
+  return ""
+end
 
 local function append_lines(dst, src)
   for _, line in ipairs(src) do
@@ -122,9 +132,15 @@ function M.format_assistant_block(text, thinking, tool_calls, images)
     table.insert(out, "")
   end
   for _, tc in ipairs(tool_calls or {}) do
+    local badge = external_delegation_badge(tc.external_delegation, tc.name)
     table.insert(
       out,
-      string.format("- tool `%s`%s", tostring(tc.name or "tool"), format_tool_args(tc.arguments))
+      string.format(
+        "- tool `%s`%s%s",
+        tostring(tc.name or "tool"),
+        badge,
+        format_tool_args(tc.arguments)
+      )
     )
   end
   append_lines(out, M.split_lines(text or ""))
@@ -145,8 +161,12 @@ function M.format_message(msg)
   elseif role == "assistant" then
     append_lines(out, M.format_assistant_block(text, thinking, tool_calls, images))
   elseif role == "toolResult" then
+    local badge = external_delegation_badge(msg.external_delegation, msg.tool_name)
     local suffix = msg.is_error and " (error)" or ""
-    table.insert(out, string.format("#### Tool `%s`%s", tostring(msg.tool_name or "tool"), suffix))
+    table.insert(
+      out,
+      string.format("#### Tool `%s`%s%s", tostring(msg.tool_name or "tool"), badge, suffix)
+    )
     append_evidence_details(out, msg.details or msg)
     if text ~= "" then
       table.insert(out, "```text")
@@ -367,12 +387,16 @@ function M.format_live_tools(tools)
   local out = {}
   for _, item in ipairs(tools or {}) do
     local name = tostring(item.name or "tool")
+    local badge = external_delegation_badge(item.external_delegation, name)
     if item.running then
-      table.insert(out, string.format("- running `%s`%s", name, format_tool_args(item.args)))
+      table.insert(
+        out,
+        string.format("- running `%s`%s%s", name, badge, format_tool_args(item.args))
+      )
     else
       local state = item.is_error and "error" or "done"
       local suffix = item.summary and item.summary ~= "" and (" — " .. item.summary) or ""
-      table.insert(out, string.format("- %s `%s`%s", state, name, suffix))
+      table.insert(out, string.format("- %s `%s`%s%s", state, name, badge, suffix))
     end
   end
   return out

@@ -1,4 +1,6 @@
 --- Pi `get_entries` transcript parsing and `(session_file, entry_id)` deduplication.
+local subagents = require("pide.subagents")
+
 local M = {}
 
 local function entry_key(session_file, entry_id)
@@ -38,6 +40,7 @@ function M.parse_content(content)
           id = block.id,
           name = block.name,
           arguments = block.arguments,
+          external_delegation = subagents.is_external_delegation_tool(block.name) or nil,
         })
       elseif block.type == "image" then
         table.insert(images, extract_image_summary(block))
@@ -91,6 +94,7 @@ function M.normalize_entry_message(entry, session_file)
       role = "toolResult",
       tool_call_id = raw.toolCallId,
       tool_name = raw.toolName,
+      external_delegation = subagents.is_external_delegation_tool(raw.toolName) or nil,
       is_error = raw.isError == true,
       text = text,
       images = #images > 0 and images or nil,
@@ -169,7 +173,7 @@ end
 ---@param seen table<string, boolean>
 ---@param client table
 ---@param opts? { full?: boolean, timeout_ms?: integer }
----@return boolean, string|nil
+---@return boolean, string|nil, table|nil
 function M.reconcile_client(th, seen, client, opts)
   opts = opts or {}
   local since = nil
@@ -178,10 +182,10 @@ function M.reconcile_client(th, seen, client, opts)
   end
   local data, err = client:call_sync("get_entries", opts.timeout_ms or 5000, since)
   if not data then
-    return false, err
+    return false, err, nil
   end
   M.apply_entries(th, seen, data.entries, data.leafId)
-  return true, nil
+  return true, nil, data
 end
 
 ---@param th table

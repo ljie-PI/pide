@@ -1,10 +1,19 @@
 --- Public subagents orchestration facade (L1 rank 15; depends only on L0, workspace, background).
+---
+--- Provider coexistence & D10 tool-naming avoidance constraint:
+--- Main threads keep user extensions intact (including `pi-subagents`). If pide
+--- ever exposes agent-facing dispatch tools to Pi, their names MUST avoid
+--- `subagent*`, `contact_supervisor`, `structured_output`, and `bg_wait`, because
+--- duplicate tool names collide with `pi-subagents` and cause Pi to refuse startup.
 local config = require("pide.config")
+local detect = require("pide.subagents.detect")
 local native = require("pide.subagents.native")
 local provider = require("pide.subagents.provider")
 local registry = require("pide.subagents.registry")
 
 local M = {}
+
+M.RESERVED_EXTERNAL_TOOL_PATTERNS = vim.deepcopy(detect.RESERVED_EXTERNAL_TOOL_PATTERNS)
 
 local settings = nil
 
@@ -163,6 +172,18 @@ end
 ---@return table
 function M.capabilities(provider_name)
   return provider.capabilities(provider_name, current_settings())
+end
+
+---@param opts? table
+---@return PidePiSubagentsDetection
+function M.detect_pi_subagents(opts)
+  return detect.detect(opts)
+end
+
+---@param tool_name any
+---@return boolean
+function M.is_external_delegation_tool(tool_name)
+  return detect.is_external_delegation_tool(tool_name)
 end
 
 ---@param fn fun(ev: table)

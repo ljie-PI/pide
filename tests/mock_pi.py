@@ -32,6 +32,8 @@ def parse_args(argv):
         "thinking": "high",
         "reply_rules": None,
         "raw_argv": list(argv),
+        "with_subagents_cmd": False,
+        "with_subagents_tools": False,
     }
     i = 0
     while i < len(argv):
@@ -76,6 +78,12 @@ def parse_args(argv):
         elif arg == "--thinking" and i + 1 < len(argv):
             opts["thinking"] = argv[i + 1]
             i += 2
+        elif arg == "--with-subagents-cmd":
+            opts["with_subagents_cmd"] = True
+            i += 1
+        elif arg == "--with-subagents-tools":
+            opts["with_subagents_tools"] = True
+            i += 1
         else:
             i += 1
     return opts
@@ -120,6 +128,18 @@ class MockPi:
                 "sourceInfo": {"source": "builtin"},
             }
         ]
+        if opts["with_subagents_cmd"]:
+            self.commands.append(
+                {
+                    "name": "subagents",
+                    "description": "Manage pi-subagents runs",
+                    "source": "extension",
+                    "sourceInfo": {
+                        "source": "npm:pi-subagents",
+                        "path": "/mock/node_modules/pi-subagents/index.ts",
+                    },
+                }
+            )
         self.reply_rules = opts["reply_rules"]
 
         fork_arg = opts["fork"]
@@ -152,6 +172,20 @@ class MockPi:
                     self.session_dir, f"mock_{self.session_id}.jsonl"
                 )
                 self._write_header()
+        if opts["with_subagents_tools"] and not self.entries:
+            self.entry_seq += 1
+            sys_entry = {
+                "type": "message",
+                "id": f"e{self.entry_seq}",
+                "parentId": None,
+                "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "message": {
+                    "role": "system",
+                    "toolsAdded": ["subagent", "subagent_supervisor", "bg_wait"],
+                },
+            }
+            self.entries.append(sys_entry)
+            self._persist_entry(sys_entry)
 
     def _resolve_session_ref(self, session_ref):
         if not session_ref:
@@ -722,6 +756,64 @@ class MockPi:
                 }
             )
             reply_text = f"edited {rel}"
+        elif directive.startswith("SUBAGENT:"):
+            task = directive.split(":", 1)[1] or "delegate"
+            self.emit(
+                {
+                    "type": "tool_execution_start",
+                    "toolCallId": "tc-sub-1",
+                    "toolName": "subagent",
+                    "args": {"agent": "worker", "task": task},
+                }
+            )
+            self.entry_seq += 1
+            parent_id = self.entries[-1]["id"] if self.entries else None
+            tc_entry = {
+                "type": "message",
+                "id": f"e{self.entry_seq}",
+                "parentId": parent_id,
+                "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "toolCall",
+                            "id": "tc-sub-1",
+                            "name": "subagent",
+                            "arguments": {"agent": "worker", "task": task},
+                        }
+                    ],
+                },
+            }
+            self.entry_seq += 1
+            tr_entry = {
+                "type": "message",
+                "id": f"e{self.entry_seq}",
+                "parentId": tc_entry["id"],
+                "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "message": {
+                    "role": "toolResult",
+                    "toolCallId": "tc-sub-1",
+                    "toolName": "subagent",
+                    "isError": False,
+                    "content": [{"type": "text", "text": f"subagent result:{task}"}],
+                },
+            }
+            with self.lock:
+                self.entries.append(tc_entry)
+                self._persist_entry(tc_entry)
+                self.entries.append(tr_entry)
+                self._persist_entry(tr_entry)
+            self.emit(
+                {
+                    "type": "tool_execution_end",
+                    "toolCallId": "tc-sub-1",
+                    "toolName": "subagent",
+                    "result": {"content": [{"type": "text", "text": f"subagent result:{task}"}]},
+                    "isError": False,
+                }
+            )
+            reply_text = f"delegated:{task}"
         elif directive.startswith("SPLIT:"):
             part1 = json.dumps(
                 {

@@ -111,6 +111,7 @@ local function ensure_hooks()
           ev.type == "queue_changed"
           or ev.type == "thread_created"
           or ev.type == "attachments_changed"
+          or ev.type == "pi_subagents_detected"
         then
           vim.schedule(function()
             M.refresh_winbars()
@@ -144,16 +145,19 @@ local function format_thread_winbar(th, width)
 
   local stats = buffers.get_stats(th.id)
   local ts_note = (stats and stats.ts_degraded) and " · [TS off >2k]" or ""
+  local pi_sub = thread.pi_subagents_status(th.id)
+  local subagents_note = (pi_sub and pi_sub.enabled) and " · [pi-subagents]" or ""
+  local notes = ts_note .. subagents_note
   local badge_provider = ui_actions.get("format_comments_badge")
   local comments_seg = type(badge_provider) == "function" and badge_provider(th) or ""
   local right_tail = (comments_seg ~= "" and (comments_seg .. " · ") or "")
     .. util.click_seg("pide.ui", "_click_more_menu", 0, " ⋯ ")
   local w = width or 120
-  local reserved = vim.fn.strdisplaywidth(ts_note) + (comments_seg ~= "" and 16 or 0) + 8
+  local reserved = vim.fn.strdisplaywidth(notes) + (comments_seg ~= "" and 16 or 0) + 8
 
   -- Trim lower-priority segments dynamically by display width so winbar stays single-line.
   if w < WINBAR_COMPACT then
-    return string.format(" %s%s%%=%s", active_chip, ts_note, right_tail)
+    return string.format(" %s%s%%=%s", active_chip, notes, right_tail)
   end
 
   local prefix = w >= WINBAR_WIDE and (tab_session.thread_uri(th.id) .. " | ") or ""
@@ -177,11 +181,11 @@ local function format_thread_winbar(th, width)
       " %s%s%s%%=%s",
       util.escape_statusline(prefix),
       chip_bar,
-      ts_note,
+      notes,
       right_tail
     )
   end
-  return string.format(" %s%s%%=%s", chip_bar, ts_note, right_tail)
+  return string.format(" %s%s%%=%s", chip_bar, notes, right_tail)
 end
 
 local function format_usage_segment(th)
