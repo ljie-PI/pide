@@ -5,6 +5,7 @@ local M = {}
 ---@field prompt? fun(payload: table, opts?: table): any, any
 ---@field steer? fun(payload: table, opts?: table): any, any
 ---@field follow_up? fun(payload: table, opts?: table): any, any
+---@field extension_ui_response? fun(reply: table): any, any
 ---@field withdraw_queue_item? fun(payload: { lane: string, index_or_id: integer|string }): any, any
 ---@field abort? fun(): any, any
 ---@field stop? fun(): any, any

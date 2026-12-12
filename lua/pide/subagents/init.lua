@@ -365,6 +365,12 @@ function M.set_child_thread_id(run_id, thread_id)
   return registry.set_child_thread_id(run_id, thread_id)
 end
 
+---@param run_id string|nil
+---@return boolean, string|nil
+function M.mark_orphaned(run_id)
+  return registry.mark_orphaned(run_id)
+end
+
 ---@param ws_id? string
 ---@return table[]
 function M.list(ws_id)

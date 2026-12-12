@@ -1,6 +1,7 @@
 --- Per-thread Pi RPC runtime, ephemeral runner, event state machine, and abort fencing.
 local agent = require("pide.transport_pi")
 local config = require("pide.config")
+local system_delivery = require("pide.thread.system_delivery")
 local thread_attachments = require("pide.thread.attachments")
 local thread_pi_subagents = require("pide.thread.pi_subagents")
 local thread_plan = require("pide.thread.plan")
@@ -56,6 +57,7 @@ function M.for_thread(th, hooks)
       model_input = nil,
       active_turn = nil,
       in_flight_prompt_text = nil,
+      in_flight_system_ids = nil,
       run_gen = 0,
       pi_streaming = false,
       ignoring_aborted_turn = false,
@@ -243,10 +245,19 @@ function Runtime:handle_message_event(ev)
     if role == "user" then
       -- Match the unqueued initial prompt first so an identical queued item is not dropped early.
       if self.in_flight_prompt_text ~= nil and self.in_flight_prompt_text == text then
+        local folded_ids = self.in_flight_system_ids
         self.in_flight_prompt_text = nil
+        self.in_flight_system_ids = nil
+        if system_delivery.confirm_delivered(th, folded_ids) > 0 then
+          self.hooks.on_persist(th.ws_id)
+          self.hooks.on_event({ type = "queue_changed", thread_id = th.id })
+        end
       else
         local consumed = thread_queue.pop_matching(th, text)
         if consumed then
+          if consumed.wire_text == text then
+            system_delivery.confirm_delivered(th, consumed.folded_system_ids)
+          end
           self.active_turn = {
             comment_ids = consumed.comment_ids,
             comment_dispatches = consumed.comment_dispatches,
@@ -289,6 +300,22 @@ end
 function Runtime:handle_event(ev)
   local th = self.thread
   local ev_type = ev.type
+
+  if
+    th.status == "needs_input"
+    and (
+      ev_type == "message_update"
+      or ev_type == "message_end"
+      or ev_type == "turn_end"
+      or ev_type == "tool_execution_start"
+    )
+  then
+    th.pending_ui_request = nil
+    self:set_status("running")
+    if self.hooks.on_needs_input_resumed then
+      self.hooks.on_needs_input_resumed(th, self)
+    end
+  end
 
   if ev_type == "agent_start" then
     self.pi_streaming = true
@@ -334,11 +361,15 @@ function Runtime:handle_event(ev)
   elseif ev_type == "aborted" then
     th.pending_ui_request = nil
     self.pi_streaming = false
+    self.in_flight_prompt_text = nil
+    self.in_flight_system_ids = nil
     self.hooks.on_event({ type = "aborted", thread_id = th.id })
   elseif ev_type == "agent_end" then
     th.pending_ui_request = nil
     -- Pi is already idle on agent_end; prevent concurrent send() from issuing idle steer/follow_up.
     self.pi_streaming = false
+    self.in_flight_prompt_text = nil
+    self.in_flight_system_ids = nil
     if self.ignoring_aborted_turn then
       self.ignoring_aborted_turn = false
       self.abort_settled = true
@@ -360,6 +391,8 @@ function Runtime:handle_event(ev)
   elseif ev_type == "error" then
     th.pending_ui_request = nil
     self.pi_streaming = false
+    self.in_flight_prompt_text = nil
+    self.in_flight_system_ids = nil
     self:set_status("failed")
     self.hooks.on_event({ type = "error", thread_id = th.id, error = ev.error or ev.message })
   end
@@ -394,6 +427,8 @@ function Runtime:attach_client(client)
         self:detach_client()
       end
       self.pi_streaming = false
+      self.in_flight_prompt_text = nil
+      self.in_flight_system_ids = nil
       self.abort_settled = true
       th.pending_ui_request = nil
       if th.status == "running" or th.status == "needs_input" then
@@ -471,18 +506,21 @@ function Runtime:start_prompt(payload)
   end
 
   local th = self.thread
-  local prompt_text = thread_plan.attach_snapshot(th.plan, payload.text)
+  local base_text = thread_plan.attach_snapshot(th.plan, payload.text)
   local injecting_handoff = type(th.handoff_context) == "string"
     and vim.trim(th.handoff_context) ~= ""
     and th.handoff_injected ~= true
   if injecting_handoff then
-    prompt_text = th.handoff_context .. "\n\n---\n\n" .. prompt_text
+    base_text = th.handoff_context .. "\n\n---\n\n" .. base_text
   end
+  local prompt_text, folded_system_ids =
+    system_delivery.fold_message(th, payload.text, base_text, nil)
 
   self.run_gen = self.run_gen + 1
   self.pi_streaming = true
   self.ignoring_aborted_turn = false
   self.in_flight_prompt_text = prompt_text
+  self.in_flight_system_ids = folded_system_ids
   self.active_turn = {
     comment_ids = payload.comment_ids,
     comment_dispatches = payload.comment_dispatches,
@@ -493,9 +531,18 @@ function Runtime:start_prompt(payload)
   if not ok_p then
     self.pi_streaming = false
     self.in_flight_prompt_text = nil
+    self.in_flight_system_ids = nil
     self.active_turn = nil
     self:set_status("failed")
     return false, p_err
+  end
+  if type(ok_p) == "table" and ok_p.disposition == "handled" then
+    self.pi_streaming = false
+    self.in_flight_prompt_text = nil
+    self.in_flight_system_ids = nil
+    self.active_turn = nil
+    self:set_status("idle")
+    return true, nil
   end
   if injecting_handoff then
     th.handoff_injected = true
@@ -518,6 +565,7 @@ function Runtime:abort(clear_pi_queue)
   self.run_gen = self.run_gen + 1
   self.pi_streaming = false
   self.in_flight_prompt_text = nil
+  self.in_flight_system_ids = nil
   self.active_turn = nil
   self.ignoring_aborted_turn = was_active
   self.abort_settled = not was_active

@@ -104,6 +104,18 @@ function M.set_child_thread_id(run_id, thread_id)
   return true, nil
 end
 
+---@param run_id string|nil
+---@return boolean, string|nil
+function M.mark_orphaned(run_id)
+  local run = M.get(run_id)
+  if not run then
+    return false, "unknown run: " .. tostring(run_id)
+  end
+  run.orphaned = true
+  run.updated_at = os.time()
+  return true, nil
+end
+
 ---@param ws_id? string
 ---@return table[]
 function M.list(ws_id)

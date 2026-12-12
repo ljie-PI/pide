@@ -1,4 +1,5 @@
---- Thread user-queue operations and unified 4-path rollback preserving `queue.system`.
+--- Thread user/system queue operations, dedupe, and rollback preserving `queue.system`.
+local system_delivery = require("pide.thread.system_delivery")
 local thread_attachments = require("pide.thread.attachments")
 local thread_plan = require("pide.thread.plan")
 local util = require("pide.util")
@@ -6,6 +7,20 @@ local util = require("pide.util")
 local M = {}
 
 local queue_seq = 0
+local system_seq = 0
+
+local VALID_SYSTEM_KINDS = {
+  run_result = true,
+  background_result = true,
+  plan_conflict = true,
+  notice = true,
+}
+
+local VALID_SYSTEM_DOMAINS = {
+  subagents = true,
+  background = true,
+  thread = true,
+}
 
 ---@param input string|table
 ---@return table
@@ -48,16 +63,191 @@ function M.has_dedupe_key(th, key)
 end
 
 ---@param th table
+---@param key string|nil
+---@return table|nil
+function M.find_system_by_dedupe_key(th, key)
+  if type(key) ~= "string" or key == "" then
+    return nil
+  end
+  local list = type(th) == "table" and type(th.queue) == "table" and th.queue.system or nil
+  if type(list) ~= "table" then
+    return nil
+  end
+  for _, item in ipairs(list) do
+    if type(item) == "table" and item.dedupe_key == key then
+      return item
+    end
+  end
+  return nil
+end
+
+local function next_system_id(th)
+  for _, item in ipairs(th.queue.system or {}) do
+    local n = type(item) == "table"
+      and type(item.id) == "string"
+      and tonumber(item.id:match("^s(%d+)$"))
+    if n and n > system_seq then
+      system_seq = n
+    end
+  end
+  system_seq = system_seq + 1
+  return "s" .. tostring(system_seq)
+end
+
+local function normalize_evidence(raw)
+  if raw == nil then
+    return {}
+  end
+  if type(raw) ~= "table" then
+    return nil, "evidence must be a list of strings"
+  end
+  local out = {}
+  for _, entry in ipairs(raw) do
+    if type(entry) ~= "string" then
+      return nil, "evidence entries must be strings"
+    end
+    local trimmed = vim.trim(entry)
+    if trimmed ~= "" then
+      table.insert(out, trimmed)
+    end
+  end
+  return out, nil
+end
+
+---@param th table
+---@param payload table
+---@return table|nil item, boolean added, string|nil err
+function M.enqueue_system(th, payload)
+  if type(payload) ~= "table" then
+    return nil, false, "system payload must be a table"
+  end
+  if type(payload.kind) ~= "string" or not VALID_SYSTEM_KINDS[payload.kind] then
+    return nil, false, "invalid system payload kind: " .. tostring(payload.kind)
+  end
+  local dedupe_key = util.non_empty(payload.dedupe_key)
+  if not dedupe_key then
+    return nil, false, "system payload requires non-empty dedupe_key"
+  end
+  if type(payload.source) ~= "table" or not VALID_SYSTEM_DOMAINS[payload.source.domain] then
+    return nil, false, "invalid system payload source.domain"
+  end
+  if payload.text ~= nil and type(payload.text) ~= "string" then
+    return nil, false, "system payload text must be a string"
+  end
+  if payload.partial ~= nil and type(payload.partial) ~= "boolean" then
+    return nil, false, "system payload partial must be a boolean or nil"
+  end
+  local evidence, ev_err = normalize_evidence(payload.evidence)
+  if not evidence then
+    return nil, false, ev_err
+  end
+
+  local existing = M.find_system_by_dedupe_key(th, dedupe_key)
+  if existing then
+    return existing, false, nil
+  end
+
+  local source = {
+    domain = payload.source.domain,
+    run_id = util.non_empty(payload.source.run_id),
+    task_id = util.non_empty(payload.source.task_id),
+    thread_id = util.non_empty(payload.source.thread_id),
+  }
+  local item = {
+    id = next_system_id(th),
+    lane = "system",
+    kind = payload.kind,
+    text = payload.text or "",
+    source = source,
+    evidence = evidence,
+    partial = payload.partial,
+    dedupe_key = dedupe_key,
+    delivered = false,
+    created_at = type(payload.created_at) == "number" and math.floor(payload.created_at)
+      or os.time(),
+    delivered_at = nil,
+  }
+  table.insert(th.queue.system, item)
+  return item, true, nil
+end
+
+---@param th table
+---@param in_flight_system_ids? string[]
+---@return table<string, boolean>
+function M.collect_mounted_system_ids(th, in_flight_system_ids)
+  local mounted = {}
+  for _, id in ipairs(in_flight_system_ids or {}) do
+    if type(id) == "string" and id ~= "" then
+      mounted[id] = true
+    end
+  end
+  for _, lane in ipairs({ "steering", "follow_up" }) do
+    for _, item in ipairs(th.queue[lane] or {}) do
+      for _, id in ipairs(item.folded_system_ids or {}) do
+        if type(id) == "string" and id ~= "" then
+          mounted[id] = true
+        end
+      end
+    end
+  end
+  return mounted
+end
+
+---@param th table
+---@param lane "steering"|"follow_up"
+---@return boolean
+function M.lane_has_folded_system(th, lane)
+  for _, item in ipairs(th.queue[lane] or {}) do
+    if type(item.folded_system_ids) == "table" and #item.folded_system_ids > 0 then
+      return true
+    end
+  end
+  return false
+end
+
+---@param th table
+---@return boolean
+function M.has_non_slash_user_items(th)
+  for _, lane in ipairs({ "steering", "follow_up" }) do
+    for _, item in ipairs(th.queue[lane] or {}) do
+      if not system_delivery.is_slash_command(item.text) then
+        return true
+      end
+    end
+  end
+  return false
+end
+
+---@param th table
+function M.strip_system_folds(th)
+  for _, lane in ipairs({ "steering", "follow_up" }) do
+    for _, item in ipairs(th.queue[lane] or {}) do
+      item.folded_system_ids = nil
+      item.wire_text = thread_plan.attach_snapshot(th.plan, item.text)
+    end
+  end
+end
+
+---@param th table
 ---@param lane "steering"|"follow_up"
 ---@param payload table
+---@param opts? table
 ---@return table
-function M.enqueue(th, lane, payload)
+function M.enqueue(th, lane, payload, opts)
+  opts = opts or {}
   queue_seq = queue_seq + 1
+  local base_wire = thread_plan.attach_snapshot(th.plan, payload.text)
+  local wire_text, folded_ids = base_wire, nil
+  if not opts.skip_system_fold then
+    wire_text, folded_ids =
+      system_delivery.fold_message(th, payload.text, base_wire, opts.excluded_system_ids)
+  end
   local item = {
     id = "q" .. tostring(queue_seq),
     lane = lane,
     text = payload.text,
-    wire_text = thread_plan.attach_snapshot(th.plan, payload.text),
+    wire_text = wire_text,
+    folded_system_ids = folded_ids,
     refs = payload.refs,
     attachments = thread_attachments.clone_metadata_list(payload.attachments),
     comment_ids = payload.comment_ids,
@@ -218,6 +408,14 @@ function M.resync_client(th, rt, emit_rollback)
   if th.status ~= "running" or not rt.pi_streaming or not client:is_alive() then
     return {}
   end
+  M.strip_system_folds(th)
+  local excluded = {}
+  for _, id in ipairs(rt.in_flight_system_ids or {}) do
+    if type(id) == "string" and id ~= "" then
+      excluded[id] = true
+    end
+  end
+
   local failed = {}
   local function replay_lane(lane, send_fn)
     local kept = {}
@@ -230,7 +428,16 @@ function M.resync_client(th, rt, emit_rollback)
           vim.log.levels.WARN
         )
       else
-        item.wire_text = thread_plan.attach_snapshot(th.plan, item.text)
+        local base_wire = thread_plan.attach_snapshot(th.plan, item.text)
+        local wire_text, folded_ids =
+          system_delivery.fold_message(th, item.text, base_wire, excluded)
+        item.wire_text = wire_text
+        item.folded_system_ids = folded_ids
+        if folded_ids then
+          for _, id in ipairs(folded_ids) do
+            excluded[id] = true
+          end
+        end
         table.insert(kept, item)
         send_fn(client, item.wire_text, images)
       end
@@ -249,6 +456,7 @@ end
 
 function M.reset()
   queue_seq = 0
+  system_seq = 0
 end
 
 return M

@@ -448,40 +448,29 @@ function Client:notify(payload)
   return true, nil
 end
 
----@param id string
 ---@param reply { value?: string, confirmed?: boolean, cancelled?: boolean }
 ---@return boolean, string|nil
-function Client:extension_ui_response(id, reply)
-  if type(id) ~= "string" or id == "" then
-    return false, "extension_ui_response id must be a non-empty string"
-  end
+function M.validate_ui_reply(reply)
   if type(reply) ~= "table" then
     return false, "extension_ui_response reply must be a table"
   end
 
-  local payload = {
-    type = "extension_ui_response",
-    id = id,
-  }
   local field_count = 0
   for key, val in pairs(reply) do
     if key == "value" then
       if type(val) ~= "string" then
         return false, "extension_ui_response reply.value must be a string"
       end
-      payload.value = val
       field_count = field_count + 1
     elseif key == "confirmed" then
       if type(val) ~= "boolean" then
         return false, "extension_ui_response reply.confirmed must be a boolean"
       end
-      payload.confirmed = val
       field_count = field_count + 1
     elseif key == "cancelled" then
       if val ~= true then
         return false, "extension_ui_response reply.cancelled must be true"
       end
-      payload.cancelled = true
       field_count = field_count + 1
     else
       return false, "unknown extension_ui_response reply field: " .. tostring(key)
@@ -491,7 +480,24 @@ function Client:extension_ui_response(id, reply)
     return false,
       "extension_ui_response reply must specify exactly one of value, confirmed, or cancelled"
   end
+  return true, nil
+end
 
+---@param id string
+---@param reply { value?: string, confirmed?: boolean, cancelled?: boolean }
+---@return boolean, string|nil
+function Client:extension_ui_response(id, reply)
+  if type(id) ~= "string" or id == "" then
+    return false, "extension_ui_response id must be a non-empty string"
+  end
+  local valid, err = M.validate_ui_reply(reply)
+  if not valid then
+    return false, err
+  end
+  local payload = vim.tbl_extend("force", {
+    type = "extension_ui_response",
+    id = id,
+  }, reply)
   return self:notify(payload)
 end
 

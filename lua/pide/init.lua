@@ -93,7 +93,11 @@ local function ensure_registered()
       m.setup(cfg.subagents)
     end,
   })
-  register_module("thread", "pide.thread")
+  register_module("thread", "pide.thread", {
+    enable = function(m)
+      m.enable()
+    end,
+  })
   register_module("ui", "pide.ui", {
     enable = function(m)
       m.enable()
