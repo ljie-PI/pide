@@ -1,6 +1,7 @@
 --- Thread lifecycle, run control, unified queue rollback, and workspace recovery.
 local agent = require("pide.transport_pi")
 local config = require("pide.config")
+local thread_attachments = require("pide.thread.attachments")
 local thread_fork = require("pide.thread.fork")
 local thread_plan = require("pide.thread.plan")
 local thread_queue = require("pide.thread.queue")
@@ -28,6 +29,12 @@ M.transcript_format = {
   format_assistant_block = transcript_format.format_assistant_block,
   format_live_tools = transcript_format.format_live_tools,
   summarize_tool_result = transcript_format.summarize_tool_result,
+}
+M.attachments = {
+  detect_mime = thread_attachments.detect_mime,
+  normalize = thread_attachments.normalize,
+  build_payload = thread_attachments.build_images_payload,
+  validate_model = thread_attachments.validate_model_supports_images,
 }
 
 local threads = {}
@@ -194,6 +201,7 @@ function M.create(opts)
     messages = opts.messages,
     composer_draft = opts.composer_draft,
     composer_refs = opts.composer_refs,
+    draft_attachments = opts.draft_attachments,
     plan = opts.plan,
     backend_session_id = opts.backend_session_id,
     session_file = opts.session_file,
@@ -277,6 +285,21 @@ function M.binding_for_client(client)
   return thread_run_binding.by_client(client)
 end
 
+local function normalize_payload_attachments(th, payload)
+  local raw = payload.attachments
+  if type(raw) ~= "table" or #raw == 0 then
+    payload.attachments = {}
+    return true, nil
+  end
+  local ws = workspace.get(th.ws_id)
+  local normalized, err = thread_attachments.normalize_list(raw, ws and ws.root or nil)
+  if not normalized then
+    return false, err
+  end
+  payload.attachments = normalized
+  return true, nil
+end
+
 ---@param thread_id string
 ---@param input string|table
 ---@param opts? { steer?: boolean, mode?: "follow_up"|"steer" }
@@ -289,7 +312,11 @@ function M.send(thread_id, input, opts)
   end
 
   local payload = thread_queue.normalize_input(input)
-  if vim.trim(payload.text) == "" then
+  local att_ok, att_err = normalize_payload_attachments(th, payload)
+  if not att_ok then
+    return nil, att_err
+  end
+  if vim.trim(payload.text) == "" and #payload.attachments == 0 then
     return nil, "empty prompt"
   end
 
@@ -325,13 +352,17 @@ function M.send(thread_id, input, opts)
   end
 
   if th.status == "running" and rt.pi_streaming then
+    local images, prep_err = thread_attachments.prepare_send(payload.attachments, rt.model_input)
+    if prep_err then
+      return nil, prep_err
+    end
     local lane = (opts.steer or opts.mode == "steer") and "steering" or "follow_up"
     local item = thread_queue.enqueue(th, lane, payload)
     if rt.client and rt.client:is_alive() then
       if lane == "steering" then
-        rt.client:steer(item.text)
+        rt.client:steer(item.text, images)
       else
-        rt.client:follow_up(item.text)
+        rt.client:follow_up(item.text, images)
       end
     end
     persist_workspace(th.ws_id)
@@ -364,7 +395,7 @@ function M.withdraw_queue_item(thread_id, lane, index_or_id)
     return nil, rem_err
   end
   if th.status == "running" and rt.pi_streaming and rt.client and rt.client:is_alive() then
-    thread_queue.resync_client(th, rt)
+    thread_queue.resync_client(th, rt, comment_rollback_emitter.emit)
   end
   local rolled = rollback_queued_items(th, { removed })
   event_emitter.emit({ type = "queue_changed", thread_id = th.id })
@@ -401,14 +432,27 @@ end
 ---@param new_input string|table
 ---@return table|nil, PideRunGateError|string|nil
 function M.interrupt(thread_id, new_input)
-  local th, rt, gate_res, err =
-    gate_writable_thread(thread_id, "interrupt", thread_queue.normalize_input(new_input))
+  local normalized = thread_queue.normalize_input(new_input)
+  local th, rt, gate_res, err = gate_writable_thread(thread_id, "interrupt", normalized)
   if not th then
     return gate_res, err
   end
+  local att_ok, att_err = normalize_payload_attachments(th, normalized)
+  if not att_ok then
+    return nil, att_err
+  end
+  if vim.trim(normalized.text) == "" and #normalized.attachments == 0 then
+    return nil, "empty prompt"
+  end
+  if #normalized.attachments > 0 then
+    local cap_ok, cap_err = thread_attachments.validate_model_supports_images(rt.model_input)
+    if not cap_ok then
+      return nil, cap_err
+    end
+  end
   -- Pi has no native interrupt; drain queues, abort active run, then re-prompt.
   local rolled = stop_and_drain(th, rt)
-  local sent, send_err = M.send(thread_id, new_input)
+  local sent, send_err = M.send(thread_id, normalized)
   if not sent then
     return nil, send_err
   end
@@ -478,6 +522,10 @@ function M.set_model(thread_id, provider, model_id)
     function(th)
       th.provider = provider
       th.model = model_id
+      local rt = thread_runtime.get(thread_id)
+      if rt then
+        rt.model_input = nil
+      end
     end
   )
 end
@@ -683,6 +731,73 @@ function M.update_draft(thread_id, draft)
   end
   th.composer_draft = draft
   thread_store.save_workspace_debounced(th.ws_id, threads_in_workspace(th.ws_id))
+end
+
+---@param thread_id string
+---@param path_or_spec string|table
+---@return { path: string, name: string, mime_type: string }|nil, string|nil
+function M.attach_image(thread_id, path_or_spec)
+  local th, _, err = require_writable_thread(thread_id)
+  if not th then
+    return nil, err
+  end
+  th.draft_attachments = th.draft_attachments or {}
+  local ws = workspace.get(th.ws_id)
+  local meta, added, attach_err =
+    thread_attachments.attach_draft(th.draft_attachments, path_or_spec, ws and ws.root or nil)
+  if not meta then
+    return nil, attach_err
+  end
+  if added then
+    persist_workspace(th.ws_id)
+    event_emitter.emit({ type = "attachments_changed", thread_id = th.id })
+  end
+  return meta, nil
+end
+
+---@param thread_id string
+---@param index_or_path integer|string
+---@return { path: string, name: string, mime_type: string }|nil, string|nil
+function M.detach_image(thread_id, index_or_path)
+  local th, _, err = require_writable_thread(thread_id)
+  if not th then
+    return nil, err
+  end
+  local ws = workspace.get(th.ws_id)
+  local removed, detach_err =
+    thread_attachments.detach_draft(th.draft_attachments, index_or_path, ws and ws.root or nil)
+  if not removed then
+    return nil, detach_err
+  end
+  persist_workspace(th.ws_id)
+  event_emitter.emit({ type = "attachments_changed", thread_id = th.id })
+  return removed, nil
+end
+
+---@param thread_id string
+---@return table[]|nil, string|nil
+function M.clear_draft_attachments(thread_id)
+  local th, _, err = require_writable_thread(thread_id)
+  if not th then
+    return nil, err
+  end
+  local prev = thread_attachments.clone_metadata_list(th.draft_attachments)
+  if #prev > 0 then
+    th.draft_attachments = {}
+    persist_workspace(th.ws_id)
+    event_emitter.emit({ type = "attachments_changed", thread_id = th.id })
+  end
+  return prev, nil
+end
+
+---@param thread_id string
+---@return table[]
+function M.draft_attachments(thread_id)
+  local th = threads[thread_id]
+  if not th then
+    return {}
+  end
+  return thread_attachments.clone_metadata_list(th.draft_attachments)
 end
 
 ---@param thread_id string

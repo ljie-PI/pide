@@ -85,7 +85,14 @@ local function ensure_hooks()
       tab_session.on_tab_closed(prune_closed_tabs),
       buffers.on_ts_degraded(handle_ts_degraded),
       thread.on_event(function(ev)
-        if ev and (ev.type == "queue_changed" or ev.type == "thread_created") then
+        if
+          ev
+          and (
+            ev.type == "queue_changed"
+            or ev.type == "thread_created"
+            or ev.type == "attachments_changed"
+          )
+        then
           vim.schedule(function()
             M.refresh_winbars()
           end)
@@ -163,6 +170,15 @@ local function format_composer_winbar(th, width)
   local thinking = th.thinking and ("(" .. th.thinking .. ")") or ""
   local model_label = util.escape_statusline((th.model or "pi") .. thinking)
   local model_seg = util.click_seg("pide.ui", "_click_model_picker", 0, model_label)
+  local att_count = #(th.draft_attachments or {})
+  local att_seg = att_count > 0
+      and (" · " .. util.click_seg(
+        "pide.ui",
+        "_click_attachments",
+        0,
+        string.format("Img:%d", att_count)
+      ))
+    or ""
   local q_count = thread.user_queue_count(th.id)
   local q_full = q_count > 0
       and (" · " .. util.click_seg(
@@ -185,15 +201,16 @@ local function format_composer_winbar(th, width)
   local w = width or 120
 
   if w < WINBAR_COMPACT then
-    return string.format(" %s%s%%=%s", model_seg, q_short, more)
+    return string.format(" %s%s%s%%=%s", model_seg, att_seg, q_short, more)
   end
   if w < WINBAR_WIDE then
-    return string.format(" %s%s · %s%%=%s", model_seg, q_short, hint, more)
+    return string.format(" %s%s%s · %s%%=%s", model_seg, att_seg, q_short, hint, more)
   end
   return string.format(
-    " %s · %s%s · %s%%=%s",
+    " %s · %s%s%s · %s%%=%s",
     util.escape_statusline(tab_session.composer_uri(th.id)),
     model_seg,
+    att_seg,
     q_full,
     hint,
     more

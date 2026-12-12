@@ -238,6 +238,15 @@ local function register_default_items()
         M.open_model_picker(ctx.thread_id)
       end,
     },
+    {
+      id = "attach_image",
+      label = "Attach image",
+      group = "view",
+      order = 30,
+      handler = function(ctx)
+        ui.open_image_picker(ctx.thread_id)
+      end,
+    },
   }
   for _, spec in ipairs(defaults) do
     M.register_item(spec)

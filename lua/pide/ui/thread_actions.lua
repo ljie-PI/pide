@@ -5,6 +5,7 @@ local config = require("pide.config")
 local send_keys = require("pide.ui.send_keys")
 local thread = require("pide.thread")
 local ui_actions = require("pide.ui.actions")
+local ui_attachments = require("pide.ui.attachments")
 local util = require("pide.util")
 local views = require("pide.ui.views")
 local workspace = require("pide.workspace")
@@ -135,6 +136,10 @@ function M.attach(thread_id, nav)
     vim.keymap.set("n", ".", function()
       ui_actions.invoke("open_more_menu", thread_id)
     end, vim.tbl_extend("force", t_opts, { desc = "Open Pide Thread actions menu (⋯)" }))
+
+    vim.keymap.set("n", "a", function()
+      ui_attachments.open_picker(thread_id)
+    end, vim.tbl_extend("force", t_opts, { desc = "Attach or manage Pide prompt images" }))
   end
 
   if not attached_cbufs[cbuf] then
@@ -172,7 +177,8 @@ function M.send_command(cmd_opts)
   local parsed = send_keys.parse_command_args(cmd_opts.args, cmd_opts.bang == true)
   local from_composer = parsed.text == ""
   local text = from_composer and vim.trim(buffers.composer_text(tid)) or parsed.text
-  if text == "" then
+  local prev_attachments = from_composer and thread.draft_attachments(tid) or {}
+  if text == "" and #prev_attachments == 0 then
     return nil, "composer is empty"
   end
 
@@ -180,22 +186,33 @@ function M.send_command(cmd_opts)
   local prev_draft = th.composer_draft or ""
   if from_composer then
     thread.update_draft(tid, "")
+    if #prev_attachments > 0 then
+      thread.clear_draft_attachments(tid)
+    end
   end
+
+  local input = #prev_attachments > 0 and { text = text, attachments = prev_attachments } or text
 
   local res, err
   if parsed.mode == "interrupt" then
-    res, err = thread.interrupt(tid, text)
+    res, err = thread.interrupt(tid, input)
   elseif parsed.mode == "steer" then
-    res, err = thread.send(tid, text, { steer = true })
+    res, err = thread.send(tid, input, { steer = true })
   else
-    res, err = thread.send(tid, text)
+    res, err = thread.send(tid, input)
   end
 
   if not res then
-    if from_composer and (th.composer_draft or "") == "" then
-      thread.update_draft(tid, prev_draft)
+    if from_composer then
+      if (th.composer_draft or "") == "" then
+        thread.update_draft(tid, prev_draft)
+      end
+      for _, att in ipairs(prev_attachments) do
+        thread.attach_image(tid, att)
+      end
     end
     buffers.sync_composer_from_thread(tid)
+    views.refresh_winbars()
     return nil, err
   end
 

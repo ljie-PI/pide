@@ -1,4 +1,7 @@
 --- Thread user-queue operations and unified 4-path rollback preserving `queue.system`.
+local thread_attachments = require("pide.thread.attachments")
+local util = require("pide.util")
+
 local M = {}
 
 local queue_seq = 0
@@ -10,6 +13,7 @@ function M.normalize_input(input)
     return {
       text = input,
       refs = {},
+      attachments = {},
       comment_ids = {},
       comment_dispatches = {},
       dedupe_key = nil,
@@ -18,6 +22,7 @@ function M.normalize_input(input)
   return {
     text = input.text or "",
     refs = vim.deepcopy(input.refs or {}),
+    attachments = vim.deepcopy(input.attachments or {}),
     comment_ids = vim.deepcopy(input.comment_ids or {}),
     comment_dispatches = vim.deepcopy(input.comment_dispatches or {}),
     dedupe_key = input.dedupe_key,
@@ -52,6 +57,7 @@ function M.enqueue(th, lane, payload)
     lane = lane,
     text = payload.text,
     refs = payload.refs,
+    attachments = thread_attachments.clone_metadata_list(payload.attachments),
     comment_ids = payload.comment_ids,
     comment_dispatches = payload.comment_dispatches,
     dedupe_key = payload.dedupe_key,
@@ -130,10 +136,10 @@ end
 ---@param th table
 ---@param items table[]
 ---@param emit_rollback fun(th: table, dispatches: table[])
----@return { count: integer, comment_ids: string[], comment_dispatches: table[] }
+---@return table
 function M.rollback_items(th, items, emit_rollback)
   if not items or #items == 0 then
-    return { count = 0, comment_ids = {}, comment_dispatches = {} }
+    return { count = 0, attachments = {}, comment_ids = {}, comment_dispatches = {} }
   end
 
   local draft_parts = {}
@@ -142,6 +148,7 @@ function M.rollback_items(th, items, emit_rollback)
   end
 
   local all_refs = {}
+  local all_attachments = {}
   local all_comment_ids = {}
   local all_dispatches = {}
 
@@ -151,6 +158,9 @@ function M.rollback_items(th, items, emit_rollback)
     end
     for _, ref in ipairs(item.refs or {}) do
       table.insert(all_refs, ref)
+    end
+    for _, att in ipairs(item.attachments or {}) do
+      table.insert(all_attachments, att)
     end
     local dispatches = item.comment_dispatches
     if type(dispatches) ~= "table" or #dispatches == 0 then
@@ -167,6 +177,7 @@ function M.rollback_items(th, items, emit_rollback)
 
   th.composer_draft = table.concat(draft_parts, "\n")
   th.composer_refs = merge_refs_dedup(th.composer_refs, all_refs)
+  th.draft_attachments = thread_attachments.merge_dedup(th.draft_attachments, all_attachments)
 
   if #all_dispatches > 0 then
     emit_rollback(th, all_dispatches)
@@ -174,29 +185,64 @@ function M.rollback_items(th, items, emit_rollback)
 
   return {
     count = #items,
+    attachments = thread_attachments.clone_metadata_list(all_attachments),
     comment_ids = all_comment_ids,
     comment_dispatches = all_dispatches,
   }
 end
 
+local function encode_item_images(item)
+  if type(item.attachments) ~= "table" or #item.attachments == 0 then
+    return nil, nil
+  end
+  local images, err = thread_attachments.build_images_payload(item.attachments)
+  if not images then
+    return nil, err or "failed to encode image attachments"
+  end
+  return #images > 0 and images or nil, nil
+end
+
 ---@param th table
 ---@param rt table|nil
-function M.resync_client(th, rt)
+---@param emit_rollback? fun(th: table, dispatches: table[])
+---@return table[]
+function M.resync_client(th, rt, emit_rollback)
   local client = rt and rt.client or nil
   if not client or not client:is_alive() then
-    return
+    return {}
   end
   client:call_sync("clear_queue", 1000)
   -- Re-check streaming state after clear_queue yields; idle steer/follow_up never run.
   if th.status ~= "running" or not rt.pi_streaming or not client:is_alive() then
-    return
+    return {}
   end
-  for _, item in ipairs(th.queue.steering) do
-    client:steer(item.text)
+
+  local failed = {}
+  local function replay_lane(lane, send_fn)
+    local kept = {}
+    for _, item in ipairs(th.queue[lane]) do
+      local images, err = encode_item_images(item)
+      if err then
+        table.insert(failed, item)
+        util.notify(
+          "Queued prompt rolled back (attachment unavailable): " .. tostring(err),
+          vim.log.levels.WARN
+        )
+      else
+        table.insert(kept, item)
+        send_fn(client, item.text, images)
+      end
+    end
+    th.queue[lane] = kept
   end
-  for _, item in ipairs(th.queue.follow_up) do
-    client:follow_up(item.text)
+
+  replay_lane("steering", client.steer)
+  replay_lane("follow_up", client.follow_up)
+
+  if #failed > 0 then
+    M.rollback_items(th, failed, emit_rollback or function() end)
   end
+  return failed
 end
 
 function M.reset()

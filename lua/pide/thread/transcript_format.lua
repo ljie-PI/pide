@@ -67,11 +67,60 @@ local function append_evidence_details(out, details)
   end
 end
 
+local function format_image_summary(img)
+  if type(img) ~= "table" then
+    return "[image]"
+  end
+  local mime = util.non_empty(img.mime_type) or util.non_empty(img.mimeType)
+  local name = util.non_empty(img.name)
+  if mime and name then
+    return string.format("[image: %s / %s]", mime, name)
+  end
+  if mime then
+    return string.format("[image: %s]", mime)
+  end
+  if name then
+    return string.format("[image: %s]", name)
+  end
+  return "[image]"
+end
+
+local function append_image_summaries(out, images)
+  for _, img in ipairs(images or {}) do
+    table.insert(out, format_image_summary(img))
+  end
+end
+
+local function resolve_message_parts(msg)
+  local text = msg.text
+  local thinking = msg.thinking
+  local tool_calls = msg.tool_calls
+  local images = msg.images or msg.attachments
+  if type(msg.content) == "table" and (text == nil or images == nil) then
+    local parsed_text, parsed_thinking, parsed_tools, parsed_images =
+      transcript.parse_content(msg.content)
+    if text == nil then
+      text = parsed_text
+    end
+    if thinking == nil then
+      thinking = parsed_thinking
+    end
+    if tool_calls == nil and #parsed_tools > 0 then
+      tool_calls = parsed_tools
+    end
+    if images == nil and #parsed_images > 0 then
+      images = parsed_images
+    end
+  end
+  return text or "", thinking, tool_calls, images
+end
+
 ---@param text string|nil
 ---@param thinking string|nil
 ---@param tool_calls? table[]
+---@param images? table[]
 ---@return string[]
-function M.format_assistant_block(text, thinking, tool_calls)
+function M.format_assistant_block(text, thinking, tool_calls, images)
   local out = { "### Agent" }
   if thinking and thinking ~= "" then
     table.insert(out, "> Thinking:")
@@ -87,6 +136,7 @@ function M.format_assistant_block(text, thinking, tool_calls)
     )
   end
   append_lines(out, M.split_lines(text or ""))
+  append_image_summaries(out, images)
   return out
 end
 
@@ -95,20 +145,23 @@ end
 function M.format_message(msg)
   local out = {}
   local role = msg.role
+  local text, thinking, tool_calls, images = resolve_message_parts(msg)
   if role == "user" then
     table.insert(out, "### You")
-    append_lines(out, M.split_lines(msg.text or ""))
+    append_lines(out, M.split_lines(text))
+    append_image_summaries(out, images)
   elseif role == "assistant" then
-    append_lines(out, M.format_assistant_block(msg.text, msg.thinking, msg.tool_calls))
+    append_lines(out, M.format_assistant_block(text, thinking, tool_calls, images))
   elseif role == "toolResult" then
     local suffix = msg.is_error and " (error)" or ""
     table.insert(out, string.format("#### Tool `%s`%s", tostring(msg.tool_name or "tool"), suffix))
     append_evidence_details(out, msg.details or msg)
-    if msg.text and msg.text ~= "" then
+    if text ~= "" then
       table.insert(out, "```text")
-      append_lines(out, M.split_lines(msg.text))
+      append_lines(out, M.split_lines(text))
       table.insert(out, "```")
     end
+    append_image_summaries(out, images)
   elseif role == "bashExecution" then
     local exit_note = msg.exit_code ~= nil and string.format(" (exit %s)", tostring(msg.exit_code))
       or ""
@@ -118,10 +171,11 @@ function M.format_message(msg)
     )
     append_evidence_details(out, msg.details or msg)
     table.insert(out, "```text")
-    append_lines(out, M.split_lines(msg.output or msg.text or ""))
+    append_lines(out, M.split_lines(msg.output or text))
     table.insert(out, "```")
   else
-    append_lines(out, M.split_lines(msg.text or ""))
+    append_lines(out, M.split_lines(text))
+    append_image_summaries(out, images)
   end
   table.insert(out, "")
   return out
@@ -189,16 +243,22 @@ end
 ---@return string
 function M.summarize_tool_result(result)
   local text = nil
+  local images = nil
   if type(result) == "string" then
     text = result
   elseif type(result) == "table" then
     if type(result.content) == "table" or type(result.content) == "string" then
-      text = transcript.extract_text(result.content)
+      local parsed_text, _, _, parsed_images = transcript.parse_content(result.content)
+      text = parsed_text
+      images = parsed_images
     elseif type(result.text) == "string" then
       text = result.text
     elseif type(result.path) == "string" then
       text = result.path
     end
+  end
+  if (not text or text == "") and type(images) == "table" and #images > 0 then
+    return format_image_summary(images[1])
   end
   if not text or text == "" then
     return ""

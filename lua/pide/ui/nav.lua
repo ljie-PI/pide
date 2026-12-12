@@ -79,6 +79,13 @@ local function render_nav(st)
   write_readonly_and_clamp(st, lines, rows)
 end
 
+local function format_queue_item_line(label, item)
+  local preview = (item.text or ""):gsub("\n", " ")
+  local att_n = #(item.attachments or {})
+  local att_tag = att_n > 0 and string.format("[%d img] ", att_n) or ""
+  return string.format(" [%s] %s%s", label, att_tag, preview)
+end
+
 local function render_shelf(st)
   local th = tabline.resolve_active_thread()
   st.thread_id = th and th.id or nil
@@ -89,14 +96,12 @@ local function render_shelf(st)
   if th then
     for _, item in ipairs(th.queue.steering or {}) do
       local row_nr = #lines + 1
-      local preview = (item.text or ""):gsub("\n", " ")
-      table.insert(lines, string.format(" [steer] %s", preview))
+      table.insert(lines, format_queue_item_line("steer", item))
       rows[row_nr] = { lane = "steering", id = item.id }
     end
     for _, item in ipairs(th.queue.follow_up or {}) do
       local row_nr = #lines + 1
-      local preview = (item.text or ""):gsub("\n", " ")
-      table.insert(lines, string.format(" [follow-up] %s", preview))
+      table.insert(lines, format_queue_item_line("follow-up", item))
       rows[row_nr] = { lane = "follow_up", id = item.id }
     end
   end

@@ -1,4 +1,5 @@
 --- Thread schema construction and atomic `.pide/threads.json` persistence.
+local thread_attachments = require("pide.thread.attachments")
 local thread_plan = require("pide.thread.plan")
 local workspace = require("pide.workspace")
 
@@ -6,6 +7,18 @@ local M = {}
 
 local THREADS_FILE = "threads.json"
 local wired_stores = setmetatable({}, { __mode = "k" })
+
+local function clone_user_queue(items)
+  local out = {}
+  for _, item in ipairs(items or {}) do
+    if type(item) == "table" then
+      local copy = vim.deepcopy(item)
+      copy.attachments = thread_attachments.clone_metadata_list(item.attachments)
+      table.insert(out, copy)
+    end
+  end
+  return out
+end
 
 ---@param ws_id string
 ---@return boolean
@@ -50,12 +63,13 @@ function M.build_thread(ws, spec)
     thinking = spec.thinking,
     messages = spec.messages and vim.deepcopy(spec.messages) or {},
     queue = {
-      steering = queue_in.steering and vim.deepcopy(queue_in.steering) or {},
-      follow_up = queue_in.follow_up and vim.deepcopy(queue_in.follow_up) or {},
+      steering = clone_user_queue(queue_in.steering),
+      follow_up = clone_user_queue(queue_in.follow_up),
       system = queue_in.system and vim.deepcopy(queue_in.system) or {},
     },
     composer_draft = spec.composer_draft or "",
     composer_refs = spec.composer_refs and vim.deepcopy(spec.composer_refs) or {},
+    draft_attachments = thread_attachments.clone_metadata_list(spec.draft_attachments),
     plan = plan_val,
     backend_session_id = spec.backend_session_id,
     session_file = spec.session_file,
@@ -90,9 +104,14 @@ function M.serialize(th)
     model = th.model,
     thinking = th.thinking,
     messages = th.messages,
-    queue = th.queue,
+    queue = {
+      steering = clone_user_queue(th.queue and th.queue.steering),
+      follow_up = clone_user_queue(th.queue and th.queue.follow_up),
+      system = th.queue and th.queue.system or {},
+    },
     composer_draft = th.composer_draft,
     composer_refs = th.composer_refs,
+    draft_attachments = thread_attachments.clone_metadata_list(th.draft_attachments),
     plan = th.plan,
     backend_session_id = th.backend_session_id,
     session_file = th.session_file,

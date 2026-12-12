@@ -1,6 +1,7 @@
 --- Per-thread Pi RPC runtime, ephemeral runner, event state machine, and abort fencing.
 local agent = require("pide.transport_pi")
 local config = require("pide.config")
+local thread_attachments = require("pide.thread.attachments")
 local thread_queue = require("pide.thread.queue")
 local thread_store = require("pide.thread.store")
 local transcript = require("pide.thread.transcript")
@@ -49,6 +50,7 @@ function M.for_thread(th, hooks)
       stream_thinking = "",
       last_usage = nil,
       last_stop_reason = nil,
+      model_input = nil,
       active_turn = nil,
       in_flight_prompt_text = nil,
       run_gen = 0,
@@ -128,6 +130,7 @@ function Runtime:sync_state_fields(state)
   if type(state.model) == "table" then
     th.model = state.model.id or th.model
     th.provider = state.model.provider or th.provider
+    self.model_input = type(state.model.input) == "table" and vim.deepcopy(state.model.input) or nil
   end
   if type(state.thinkingLevel) == "string" then
     th.thinking = state.thinkingLevel
@@ -445,6 +448,11 @@ function Runtime:start_prompt(payload)
     return false, client_err
   end
 
+  local images, att_err = thread_attachments.prepare_send(payload.attachments, self.model_input)
+  if att_err then
+    return false, att_err
+  end
+
   local th = self.thread
   local prompt_text = payload.text
   local injecting_handoff = type(th.handoff_context) == "string"
@@ -464,7 +472,7 @@ function Runtime:start_prompt(payload)
   }
   self:set_status("running")
 
-  local ok_p, p_err = client:call_sync("prompt", 5000, prompt_text)
+  local ok_p, p_err = client:call_sync("prompt", 5000, prompt_text, images)
   if not ok_p then
     self.pi_streaming = false
     self.in_flight_prompt_text = nil

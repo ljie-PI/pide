@@ -12,6 +12,7 @@ local tabline = require("pide.ui.tabline")
 local thread_actions = require("pide.ui.thread_actions")
 local thread_tree = require("pide.ui.thread_tree")
 local ui_actions = require("pide.ui.actions")
+local ui_attachments = require("pide.ui.attachments")
 local view_stack = require("pide.ui.view_stack")
 local views = require("pide.ui.views")
 
@@ -57,6 +58,10 @@ end
 
 function M._click_comments()
   return ui_actions.invoke("toggle_comments")
+end
+
+function M._click_attachments()
+  return M.open_image_picker()
 end
 
 local function copy_tab_entry(entry)
@@ -119,6 +124,26 @@ M.is_thread_visible = views.is_thread_visible
 M.refresh_winbars = views.refresh_winbars
 M.sync_composer = buffers.sync_composer_from_thread
 M.send_command = thread_actions.send_command
+
+---@param path string
+---@param opts? { thread_id?: string }
+---@return table|nil, string|nil
+function M.attach_image(path, opts)
+  opts = opts or {}
+  local th = tabline.resolve_active_thread({ thread_id = opts.thread_id })
+  if not th then
+    return nil, "no active Pide Thread"
+  end
+  return ui_attachments.attach(th.id, path)
+end
+
+---@param thread_id? string
+---@return table|nil, string|nil
+function M.open_image_picker(thread_id)
+  local th = tabline.resolve_active_thread({ thread_id = thread_id })
+  return ui_attachments.open_picker(th and th.id or nil)
+end
+
 M.extract_citations = citations.extract
 M.open_selection_ask = selection_ask.open
 M.capture_selection_ref = selection_ask.capture_ref
