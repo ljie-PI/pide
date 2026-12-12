@@ -15,7 +15,7 @@ local workspace = require("pide.workspace")
 
 local M = {}
 
-M.THINKING_LEVELS = { "off", "minimal", "low", "medium", "high", "xhigh" }
+M.THINKING_LEVELS = { "off", "minimal", "low", "medium", "high", "xhigh", "max" }
 M.resolve_fork_entry_id = thread_fork.resolve_fork_entry_id
 M.run_ephemeral = thread_runtime.run_ephemeral
 M.PLAN_STATUS_MARKS = thread_plan.PLAN_STATUS_MARKS
@@ -606,6 +606,40 @@ function M.available_models(thread_id)
     add_model(th.provider, th.model)
   end
   return choices
+end
+
+local function extract_thinking_levels(raw)
+  if type(raw) ~= "table" then
+    return nil
+  end
+  local levels = {}
+  local seen = {}
+  for _, level in ipairs(raw) do
+    if type(level) == "string" and level ~= "" and not seen[level] then
+      seen[level] = true
+      table.insert(levels, level)
+    end
+  end
+  return #levels > 0 and levels or nil
+end
+
+local function fallback_thinking_levels()
+  return vim.deepcopy(M.THINKING_LEVELS)
+end
+
+---@param thread_id string
+---@return string[]
+function M.get_available_thinking_levels(thread_id)
+  local th = threads[thread_id]
+  local rt = th and thread_runtime.get(thread_id) or nil
+  if rt and rt.client and rt.client:is_alive() then
+    local data = rt.client:call_sync("get_available_thinking_levels", 1500)
+    local levels = type(data) == "table" and extract_thinking_levels(data.levels) or nil
+    if levels then
+      return levels
+    end
+  end
+  return fallback_thinking_levels()
 end
 
 ---@param thread_id string

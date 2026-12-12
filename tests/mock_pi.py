@@ -63,6 +63,10 @@ def parse_args(argv):
 class MockPi:
     THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
     VALID_THINKING = set(THINKING_LEVELS)
+    MODEL_THINKING_LEVELS = {
+        "claude-sonnet-4-5": ["off", "minimal", "low", "medium", "high"],
+        "gpt-5.2": ["off", "low", "medium", "high", "xhigh"],
+    }
 
     def __init__(self, opts):
         self.lock = threading.Lock()
@@ -189,7 +193,10 @@ class MockPi:
         with open(self.session_file, "a", encoding="utf-8") as f:
             f.write(json.dumps(entry) + "\n")
 
-    def _append_entry(self, role, text, persist=True, images=None):
+    def _available_thinking_levels(self):
+        return list(self.MODEL_THINKING_LEVELS.get(self.model_id, self.THINKING_LEVELS))
+
+    def _append_entry(self, role, text, persist=True, images=None, usage=None):
         self.entry_seq += 1
         parent_id = self.entries[-1]["id"] if self.entries else None
         eid = f"e{self.entry_seq}"
@@ -203,15 +210,18 @@ class MockPi:
                         "mimeType": img["mimeType"],
                     }
                 )
+        message_body = {
+            "role": role,
+            "content": content,
+        }
+        if usage is not None:
+            message_body["usage"] = usage
         entry = {
             "type": "message",
             "id": eid,
             "parentId": parent_id,
             "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "message": {
-                "role": role,
-                "content": content,
-            },
+            "message": message_body,
         }
         self.entries.append(entry)
         if role == "assistant":
@@ -453,6 +463,7 @@ class MockPi:
 
     def _run_turn(self, message, images=None):
         self.abort_event.clear()
+        turn_usage = None
         with self.lock:
             self.is_streaming = True
             entry = self._append_entry("user", message, images=images)
@@ -695,6 +706,25 @@ class MockPi:
                     "assistantMessageEvent": {"type": "text_delta", "delta": reply_text},
                 }
             )
+        elif message.startswith("USAGE:"):
+            parts = message.split(":", 2)
+            ctx_tokens = int(parts[1]) if len(parts) > 1 and parts[1] else 84000
+            cost_total = float(parts[2]) if len(parts) > 2 and parts[2] else 0.37
+            turn_usage = {
+                "input": ctx_tokens,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "cost": {"total": cost_total},
+            }
+            reply_text = f"usage:{ctx_tokens}"
+            self.emit({"type": "message_start", "message": {"role": "assistant", "content": []}})
+            self.emit(
+                {
+                    "type": "message_update",
+                    "assistantMessageEvent": {"type": "text_delta", "delta": reply_text},
+                }
+            )
         else:
             reply_text = self._resolve_scripted_reply(message)
             self.emit({"type": "message_start", "message": {"role": "assistant", "content": []}})
@@ -706,7 +736,7 @@ class MockPi:
             )
 
         with self.lock:
-            self._append_entry("assistant", reply_text)
+            self._append_entry("assistant", reply_text, usage=turn_usage)
         # Matches real Pi: message_end carries message/usage without entryId.
         self.emit(
             {
@@ -825,7 +855,7 @@ class MockPi:
         elif cmd == "get_session_stats":
             self.respond(req_id, cmd, True, self._session_stats())
         elif cmd == "get_available_thinking_levels":
-            self.respond(req_id, cmd, True, {"levels": list(self.THINKING_LEVELS)})
+            self.respond(req_id, cmd, True, {"levels": self._available_thinking_levels()})
         elif cmd == "get_commands":
             self.respond(req_id, cmd, True, {"commands": list(self.commands)})
         elif cmd == "extension_ui_response":
@@ -847,12 +877,21 @@ class MockPi:
             with self.lock:
                 self.provider = provider
                 self.model_id = model_id
+                allowed = self._available_thinking_levels()
+                if self.thinking not in allowed:
+                    self.thinking = allowed[-1] if allowed else "off"
             self.respond(req_id, cmd, True)
         elif cmd == "set_thinking_level":
             level = req.get("level")
             # Matches real Pi: silently clamps illegal thinking values to "minimal".
             with self.lock:
-                self.thinking = level if level in self.VALID_THINKING else "minimal"
+                allowed = self._available_thinking_levels()
+                if level in allowed:
+                    self.thinking = level
+                else:
+                    self.thinking = (
+                        "minimal" if "minimal" in allowed else (allowed[0] if allowed else "off")
+                    )
             self.respond(req_id, cmd, True)
         else:
             self.respond(req_id, cmd, False, error=f"Unknown command: {cmd}")

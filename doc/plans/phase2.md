@@ -200,7 +200,7 @@
 | L0 | `lua/pide/transport_pi.lua` | 从 `thread/` 下沉的 Pi RPC 传输与 client（含多播订阅） |
 | subagents | `init.lua` / `provider.lua` / `native.lua` / `budget.lua` / `runs.lua` / `registry.lua` | 门面、provider 契约、native 实现、预算监管、run 持久化与对账、活跃 run 注册表 |
 | background | `init.lua` / `runner.lua` / `registry.lua` / `log.lua` | 门面、进程启停、任务注册与只读查询、有界日志 |
-| thread | `attachments.lua` / `run_binding.lua` / `adopt.lua` / `system_delivery.lua` / `plan.lua` / `plan_patch.lua` / `commit.lua` | 图片附件 MIME 校验、base64 编码、Pi `images[]` 载荷构造与模型能力校验；`run_id ↔ thread_id ↔ client` 双向绑定表与单写入方命令门控、run ⇄ 子 thread adopt、`queue.system` 信封构造/折叠/消费确认与崩溃对账（`queue.lua` 负责 lane 读写、去重、队列隔离与 `resync_client`；`runtime.lua` 仅保留薄生命周期钩子）、plan 模型与校验、结构化 patch 应用与 CAS、分步提交归属证明 |
+| thread | `attachments.lua` / `run_binding.lua` / `adopt.lua` / `system_delivery.lua` / `usage.lua` / `plan.lua` / `plan_patch.lua` / `commit.lua` | 图片附件 MIME 校验、base64 编码、Pi `images[]` 载荷构造与模型能力校验；`run_id ↔ thread_id ↔ client` 双向绑定表与单写入方命令门控、run ⇄ 子 thread adopt、`queue.system` 信封构造/折叠/消费确认与崩溃对账（`queue.lua` 负责 lane 读写、去重、队列隔离与 `resync_client`；`runtime.lua` 仅保留薄生命周期钩子）、`get_session_stats` 用量归一化与按需刷新、plan 模型与校验、结构化 patch 应用与 CAS、分步提交归属证明 |
 | comments | `fanout.lua` | 跨 workspace fan-out 三方映射、路径归一化、未提交隔离策略与审查闭环纯语义模块（经 `require("pide.comments").fanout` 暴露） |
 | review | `refs.lua` / `run.lua` / `reviewer.lua` | ref↔ref diff 与 blob 只读 buffer、ReviewRun / Finding 与持久化、审查编排与 blast radius（B2-8/B2-9，避免 `review/init.lua` 与 `run.lua` 过重） |
 | merge | `lineage.lua` / `sources.lua` | session JSONL 谱系解析、`MergeSourceRef` 与谱系分组 |

@@ -5,8 +5,6 @@ local util = require("pide.util")
 
 local M = {}
 
-M.THINKING_LEVELS = thread.THINKING_LEVELS
-
 ---@class PideMenuContext
 ---@field thread_id? string
 ---@field thread? table
@@ -56,7 +54,7 @@ function M.open_model_picker(thread_id)
   end
 
   table.insert(items, { header = true, label = "Thinking Level" })
-  for _, level in ipairs(M.THINKING_LEVELS) do
+  for _, level in ipairs(thread.get_available_thinking_levels(th.id)) do
     local active = (level == th.thinking) and " *" or ""
     table.insert(items, {
       kind = "thinking",

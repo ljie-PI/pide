@@ -10,11 +10,17 @@ local util = require("pide.util")
 local M = {}
 
 local COMPOSER_HEIGHT = 5
+local HL_USAGE_WARN = "PideWarn"
+local USAGE_WARN_PERCENT = 85
 
 local state_by_tab = {}
 local views_augroup = nil
 local listeners_bound = false
 local listener_disposables = util.new_disposables()
+
+local function ensure_highlights()
+  vim.api.nvim_set_hl(0, HL_USAGE_WARN, { default = true, link = "WarningMsg" })
+end
 
 local function tab_state(tabpage)
   local tab = tabpage or vim.api.nvim_get_current_tabpage()
@@ -71,8 +77,13 @@ local function handle_ts_degraded(thread_id, degraded)
 end
 
 local function ensure_hooks()
+  ensure_highlights()
   if not views_augroup then
     views_augroup = vim.api.nvim_create_augroup("PideViews", { clear = true })
+    vim.api.nvim_create_autocmd("ColorScheme", {
+      group = views_augroup,
+      callback = ensure_highlights,
+    })
     vim.api.nvim_create_autocmd({ "WinResized", "VimResized" }, {
       group = views_augroup,
       callback = function()
@@ -85,13 +96,21 @@ local function ensure_hooks()
       tab_session.on_tab_closed(prune_closed_tabs),
       buffers.on_ts_degraded(handle_ts_degraded),
       thread.on_event(function(ev)
-        if
-          ev
-          and (
-            ev.type == "queue_changed"
-            or ev.type == "thread_created"
-            or ev.type == "attachments_changed"
-          )
+        if not ev then
+          return
+        end
+        if ev.type == "usage_changed" then
+          vim.schedule(function()
+            for tab, st in pairs(state_by_tab) do
+              if vim.api.nvim_tabpage_is_valid(tab) and st.active_thread_id == ev.thread_id then
+                M.refresh_winbars(tab)
+              end
+            end
+          end)
+        elseif
+          ev.type == "queue_changed"
+          or ev.type == "thread_created"
+          or ev.type == "attachments_changed"
         then
           vim.schedule(function()
             M.refresh_winbars()
@@ -165,11 +184,40 @@ local function format_thread_winbar(th, width)
   return string.format(" %s%s%%=%s", chip_bar, ts_note, right_tail)
 end
 
+local function format_usage_segment(th)
+  local usage = th.usage
+  if type(usage) ~= "table" then
+    return ""
+  end
+
+  local pct = type(usage.context_percent) == "number" and usage.context_percent or nil
+  local ctx_seg
+  if pct == nil then
+    ctx_seg = "ctx --"
+  else
+    local warn = pct >= USAGE_WARN_PERCENT
+    local rounded = math.max(0, math.floor(pct + 0.5))
+    if not warn and rounded >= USAGE_WARN_PERCENT then
+      rounded = USAGE_WARN_PERCENT - 1
+    end
+    local ctx_text = util.escape_statusline(string.format("ctx %d%%", rounded))
+    ctx_seg = warn and string.format("%%#%s#%s%%*", HL_USAGE_WARN, ctx_text) or ctx_text
+  end
+
+  local cost = type(usage.cost) == "number" and usage.cost or nil
+  if cost ~= nil then
+    local cost_text = util.escape_statusline(string.format("$%.2f", math.max(0, cost)))
+    return " · " .. ctx_seg .. " · " .. cost_text
+  end
+  return " · " .. ctx_seg
+end
+
 local function format_composer_winbar(th, width)
   local resolved = send_keys.resolve_or_default(config.get().keys)
   local thinking = th.thinking and ("(" .. th.thinking .. ")") or ""
   local model_label = util.escape_statusline((th.model or "pi") .. thinking)
   local model_seg = util.click_seg("pide.ui", "_click_model_picker", 0, model_label)
+  local usage_seg = format_usage_segment(th)
   local att_count = #(th.draft_attachments or {})
   local att_seg = att_count > 0
       and (" · " .. util.click_seg(
@@ -201,15 +249,16 @@ local function format_composer_winbar(th, width)
   local w = width or 120
 
   if w < WINBAR_COMPACT then
-    return string.format(" %s%s%s%%=%s", model_seg, att_seg, q_short, more)
+    return string.format(" %s%s%s%s%%=%s", model_seg, usage_seg, att_seg, q_short, more)
   end
   if w < WINBAR_WIDE then
-    return string.format(" %s%s%s · %s%%=%s", model_seg, att_seg, q_short, hint, more)
+    return string.format(" %s%s%s%s · %s%%=%s", model_seg, usage_seg, att_seg, q_short, hint, more)
   end
   return string.format(
-    " %s · %s%s%s · %s%%=%s",
+    " %s · %s%s%s%s · %s%%=%s",
     util.escape_statusline(tab_session.composer_uri(th.id)),
     model_seg,
+    usage_seg,
     att_seg,
     q_full,
     hint,

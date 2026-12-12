@@ -253,6 +253,55 @@ test("model picker isolates Thread config and winbar menu creates Thread", funct
   end)
 end)
 
+test(
+  "model picker uses dynamic thinking levels including max and refreshes on model switch",
+  function()
+    with_workspace("knf-dynamic-thinking", function()
+      local menus = require("pide.menus")
+      local thread = require("pide.thread")
+      local ui = require("pide.ui")
+
+      local th = assert(ui.open_thread())
+      assert(thread.send(th.id, "hello"))
+      helpers.wait_for(function()
+        return th.status == "idle"
+      end, 3000)
+
+      local picker = assert(menus.open_model_picker(th.id))
+      local picker_lines = vim.api.nvim_buf_get_lines(picker.buf, 0, -1, false)
+      local max_row = nil
+      for i, line in ipairs(picker_lines) do
+        if line:find("thinking: max", 1, true) then
+          max_row = i
+          break
+        end
+      end
+      assert(max_row ~= nil)
+      vim.api.nvim_win_set_cursor(picker.win, { max_row, 0 })
+      picker.confirm()
+      assert(th.thinking == "max")
+      local layout = assert(ui.current_thread_windows())
+      assert(vim.wo[layout.cwin].winbar:find("(max)", 1, true))
+
+      local model_picker = assert(menus.open_model_picker(th.id))
+      model_picker.confirm()
+      assert(th.model == "claude-sonnet-4-5")
+
+      local refreshed = assert(menus.open_model_picker(th.id))
+      local refreshed_text = helpers.buf_text(refreshed.buf)
+      assert(refreshed_text:find("thinking: high", 1, true))
+      assert(not refreshed_text:find("thinking: max", 1, true))
+      assert(not refreshed_text:find("thinking: xhigh", 1, true))
+      refreshed.close()
+
+      assert(thread.set_model(th.id, "anthropic", "claude-opus-4-5"))
+      local opus_picker = assert(menus.open_model_picker(th.id))
+      assert(helpers.buf_text(opus_picker.buf):find("thinking: max", 1, true))
+      opus_picker.close()
+    end)
+  end
+)
+
 test("ui.floats prunes closed tabpage floats on TabClosed", function()
   helpers.with_workspace({
     prefix = "knf-floats-tab",
