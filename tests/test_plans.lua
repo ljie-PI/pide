@@ -788,6 +788,9 @@ test("subsequent outgoing prompts carry updated [Plan rev=N] snapshot after user
     local snap = assert(thread.format_plan_snapshot(th.id))
     assert(snap:find("[Plan rev=3]", 1, true) ~= nil)
     assert(snap:find("Goal: User edited goal", 1, true) ~= nil)
+    assert(snap:find("pide-plan-patch", 1, true) ~= nil)
+    assert(snap:find('"expected_revision":3', 1, true) ~= nil)
+    assert(snap:find("\n\n", 1, true) == nil)
 
     assert(thread.send(th.id, "second prompt"))
     helpers.wait_for(function()
@@ -1993,6 +1996,158 @@ test(
   end
 )
 
+test(
+  "parse_plan_patch extracts single pide-plan-patch fence and rejects malformed blocks",
+  function()
+    local no_patch, no_err = thread.parse_plan_patch('Plain reply\n```json\n{"a":1}\n```')
+    assert(no_patch == nil and no_err == nil)
+
+    local nested = table.concat({
+      "````markdown",
+      "```json pide-plan-patch",
+      '{"expected_revision": 1, "ops": []}',
+      "```",
+      "````",
+    }, "\n")
+    local n_patch, n_err = thread.parse_plan_patch(nested)
+    assert(n_patch == nil and n_err == nil)
+
+    local tagged = table.concat({
+      "Updated plan:",
+      "```json pide-plan-patch",
+      '{"expected_revision": 1, "ops": [{"op": "set_goal", "goal": "Ship patch"}]}',
+      "```",
+    }, "\n")
+    local p1, e1 = thread.parse_plan_patch(tagged)
+    assert(e1 == nil and p1 ~= nil and p1.expected_revision == 1 and p1.ops[1].op == "set_goal")
+
+    local bare =
+      '```pide-plan-patch\n{"expected_revision":2,"ops":[{"op":"remove_item","id":"p1"}]}\n```'
+    local p2, e2 = thread.parse_plan_patch(bare)
+    assert(e2 == nil and p2 ~= nil and p2.expected_revision == 2 and p2.ops[1].id == "p1")
+
+    local dup_blocks = tagged .. "\n\n" .. bare
+    local p_dup, e_dup = thread.parse_plan_patch(dup_blocks)
+    assert(p_dup == nil and e_dup ~= nil and e_dup.code == "multiple_plan_patches")
+
+    local bad_json, e_json =
+      thread.parse_plan_patch("```json pide-plan-patch\n{not valid json}\n```")
+    assert(bad_json == nil and e_json ~= nil and e_json.code == "invalid_patch_json")
+
+    local unclosed, e_unclosed =
+      thread.parse_plan_patch('```json pide-plan-patch\n{"expected_revision": 1}')
+    assert(unclosed == nil and e_unclosed ~= nil and e_unclosed.code == "invalid_patch_json")
+
+    local after_inline = table.concat({
+      "```foo```",
+      "```json pide-plan-patch",
+      '{"expected_revision": 3, "ops": [{"op": "set_goal", "goal": "After inline"}]}',
+      "```",
+    }, "\n")
+    local p_inline, e_inline = thread.parse_plan_patch(after_inline)
+    assert(
+      e_inline == nil
+        and p_inline ~= nil
+        and p_inline.expected_revision == 3
+        and p_inline.ops[1].goal == "After inline"
+    )
+  end
+)
+
+test(
+  "apply_plan_patch applies atomically with CAS, persists, and updates synced plan doc",
+  function()
+    with_workspace("plan-patch-cas", function(ws, repo)
+      local events = {}
+      thread.on_event(function(ev)
+        if ev.type == "plan_changed" or ev.type == "plan_doc_synced" then
+          table.insert(events, ev)
+        end
+      end)
+
+      local th = assert(thread.create({ ws_id = ws.id, title = "PatchCAS" }))
+      local init_res = thread.apply_plan_patch(th.id, {
+        expected_revision = 0,
+        ops = {
+          { op = "set_goal", goal = "Initial patch goal" },
+          { op = "add_item", item = { id = "p1", title = "Step one", completion = "done 1" } },
+          { op = "add_item", item = { id = "p2", title = "Step two", blocked_by = { "p1" } } },
+          { op = "add_item", item = { title = "Loose note" }, loose = true },
+        },
+      })
+      assert(init_res.ok == true and init_res.revision == 1 and init_res.doc_synced == false)
+      assert(init_res.plan.goal == "Initial patch goal" and #init_res.plan.items == 2)
+      assert(#init_res.plan.loose == 1 and init_res.plan.loose[1].id == "l1")
+
+      local synced1 = assert(thread.sync_plan_doc(th.id))
+      assert(synced1.revision == 1)
+
+      local res2 = thread.apply_plan_patch(th.id, {
+        expected_revision = 1,
+        ops = {
+          { op = "set_goal", goal = "Updated patch goal" },
+          { op = "set_status", id = "p1", status = "done" },
+          {
+            op = "update_item",
+            id = "p2",
+            set = { title = "Step two v2", status = "in_progress" },
+          },
+          { op = "add_item", item = { id = "p3", title = "Step three" } },
+          { op = "set_blocked_by", id = "p3", blocked_by = { "p2" } },
+          { op = "reorder", ids = { "p3", "p2", "p1" } },
+          { op = "remove_item", id = "l1" },
+        },
+      })
+      assert(res2.ok == true and res2.previous_revision == 1 and res2.revision == 2)
+      assert(res2.doc_synced == true)
+      assert(res2.plan.goal == "Updated patch goal" and #res2.plan.loose == 0)
+      assert(
+        res2.plan.items[1].id == "p3"
+          and res2.plan.items[2].id == "p2"
+          and res2.plan.items[3].id == "p1"
+      )
+      assert(
+        res2.plan.items[2].title == "Step two v2" and res2.plan.items[2].status == "in_progress"
+      )
+      assert(vim.deep_equal(res2.plan.items[1].blocked_by, { "p2" }))
+
+      local abs_path = assert(thread.plan_doc_path(th.id))
+      local doc_text = helpers.read_file(abs_path)
+      assert(doc_text:find("- Revision: 2", 1, true) ~= nil)
+      assert(doc_text:find("Updated patch goal", 1, true) ~= nil)
+      assert(doc_text:find("Step two v2", 1, true) ~= nil)
+
+      local raw_disk = assert(vim.json.decode(helpers.read_file(repo .. "/.pide/threads.json")))
+      assert(raw_disk.threads[1].plan.revision == 2)
+      assert(raw_disk.threads[1].plan.goal == "Updated patch goal")
+
+      local before_stale = assert(thread.get_plan(th.id))
+      local stale = thread.apply_plan_patch(th.id, {
+        expected_revision = 1,
+        ops = { { op = "set_goal", goal = "Stale overwrite" } },
+      }, { record_conflict = false, silent = true })
+      assert(stale.ok == false and stale.code == "revision_conflict")
+      assert(stale.expected_revision == 1 and stale.current_revision == 2)
+      assert(vim.deep_equal(assert(thread.get_plan(th.id)), before_stale))
+
+      ws.store.read_only = true
+      local ro = thread.apply_plan_patch(th.id, {
+        expected_revision = 2,
+        ops = { { op = "set_goal", goal = "Read only blocked" } },
+      })
+      ws.store.read_only = false
+      assert(ro.ok == false and ro.code == "read_only")
+      assert(vim.deep_equal(assert(thread.get_plan(th.id)), before_stale))
+
+      assert(#events == 4)
+      assert(events[1].type == "plan_changed" and events[1].revision == 1)
+      assert(events[2].type == "plan_doc_synced" and events[2].revision == 1)
+      assert(events[3].type == "plan_changed" and events[3].revision == 2)
+      assert(events[4].type == "plan_doc_synced" and events[4].revision == 2)
+    end)
+  end
+)
+
 test("plan item dispatch rejects done and dropped items", function()
   with_workspace("plan-dispatch-done-dropped", function(ws)
     local th = assert(thread.create({ ws_id = ws.id, title = "NonDispatchablePlan" }))
@@ -2182,6 +2337,90 @@ test(
 )
 
 test(
+  "apply_plan_patch rejects invalid ops, blocked_by violations, and in_progress constraints",
+  function()
+    with_workspace("plan-patch-validate", function(ws)
+      local th = assert(thread.create({ ws_id = ws.id, title = "PatchValidate" }))
+      local base = assert(thread.set_plan(
+        th.id,
+        thread.new_plan({
+          goal = "Original goal",
+          items = {
+            { id = "a", title = "Task A", status = "in_progress" },
+            { id = "b", title = "Task B", status = "pending", blocked_by = { "a" } },
+          },
+        })
+      ))
+
+      local bad_rev = thread.apply_plan_patch(th.id, {
+        ops = { { op = "set_goal", goal = "No rev" } },
+      })
+      assert(bad_rev.ok == false and bad_rev.code == "invalid_patch")
+
+      local empty_ops = thread.apply_plan_patch(th.id, { expected_revision = 1, ops = {} })
+      assert(empty_ops.ok == false and empty_ops.code == "invalid_patch")
+
+      local unknown_op = thread.apply_plan_patch(th.id, {
+        expected_revision = 1,
+        ops = {
+          { op = "set_goal", goal = "Should roll back" },
+          { op = "teleport", id = "a" },
+        },
+      })
+      assert(unknown_op.ok == false and unknown_op.code == "unknown_op")
+
+      local unknown_id = thread.apply_plan_patch(th.id, {
+        expected_revision = 1,
+        ops = { { op = "update_item", id = "missing", set = { title = "Nope" } } },
+      })
+      assert(unknown_id.ok == false and unknown_id.code == "unknown_item")
+
+      local bad_status = thread.apply_plan_patch(th.id, {
+        expected_revision = 1,
+        ops = { { op = "set_status", id = "b", status = "running" } },
+      })
+      assert(bad_status.ok == false and bad_status.code == "invalid_status")
+
+      local unknown_dep = thread.apply_plan_patch(th.id, {
+        expected_revision = 1,
+        ops = { { op = "set_blocked_by", id = "b", blocked_by = { "ghost" } } },
+      })
+      assert(unknown_dep.ok == false and unknown_dep.code == "unknown_blocked_by")
+
+      local self_dep = thread.apply_plan_patch(th.id, {
+        expected_revision = 1,
+        ops = { { op = "set_blocked_by", id = "b", blocked_by = { "b" } } },
+      })
+      assert(self_dep.ok == false and self_dep.code == "invalid_blocked_by_cycle")
+
+      local cycle = thread.apply_plan_patch(th.id, {
+        expected_revision = 1,
+        ops = { { op = "set_blocked_by", id = "a", blocked_by = { "b" } } },
+      })
+      assert(cycle.ok == false and cycle.code == "invalid_blocked_by_cycle")
+
+      local multi_active = thread.apply_plan_patch(th.id, {
+        expected_revision = 1,
+        ops = {
+          { op = "set_goal", goal = "Should not persist" },
+          { op = "set_status", id = "b", status = "in_progress" },
+        },
+      })
+      assert(multi_active.ok == false and multi_active.code == "multiple_in_progress")
+
+      local bad_delegated = thread.apply_plan_patch(th.id, {
+        expected_revision = 1,
+        ops = { { op = "set_status", id = "b", status = "delegated" } },
+      })
+      assert(bad_delegated.ok == false and bad_delegated.code == "invalid_delegated_item")
+
+      local after = assert(thread.get_plan(th.id))
+      assert(vim.deep_equal(after, base))
+    end)
+  end
+)
+
+test(
   "plan dispatch respects B0-3 fail-closed downgrade on dirty files and untracked plan attachments",
   function()
     with_workspace("plan-dispatch-b03", function(ws, repo)
@@ -2224,6 +2463,295 @@ test(
     end)
   end
 )
+
+test(
+  "outbound prompt, steer, and follow_up carry live plan revision while slash stays clean",
+  function()
+    helpers.with_workspace({
+      prefix = "plan-snapshot-all-modes",
+      files = { ["app.lua"] = { "initial" } },
+      reply_rules = {
+        rules = {
+          { contains = "first turn", delay_ms = 350, reply = "done 1" },
+          { contains = "steer msg", reply = "done steer" },
+          { contains = "followup msg", reply = "done follow" },
+          { contains = "/help", disposition = "handled" },
+        },
+      },
+    }, function(ctx)
+      local th = assert(thread.create({
+        ws_id = ctx.ws.id,
+        title = "SnapshotModes",
+        provider = "mock-provider",
+        model = "mock-sonnet",
+        thinking = "high",
+      }))
+      assert(thread.set_plan(
+        th.id,
+        thread.new_plan({
+          goal = "Snapshot goal",
+          items = { { id = "p1", title = "Track rev", status = "in_progress" } },
+        })
+      ))
+
+      assert(thread.send(th.id, "first turn"))
+      assert(th.status == "running")
+
+      local st = assert(thread.send(th.id, "steer msg", { steer = true }))
+      assert(st.queued == true and st.lane == "steering")
+      assert(st.item.text == "steer msg")
+      assert(st.item.wire_text:find("[Plan rev=1]", 1, true) ~= nil)
+
+      local fu = assert(thread.send(th.id, "followup msg", { mode = "follow_up" }))
+      assert(fu.queued == true and fu.lane == "follow_up")
+      assert(fu.item.text == "followup msg")
+      assert(fu.item.wire_text:find("[Plan rev=1]", 1, true) ~= nil)
+
+      local patched = thread.apply_plan_patch(th.id, {
+        expected_revision = 1,
+        ops = { { op = "set_goal", goal = "Snapshot goal v2" } },
+      })
+      assert(patched.ok == true and patched.revision == 2)
+
+      helpers.wait_for(function()
+        return (th.status == "idle" or th.status == "unread") and #th.messages >= 6
+      end, 5000, "waiting for prompt, steer, and follow_up turns")
+
+      assert(
+        th.messages[1].role == "user" and th.messages[1].text:find("[Plan rev=1]", 1, true) ~= nil
+      )
+      assert(
+        th.messages[3].role == "user" and th.messages[3].text:find("[Plan rev=2]", 1, true) ~= nil
+      )
+      assert(th.messages[3].text:find("steer msg", 1, true) ~= nil)
+      assert(
+        th.messages[5].role == "user" and th.messages[5].text:find("[Plan rev=2]", 1, true) ~= nil
+      )
+      assert(th.messages[5].text:find("followup msg", 1, true) ~= nil)
+
+      local slash = assert(thread.send(th.id, "/help"))
+      assert(slash.immediate == true and th.status == "idle")
+      assert(#th.messages == 6)
+    end)
+  end
+)
+
+test(
+  "assistant turn applies valid patch and rejects stale patch via queue.system without retries",
+  function()
+    local valid_patch_json = vim.json.encode({
+      expected_revision = 1,
+      ops = {
+        { op = "set_status", id = "p1", status = "done" },
+        { op = "add_item", item = { id = "p2", title = "Next step" } },
+      },
+    })
+    local valid_patch_reply = table.concat({
+      "Applied step update:",
+      "```json pide-plan-patch",
+      valid_patch_json,
+      "```",
+    }, "\n")
+    local stale_patch_reply = table.concat({
+      "Trying stale update:",
+      "```json pide-plan-patch",
+      '{"expected_revision": 2, "ops": [{"op": "set_goal", "goal": "Stale agent goal"}]}',
+      "```",
+    }, "\n")
+    local malformed_patch_reply = table.concat({
+      "Broken output:",
+      "```json pide-plan-patch",
+      "{bad json",
+      "```",
+    }, "\n")
+
+    helpers.with_workspace({
+      prefix = "plan-patch-agent-turn",
+      files = { ["app.lua"] = { "initial" } },
+      reply_rules = {
+        rules = {
+          { contains = "apply valid patch", reply = valid_patch_reply },
+          { contains = "submit stale patch", reply = stale_patch_reply },
+          { contains = "submit broken patch", reply = malformed_patch_reply },
+        },
+      },
+    }, function(ctx)
+      local notices = {}
+      local orig_notify = vim.notify
+      vim.notify = function(msg, level, opts)
+        table.insert(notices, { msg = tostring(msg), level = level, opts = opts })
+      end
+
+      local ok, err = pcall(function()
+        local rejected_events = {}
+        thread.on_event(function(ev)
+          if ev.type == "plan_patch_rejected" then
+            table.insert(rejected_events, ev)
+          end
+        end)
+
+        local th = assert(thread.create({
+          ws_id = ctx.ws.id,
+          title = "AgentPatchThread",
+          provider = "mock-provider",
+          model = "mock-sonnet",
+          thinking = "high",
+        }))
+        assert(thread.set_plan(
+          th.id,
+          thread.new_plan({
+            goal = "Initial goal",
+            items = { { id = "p1", title = "First step", status = "in_progress" } },
+          })
+        ))
+
+        assert(thread.send(th.id, "apply valid patch"))
+        helpers.wait_for(function()
+          return (th.status == "idle" or th.status == "unread") and #th.messages >= 2
+        end, 4000)
+
+        local p2 = assert(thread.get_plan(th.id))
+        assert(p2.revision == 2 and #p2.items == 2 and p2.items[1].status == "done")
+        assert(p2.items[2].id == "p2" and #th.queue.system == 0)
+        assert(th.plan_doc_revision == 2)
+
+        local user_edit = thread.apply_plan_patch(th.id, {
+          expected_revision = 2,
+          ops = { { op = "set_goal", goal = "User priority goal" } },
+        })
+        assert(user_edit.ok == true and user_edit.revision == 3)
+
+        assert(thread.send(th.id, "submit stale patch"))
+        helpers.wait_for(function()
+          return (th.status == "idle" or th.status == "unread") and #th.messages >= 4
+        end, 4000)
+
+        -- Confirm no automatic retry turn is spawned after conflict rejection.
+        vim.wait(250, function()
+          return #th.messages > 4 or th.status == "running"
+        end, 20)
+        assert(#th.messages == 4 and (th.status == "idle" or th.status == "unread"))
+
+        local after_conflict = assert(thread.get_plan(th.id))
+        assert(after_conflict.revision == 3 and after_conflict.goal == "User priority goal")
+
+        assert(#th.queue.system == 1)
+        local sys_item = th.queue.system[1]
+        assert(sys_item.kind == "plan_conflict" and sys_item.delivered == false)
+        assert(sys_item.source.domain == "thread" and sys_item.source.thread_id == th.id)
+        assert(sys_item.text:find("revision_conflict", 1, true) ~= nil)
+        assert(sys_item.text:find("expected revision 2", 1, true) ~= nil)
+        assert(sys_item.text:find("current revision is 3", 1, true) ~= nil)
+
+        assert(#rejected_events == 1 and rejected_events[1].code == "revision_conflict")
+        assert(
+          rejected_events[1].expected_revision == 2 and rejected_events[1].current_revision == 3
+        )
+
+        local found_notice = false
+        for _, n in ipairs(notices) do
+          if
+            n.level == vim.log.levels.WARN
+            and n.msg:find("revision_conflict", 1, true) ~= nil
+            and n.msg:find("expected 2, current is 3", 1, true) ~= nil
+          then
+            found_notice = true
+            break
+          end
+        end
+        assert(found_notice, "expected WARN notification on plan revision conflict")
+
+        assert(thread.send(th.id, "submit broken patch"))
+        helpers.wait_for(function()
+          return (th.status == "idle" or th.status == "unread") and #th.messages >= 6
+        end, 4000)
+
+        assert(th.messages[5].role == "user")
+        assert(th.messages[5].text:find('<pide-system-updates version="1">', 1, true) ~= nil)
+        assert(th.messages[5].text:find("revision_conflict", 1, true) ~= nil)
+        assert(th.messages[5].text:find("[Plan rev=3]", 1, true) ~= nil)
+        assert(th.queue.system[1].delivered == true)
+
+        assert(#th.queue.system == 2)
+        assert(th.queue.system[2].kind == "notice" and th.queue.system[2].delivered == false)
+        assert(th.queue.system[2].text:find("invalid_patch_json", 1, true) ~= nil)
+        assert(#th.messages == 6)
+      end)
+
+      vim.notify = orig_notify
+      assert(ok, err)
+    end)
+  end
+)
+
+test("Thread winbar displays [Plan conflict] on rejection and clears after delivery", function()
+  local stale_reply = table.concat({
+    "Stale update:",
+    "```json pide-plan-patch",
+    '{"expected_revision": 1, "ops": [{"op": "set_goal", "goal": "Stale goal"}]}',
+    "```",
+  }, "\n")
+
+  helpers.with_workspace({
+    prefix = "plan-conflict-winbar",
+    files = { ["app.lua"] = { "initial" } },
+    reply_rules = {
+      rules = {
+        { contains = "trigger conflict", reply = stale_reply },
+        { contains = "deliver conflict", reply = "acknowledged" },
+      },
+    },
+  }, function(ctx)
+    local orig_notify = vim.notify
+    vim.notify = function() end
+    local ok, err = pcall(function()
+      local th = assert(thread.create({
+        ws_id = ctx.ws.id,
+        title = "ConflictWinbar",
+        provider = "mock-provider",
+        model = "mock-sonnet",
+        thinking = "high",
+      }))
+      assert(thread.set_plan(
+        th.id,
+        thread.new_plan({
+          goal = "Base goal",
+          items = { { id = "p1", title = "Step one", status = "in_progress" } },
+        })
+      ))
+      local bumped = thread.apply_plan_patch(th.id, {
+        expected_revision = 1,
+        ops = { { op = "set_goal", goal = "User updated goal" } },
+      })
+      assert(bumped.ok == true and bumped.revision == 2)
+
+      assert(ui.open_thread(th.id))
+      local layout = assert(ui.current_thread_windows())
+      assert(vim.wo[layout.twin].winbar:find("[Plan conflict]", 1, true) == nil)
+
+      assert(thread.send(th.id, "trigger conflict"))
+      helpers.wait_for(function()
+        return (th.status == "idle" or th.status == "unread") and #th.messages >= 2
+      end, 4000)
+      helpers.wait_for(function()
+        return vim.wo[layout.twin].winbar:find("[Plan conflict]", 1, true) ~= nil
+      end, 1500, "waiting for [Plan conflict] winbar indicator")
+      assert(#th.queue.system == 1 and th.queue.system[1].kind == "plan_conflict")
+      assert(th.queue.system[1].delivered == false)
+
+      assert(thread.send(th.id, "deliver conflict"))
+      helpers.wait_for(function()
+        return (th.status == "idle" or th.status == "unread") and #th.messages >= 4
+      end, 4000)
+      assert(th.queue.system[1].delivered == true)
+      helpers.wait_for(function()
+        return vim.wo[layout.twin].winbar:find("[Plan conflict]", 1, true) == nil
+      end, 1500, "waiting for [Plan conflict] winbar indicator to clear after delivery")
+    end)
+    vim.notify = orig_notify
+    assert(ok, err)
+  end)
+end)
 
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)

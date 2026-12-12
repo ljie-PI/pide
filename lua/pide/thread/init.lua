@@ -10,6 +10,7 @@ local thread_fork = require("pide.thread.fork")
 local thread_pi_subagents = require("pide.thread.pi_subagents")
 local thread_plan = require("pide.thread.plan")
 local thread_plan_doc = require("pide.thread.plan_doc")
+local thread_plan_patch = require("pide.thread.plan_patch")
 local thread_plan_steps = require("pide.thread.plan_steps")
 local thread_queue = require("pide.thread.queue")
 local thread_run_binding = require("pide.thread.run_binding")
@@ -32,6 +33,7 @@ M.validate_plan = thread_plan.validate
 M.find_plan_item = thread_plan.find_item
 M.ready_plan_items = thread_plan.ready_items
 M.normalize_plan = thread_plan.normalize
+M.parse_plan_patch = thread_plan_patch.parse_plan_patch
 M.transcript_format = {
   format_plan_lines = transcript_format.format_plan_lines,
   render_thread_lines = transcript_format.render_thread_lines,
@@ -70,7 +72,120 @@ local function persist_workspace(ws_id)
   thread_store.save_workspace(ws_id, threads_in_workspace(ws_id))
 end
 
+local function record_plan_patch_rejection(th, res, opts)
+  opts = opts or {}
+  local is_conflict = res.code == "revision_conflict"
+  local should_record = opts.record_conflict == true
+    or opts.source == "agent"
+    or (is_conflict and opts.record_conflict ~= false)
+  if not should_record then
+    return
+  end
+  local kind = is_conflict and "plan_conflict" or "notice"
+  local dedupe_key = util.non_empty(opts.dedupe_key)
+  if not dedupe_key then
+    if util.non_empty(opts.turn_entry_id) then
+      dedupe_key =
+        string.format("plan_patch:%s:%s:%s", th.id, opts.turn_entry_id, tostring(res.code))
+    else
+      local base_key = string.format(
+        "plan_patch:%s:%s:exp=%s:cur=%s",
+        th.id,
+        tostring(res.code),
+        tostring(res.expected_revision),
+        tostring(res.current_revision)
+      )
+      local delivered_matches = 0
+      local pending_match = false
+      local sys_list = type(th.queue) == "table" and th.queue.system or nil
+      if type(sys_list) == "table" then
+        for _, item in ipairs(sys_list) do
+          if
+            type(item) == "table"
+            and type(item.dedupe_key) == "string"
+            and (
+              item.dedupe_key == base_key
+              or item.dedupe_key:sub(1, #base_key + 2) == base_key .. ":n"
+            )
+          then
+            if item.delivered then
+              delivered_matches = delivered_matches + 1
+            else
+              pending_match = true
+            end
+          end
+        end
+      end
+      dedupe_key = (not pending_match and delivered_matches > 0)
+          and (base_key .. ":n" .. tostring(delivered_matches + 1))
+        or base_key
+    end
+  end
+  M.enqueue_system(th.id, {
+    kind = kind,
+    text = thread_plan_patch.format_rejection_text(res),
+    source = { domain = "thread", thread_id = th.id },
+    evidence = {},
+    dedupe_key = dedupe_key,
+  })
+  event_emitter.emit({
+    type = "plan_patch_rejected",
+    thread_id = th.id,
+    code = res.code,
+    expected_revision = res.expected_revision,
+    current_revision = res.current_revision,
+    message = res.message,
+  })
+  if not opts.silent then
+    util.notify(
+      string.format(
+        "Plan patch rejected on %s (%s): %s",
+        th.title or th.id,
+        tostring(res.code),
+        tostring(res.message)
+      ),
+      vim.log.levels.WARN
+    )
+  end
+end
+
+local function apply_turn_plan_patch(th, turn_info)
+  if
+    not th
+    or type(turn_info) ~= "table"
+    or type(turn_info.text) ~= "string"
+    or turn_info.text == ""
+    or turn_info.stop_reason == "aborted"
+    or turn_info.stop_reason == "error"
+    or thread_store.is_workspace_read_only(th.ws_id)
+  then
+    return
+  end
+  local patch, parse_err = thread_plan_patch.parse_plan_patch(turn_info.text)
+  if parse_err then
+    local cur_plan = th.plan ~= nil and thread_plan.normalize(th.plan) or nil
+    local cur_rev = cur_plan and cur_plan.revision or 0
+    record_plan_patch_rejection(th, {
+      ok = false,
+      code = parse_err.code,
+      message = parse_err.message,
+      current_revision = cur_rev,
+    }, {
+      source = "agent",
+      turn_entry_id = turn_info.entry_id,
+    })
+    return
+  end
+  if patch ~= nil then
+    M.apply_plan_patch(th.id, patch, {
+      source = "agent",
+      turn_entry_id = turn_info.entry_id,
+    })
+  end
+end
+
 local function handle_turn_complete(th, turn_info)
+  apply_turn_plan_patch(th, turn_info)
   if
     th
     and th.plan ~= nil
@@ -1026,6 +1141,17 @@ function M.format_plan_snapshot(thread_id)
   return thread_plan.format_snapshot(th.plan), nil
 end
 
+local function has_synced_plan_doc(th)
+  if th.plan_doc_revision ~= nil then
+    return true
+  end
+  if type(th.plan_doc_hash) == "string" and th.plan_doc_hash ~= "" then
+    return true
+  end
+  local ws = workspace.get(th.ws_id)
+  return ws ~= nil and vim.fn.filereadable(thread_plan_doc.abs_path(ws, th.id)) == 1
+end
+
 ---@param thread_id string
 ---@param input_plan PidePlan
 ---@param opts? { expected_revision?: integer, updated_at?: integer }
@@ -1043,6 +1169,44 @@ function M.set_plan(thread_id, input_plan, opts)
 
   commit_plan(th, stored)
   return thread_plan.clone(stored), nil
+end
+
+---@param thread_id string
+---@param patch PidePlanPatch
+---@param opts? PideApplyPlanPatchOpts
+---@return PidePlanPatchResult, string|nil
+function M.apply_plan_patch(thread_id, patch, opts)
+  opts = opts or {}
+  local th, _, err = require_writable_thread(thread_id)
+  if not th then
+    local code = err == "read_only" and "read_only" or "unknown_thread"
+    return { ok = false, code = code, message = err }, err
+  end
+
+  local result = thread_plan_patch.prepare_apply(th.plan, patch, {
+    updated_at = opts.updated_at,
+  })
+  if not result.ok then
+    record_plan_patch_rejection(th, result, opts)
+    return result, result.message
+  end
+
+  commit_plan(th, result.plan)
+
+  local doc_synced = false
+  if opts.sync_doc == true or (opts.sync_doc ~= false and has_synced_plan_doc(th)) then
+    local synced = thread_plan_doc.sync(th, persist_workspace, event_emitter.emit)
+    doc_synced = synced ~= nil and synced.updated == true
+  end
+
+  return {
+    ok = true,
+    previous_revision = result.previous_revision,
+    revision = result.revision,
+    plan = thread_plan.clone(result.plan),
+    doc_synced = doc_synced,
+  },
+    nil
 end
 
 ---@param thread_id string

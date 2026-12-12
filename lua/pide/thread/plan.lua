@@ -824,6 +824,15 @@ function M.format_snapshot(raw)
       table.insert(lines, format_snapshot_item(item))
     end
   end
+  table.insert(
+    lines,
+    string.format(
+      "Plan patch protocol: to update this plan, emit one fenced `pide-plan-patch` JSON block "
+        .. '{"expected_revision":%d,"ops":[set_goal|add_item|update_item|remove_item|'
+        .. "set_status|set_blocked_by|reorder]}.",
+      plan.revision
+    )
+  )
   return table.concat(lines, "\n")
 end
 

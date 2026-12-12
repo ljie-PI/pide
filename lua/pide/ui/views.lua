@@ -99,7 +99,7 @@ local function ensure_hooks()
         if not ev then
           return
         end
-        if ev.type == "usage_changed" then
+        if ev.type == "usage_changed" or ev.type == "plan_patch_rejected" then
           vim.schedule(function()
             for tab, st in pairs(state_by_tab) do
               if vim.api.nvim_tabpage_is_valid(tab) and st.active_thread_id == ev.thread_id then
@@ -126,6 +126,19 @@ end
 local WINBAR_WIDE = 84
 local WINBAR_COMPACT = 52
 
+local function has_pending_plan_conflict(th)
+  local list = type(th) == "table" and type(th.queue) == "table" and th.queue.system or nil
+  if type(list) ~= "table" then
+    return false
+  end
+  for _, item in ipairs(list) do
+    if type(item) == "table" and item.kind == "plan_conflict" and item.delivered ~= true then
+      return true
+    end
+  end
+  return false
+end
+
 local function format_thread_winbar(th, width)
   local ws_threads = thread.list(th.ws_id)
   local chips = {}
@@ -147,7 +160,8 @@ local function format_thread_winbar(th, width)
   local ts_note = (stats and stats.ts_degraded) and " · [TS off >2k]" or ""
   local pi_sub = thread.pi_subagents_status(th.id)
   local subagents_note = (pi_sub and pi_sub.enabled) and " · [pi-subagents]" or ""
-  local notes = ts_note .. subagents_note
+  local conflict_note = has_pending_plan_conflict(th) and " · [Plan conflict]" or ""
+  local notes = ts_note .. subagents_note .. conflict_note
   local badge_provider = ui_actions.get("format_comments_badge")
   local comments_seg = type(badge_provider) == "function" and badge_provider(th) or ""
   local right_tail = (comments_seg ~= "" and (comments_seg .. " · ") or "")
