@@ -617,7 +617,16 @@ class MockPi:
                 return message[idx + 2 :]
         return message
 
+    def _directive_text(self, message):
+        stripped = self._strip_plan_snapshot(message)
+        if stripped.startswith("Role: "):
+            for line in stripped.splitlines():
+                if line.startswith("Goal: "):
+                    return line[len("Goal: ") :]
+        return stripped
+
     def _run_turn(self, message, images=None):
+        directive = self._directive_text(message)
         turn_usage = None
         with self.lock:
             self.is_streaming = True
@@ -628,8 +637,6 @@ class MockPi:
         self.emit({"type": "turn_start"})
         self.emit({"type": "message_start", "message": {"role": "user", "content": user_content}})
         self.emit({"type": "message_end", "message": {"role": "user", "content": user_content}})
-
-        directive = self._strip_plan_snapshot(message)
 
         if directive.startswith("SPAWN_CHILD:"):
             # Grandchild inherits stdout pipe to verify group-kill-then-wait.

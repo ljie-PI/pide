@@ -207,7 +207,12 @@ local function wire_thread_events()
     elseif ev.type == "tool_execution_end" then
       update_live_tool_end(entry, ev)
       schedule_stream_flush(entry)
-    elseif ev.type == "agent_end" or ev.type == "aborted" or ev.type == "error" then
+    elseif
+      ev.type == "agent_end"
+      or ev.type == "aborted"
+      or ev.type == "error"
+      or ev.type == "transcript_updated"
+    then
       -- Reset streaming tail and re-render once from authoritative get_entries.
       reset_stream_state(entry)
       M.render_thread(entry.thread_id, { preserve_window = true })

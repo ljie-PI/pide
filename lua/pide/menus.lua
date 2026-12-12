@@ -457,6 +457,15 @@ local function register_default_items()
       end,
     },
     {
+      id = "create_subagent",
+      label = "Create subagent",
+      group = "subagents",
+      order = 10,
+      handler = function(ctx)
+        ui.open_subagent_create({ parent_thread_id = ctx.thread_id })
+      end,
+    },
+    {
       id = "review_scope",
       label = "Review scope",
       group = "review",

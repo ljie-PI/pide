@@ -88,6 +88,22 @@ function M.get(run_id)
   return runs_by_id[run_id]
 end
 
+---@param run_id string|nil
+---@param thread_id string|nil
+---@return boolean, string|nil
+function M.set_child_thread_id(run_id, thread_id)
+  local run = M.get(run_id)
+  if not run then
+    return false, "unknown run: " .. tostring(run_id)
+  end
+  if thread_id ~= nil and (type(thread_id) ~= "string" or thread_id == "") then
+    return false, "thread_id must be a non-empty string or nil"
+  end
+  run.child_thread_id = thread_id
+  run.updated_at = os.time()
+  return true, nil
+end
+
 ---@param ws_id? string
 ---@return table[]
 function M.list(ws_id)
