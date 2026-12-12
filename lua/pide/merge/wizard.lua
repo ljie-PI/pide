@@ -1,7 +1,10 @@
---- Three-step keyboard Handoff Merge wizard (`<leader>am`, `pide://merge`) over `view_stack`.
+--- Three-step keyboard Merge wizard (`<leader>am`, `pide://merge`) over `view_stack`.
 local config = require("pide.config")
+local merge_compare = require("pide.merge.wizard_compare")
 local merge_core = require("pide.merge.core")
+local merge_lineage = require("pide.merge.lineage")
 local merge_wizard_format = require("pide.merge.wizard_format")
+local merge_wizard_sources = require("pide.merge.wizard_sources")
 local thread = require("pide.thread")
 local ui = require("pide.ui")
 local util = require("pide.util")
@@ -35,18 +38,6 @@ local function close_child_floats(st)
   st.picker = nil
 end
 
-local function selected_source_ids(st)
-  local ids = {}
-  local seen = {}
-  for _, th in ipairs(merge_core.project_threads(st.project_id)) do
-    if st.selected[th.id] and not seen[th.id] then
-      seen[th.id] = true
-      table.insert(ids, th.id)
-    end
-  end
-  return ids
-end
-
 local function build_target_opts(st)
   local target_opts = {}
   if st.target_mode == "existing" then
@@ -57,21 +48,21 @@ local function build_target_opts(st)
   return target_opts
 end
 
-local function render_state(st, focus_thread_id)
+local function render_state(st, focus_key)
   if not st.frame or not vim.api.nvim_buf_is_valid(st.frame.buf) then
     return
   end
   local step_def = STEPS[st.step]
   local visible = is_wizard_visible(st)
   local prev_row = visible and vim.api.nvim_win_get_cursor(st.frame.win)[1] or nil
-  local wanted_tid = focus_thread_id
+  local wanted_focus = focus_key
     or (step_def.capture_focus and step_def.capture_focus(st, prev_row))
 
   if step_def.prepare_render then
     step_def.prepare_render(st)
   end
   local rendered = merge_wizard_format.render_step(st.step, st)
-  st.row_to_thread = rendered.row_to_thread
+  st.row_meta = rendered.row_meta
   st.selectable_rows = rendered.selectable_rows
 
   st.frame.win_opts.winbar = rendered.winbar
@@ -82,7 +73,7 @@ local function render_state(st, focus_thread_id)
   util.write_readonly_lines(st.frame.buf, rendered.lines)
 
   if visible and step_def.focus_cursor then
-    step_def.focus_cursor(st, wanted_tid)
+    step_def.focus_cursor(st, wanted_focus)
   end
 end
 
@@ -100,11 +91,11 @@ local function move_cursor_line(st, delta)
   ui.list.move_cursor_line(st.frame.win, st.frame.buf, delta)
 end
 
-local function focus_step1_cursor(st, wanted_tid)
+local function focus_step1_cursor(st, wanted_focus)
   local target_row = st.selectable_rows[1]
-  if wanted_tid then
-    for row, tid in pairs(st.row_to_thread) do
-      if tid == wanted_tid then
+  if wanted_focus then
+    for row, meta in pairs(st.row_meta or {}) do
+      if meta.focus_key == wanted_focus then
         target_row = row
         break
       end
@@ -119,30 +110,34 @@ local function focus_top_cursor(st)
   pcall(vim.api.nvim_win_set_cursor, st.frame.win, { 1, 0 })
 end
 
-local function toggle_step1_selection(st)
+local function run_step1_source_action(st, action)
   if not is_wizard_visible(st) then
     return
   end
   local row = vim.api.nvim_win_get_cursor(st.frame.win)[1]
-  local tid = st.row_to_thread[row]
-  if not tid then
-    return
-  end
-  st.selected[tid] = not st.selected[tid] or nil
-  st.notice = nil
-  render_state(st, tid)
+  merge_wizard_sources.handle_action(st, action, row, function(focus_key)
+    st.notice = nil
+    render_state(st, focus_key)
+  end)
 end
 
 local function advance_from_step1(st)
-  local validation, err = merge_core.validate_sources(selected_source_ids(st))
-  if not validation then
+  local selected_refs = merge_wizard_sources.selected_source_refs(st)
+  local analysis, err = merge_lineage.analyze_lineage(selected_refs)
+  if not analysis then
     st.notice = err
     util.notify(tostring(err), vim.log.levels.WARN)
     render_state(st)
     return
   end
+
+  local validation = analysis.validation
+  st.lineage_analysis = analysis
   st.validation = validation
+  st.comparison = merge_compare.build_comparison(analysis)
+  st.show_comparison = true
   st.notice = nil
+
   if validation.same_workspace then
     st.target_mode = "auto"
     st.target_ws_id = validation.shared_ws_id
@@ -162,6 +157,11 @@ local function advance_from_step1(st)
     st.thinking = defaults.thinking
   end
   st.step = 2
+  render_state(st)
+end
+
+local function toggle_comparison(st)
+  st.show_comparison = not st.show_comparison
   render_state(st)
 end
 
@@ -268,7 +268,7 @@ local function pick_model(st)
   end
 
   st.picker = ui.floats.open_picker({
-    title = "Handoff Merge · Model",
+    title = "Merge · Model",
     footer = "j/k move · Enter apply · Esc cancel",
     items = items,
     on_select = function(item)
@@ -308,7 +308,7 @@ local function pick_thinking(st)
   end
 
   st.picker = ui.floats.open_picker({
-    title = "Handoff Merge · Thinking Level",
+    title = "Merge · Thinking Level",
     footer = "j/k move · Enter apply · Esc cancel",
     items = items,
     on_select = function(item)
@@ -327,6 +327,8 @@ local function advance_from_step2(st)
   local target_opts = build_target_opts(st)
   local preview, err = merge_core.prepare_preview(vim.tbl_extend("force", target_opts, {
     validation = st.validation,
+    lineage_analysis = st.lineage_analysis,
+    comparison = st.comparison,
     provider = st.provider,
     model = st.model,
     thinking = st.thinking,
@@ -367,7 +369,7 @@ local function open_summary_editor(st)
     lines = lines,
     width = math.min(96, math.max(56, vim.o.columns - 10)),
     height = math.min(24, math.max(10, vim.o.lines - 8)),
-    title = "Edit Handoff Summary",
+    title = "Edit Merge Summary",
     footer = footer,
     filetype = "markdown",
     focus = true,
@@ -392,7 +394,7 @@ local function open_summary_editor(st)
     local raw = vim.api.nvim_buf_get_lines(handle.buf, 0, -1, false)
     local text = vim.trim(table.concat(raw, "\n"))
     if text == "" then
-      util.notify("Handoff summary cannot be empty", vim.log.levels.WARN)
+      util.notify("Merge summary cannot be empty", vim.log.levels.WARN)
       return false
     end
     ui.floats.leave_insert()
@@ -433,7 +435,10 @@ local function confirm_step3(st)
   end
   local merge_opts = vim.tbl_extend("force", build_target_opts(st), {
     source_ids = st.validation.source_ids,
+    source_refs = st.validation.source_refs,
     validation = st.validation,
+    lineage_analysis = st.lineage_analysis,
+    comparison = st.comparison,
     bundle = st.bundle,
     provider = st.provider,
     model = st.model,
@@ -461,17 +466,16 @@ STEPS = {
   [1] = {
     prev_step = nil,
     prepare_render = function(st)
-      st.sources = merge_core.project_threads(st.project_id)
+      merge_wizard_sources.prepare_step1(st, merge_core.project_threads(st.project_id))
     end,
     capture_focus = function(st, prev_row)
-      return prev_row and st.row_to_thread[prev_row] or nil
+      local meta = prev_row and st.row_meta and st.row_meta[prev_row] or nil
+      return meta and meta.focus_key or nil
     end,
     focus_cursor = focus_step1_cursor,
     move = move_step1,
     confirm = advance_from_step1,
-    actions = {
-      toggle = toggle_step1_selection,
-    },
+    dispatch_action = run_step1_source_action,
   },
   [2] = {
     prev_step = 1,
@@ -479,6 +483,7 @@ STEPS = {
     move = move_cursor_line,
     confirm = advance_from_step2,
     actions = {
+      toggle_comparison = toggle_comparison,
       pick_target = pick_target_workspace,
       pick_model = pick_model,
       pick_thinking = pick_thinking,
@@ -491,24 +496,43 @@ STEPS = {
     confirm = confirm_step3,
     actions = {
       edit_summary = open_summary_editor,
+      pick_model = pick_model,
+      pick_thinking = pick_thinking,
     },
   },
 }
 
 local function run_step_action(st, action_name)
   local step_def = STEPS[st.step]
-  local fn = step_def and step_def.actions and step_def.actions[action_name]
+  if not step_def then
+    return
+  end
+  if step_def.dispatch_action then
+    step_def.dispatch_action(st, action_name)
+    return
+  end
+  local fn = step_def.actions and step_def.actions[action_name]
   if fn then
     fn(st)
   end
 end
 
 local ACTION_KEYS = {
-  { "<Space>", "toggle", "Toggle source Thread selection" },
+  { "<Space>", "toggle", "Toggle Merge source or attachment selection" },
+  { "o", "toggle_expand", "Expand or collapse Thread branches & attachments" },
+  { "<Tab>", "toggle_expand", "Expand or collapse Thread branches & attachments" },
+  { "l", "expand", "Expand Thread branches & attachments" },
+  { "<Right>", "expand", "Expand Thread branches & attachments" },
+  { "h", "collapse", "Collapse Thread branches & attachments" },
+  { "<Left>", "collapse", "Collapse Thread branches & attachments" },
+  { "c", "pick_cutoff", "Set or clear cutoff entry for source" },
+  { "C", "add_cutoff", "Add separate cutoff point as source" },
+  { "a", "pick_attachments", "Manage source context attachments" },
+  { "v", "toggle_comparison", "Toggle Comparison First view" },
   { "w", "pick_target", "Select target Workspace" },
   { "M", "pick_model", "Select Model" },
   { "T", "pick_thinking", "Select Thinking level" },
-  { "e", "edit_summary", "Edit Handoff summary" },
+  { "e", "edit_summary", "Edit Merge summary" },
 }
 
 local function bind_wizard_keys(st)
@@ -542,11 +566,11 @@ local function bind_wizard_keys(st)
   map("<Down>", move_down, "Next row")
   map("k", move_up, "Previous row")
   map("<Up>", move_up, "Previous row")
-  map("<CR>", confirm, "Advance or confirm Handoff Merge")
+  map("<CR>", confirm, "Advance or confirm Merge")
   map("b", step_back, "Previous step")
   map("<BS>", step_back, "Previous step")
-  map("q", cancel_wizard, "Cancel Handoff Merge")
-  map("<Esc>", cancel_wizard, "Cancel Handoff Merge")
+  map("q", cancel_wizard, "Cancel Merge")
+  map("<Esc>", cancel_wizard, "Cancel Merge")
 
   for _, spec in ipairs(ACTION_KEYS) do
     local action = spec[2]
@@ -576,7 +600,7 @@ function M.open(opts)
   opts = opts or {}
   local ws = workspace.current()
   if not ws then
-    util.notify("No active workspace for Handoff Merge", vim.log.levels.WARN)
+    util.notify("No active workspace for Merge", vim.log.levels.WARN)
     return nil, "no active workspace"
   end
   if type(ws.project_id) ~= "string" or ws.project_id == "" then
@@ -593,20 +617,16 @@ function M.open(opts)
     return existing, nil
   end
 
-  local selected = {}
-  for _, tid in ipairs(opts.preselect_ids or {}) do
-    selected[tid] = true
-  end
-
   local st = {
     tab = tab,
     project_id = ws.project_id,
     step = 1,
-    selected = selected,
     sources = {},
-    row_to_thread = {},
     selectable_rows = {},
+    lineage_analysis = nil,
     validation = nil,
+    comparison = nil,
+    show_comparison = true,
     target_mode = nil,
     target_ws_id = nil,
     managed_spec = nil,
@@ -626,6 +646,7 @@ function M.open(opts)
     created_thread = nil,
     opts = opts,
   }
+  merge_wizard_sources.init_state(st, opts)
 
   st.frame = ui.push_view({
     kind = "merge_wizard",

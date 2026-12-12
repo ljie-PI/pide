@@ -1478,6 +1478,727 @@ test("analyze_lineage falls back to handoff when no lineage group shares a prefi
   end)
 end)
 
+test(
+  "wizard Step 1 expands same-thread branches, sets cutoff_entry_id, and adds cutoff sources",
+  function()
+    with_workspace("wizard-step1-branches-cutoff", function(ws)
+      local merge = require("pide.merge")
+      local thread = require("pide.thread")
+
+      local session_file = write_session_jsonl(ws.root .. "/.pide/sessions/branches.jsonl", {
+        type = "session",
+        version = 3,
+        id = "sess-branches",
+      }, {
+        msg_entry("e1", nil, "user", "shared prompt"),
+        msg_entry("e2", "e1", "assistant", "shared reply"),
+        msg_entry("b1a", "e2", "user", "branch one step"),
+        msg_entry("b1b", "b1a", "assistant", "branch one conclusion"),
+        msg_entry("b2a", "e2", "assistant", "branch two conclusion"),
+      })
+
+      assert(thread.create({
+        ws_id = ws.id,
+        title = "MultiBranch",
+        session_file = session_file,
+        leaf_entry_id = "b1b",
+      }))
+
+      local wiz = assert(merge.open_wizard({ silent = true, skip_pi_summary = true }))
+      vim.api.nvim_feedkeys("o", "x", false)
+      local expanded_text = helpers.buf_text(wiz.frame.buf)
+      assert(expanded_text:find("Branch b1b", 1, true))
+      assert(expanded_text:find("Branch b2a", 1, true))
+
+      vim.api.nvim_feedkeys("j ", "x", false)
+      vim.api.nvim_feedkeys("cjjj\r", "x", false)
+      assert(helpers.buf_text(wiz.frame.buf):find("cutoff:b1a", 1, true))
+
+      vim.api.nvim_feedkeys("j ", "x", false)
+      vim.api.nvim_feedkeys("Cj\r", "x", false)
+      assert(helpers.buf_text(wiz.frame.buf):find("Cutoff @e2", 1, true))
+
+      vim.api.nvim_feedkeys("\r", "x", false)
+      assert(wiz.step == 2)
+      assert(#wiz.validation.source_refs == 3)
+      assert(wiz.lineage_analysis.strategy == "common_prefix")
+      assert(wiz.lineage_analysis.primary_lineage.common_ancestor_id == "e2")
+
+      local has_b1_cut = false
+      local has_b2_full = false
+      local has_e2_cut = false
+      for _, ref in ipairs(wiz.validation.source_refs) do
+        if ref.branch_leaf_entry_id == "b1b" and ref.cutoff_entry_id == "b1a" then
+          has_b1_cut = true
+        elseif ref.branch_leaf_entry_id == "b2a" and ref.cutoff_entry_id == nil then
+          has_b2_full = true
+        elseif ref.branch_leaf_entry_id == "b2a" and ref.cutoff_entry_id == "e2" then
+          has_e2_cut = true
+        end
+      end
+      assert(has_b1_cut and has_b2_full and has_e2_cut)
+
+      vim.api.nvim_feedkeys("q", "x", false)
+    end)
+  end
+)
+
+test(
+  "wizard Step 1 discovers and toggles comment, plan, artifact, and decision attachments",
+  function()
+    with_workspace("wizard-step1-attachments", function(ws)
+      local comments = require("pide.comments")
+      local merge = require("pide.merge")
+      local thread = require("pide.thread")
+
+      local t1 = assert(thread.create({ ws_id = ws.id, title = "AttSource" }))
+      assert(thread.set_plan(t1.id, {
+        goal = "Ship auth refactor",
+        items = { { id = "p1", title = "Audit tokens", status = "pending", blocked_by = {} } },
+        loose = {},
+      }))
+      assert(thread.create({ ws_id = ws.id, title = "OtherSource" }))
+
+      vim.fn.mkdir(ws.root .. "/.pide/plans", "p")
+      vim.fn.writefile({ "# Auth Plan Doc" }, ws.root .. "/.pide/plans/auth.md")
+      vim.fn.mkdir(ws.root .. "/.pide/artifacts", "p")
+      vim.fn.writefile({ "trace output" }, ws.root .. "/.pide/artifacts/trace.log")
+
+      local c_active = assert(comments.create_comment({
+        ws_id = ws.id,
+        file = "app.lua",
+        start_line = 1,
+        end_line = 1,
+        text = "Check error path",
+        target_thread_id = t1.id,
+      }))
+      local c_resolved = assert(comments.create_comment({
+        ws_id = ws.id,
+        file = "app.lua",
+        start_line = 2,
+        end_line = 2,
+        text = "Already done",
+      }))
+      assert(comments.mark_sent(c_resolved.id, { target_thread_id = t1.id }, ws.id))
+      assert(comments.set_resolved(c_resolved.id, ws.id))
+
+      local wiz = assert(merge.open_wizard({ silent = true, skip_pi_summary = true }))
+      vim.api.nvim_feedkeys("o", "x", false)
+      local text = helpers.buf_text(wiz.frame.buf)
+      assert(text:find("[plan] thread-plan", 1, true))
+      assert(text:find("[plan] .pide/plans/auth.md", 1, true))
+      assert(text:find("[artifact] .pide/artifacts/trace.log", 1, true))
+      assert(text:find("[comment] app.lua", 1, true))
+      assert(not text:find(c_resolved.id, 1, true))
+
+      -- Toggle thread 1, then toggle all 4 discovered attachments inline.
+      vim.api.nvim_feedkeys(" j j j j ", "x", false)
+
+      -- Add custom decision attachment via `a` picker.
+      vim.api.nvim_feedkeys("ajjjj\r", "x", false)
+      vim.api.nvim_buf_set_lines(wiz.picker.buf, 0, -1, false, { "Keep offline JSONL truncation" })
+      wiz.picker.submit()
+
+      -- Collapse thread 1, select thread 2, advance to Step 2.
+      vim.api.nvim_feedkeys("hj \r", "x", false)
+      assert(wiz.step == 2)
+
+      local atts = wiz.validation.source_refs[1].attachments
+      local kinds = {}
+      local has_plan_doc = false
+      local has_comment = false
+      local has_decision = false
+      for _, att in ipairs(atts) do
+        kinds[att.kind] = (kinds[att.kind] or 0) + 1
+        if att.path == ".pide/plans/auth.md" then
+          has_plan_doc = true
+        end
+        if att.id == c_active.id then
+          has_comment = true
+        end
+        if att.kind == "decision" and att.note == "Keep offline JSONL truncation" then
+          has_decision = true
+        end
+      end
+      assert(kinds.plan == 2 and kinds.artifact == 1 and kinds.comment == 1 and kinds.decision == 1)
+      assert(has_plan_doc and has_comment and has_decision)
+
+      local step2_text = helpers.buf_text(wiz.frame.buf)
+      assert(step2_text:find(".pide/plans/auth.md", 1, true))
+      assert(step2_text:find("Keep offline JSONL truncation", 1, true))
+
+      vim.api.nvim_feedkeys("q", "x", false)
+    end)
+  end
+)
+
+test(
+  "wizard Step 2 displays primary/secondary/handoff lineage groups and toggleable Comparison First",
+  function()
+    with_workspace("wizard-step2-lineage-compare", function(ws)
+      local merge = require("pide.merge")
+      local thread = require("pide.thread")
+
+      local p_a = write_session_jsonl(ws.root .. "/.pide/sessions/p_a.jsonl", {
+        type = "session",
+        version = 3,
+        id = "p-a",
+      }, {
+        msg_entry("p1", nil, "user", "shared root"),
+        msg_entry("p2", "p1", "assistant", "shared plan"),
+        msg_entry("p3", "p2", "user", "evaluate caching"),
+        msg_entry("pa1", "p3", "assistant", "Use Redis cache in cache.lua:10"),
+      })
+      local p_b = write_session_jsonl(ws.root .. "/.pide/sessions/p_b.jsonl", {
+        type = "session",
+        version = 3,
+        id = "p-b",
+      }, {
+        msg_entry("p1", nil, "user", "shared root"),
+        msg_entry("p2", "p1", "assistant", "shared plan"),
+        msg_entry("p3", "p2", "user", "evaluate caching"),
+        msg_entry("pb1", "p3", "assistant", "Avoid Redis; use LRU cache in cache.lua:10"),
+      })
+      local s_a = write_session_jsonl(ws.root .. "/.pide/sessions/s_a.jsonl", {
+        type = "session",
+        version = 3,
+        id = "s-a",
+      }, {
+        msg_entry("s1", nil, "user", "sec root"),
+        msg_entry("s2", "s1", "assistant", "sec shared"),
+        msg_entry("sa1", "s2", "assistant", "Secondary conclusion A"),
+      })
+      local s_b = write_session_jsonl(ws.root .. "/.pide/sessions/s_b.jsonl", {
+        type = "session",
+        version = 3,
+        id = "s-b",
+      }, {
+        msg_entry("s1", nil, "user", "sec root"),
+        msg_entry("s2", "s1", "assistant", "sec shared"),
+        msg_entry("sb1", "s2", "assistant", "Secondary conclusion B"),
+      })
+      local u_only = write_session_jsonl(ws.root .. "/.pide/sessions/u_only.jsonl", {
+        type = "session",
+        version = 3,
+        id = "u-only",
+      }, {
+        msg_entry("u1", nil, "assistant", "Unrelated telemetry note"),
+      })
+
+      local tpa = assert(thread.create({ ws_id = ws.id, title = "PrimA", session_file = p_a }))
+      local tpb = assert(thread.create({ ws_id = ws.id, title = "PrimB", session_file = p_b }))
+      local tsa = assert(thread.create({ ws_id = ws.id, title = "SecA", session_file = s_a }))
+      local tsb = assert(thread.create({ ws_id = ws.id, title = "SecB", session_file = s_b }))
+      local tu = assert(thread.create({ ws_id = ws.id, title = "SoloU", session_file = u_only }))
+
+      local wiz = assert(merge.open_wizard({
+        preselect_ids = { tpa.id, tpb.id, tsa.id, tsb.id, tu.id },
+        silent = true,
+        skip_pi_summary = true,
+      }))
+      vim.api.nvim_feedkeys("\r", "x", false)
+      assert(wiz.step == 2)
+
+      local s2 = helpers.buf_text(wiz.frame.buf)
+      assert(s2:find("Source Relationships / Lineage Groups:", 1, true))
+      assert(s2:find("primary lineage · common_prefix", 1, true))
+      assert(s2:find("p1..p3 (3 entries) — inherited/referenced once (primary lineage)", 1, true))
+      assert(s2:find("secondary lineage · structured reference", 1, true))
+      assert(s2:find("s1..s2 (2 entries) — structured reference", 1, true))
+      assert(s2:find("handoff · unrelated", 1, true))
+      assert(s2:find("Strategy: handoff", 1, true))
+      assert(s2:find("Comparison First", 1, true))
+      assert(s2:find("Use Redis cache in cache.lua:10", 1, true))
+      assert(s2:find("Avoid Redis; use LRU cache in cache.lua:10", 1, true))
+      assert(s2:find("Evidence paths:    cache.lua:10", 1, true))
+      assert(s2:find("Conflicting Claims (pending user decision / 待裁决):", 1, true))
+      assert(s2:find("Source A (PrimA", 1, true))
+      assert(s2:find("Source B (PrimB", 1, true))
+      assert(s2:find("      Evidence paths: cache.lua:10", 1, true))
+
+      vim.api.nvim_feedkeys("v", "x", false)
+      local hidden = helpers.buf_text(wiz.frame.buf)
+      assert(hidden:find("Comparison First: [hidden — press v to show]", 1, true))
+      vim.api.nvim_feedkeys("v", "x", false)
+      assert(helpers.buf_text(wiz.frame.buf):find("Conflicting Claims", 1, true))
+
+      vim.api.nvim_feedkeys("q", "x", false)
+    end)
+  end
+)
+
+test(
+  "wizard Step 3 builds three-part summary without duplicating prefix or auto-resolving conflicts",
+  function()
+    with_workspace("wizard-step3-three-part", function(ws)
+      local merge = require("pide.merge")
+      local thread = require("pide.thread")
+
+      local fa = write_session_jsonl(ws.root .. "/.pide/sessions/conflict_a.jsonl", {
+        type = "session",
+        version = 3,
+        id = "cf-a",
+      }, {
+        msg_entry("e1", nil, "user", "SHARED_PREFIX_SECRET_PROMPT"),
+        msg_entry("e2", "e1", "assistant", "SHARED_PREFIX_SECRET_REPLY"),
+        msg_entry("a1", "e2", "assistant", "Use Redis cache in cache.lua:14"),
+      })
+      local fb = write_session_jsonl(ws.root .. "/.pide/sessions/conflict_b.jsonl", {
+        type = "session",
+        version = 3,
+        id = "cf-b",
+      }, {
+        msg_entry("e1", nil, "user", "SHARED_PREFIX_SECRET_PROMPT"),
+        msg_entry("e2", "e1", "assistant", "SHARED_PREFIX_SECRET_REPLY"),
+        msg_entry("b1", "e2", "assistant", "Avoid Redis; use in-memory LRU in cache.lua:14"),
+      })
+
+      local ta = assert(thread.create({ ws_id = ws.id, title = "CacheA", session_file = fa }))
+      local tb = assert(thread.create({ ws_id = ws.id, title = "CacheB", session_file = fb }))
+
+      local wiz = assert(merge.open_wizard({
+        preselect_ids = { ta.id, tb.id },
+        silent = true,
+        skip_pi_summary = true,
+      }))
+      vim.api.nvim_feedkeys("\r\r", "x", false)
+      assert(wiz.step == 3)
+
+      local s3_buf = helpers.buf_text(wiz.frame.buf)
+      assert(s3_buf:find("Strategy: common_prefix", 1, true))
+      assert(not s3_buf:find("Strategy: handoff", 1, true))
+
+      local summary = wiz.summary_text
+      assert(summary:find("## 1. Common Prefix Reference", 1, true))
+      assert(summary:find("e1..e2 (2 entries)", 1, true))
+      assert(summary:find("inherited/referenced once", 1, true))
+      assert(summary:find("## 2. Per-Source Suffix Conclusions & Evidence", 1, true))
+      assert(not summary:find("SHARED_PREFIX_SECRET_PROMPT", 1, true))
+      assert(not summary:find("SHARED_PREFIX_SECRET_REPLY", 1, true))
+      assert(summary:find("Use Redis cache in cache.lua:14", 1, true))
+      assert(summary:find("Avoid Redis; use in-memory LRU in cache.lua:14", 1, true))
+      assert(summary:find("- Evidence paths: cache.lua:14", 1, true))
+      assert(summary:find("## 3. Conflicts & Unresolved Items", 1, true))
+      assert(summary:find("pending user decision / 待裁决", 1, true))
+      assert(summary:find("Source A conclusion (CacheA", 1, true))
+      assert(summary:find("Source B conclusion (CacheB", 1, true))
+      assert(summary:find("  - Evidence paths: cache.lua:14", 1, true))
+
+      vim.api.nvim_feedkeys("q", "x", false)
+    end)
+  end
+)
+
+test("wizard Step 3 supports M/T/e/b config, summary editing, and back navigation", function()
+  with_workspace("wizard-step3-keys", function(ws)
+    local merge = require("pide.merge")
+    local thread = require("pide.thread")
+
+    local ta = assert(thread.create({ ws_id = ws.id, title = "KeySourceA" }))
+    local tb = assert(thread.create({ ws_id = ws.id, title = "KeySourceB" }))
+
+    local wiz = assert(merge.open_wizard({
+      preselect_ids = { ta.id, tb.id },
+      silent = true,
+      skip_pi_summary = true,
+    }))
+    vim.api.nvim_feedkeys("\r\r", "x", false)
+    assert(wiz.step == 3)
+
+    vim.api.nvim_feedkeys("Mj\r", "x", false)
+    assert(wiz.model == "claude-opus-4-5")
+    vim.api.nvim_feedkeys("Tjjjjj\r", "x", false)
+    assert(wiz.thinking == "xhigh")
+    vim.api.nvim_feedkeys("e", "x", false)
+    vim.api.nvim_feedkeys("GoUSER_DECISION_NOTE\27", "x", false)
+    vim.cmd("PideSend")
+    assert(wiz.summary_text:find("USER_DECISION_NOTE", 1, true))
+    vim.api.nvim_feedkeys("b", "x", false)
+    assert(wiz.step == 2)
+    vim.api.nvim_feedkeys("q", "x", false)
+  end)
+end)
+
+test(
+  "prepare_preview synthesizes three-part summary via Pi for same-thread branches with conflicts",
+  function()
+    with_workspace("preview-pi-three-part", function(ws)
+      local merge = require("pide.merge")
+      local thread = require("pide.thread")
+
+      local sf = write_session_jsonl(ws.root .. "/.pide/sessions/pi_branches.jsonl", {
+        type = "session",
+        version = 3,
+        id = "pi-branches",
+      }, {
+        msg_entry("r1", nil, "user", "SHARED_ROOT_DO_NOT_DUP"),
+        msg_entry("r2", "r1", "assistant", "shared baseline"),
+        msg_entry("x1", "r2", "assistant", "Use SQLite in store.lua:20"),
+        msg_entry("y1", "r2", "assistant", "Avoid SQLite; keep JSON files in store.lua:20"),
+      })
+
+      local th = assert(thread.create({
+        ws_id = ws.id,
+        title = "StorageOptions",
+        session_file = sf,
+        leaf_entry_id = "x1",
+      }))
+
+      local preview, err = merge.prepare_preview({
+        source_refs = {
+          { thread_id = th.id, branch_leaf_entry_id = "x1" },
+          { thread_id = th.id, branch_leaf_entry_id = "y1" },
+        },
+        silent = true,
+      })
+      assert(preview ~= nil, tostring(err))
+      assert(preview.lineage_analysis.strategy == "common_prefix")
+      assert(preview.summary.source == "pi" and preview.summary.fallback == false)
+      local text = preview.summary.text
+      assert(text:find("## 1. Common Prefix Reference", 1, true))
+      assert(text:find("entries=r1..r2", 1, true))
+      assert(text:find("## 2. Per-Source Suffix Conclusions & Evidence", 1, true))
+      assert(text:find("## 3. Conflicts & Unresolved Items", 1, true))
+      assert(text:find("Use SQLite in store.lua:20", 1, true))
+      assert(text:find("Avoid SQLite; keep JSON files in store.lua:20", 1, true))
+      assert(text:find("Evidence paths:", 1, true))
+      assert(text:find("pending user decision / 待裁决", 1, true))
+      assert(not text:find("SHARED_ROOT_DO_NOT_DUP", 1, true))
+    end)
+  end
+)
+
+test(
+  "build_comparison keeps branch conflict when same-thread branches share a decision attachment",
+  function()
+    with_workspace("shared-decision-branch-conflict", function(ws)
+      local merge = require("pide.merge")
+      local thread = require("pide.thread")
+
+      local sf = write_session_jsonl(ws.root .. "/.pide/sessions/shared_decision.jsonl", {
+        type = "session",
+        version = 3,
+        id = "shared-decision",
+      }, {
+        msg_entry("r1", nil, "user", "Compare caching strategies"),
+        msg_entry("r2", "r1", "assistant", "Shared baseline"),
+        msg_entry("b1", "r2", "assistant", "Use Redis cache in cache.lua:18"),
+        msg_entry("b2", "r2", "assistant", "Avoid Redis; use LRU cache in cache.lua:18"),
+      })
+
+      local th = assert(thread.create({
+        ws_id = ws.id,
+        title = "CacheBranches",
+        session_file = sf,
+        leaf_entry_id = "b1",
+      }))
+
+      local shared_decision = { kind = "decision", note = "Keep offline JSONL truncation" }
+      local analysis, err = merge.analyze_lineage({
+        {
+          thread_id = th.id,
+          branch_leaf_entry_id = "b1",
+          attachments = { shared_decision },
+        },
+        {
+          thread_id = th.id,
+          branch_leaf_entry_id = "b2",
+          attachments = { shared_decision },
+        },
+      })
+      assert(analysis ~= nil, tostring(err))
+
+      local comparison = merge.build_comparison(analysis)
+      assert(#comparison.conflicts == 1)
+      local cf = comparison.conflicts[1]
+      assert(cf.status == "pending_decision")
+      assert(cf.status_label == "pending user decision / 待裁决")
+      assert(cf.source_a.conclusion == "Use Redis cache in cache.lua:18")
+      assert(cf.source_b.conclusion == "Avoid Redis; use LRU cache in cache.lua:18")
+      assert(vim.tbl_contains(cf.evidence_paths, "cache.lua:18"))
+    end)
+  end
+)
+
+test(
+  "prepare_preview and merge_threads propagate lineage errors on invalid cutoff_entry_id",
+  function()
+    with_workspace("invalid-cutoff-error", function(ws)
+      local merge = require("pide.merge")
+      local thread = require("pide.thread")
+
+      local sf = write_session_jsonl(ws.root .. "/.pide/sessions/invalid_cutoff.jsonl", {
+        type = "session",
+        version = 3,
+        id = "invalid-cutoff",
+      }, {
+        msg_entry("r1", nil, "user", "root prompt"),
+        msg_entry("b1", "r1", "assistant", "branch 1"),
+        msg_entry("b2", "r1", "assistant", "branch 2"),
+      })
+
+      local th = assert(thread.create({
+        ws_id = ws.id,
+        title = "CutoffCheck",
+        session_file = sf,
+        leaf_entry_id = "b1",
+      }))
+
+      local bad_refs = {
+        { thread_id = th.id, branch_leaf_entry_id = "b1", cutoff_entry_id = "missing-cutoff" },
+        { thread_id = th.id, branch_leaf_entry_id = "b2" },
+      }
+
+      local preview, preview_err = merge.prepare_preview({
+        source_refs = bad_refs,
+        silent = true,
+        skip_pi_summary = true,
+      })
+      assert(preview == nil)
+      assert(type(preview_err) == "string" and preview_err:find("missing-cutoff", 1, true))
+
+      local merged, merge_err = merge.merge_threads({
+        source_refs = bad_refs,
+        silent = true,
+        skip_pi_summary = true,
+        open_tab = false,
+      })
+      assert(merged == nil)
+      assert(type(merge_err) == "string" and merge_err:find("missing-cutoff", 1, true))
+
+      local edited_merged, edited_err = merge.merge_threads({
+        source_refs = bad_refs,
+        summary_text = "Manual edited summary",
+        silent = true,
+        open_tab = false,
+      })
+      assert(edited_merged == nil)
+      assert(type(edited_err) == "string" and edited_err:find("missing-cutoff", 1, true))
+    end)
+  end
+)
+
+test(
+  "wizard Step 1 keeps attachments independent per MergeSourceRef on same-thread branches",
+  function()
+    with_workspace("per-ref-attachments", function(ws)
+      local merge = require("pide.merge")
+      local thread = require("pide.thread")
+
+      local sf = write_session_jsonl(ws.root .. "/.pide/sessions/per_ref_att.jsonl", {
+        type = "session",
+        version = 3,
+        id = "per-ref-att",
+      }, {
+        msg_entry("r1", nil, "user", "shared root"),
+        msg_entry("b1", "r1", "assistant", "branch one"),
+        msg_entry("b2", "r1", "assistant", "branch two"),
+      })
+
+      local th = assert(thread.create({
+        ws_id = ws.id,
+        title = "BranchAtt",
+        session_file = sf,
+        leaf_entry_id = "b1",
+      }))
+
+      local wiz = assert(merge.open_wizard({
+        preselect_refs = {
+          {
+            thread_id = th.id,
+            branch_leaf_entry_id = "b1",
+            attachments = { { kind = "decision", note = "Decision A for b1" } },
+          },
+          {
+            thread_id = th.id,
+            branch_leaf_entry_id = "b2",
+            attachments = { { kind = "decision", note = "Decision B for b2" } },
+          },
+        },
+        silent = true,
+        skip_pi_summary = true,
+      }))
+
+      -- Expand thread, focus Branch b1, add an artifact attachment to b1 only via `a`.
+      vim.api.nvim_feedkeys("oj", "x", false)
+      vim.api.nvim_feedkeys("ajjj\r", "x", false)
+      vim.api.nvim_buf_set_lines(wiz.picker.buf, 0, -1, false, { "notes/b1_only.md" })
+      wiz.picker.submit()
+
+      vim.api.nvim_feedkeys("\r", "x", false)
+      assert(wiz.step == 2)
+      assert(#wiz.validation.source_refs == 2)
+
+      local by_leaf = {}
+      for _, ref in ipairs(wiz.validation.source_refs) do
+        by_leaf[ref.branch_leaf_entry_id] = ref.attachments
+      end
+      assert(#by_leaf.b1 == 2)
+      assert(#by_leaf.b2 == 1)
+
+      local b1_notes, b1_paths = {}, {}
+      for _, att in ipairs(by_leaf.b1) do
+        if att.note then
+          b1_notes[att.note] = true
+        end
+        if att.path then
+          b1_paths[att.path] = true
+        end
+      end
+      assert(b1_notes["Decision A for b1"])
+      assert(b1_paths["notes/b1_only.md"])
+      assert(not b1_notes["Decision B for b2"])
+
+      assert(by_leaf.b2[1].kind == "decision")
+      assert(by_leaf.b2[1].note == "Decision B for b2")
+
+      vim.api.nvim_feedkeys("q", "x", false)
+    end)
+  end
+)
+
+test("wizard Step 1 inline attachment toggle attaches to selected non-default branch b2", function()
+  with_workspace("non-default-branch-inline-att", function(ws)
+    local merge = require("pide.merge")
+    local thread = require("pide.thread")
+
+    local sf = write_session_jsonl(ws.root .. "/.pide/sessions/non_default_att.jsonl", {
+      type = "session",
+      version = 3,
+      id = "non-default-att",
+    }, {
+      msg_entry("r1", nil, "user", "shared root"),
+      msg_entry("b1", "r1", "assistant", "default branch one"),
+      msg_entry("b2", "r1", "assistant", "non-default branch two"),
+    })
+
+    assert(thread.create({
+      ws_id = ws.id,
+      title = "BranchedSource",
+      session_file = sf,
+      leaf_entry_id = "b1",
+    }))
+    assert(thread.create({ ws_id = ws.id, title = "PeerSource" }))
+
+    vim.fn.mkdir(ws.root .. "/.pide/artifacts", "p")
+    vim.fn.writefile({ "branch b2 trace" }, ws.root .. "/.pide/artifacts/b2-trace.log")
+
+    local wiz = assert(merge.open_wizard({ silent = true, skip_pi_summary = true }))
+
+    -- Expand BranchedSource, select non-default Branch b2, then toggle inline attachment.
+    vim.api.nvim_feedkeys("ojj j ", "x", false)
+    local step1_text = helpers.buf_text(wiz.frame.buf)
+    assert(step1_text:find("[x] [artifact] .pide/artifacts/b2-trace.log", 1, true))
+    assert(step1_text:find("[x] Branch b2 (depth 2, 1 att)", 1, true))
+    assert(step1_text:find("[ ] Branch b1 (depth 2)", 1, true))
+
+    -- Select PeerSource and advance to Step 2.
+    vim.api.nvim_feedkeys("j \r", "x", false)
+    assert(wiz.step == 2)
+
+    local b2_ref = nil
+    for _, ref in ipairs(wiz.validation.source_refs) do
+      if ref.branch_leaf_entry_id == "b2" then
+        b2_ref = ref
+      end
+    end
+    assert(b2_ref ~= nil)
+    assert(#b2_ref.attachments == 1)
+    assert(b2_ref.attachments[1].kind == "artifact")
+    assert(b2_ref.attachments[1].path == ".pide/artifacts/b2-trace.log")
+
+    local step2_text = helpers.buf_text(wiz.frame.buf)
+    assert(step2_text:find(".pide/artifacts/b2-trace.log", 1, true))
+
+    vim.api.nvim_feedkeys("q", "x", false)
+  end)
+end)
+
+test(
+  "wizard Step 1 c on custom cutoff row updates/clears cutoff and normalizes artifact paths",
+  function()
+    with_workspace("custom-cutoff-edit-clear", function(ws)
+      local merge = require("pide.merge")
+      local thread = require("pide.thread")
+
+      local sf = write_session_jsonl(ws.root .. "/.pide/sessions/custom_cut.jsonl", {
+        type = "session",
+        version = 3,
+        id = "custom-cut",
+      }, {
+        msg_entry("e1", nil, "user", "root prompt"),
+        msg_entry("e2", "e1", "assistant", "mid reply"),
+        msg_entry("b1a", "e2", "user", "later prompt"),
+        msg_entry("b1b", "b1a", "assistant", "leaf reply"),
+      })
+
+      local th = assert(thread.create({
+        ws_id = ws.id,
+        title = "CutoffTarget",
+        session_file = sf,
+        leaf_entry_id = "b1b",
+      }))
+
+      local wiz = assert(merge.open_wizard({ silent = true, skip_pi_summary = true }))
+
+      -- Expand thread, select Branch b1b, and add custom Cutoff @e2 via C.
+      vim.api.nvim_feedkeys("oj Cj\r", "x", false)
+      assert(helpers.buf_text(wiz.frame.buf):find("Cutoff @e2", 1, true))
+
+      -- Add custom artifact with an absolute workspace path; verify normalization to relative path.
+      vim.api.nvim_feedkeys("aj\r", "x", false)
+      vim.api.nvim_buf_set_lines(wiz.picker.buf, 0, -1, false, { ws.root .. "/notes/cut.log" })
+      wiz.picker.submit()
+      local with_att = helpers.buf_text(wiz.frame.buf)
+      assert(with_att:find("Cutoff @e2 (branch b1b, 1 att)", 1, true))
+      assert(with_att:find("[artifact] notes/cut.log", 1, true))
+      assert(not with_att:find(ws.root .. "/notes/cut.log", 1, true))
+
+      -- Press c on Cutoff @e2: picker highlights e2 as current, selecting b1a updates the cutoff.
+      vim.api.nvim_feedkeys("c", "x", false)
+      local picker_text = helpers.buf_text(assert(wiz.picker).buf)
+      assert(picker_text:find("mid reply *", 1, true))
+      assert(not picker_text:find("(remove cutoff source) *", 1, true))
+      vim.api.nvim_feedkeys("jjj\r", "x", false)
+
+      local updated = helpers.buf_text(wiz.frame.buf)
+      assert(updated:find("Cutoff @b1a (branch b1b, 1 att)", 1, true))
+      assert(not updated:find("Cutoff @e2", 1, true))
+      assert(updated:find("[x] Branch b1b (depth 4)", 1, true))
+
+      -- Advance to Step 2 and confirm migrated ref + normalized attachment without mutating branch.
+      vim.api.nvim_feedkeys("\r", "x", false)
+      assert(wiz.step == 2 and #wiz.validation.source_refs == 2)
+      local full_ref, cut_ref
+      for _, ref in ipairs(wiz.validation.source_refs) do
+        if ref.cutoff_entry_id == nil then
+          full_ref = ref
+        elseif ref.cutoff_entry_id == "b1a" then
+          cut_ref = ref
+        end
+      end
+      assert(full_ref ~= nil and #full_ref.attachments == 0)
+      assert(cut_ref ~= nil and #cut_ref.attachments == 1)
+      assert(cut_ref.attachments[1].path == "notes/cut.log")
+
+      -- Return to Step 1, focus Cutoff @b1a, and clear it via c -> (remove cutoff source).
+      vim.api.nvim_feedkeys("bjj", "x", false)
+      local cur_row = vim.api.nvim_win_get_cursor(wiz.frame.win)[1]
+      local cut_key = wiz.row_meta[cur_row].ref.key
+      vim.api.nvim_feedkeys("c\r", "x", false)
+
+      local cleared = helpers.buf_text(wiz.frame.buf)
+      assert(not cleared:find("Cutoff @b1a", 1, true))
+      assert(cleared:find("[x] Branch b1b (depth 4)", 1, true))
+      assert(wiz.selected_refs[cut_key] == nil)
+      assert(wiz.selected_attachments[cut_key] == nil)
+      assert(#wiz.custom_cutoffs[th.id] == 0)
+
+      vim.api.nvim_feedkeys("q", "x", false)
+    end)
+  end
+)
+
 for _, item in ipairs(tests) do
   local ok, err = pcall(item.fn)
   if not ok then

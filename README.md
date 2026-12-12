@@ -10,7 +10,7 @@ A native agentic IDE inside Neovim 0.12+, powered by `pi --mode rpc`.
 - **Dual-Buffer Threads**: Read-only Markdown transcript stacked above an editable composer, sharing a flat per-workspace tabline with your code buffers.
 - **Anchored Code, Diff & Plan Comments**: Attach multi-turn `[C-<id>]` comments to files, diff hunks, or generated `.pide/plans/` Markdown docs, batch-send them to a Thread, and track replies, resolution, and shifted lines as content changes.
 - **Diff Review (`:PideReview`, `:PideReviewScope`)**: Side-by-side or single-column diff review (adapts automatically to window width) for uncommitted changes, branches, commits, merge-bases, or explicit ref ranges, with integrated comment anchoring.
-- **Fork & Handoff Merge**: Fork a Thread from its current or any historical node into an independent session, inspect lineage in the Thread Tree (`<leader>at`), or synthesize multiple Threads into a new Handoff Thread (`<leader>am`).
+- **Fork & Merge**: Fork a Thread from its current or any historical node into an independent session, inspect lineage in the Thread Tree (`<leader>at`), or merge multiple Threads, branches, or cutoff points into a new Thread (`<leader>am`).
 
 ## Requirements
 
@@ -103,7 +103,7 @@ Pressing `<leader>a` in Normal or Visual mode opens a floating action guide.
 | `<leader>al` | Toggle Thread Nav panel |
 | `<leader>aq` | Toggle Queue Shelf |
 | `<leader>at` | Toggle Thread Tree |
-| `<leader>am` | Open Handoff Merge wizard |
+| `<leader>am` | Open Merge wizard |
 | `<leader>aM` | Open Thread Model & Thinking picker |
 | `<leader>ap` | Open Plan doc for review |
 
@@ -128,7 +128,7 @@ Insert-mode `<CR>` stays a normal newline by default.
 | **Comment float** | `e` edit/follow-up · `r`/`R` resolve/reopen · `t` open Thread · `q`/`<Esc>` close |
 | **`:PideReview` (Base pane)** | `<Tab>` toggle Base/Modified · `]f`/`[f` next/prev file · `q` close |
 | **Thread Tree** | `j`/`k` move · `<CR>`/`<Space>` expand history · `p` preview · `f` fork · `m` merge · `q`/`<Esc>` back |
-| **Merge Wizard** | `j`/`k` move · `<Space>` toggle source · `w` target workspace · `M`/`T` model/thinking · `e` edit summary · `b`/`<BS>` back · `<CR>` next/confirm · `q`/`<Esc>` cancel |
+| **Merge Wizard** | `j`/`k` move · `<Space>` toggle source/attachment · `o`/`<Tab>`/`l`/`h` expand/collapse branches · `c`/`C` set/add cutoff · `a` attachments · `v` toggle comparison · `w` target workspace · `M`/`T` model/thinking (Steps 2–3) · `e` edit summary · `b`/`<BS>` back · `<CR>` next/confirm · `q`/`<Esc>` cancel |
 | **PR Preview float** | `<C-x>d` toggle draft/ready · `<C-x>m` pick workspace image media · `<C-CR>`/`<C-x><CR>`/`:PideSend` authorize & submit · `<Esc>` cancel |
 
 ## Configuration

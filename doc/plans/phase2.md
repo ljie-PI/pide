@@ -203,7 +203,7 @@
 | thread | `attachments.lua` / `run_binding.lua` / `pi_subagents.lua` / `adopt.lua` / `system_delivery.lua` / `usage.lua` / `plan.lua` / `plan_doc.lua` / `plan_steps.lua` / `plan_patch.lua` / `commit.lua` | 图片附件 MIME 校验、base64 编码、Pi `images[]` 载荷构造与模型能力校验；`run_id ↔ thread_id ↔ client` 双向绑定表与单写入方命令门控、`pi-subagents` 线程侧观测/client 探测与离线状态汇总、run ⇄ 子 thread adopt、`queue.system` 信封构造/折叠/消费确认与崩溃对账（`queue.lua` 负责 lane 读写、去重、队列隔离与 `resync_client`；`runtime.lua` 仅保留薄生命周期钩子）、`get_session_stats` 用量归一化与按需刷新、plan 模型与校验、plan doc Markdown 生成/原子写入与修订历史追踪、步骤执行记录与 Nudge 状态分流、结构化 patch 应用与 CAS、分步提交归属证明 |
 | comments | `fanout.lua` | 跨 workspace fan-out 三方映射、路径归一化、未提交隔离策略与审查闭环纯语义模块（经 `require("pide.comments").fanout` 暴露） |
 | review | `refs.lua` / `snapshot.lua` / `run_store.lua` / `run.lua` / `scope_ui.lua` / `reviewer.lua` | ref↔ref diff 与 blob 只读 buffer、临时 `GIT_INDEX_FILE` 快照提交、`reviews.json` 持久化与 schema 校验、ReviewRun / Finding 生命周期、范围参数解析与选择浮窗、审查编排与 blast radius（B2-8/B2-9，避免 `review/init.lua` 与 `run.lua` 过重） |
-| merge | `lineage.lua` / `sources.lua` | session JSONL 谱系解析、`MergeSourceRef` 与谱系分组 |
+| merge | `lineage.lua` / `sources.lua` / `wizard_sources.lua` / `wizard_compare.lua` | session JSONL 谱系解析、`MergeSourceRef` 与谱系分组、向导第 1 步来源/分支/截断/附件选择、第 2/3 步 Comparison First 与冲突提取 |
 | pr | `init.lua` / `preflight.lua` / `body.lua` / `preview.lua` / `gh.lua` | PR 编排；rank 50 封闭域，门面 `pide.pr`（见 D28） |
 | ui | `attachments.lua` / `subagent_create.lua` / `shelf.lua` / `plan_view.lua` | prompt 图片附件选择浮窗（B1-7）；统一「创建子代理任务」浮窗（供 comments / review / menus 复用）；Queue ⇄ Background 双页 Shelf（从 `ui/nav.lua` 拆出，B3-6）；plan 可编辑视图（B3-0）与 Plan Review 文档加载入口（B3-1） |
 

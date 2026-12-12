@@ -616,9 +616,15 @@ local function find_session_file_by_id(session_dir, session_id)
   return nil
 end
 
-local function resolve_source_session_file(ref, th)
-  if is_non_empty_string(ref.session_file) then
+---@param ref table|nil
+---@param th table|nil
+---@return string|nil
+function M.resolve_source_session_file(ref, th)
+  if type(ref) == "table" and is_non_empty_string(ref.session_file) then
     return ref.session_file
+  end
+  if type(th) ~= "table" then
+    return nil
   end
   if is_non_empty_string(th.session_file) then
     return th.session_file
@@ -679,7 +685,7 @@ function M.analyze_lineage(raw_refs_or_validation, opts)
 
   for i, ref in ipairs(validation.source_refs) do
     local th = validation.sources[i]
-    local session_file = resolve_source_session_file(ref, th)
+    local session_file = M.resolve_source_session_file(ref, th)
     local resolved
 
     if session_file then

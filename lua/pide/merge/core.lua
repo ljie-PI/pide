@@ -1,6 +1,9 @@
 --- Core Handoff Merge validation, target Workspace planning, preview, and thread creation.
 local config = require("pide.config")
+local merge_compare = require("pide.merge.wizard_compare")
 local merge_format = require("pide.merge.format")
+local merge_lineage = require("pide.merge.lineage")
+local merge_sources = require("pide.merge.sources")
 local synthesizer = require("pide.merge.synthesizer")
 local thread = require("pide.thread")
 local ui = require("pide.ui")
@@ -169,17 +172,30 @@ function M.plan_target(sources_or_validation, opts)
     or type(validation.sources) ~= "table"
     or type(validation.project_id) ~= "string"
   then
-    local ids = {}
     if type(validation) == "table" then
+      local has_source_ref = false
       for _, item in ipairs(validation) do
-        if type(item) == "table" and type(item.id) == "string" then
-          table.insert(ids, item.id)
-        elseif type(item) == "string" then
-          table.insert(ids, item)
+        if type(item) == "table" and type(item.thread_id) == "string" then
+          has_source_ref = true
+          break
         end
       end
+      if has_source_ref then
+        validation, val_err = merge_sources.validate_source_refs(validation)
+      else
+        local ids = {}
+        for _, item in ipairs(validation) do
+          if type(item) == "table" and type(item.id) == "string" then
+            table.insert(ids, item.id)
+          elseif type(item) == "string" then
+            table.insert(ids, item)
+          end
+        end
+        validation, val_err = M.validate_sources(ids)
+      end
+    else
+      validation, val_err = M.validate_sources(validation)
     end
-    validation, val_err = M.validate_sources(ids)
   end
   if not validation then
     return nil, val_err
@@ -345,7 +361,10 @@ end
 
 ---@class PideMergePreviewOpts
 ---@field source_ids? string[]
+---@field source_refs? table[]
 ---@field validation? table
+---@field lineage_analysis? table
+---@field comparison? table
 ---@field target_ws_id? string
 ---@field create_managed? table
 ---@field provider? string
@@ -356,18 +375,35 @@ end
 ---@field summary_command? string|string[]
 ---@field silent? boolean
 
+local function resolve_lineage_analysis(validation, opts)
+  if type(opts.lineage_analysis) == "table" then
+    return opts.lineage_analysis, nil
+  end
+  local input = validation.source_refs and validation or validation.source_ids
+  return merge_lineage.analyze_lineage(input)
+end
+
 ---@param opts PideMergePreviewOpts
 ---@return table|nil, string|nil
 function M.prepare_preview(opts)
   opts = opts or {}
-  local plan, target_err = M.plan_target(opts.validation or opts.source_ids, opts)
+  local plan, target_err =
+    M.plan_target(opts.validation or opts.source_refs or opts.source_ids, opts)
   if not plan then
     return nil, target_err
   end
 
   local validation = plan.validation
   local model_cfg = M.default_model_config(validation.sources, opts)
-  local bundle = merge_format.collect_bundle(validation.sources)
+  local lineage_analysis, lineage_err = resolve_lineage_analysis(validation, opts)
+  if not lineage_analysis then
+    return nil, lineage_err
+  end
+  local comparison = opts.comparison or merge_compare.build_comparison(lineage_analysis)
+  local bundle = merge_format.collect_bundle(validation.sources, {
+    lineage_analysis = lineage_analysis,
+    comparison = comparison,
+  })
   local first_ws = workspace.get(validation.sources[1].ws_id)
   local summary = synthesizer.generate_summary(bundle, {
     provider = model_cfg.provider,
@@ -381,7 +417,7 @@ function M.prepare_preview(opts)
 
   if summary.fallback and not opts.silent then
     util.notify(
-      "Handoff summary fell back to template: " .. tostring(summary.fallback_reason),
+      "Merge summary fell back to template: " .. tostring(summary.fallback_reason),
       vim.log.levels.INFO
     )
   end
@@ -389,6 +425,7 @@ function M.prepare_preview(opts)
   return {
     plan = plan,
     validation = validation,
+    lineage_analysis = lineage_analysis,
     bundle = bundle,
     summary = summary,
     provider = model_cfg.provider,
@@ -399,8 +436,11 @@ function M.prepare_preview(opts)
 end
 
 ---@class PideMergeOpts
----@field source_ids string[]
+---@field source_ids? string[]
+---@field source_refs? table[]
 ---@field validation? table
+---@field lineage_analysis? table
+---@field comparison? table
 ---@field target_ws_id? string
 ---@field create_managed? table
 ---@field title? string
@@ -426,14 +466,22 @@ function M.merge_threads(opts)
 
   if type(opts.summary_text) == "string" and vim.trim(opts.summary_text) ~= "" then
     local target_err
-    plan, target_err = M.plan_target(opts.validation or opts.source_ids, opts)
+    plan, target_err = M.plan_target(opts.validation or opts.source_refs or opts.source_ids, opts)
     if not plan then
       return nil, target_err, nil
     end
     validation = plan.validation
     local model_cfg = M.default_model_config(validation.sources, opts)
     provider, model, thinking = model_cfg.provider, model_cfg.model, model_cfg.thinking
-    bundle = opts.bundle or merge_format.collect_bundle(validation.sources)
+    local lineage_analysis, lineage_err = resolve_lineage_analysis(validation, opts)
+    if not lineage_analysis then
+      return nil, lineage_err, nil
+    end
+    bundle = opts.bundle
+      or merge_format.collect_bundle(validation.sources, {
+        lineage_analysis = lineage_analysis,
+        comparison = opts.comparison or merge_compare.build_comparison(lineage_analysis),
+      })
     final_summary_text = vim.trim(opts.summary_text)
     metadata = opts.summary_metadata and vim.deepcopy(opts.summary_metadata)
       or merge_format.build_template_summary(bundle)
