@@ -67,7 +67,7 @@
   }
   ```
 
-  **多谱系组规则**：混合来源可能形成多个互不相干的谱系组，而**一个新 session 只能真实 fork 自一个共同祖先**，不能同时物理继承多个组的公共前缀。因此必须指定 **primary lineage**（物理 fork 的那一组），其余组用结构化引用或 Handoff 加入；`parent_id` 只表示主谱系，全部关系放 `parent_ids` / `source_refs`；**每个谱系组分别记录策略、公共前缀范围、纳入与排除内容**。向导第 1 步需支持展开/勾选 branch、截断节点与附加材料；PRD §8.4 的 Comparison First 纳入为第 2 步的对比视图，Selected Context 精确到「来源级 + 公共前缀截断点 + 附加材料 + 排除来源」，不做逐条消息挑选。
+  **多谱系组规则**：混合来源可能形成多个互不相干的谱系组，而**一个新 session 只能真实 fork 自一个共同祖先**，不能同时物理继承多个组的公共前缀。因此必须指定 **primary lineage**（物理 fork 的那一组），其余组用结构化引用或 Handoff 加入；**`primary_lineage` 默认规则**：在满足 `common_prefix_length >= 1`（同源来源数 `>= 2`）的谱系组中，确定性按 `common_prefix_length` 降序 → `#sources` 降序 → `first_source_index` 升序选出 `primary_lineage`（无共享公共前缀组时为 `nil`，整体回退 `handoff`）。`parent_id` 只表示主谱系，全部关系放 `parent_ids` / `source_refs`；**每个谱系组分别记录策略、公共前缀范围、纳入与排除内容**。向导第 1 步需支持展开/勾选 branch、截断节点与附加材料；PRD §8.4 的 Comparison First 纳入为第 2 步的对比视图，Selected Context 精确到「来源级 + 公共前缀截断点 + 附加材料 + 排除来源」，不做逐条消息挑选。
 - **D34 ref↔ref 锚点模型与 ReviewRun/Finding 持久化**（阻塞 B2-8）：当前 Modified 侧固定读真实工作区（`review/diff.lua:214` 的 `open_modified_buf`、`comments/store.lua:57` 的 modified 优先 dirty buffer/磁盘），评论只有 `base_ref`（`comments/state.lua:16` 起无 `target_ref`），因此审查 `base_commit..head_commit` 时 finding 可能锚到当前工作区而非被审查的 head。**必须补**：评论新增 `target_ref` / `head_ref`（uncommitted 场景用快照 ID），ref↔ref 时 Base 与 Modified **都从 git blob 加载只读 buffer**；评论保存 `review_run_id`、`origin`、证据与 revision 信息并加入序列化（`comments/store.lua` 的 `serialize`）；ReviewRun / Finding 持久化定为 `<ws>/.pide/reviews.json`（与 `threads.json` / `comments.json` / `runs.json` 同一套 `Store:read_json` / `write_json` 约定），恢复规则必须定稿，否则重启后无法做正确的增量复审。**两条守卫（已核实现状）**：`review/init.lua:430` 的 `open_for_comment` 目前是 `if c.side ~= "base" and not cur_review then return nil, nil end`——`:PideReview` 已关闭时，对 ref↔ref 的 `side == "modified"`（带 `target_ref`）finding 按 `Enter` 会退回打开实时工作区文件，必须改为 `c.side == "base" or c.target_ref ~= nil` 时自动进入 review；`comments/relocate.lua:172-174` 只对 `side == "base"` 的固定 `base_ref` 跳过工作区漂移，`target_ref`（固定 commit SHA）必须同样跳过实时重定位。
 
 ### 授权与限制
@@ -530,7 +530,7 @@ buffer-local 键（现有键位已核实，新增键均未占用）：
 
 ### 本节未覆盖（由对应任务定稿并回写）
 
-`start_token` 取值来源（B2-4）、`foreground` 语义（B2-7）、reviewer 输出通道与 `severity` 取值（B2-8）、uncommitted 快照 ID 生成（B2-8）、预算默认值与 `partial` 原因枚举（B2-2）、超 `max_concurrency` 的排队策略（B2-5）、日志上限与轮转（B3-6）、用户编辑与外部变化的检测手段（B3-3）、PR preflight 判定项与授权交互（B3-4）、primary lineage 默认规则（B1-4）。
+`start_token` 取值来源（B2-4）、`foreground` 语义（B2-7）、reviewer 输出通道与 `severity` 取值（B2-8）、uncommitted 快照 ID 生成（B2-8）、预算默认值与 `partial` 原因枚举（B2-2）、超 `max_concurrency` 的排队策略（B2-5）、日志上限与轮转（B3-6）、用户编辑与外部变化的检测手段（B3-3）、PR preflight 判定项与授权交互（B3-4）。
 
 ## 状态、所有权、并发、失败与恢复语义
 
@@ -554,7 +554,7 @@ buffer-local 键（现有键位已核实，新增键均未占用）：
 - **RPC 子代理不具备宿主退出后存活能力**：已由 B0-4 确认并按 D31 收窄为只读恢复（与文件重定向后台命令 B3-6 分层处理）。
 - 未来升级 Pi 主版本可能改变 RPC、JSONL 或 CLI flags 行为契约，升级时需复测对应探针。
 - ref↔ref 锚点模型（D34）会改动评论 schema 与序列化；与既有重定位逻辑（`comments/relocate.lua`）的兼容性需在 B2-8 验证。
-- 多个谱系组只有一组能物理 fork（D33）；若 primary lineage 选择不当会造成上下文重复或丢失，需在 B1-4 给出可解释的默认规则（默认取公共前缀最长的一组，其余组结构化引用）。
+- 多个谱系组只有一组能物理 fork（D33）；`primary_lineage` 默认按 `common_prefix_length` 降序 → `#sources` 降序 → `first_source_index` 升序选出，其余组通过结构化引用或 Handoff 纳入。
 - prompt 附件（images[]）在 TUI 下的选图/编码成本未知，按 D30 允许降级。
 - pi-subagents adapter 留后续；其控制通道（`control/` 目录、intercom）协议未核实。
 - Windows 行为（新进程监管、路径、信号、Job Object）需在 windows-latest 上验证。

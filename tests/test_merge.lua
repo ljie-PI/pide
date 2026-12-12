@@ -950,6 +950,534 @@ test(
   end
 )
 
+local function write_session_jsonl(path, header, entries)
+  local lines = { vim.json.encode(header) }
+  for _, entry in ipairs(entries) do
+    table.insert(lines, vim.json.encode(entry))
+  end
+  vim.fn.mkdir(vim.fn.fnamemodify(path, ":h"), "p")
+  assert(vim.fn.writefile(lines, path) == 0)
+  return path
+end
+
+local function msg_entry(id, parent_id, role, text)
+  return {
+    type = "message",
+    id = id,
+    parentId = parent_id == nil and vim.NIL or parent_id,
+    timestamp = "2026-04-16T00:00:00Z",
+    message = {
+      role = role,
+      content = { { type = "text", text = text } },
+    },
+  }
+end
+
+local function label_entry(id, parent_id, target_id, label)
+  return {
+    type = "label",
+    id = id,
+    parentId = parent_id == nil and vim.NIL or parent_id,
+    timestamp = "2026-04-16T00:00:00Z",
+    targetId = target_id,
+    label = label,
+  }
+end
+
+local function entry_ids_of(entries)
+  local ids = {}
+  for _, e in ipairs(entries or {}) do
+    table.insert(ids, e.id)
+  end
+  return ids
+end
+
+test("parse_session_lineage lists branch leaves, skips labels, and traces cutoff paths", function()
+  with_workspace("lineage-parse", function(ws)
+    local merge = require("pide.merge")
+
+    local parent_path = ws.root .. "/.pide/sessions/parent.jsonl"
+    local uuid_leaf = "550e8400-e29b-41d4-a716-446655440000"
+    local session_path = write_session_jsonl(ws.root .. "/.pide/sessions/multi_branch.jsonl", {
+      type = "session",
+      version = 3,
+      id = "sess-multi",
+      timestamp = "2026-04-16T00:00:00Z",
+      cwd = ws.root,
+      parentSession = parent_path,
+    }, {
+      msg_entry("a1b2c3d4", nil, "user", "root prompt"),
+      label_entry("11111111", "a1b2c3d4", "a1b2c3d4", "root-checkpoint"),
+      msg_entry("e5f60718", "11111111", "assistant", "shared reply"),
+      msg_entry(uuid_leaf, "e5f60718", "user", "branch A"),
+      msg_entry("b2c3d4e5", "e5f60718", "user", "branch B step 1"),
+      msg_entry("c3d4e5f6", "b2c3d4e5", "assistant", "branch B step 2"),
+      label_entry("22222222", "c3d4e5f6", "c3d4e5f6", "branch-b-tip"),
+    })
+
+    local parsed, err = merge.parse_session_lineage(session_path)
+    assert(parsed ~= nil, tostring(err))
+    assert(parsed.version == 3 and parsed.session_id == "sess-multi")
+    assert(parsed.parent_session == parent_path)
+    assert(parsed.latest_leaf_id == "c3d4e5f6")
+
+    local leaves = assert(merge.list_session_branches(parsed))
+    assert(#leaves == 2)
+    assert(leaves[1].entry_id == uuid_leaf and leaves[1].depth == 3)
+    assert(
+      leaves[2].entry_id == "c3d4e5f6"
+        and leaves[2].depth == 4
+        and leaves[2].label == "branch-b-tip"
+    )
+
+    local default_path = assert(merge.trace_session_path(parsed))
+    assert(
+      vim.deep_equal(default_path.entry_ids, { "a1b2c3d4", "e5f60718", "b2c3d4e5", "c3d4e5f6" })
+    )
+    assert(default_path.entries[1].parentId == nil)
+    assert(default_path.entries[2].parentId == "a1b2c3d4")
+    assert(default_path.labels["a1b2c3d4"] == "root-checkpoint")
+
+    local trailing_lbl_path =
+      assert(merge.trace_session_path(parsed, { branch_leaf_entry_id = "22222222" }))
+    assert(trailing_lbl_path.effective_entry_id == "c3d4e5f6")
+
+    local cut_path = assert(merge.trace_session_path(parsed, {
+      branch_leaf_entry_id = "c3d4e5f6",
+      cutoff_entry_id = "e5f60718",
+    }))
+    assert(vim.deep_equal(cut_path.entry_ids, { "a1b2c3d4", "e5f60718" }))
+    assert(cut_path.truncated == true and cut_path.effective_entry_id == "e5f60718")
+
+    local bad_cut, bad_cut_err = merge.trace_session_path(parsed, {
+      branch_leaf_entry_id = "c3d4e5f6",
+      cutoff_entry_id = uuid_leaf,
+    })
+    assert(bad_cut == nil and tostring(bad_cut_err):find("not on branch", 1, true))
+
+    local lbl_cut, lbl_cut_err = merge.trace_session_path(parsed, { cutoff_entry_id = "11111111" })
+    assert(lbl_cut == nil and tostring(lbl_cut_err):find("label", 1, true))
+  end)
+end)
+
+test(
+  "analyze_lineage computes LCP and suffixes for forked sessions and same-thread branches",
+  function()
+    with_workspace("lineage-lcp", function(ws)
+      local merge = require("pide.merge")
+      local thread = require("pide.thread")
+
+      local parent_file = write_session_jsonl(ws.root .. "/.pide/sessions/parent_hex.jsonl", {
+        type = "session",
+        version = 3,
+        id = "sess-parent-hex",
+        timestamp = "2026-04-16T00:00:00Z",
+        cwd = ws.root,
+      }, {
+        msg_entry("a1b2c3d4", nil, "user", "shared turn 1"),
+        label_entry("10101010", "a1b2c3d4", "a1b2c3d4", "root-tag"),
+        msg_entry("e5f60718", "10101010", "assistant", "shared reply 1"),
+        msg_entry("1a2b3c4d", "e5f60718", "user", "parent divergence"),
+        msg_entry("2b3c4d5e", "1a2b3c4d", "assistant", "parent divergence reply"),
+      })
+      local parent = assert(thread.create({
+        ws_id = ws.id,
+        title = "ParentThread",
+        session_file = parent_file,
+        leaf_entry_id = "2b3c4d5e",
+      }))
+
+      local forked =
+        assert(thread.fork(parent.id, { title = "ForkedChild", entry_id = "e5f60718" }))
+      assert(thread.send(forked.id, "fork divergence"))
+      wait_idle(forked, 4)
+
+      local fork_analysis, fork_err = merge.analyze_lineage({ parent.id, forked.id })
+      assert(fork_analysis ~= nil, tostring(fork_err))
+      assert(fork_analysis.strategy == "common_prefix")
+      assert(fork_analysis.primary_lineage ~= nil and #fork_analysis.secondary_groups == 0)
+      local pl = fork_analysis.primary_lineage
+      assert(pl.common_ancestor_id == "e5f60718")
+      assert(vim.deep_equal(entry_ids_of(pl.common_prefix), { "a1b2c3d4", "e5f60718" }))
+      local parent_key = fork_analysis.validation.source_keys[1]
+      local forked_key = fork_analysis.validation.source_keys[2]
+      assert(vim.deep_equal(entry_ids_of(pl.suffixes[parent_key]), { "1a2b3c4d", "2b3c4d5e" }))
+      assert(#pl.suffixes[forked_key] == 2)
+      assert(pl.suffixes[forked_key][1].parentId == "e5f60718")
+      assert(fork_analysis.sources[2].parent_session == parent_file)
+
+      local branched_file = write_session_jsonl(ws.root .. "/.pide/sessions/same_thread.jsonl", {
+        type = "session",
+        version = 3,
+        id = "sess-same",
+        timestamp = "2026-04-16T00:00:00Z",
+        cwd = ws.root,
+      }, {
+        msg_entry("e001", nil, "user", "shared 1"),
+        msg_entry("e002", "e001", "assistant", "shared 2"),
+        msg_entry("b101", "e002", "user", "branch 1a"),
+        msg_entry("b102", "b101", "assistant", "branch 1b"),
+        msg_entry("b201", "e002", "user", "branch 2a"),
+      })
+      local th_same = assert(thread.create({
+        ws_id = ws.id,
+        title = "BranchedThread",
+        session_file = branched_file,
+        leaf_entry_id = "b102",
+      }))
+
+      local same_analysis, same_err = merge.analyze_lineage({
+        { thread_id = th_same.id, branch_leaf_entry_id = "b102" },
+        { thread_id = th_same.id, branch_leaf_entry_id = "b201" },
+        { thread_id = th_same.id, branch_leaf_entry_id = "b102", cutoff_entry_id = "e002" },
+      })
+      assert(same_analysis ~= nil, tostring(same_err))
+      assert(#same_analysis.validation.source_refs == 3)
+      assert(same_analysis.primary_lineage ~= nil)
+      local g = same_analysis.primary_lineage
+      assert(g.common_ancestor_id == "e002")
+      assert(vim.deep_equal(entry_ids_of(g.common_prefix), { "e001", "e002" }))
+      local k_b1 = same_analysis.validation.source_keys[1]
+      local k_b2 = same_analysis.validation.source_keys[2]
+      local k_cut = same_analysis.validation.source_keys[3]
+      assert(vim.deep_equal(entry_ids_of(g.suffixes[k_b1]), { "b101", "b102" }))
+      assert(vim.deep_equal(entry_ids_of(g.suffixes[k_b2]), { "b201" }))
+      assert(vim.deep_equal(entry_ids_of(g.suffixes[k_cut]), {}))
+    end)
+  end
+)
+
+test("normalize_source_refs deduplicates refs and validates PideContextAttachment kinds", function()
+  local merge = require("pide.merge")
+
+  local normalized, norm_err = merge.normalize_source_refs({
+    "th-1",
+    { id = "th-1", leaf_entry_id = "leaf-a" },
+    {
+      thread_id = "th-1",
+      branch_leaf_entry_id = "leaf-alt",
+      attachments = {
+        { kind = "comment", id = "C-1", note = "open question" },
+        { kind = "plan", id = "step-2", path = ".pide/plans/p1.md", revision = "3" },
+        { kind = "artifact", path = "out/trace.log" },
+        { kind = "decision", note = "keep offline truncation" },
+      },
+    },
+    { thread_id = "th-1", cutoff_entry_id = "cut-1" },
+    { thread_id = "th-1", cutoff_entry_id = "cut-1" },
+  })
+  assert(normalized ~= nil, tostring(norm_err))
+  assert(#normalized == 4)
+  assert(#normalized[3].attachments == 4)
+  assert(normalized[3].attachments[2].revision == "3")
+
+  local bad_att, bad_att_err = merge.normalize_source_refs({
+    { thread_id = "th-1", attachments = { { kind = "screenshot", path = "a.png" } } },
+  })
+  assert(bad_att == nil and tostring(bad_att_err):find("invalid attachment kind", 1, true))
+end)
+
+test(
+  "validate_source_refs enforces minimum source count while allowing distinct same-thread refs",
+  function()
+    with_workspace("source-refs-count", function(ws)
+      local merge = require("pide.merge")
+      local thread = require("pide.thread")
+
+      local ta = assert(thread.create({
+        ws_id = ws.id,
+        title = "TA",
+        leaf_entry_id = "leaf-a",
+      }))
+
+      local dup_val, dup_err = merge.validate_source_refs({
+        ta.id,
+        ta,
+        { thread_id = ta.id, branch_leaf_entry_id = "leaf-a" },
+      })
+      assert(dup_val == nil and dup_err == merge.MIN_SOURCES_ERR)
+
+      local same_th_val, same_th_err = merge.validate_source_refs({
+        ta.id,
+        { thread_id = ta.id, branch_leaf_entry_id = "leaf-alt" },
+        { thread_id = ta.id, cutoff_entry_id = "cut-1" },
+      })
+      assert(same_th_val ~= nil, tostring(same_th_err))
+      assert(#same_th_val.source_refs == 3 and #same_th_val.source_ids == 1)
+      assert(same_th_val.project_id == ws.project_id)
+    end)
+  end
+)
+
+test("validate_source_refs rejects cross-project sources and targets", function()
+  with_env("source-refs-project", function(run_dir)
+    local merge = require("pide.merge")
+    local thread = require("pide.thread")
+    local workspace = require("pide.workspace")
+
+    local repo_a = make_git_repo(run_dir, "repo-a")
+    local repo_b = make_git_repo(run_dir, "repo-b")
+    local ws_a = assert(workspace.open_default(repo_a, { silent = true }))
+    local ws_b = assert(workspace.open_default(repo_b, { silent = true }))
+
+    local ta = assert(thread.create({ ws_id = ws_a.id, title = "TA", leaf_entry_id = "leaf-a" }))
+    local tb = assert(thread.create({ ws_id = ws_b.id, title = "TB" }))
+
+    local xproj, xproj_err = merge.validate_source_refs({ ta.id, tb.id })
+    assert(xproj == nil and xproj_err == merge.CROSS_PROJECT_ERR)
+
+    local xtarget, xtarget_err = merge.validate_source_refs({
+      ta.id,
+      { thread_id = ta.id, cutoff_entry_id = "cut-1" },
+    }, { target_ws_id = ws_b.id })
+    assert(xtarget == nil and xtarget_err == merge.CROSS_PROJECT_ERR)
+  end)
+end)
+
+test(
+  "analyze_lineage deduplicates resolved same-thread alias refs and enforces minimum sources",
+  function()
+    with_workspace("lineage-alias-dedup", function(ws)
+      local merge = require("pide.merge")
+      local thread = require("pide.thread")
+
+      local session_file = write_session_jsonl(ws.root .. "/.pide/sessions/alias.jsonl", {
+        type = "session",
+        version = 3,
+        id = "sess-alias",
+      }, {
+        msg_entry("e1", nil, "user", "root"),
+        msg_entry("e2", "e1", "assistant", "latest leaf"),
+      })
+
+      local th = assert(thread.create({
+        ws_id = ws.id,
+        title = "AliasThread",
+        session_file = session_file,
+      }))
+
+      local by_leaf, by_leaf_err = merge.analyze_lineage({
+        th.id,
+        { thread_id = th.id, branch_leaf_entry_id = "e2" },
+      })
+      assert(by_leaf == nil and by_leaf_err == merge.MIN_SOURCES_ERR)
+
+      local by_cutoff, by_cutoff_err = merge.analyze_lineage({
+        th.id,
+        { thread_id = th.id, cutoff_entry_id = "e2" },
+      })
+      assert(by_cutoff == nil and by_cutoff_err == merge.MIN_SOURCES_ERR)
+
+      local mixed, mixed_err = merge.analyze_lineage({
+        th.id,
+        { thread_id = th.id, branch_leaf_entry_id = "e2" },
+        { thread_id = th.id, cutoff_entry_id = "e1" },
+      })
+      assert(mixed ~= nil, tostring(mixed_err))
+      assert(#mixed.sources == 2 and #mixed.validation.source_refs == 2)
+      assert(mixed.primary_lineage ~= nil and mixed.primary_lineage.common_ancestor_id == "e1")
+    end)
+  end
+)
+
+test("analyze_lineage populates ref.session_file when resolved via backend_session_id", function()
+  with_workspace("lineage-backend-session-id", function(ws)
+    local merge = require("pide.merge")
+    local thread = require("pide.thread")
+
+    local sid = "backend-sid-42"
+    local session_path = write_session_jsonl(
+      ws.root .. "/.pide/sessions/20260416_" .. sid .. ".jsonl",
+      {
+        type = "session",
+        version = 3,
+        id = sid,
+      },
+      {
+        msg_entry("r1", nil, "user", "root"),
+        msg_entry("r2", "r1", "assistant", "reply"),
+      }
+    )
+
+    local th_a = assert(thread.create({
+      ws_id = ws.id,
+      title = "ByBackendId",
+      backend_session_id = sid,
+    }))
+    local th_b = assert(thread.create({ ws_id = ws.id, title = "Other" }))
+
+    local res, err = merge.analyze_lineage({ th_a.id, th_b.id })
+    assert(res ~= nil, tostring(err))
+    assert(res.sources[1].session_file == session_path)
+    assert(res.sources[1].ref.session_file == session_path)
+    assert(res.validation.source_refs[1].session_file == session_path)
+  end)
+end)
+
+test(
+  "analyze_lineage isolates disjoint groups and picks longest common prefix as primary",
+  function()
+    with_workspace("lineage-groups-primary", function(ws)
+      local merge = require("pide.merge")
+      local thread = require("pide.thread")
+
+      local g1_a = write_session_jsonl(ws.root .. "/.pide/sessions/g1_a.jsonl", {
+        type = "session",
+        version = 3,
+        id = "g1-a",
+      }, {
+        msg_entry("r1", nil, "user", "g1 root"),
+        msg_entry("r1_a", "r1", "assistant", "g1 shared"),
+        msg_entry("r1_x1", "r1_a", "user", "g1 branch 1"),
+      })
+      local g1_b = write_session_jsonl(ws.root .. "/.pide/sessions/g1_b.jsonl", {
+        type = "session",
+        version = 3,
+        id = "g1-b",
+        parentSession = g1_a,
+      }, {
+        msg_entry("r1", nil, "user", "g1 root"),
+        msg_entry("r1_a", "r1", "assistant", "g1 shared"),
+        msg_entry("r1_x2", "r1_a", "user", "g1 branch 2"),
+      })
+      local g2_a = write_session_jsonl(ws.root .. "/.pide/sessions/g2_a.jsonl", {
+        type = "session",
+        version = 3,
+        id = "g2-a",
+      }, {
+        msg_entry("r2", nil, "user", "g2 root"),
+        msg_entry("r2_a", "r2", "assistant", "g2 shared 1"),
+        msg_entry("r2_b", "r2_a", "user", "g2 shared 2"),
+        msg_entry("r2_c", "r2_b", "assistant", "g2 shared 3"),
+        msg_entry("r2_y1", "r2_c", "user", "g2 branch 1"),
+      })
+      local g2_b = write_session_jsonl(ws.root .. "/.pide/sessions/g2_b.jsonl", {
+        type = "session",
+        version = 3,
+        id = "g2-b",
+        parentSession = g2_a,
+      }, {
+        msg_entry("r2", nil, "user", "g2 root"),
+        msg_entry("r2_a", "r2", "assistant", "g2 shared 1"),
+        msg_entry("r2_b", "r2_a", "user", "g2 shared 2"),
+        msg_entry("r2_c", "r2_b", "assistant", "g2 shared 3"),
+        msg_entry("r2_y2", "r2_c", "user", "g2 branch 2"),
+      })
+      local solo_file = write_session_jsonl(ws.root .. "/.pide/sessions/solo.jsonl", {
+        type = "session",
+        version = 3,
+        id = "solo",
+      }, {
+        msg_entry("r3", nil, "user", "unrelated"),
+      })
+
+      local t_g1a = assert(thread.create({ ws_id = ws.id, title = "G1A", session_file = g1_a }))
+      local t_g1b = assert(thread.create({ ws_id = ws.id, title = "G1B", session_file = g1_b }))
+      local t_g2a = assert(thread.create({ ws_id = ws.id, title = "G2A", session_file = g2_a }))
+      local t_g2b = assert(thread.create({ ws_id = ws.id, title = "G2B", session_file = g2_b }))
+      local t_solo =
+        assert(thread.create({ ws_id = ws.id, title = "Solo", session_file = solo_file }))
+      local t_unmat = assert(thread.create({ ws_id = ws.id, title = "Unmaterialized" }))
+
+      local res = assert(merge.analyze_lineage({
+        t_g1a.id,
+        t_g1b.id,
+        t_g2a.id,
+        t_g2b.id,
+        t_solo.id,
+        t_unmat.id,
+      }))
+      assert(res.strategy == "common_prefix")
+      assert(#res.groups == 4)
+      assert(res.primary_lineage ~= nil)
+      assert(res.primary_lineage.strategy == "common_prefix")
+      assert(res.primary_lineage.role == "primary")
+      assert(res.primary_lineage.common_ancestor_id == "r2_c")
+      assert(res.primary_lineage.common_prefix_length == 4)
+      assert(#res.secondary_groups == 3)
+      assert(res.secondary_groups[1].strategy == "common_prefix")
+      assert(res.secondary_groups[1].common_ancestor_id == "r1_a")
+      assert(res.secondary_groups[2].strategy == "handoff")
+      assert(res.secondary_groups[3].strategy == "handoff")
+    end)
+  end
+)
+
+test(
+  "group_lineage_sources breaks primary_lineage ties by source count then input order",
+  function()
+    local merge = require("pide.merge")
+
+    local tie_size = merge.group_lineage_sources({
+      {
+        key = "a1",
+        path = { msg_entry("p", nil, "user", "1"), msg_entry("pa", "p", "user", "a") },
+      },
+      {
+        key = "a2",
+        path = { msg_entry("p", nil, "user", "1"), msg_entry("pb", "p", "user", "b") },
+      },
+      {
+        key = "b1",
+        path = { msg_entry("q", nil, "user", "1"), msg_entry("qa", "q", "user", "a") },
+      },
+      {
+        key = "b2",
+        path = { msg_entry("q", nil, "user", "1"), msg_entry("qb", "q", "user", "b") },
+      },
+      {
+        key = "b3",
+        path = { msg_entry("q", nil, "user", "1"), msg_entry("qc", "q", "user", "c") },
+      },
+    })
+    assert(tie_size.primary_lineage.root_entry_id == "q")
+
+    local tie_order = merge.group_lineage_sources({
+      {
+        key = "a1",
+        path = { msg_entry("p", nil, "user", "1"), msg_entry("pa", "p", "user", "a") },
+      },
+      {
+        key = "a2",
+        path = { msg_entry("p", nil, "user", "1"), msg_entry("pb", "p", "user", "b") },
+      },
+      {
+        key = "b1",
+        path = { msg_entry("q", nil, "user", "1"), msg_entry("qa", "q", "user", "a") },
+      },
+      {
+        key = "b2",
+        path = { msg_entry("q", nil, "user", "1"), msg_entry("qb", "q", "user", "b") },
+      },
+    })
+    assert(tie_order.primary_lineage.root_entry_id == "p")
+  end
+)
+
+test("analyze_lineage falls back to handoff when no lineage group shares a prefix", function()
+  with_workspace("lineage-groups-handoff", function(ws)
+    local merge = require("pide.merge")
+    local thread = require("pide.thread")
+
+    local solo_file = write_session_jsonl(ws.root .. "/.pide/sessions/solo.jsonl", {
+      type = "session",
+      version = 3,
+      id = "solo",
+    }, {
+      msg_entry("r3", nil, "user", "unrelated"),
+    })
+
+    local t_solo =
+      assert(thread.create({ ws_id = ws.id, title = "Solo", session_file = solo_file }))
+    local t_unmat = assert(thread.create({ ws_id = ws.id, title = "Unmaterialized" }))
+
+    local handoff_only = assert(merge.analyze_lineage({ t_solo.id, t_unmat.id }))
+    assert(handoff_only.strategy == "handoff")
+    assert(handoff_only.primary_lineage == nil)
+    assert(#handoff_only.secondary_groups == 2)
+  end)
+end)
+
 for _, item in ipairs(tests) do
   local ok, err = pcall(item.fn)
   if not ok then
