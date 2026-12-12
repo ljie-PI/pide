@@ -36,6 +36,9 @@ local defaults = {
   background = {
     log_cap_bytes = 1048576,
   },
+  plans = {
+    auto_commit = true,
+  },
 }
 
 local current = vim.deepcopy(defaults)
@@ -121,6 +124,18 @@ local function validate_background(cfg)
   validate_positive_int("background.log_cap_bytes", cfg.log_cap_bytes, false)
 end
 
+local function validate_plans(cfg)
+  validate_section("plans", cfg)
+  if type(cfg.auto_commit) ~= "boolean" then
+    error(
+      string.format(
+        "pide.config: plans.auto_commit must be a boolean, got %s",
+        tostring(cfg.auto_commit)
+      )
+    )
+  end
+end
+
 ---@param command string|string[]|nil
 ---@return string[]
 function M.normalize_command(command)
@@ -145,6 +160,7 @@ function M.apply(opts)
   merged.agent.command = M.normalize_command(merged.agent.command)
   validate_subagents(merged.subagents)
   validate_background(merged.background)
+  validate_plans(merged.plans)
   -- Update in place so existing references such as `pide.config` stay in sync.
   for k in pairs(current) do
     current[k] = nil

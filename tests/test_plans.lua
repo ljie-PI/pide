@@ -1,12 +1,15 @@
 local tests_dir = vim.fn.fnamemodify(debug.getinfo(1, "S").source:gsub("^@", ""), ":p:h")
 local helpers = dofile(tests_dir .. "/helpers.lua")
 
+local background = require("pide.background")
 local comments = require("pide.comments")
+local config = require("pide.config")
 local keys = require("pide.keys")
 local menus = require("pide.menus")
 local subagents = require("pide.subagents")
 local thread = require("pide.thread")
 local ui = require("pide.ui")
+local util = require("pide.util")
 local workspace = require("pide.workspace")
 
 local function with_workspace(prefix, fn)
@@ -2750,6 +2753,773 @@ test("Thread winbar displays [Plan conflict] on rejection and clears after deliv
     end)
     vim.notify = orig_notify
     assert(ok, err)
+  end)
+end)
+
+test("step commit stages only attributed paths on a clean baseline and persists SHA", function()
+  helpers.with_workspace({
+    prefix = "step-commit-clean",
+    files = {
+      ["app.lua"] = { "return 1" },
+      ["old.lua"] = { "return 'remove'" },
+    },
+  }, function(ctx)
+    local ws, repo = ctx.ws, ctx.repo
+    local th = assert(thread.create({ ws_id = ws.id, title = "StepCommitClean" }))
+    assert(thread.set_plan(
+      th.id,
+      thread.new_plan({
+        goal = "Implement B3-3 step commits",
+        items = {
+          { id = "p1", title = "Add feature and remove legacy", status = "in_progress" },
+        },
+      })
+    ))
+
+    local baseline = assert(thread.begin_step_commit(th.id, "p1"))
+    local head_before = assert(baseline.head_sha)
+
+    local empty_res = assert(thread.commit_step(th.id, "p1"))
+    assert(empty_res.committed == false and empty_res.reason == "no_changes")
+
+    vim.fn.mkdir(repo .. "/sub", "p")
+    vim.fn.writefile({ "return 2" }, repo .. "/app.lua")
+    vim.fn.writefile({ "return 'new'" }, repo .. "/sub/feature.lua")
+    vim.fn.delete(repo .. "/old.lua")
+    assert(thread.record_step_write(th.id, "p1", "app.lua") == "app.lua")
+    assert(thread.record_step_write(th.id, "p1", "sub\\feature.lua") == "sub/feature.lua")
+    assert(thread.record_step_write(th.id, "p1", repo .. "/old.lua") == "old.lua")
+
+    local res = assert(
+      thread.commit_step(th.id, "p1", { message = "feat: implement step p1\r\n\r\ndetails" })
+    )
+    assert(res.committed == true)
+    assert(res.subject == "feat: implement step p1")
+    assert(res.sha ~= nil and res.sha ~= head_before)
+    assert(vim.deep_equal(res.files, { "app.lua", "old.lua", "sub/feature.lua" }))
+
+    local head_after = vim.trim(assert(util.run_git(repo, { "rev-parse", "HEAD" })))
+    assert(head_after == res.sha)
+
+    local committed_files = util.split_lines(
+      vim.trim(assert(util.run_git(repo, { "show", "--name-only", "--format=", "HEAD" })))
+    )
+    table.sort(committed_files)
+    assert(vim.deep_equal(committed_files, { "app.lua", "old.lua", "sub/feature.lua" }))
+
+    local status_after = vim.trim(assert(util.run_git(repo, { "status", "--porcelain=v1" })))
+    assert(status_after == "")
+
+    local steps = assert(thread.get_plan_steps(th.id, "p1"))
+    assert(#steps == 1 and steps[1].refs.commits[1] == res.sha)
+    assert(#th.step_commits == 1 and th.step_commits[1].sha == res.sha)
+
+    local saved_id, saved_sha = th.id, res.sha
+    ws.store:close()
+    helpers.reset_all_modules()
+
+    local ws2 = assert(workspace.open_default(repo, { silent = true }))
+    assert(thread.restore_workspace(ws2))
+    local restored_th = assert(thread.get(saved_id))
+    assert(#restored_th.step_commits == 1 and restored_th.step_commits[1].sha == saved_sha)
+    local restored_steps = assert(thread.get_plan_steps(saved_id, "p1"))
+    assert(restored_steps[1].refs.commits[1] == saved_sha)
+  end)
+end)
+
+test(
+  "step commit handles attributed delete+create rename without false post_check drift",
+  function()
+    helpers.with_workspace({
+      prefix = "step-commit-rename",
+      files = {
+        ["old_name.lua"] = { "local M = {}", "function M.run() return 42 end", "return M" },
+      },
+    }, function(ctx)
+      local ws, repo = ctx.ws, ctx.repo
+      local th = assert(thread.create({ ws_id = ws.id, title = "StepCommitRename" }))
+      local baseline = assert(thread.begin_step_commit(th.id, "p1"))
+
+      local content = vim.fn.readfile(repo .. "/old_name.lua")
+      vim.fn.delete(repo .. "/old_name.lua")
+      vim.fn.writefile(content, repo .. "/new_name.lua")
+      assert(thread.record_step_write(th.id, "p1", "old_name.lua") == "old_name.lua")
+      assert(thread.record_step_write(th.id, "p1", "new_name.lua") == "new_name.lua")
+
+      local res = assert(thread.commit_step(th.id, "p1", { message = "refactor: rename module" }))
+      assert(res.committed == true, tostring(res.message))
+      assert(res.sha ~= nil and res.sha ~= baseline.head_sha)
+      assert(vim.deep_equal(res.files, { "new_name.lua", "old_name.lua" }))
+
+      local status_after = vim.trim(assert(util.run_git(repo, { "status", "--porcelain=v1" })))
+      assert(status_after == "")
+    end)
+  end
+)
+
+test("step commit blocks when an active background task exists in the workspace", function()
+  with_workspace("step-commit-bg", function(ws, repo)
+    local th = assert(thread.create({ ws_id = ws.id, title = "BgBlocked" }))
+    local baseline = assert(thread.begin_step_commit(th.id, "p1"))
+    vim.fn.writefile({ "updated" }, repo .. "/app.lua")
+    assert(thread.record_step_write(th.id, "p1", "app.lua"))
+
+    local orig_bg = background.active_tasks
+    background.active_tasks = function(query_ws)
+      if query_ws == ws.id then
+        return { { task_id = "bg-1", status = "running" } }
+      end
+      return {}
+    end
+
+    local ok, err = pcall(function()
+      local busy, busy_reason = thread.workspace_busy(ws.id, { thread_id = th.id, step_id = "p1" })
+      assert(busy == true and busy_reason == "background_task")
+
+      local res = assert(thread.commit_step(th.id, "p1"))
+      assert(res.committed == false and res.reason == "background_task")
+      assert(res.message:find("bg-1", 1, true) ~= nil)
+      assert(vim.trim(assert(util.run_git(repo, { "rev-parse", "HEAD" }))) == baseline.head_sha)
+      assert(vim.trim(assert(util.run_git(repo, { "diff", "--cached", "--name-only" }))) == "")
+    end)
+    background.active_tasks = orig_bg
+    assert(ok, err)
+  end)
+end)
+
+test(
+  "step commit blocks on another active subagent run but allows the step's own bound run",
+  function()
+    with_workspace("step-commit-subagent", function(ws, repo)
+      local th = assert(thread.create({ ws_id = ws.id, title = "SubagentBlocked" }))
+      local baseline = assert(thread.begin_step_commit(th.id, "p1", { run_id = "run-self" }))
+      vim.fn.writefile({ "updated" }, repo .. "/app.lua")
+      assert(thread.record_step_write(th.id, "p1", "app.lua"))
+
+      local active_list = {
+        { run_id = "run-self", status = "running", execution_workspace_id = ws.id },
+        { run_id = "run-other", status = "running", execution_workspace_id = ws.id },
+      }
+      local orig_runs = subagents.active_runs
+      subagents.active_runs = function(query_ws)
+        if query_ws == ws.id then
+          return active_list
+        end
+        return {}
+      end
+
+      local ok, err = pcall(function()
+        local blocked = assert(thread.commit_step(th.id, "p1"))
+        assert(blocked.committed == false and blocked.reason == "subagent_run")
+        assert(blocked.message:find("run-other", 1, true) ~= nil)
+        assert(vim.trim(assert(util.run_git(repo, { "rev-parse", "HEAD" }))) == baseline.head_sha)
+
+        active_list = {
+          { run_id = "run-self", status = "running", execution_workspace_id = ws.id },
+        }
+        local allowed = assert(thread.commit_step(th.id, "p1", { message = "feat: own run" }))
+        assert(allowed.committed == true and allowed.sha ~= baseline.head_sha)
+      end)
+      subagents.active_runs = orig_runs
+      assert(ok, err)
+    end)
+  end
+)
+
+test("step commit blocks when another thread in the same workspace is active", function()
+  with_workspace("step-commit-thread", function(ws, repo)
+    local th1 = assert(thread.create({ ws_id = ws.id, title = "StepOwner" }))
+    local th2 = assert(thread.create({ ws_id = ws.id, title = "OtherRunning" }))
+    local baseline = assert(thread.begin_step_commit(th1.id, "p1"))
+
+    vim.fn.writefile({ "updated" }, repo .. "/app.lua")
+    assert(thread.record_step_write(th1.id, "p1", "app.lua"))
+
+    assert(thread.send(th2.id, "HOLD:busy-peer"))
+    assert(th2.status == "running")
+
+    local busy, busy_reason = thread.workspace_busy(ws.id, { thread_id = th1.id, step_id = "p1" })
+    assert(busy == true and busy_reason == "active_thread")
+
+    local res = assert(thread.commit_step(th1.id, "p1"))
+    assert(res.committed == false and res.reason == "active_thread")
+    assert(res.message:find(th2.id, 1, true) ~= nil)
+    assert(vim.trim(assert(util.run_git(repo, { "rev-parse", "HEAD" }))) == baseline.head_sha)
+    assert(vim.trim(assert(util.run_git(repo, { "diff", "--cached", "--name-only" }))) == "")
+
+    assert(thread.stop(th2.id))
+  end)
+end)
+
+test("step commit blocks on modified Neovim buffers and unattributed buffer edits", function()
+  helpers.with_workspace({
+    prefix = "step-commit-buf",
+    files = {
+      ["app.lua"] = { "return 1" },
+      ["notes.lua"] = { "return 'note'" },
+    },
+  }, function(ctx)
+    local ws, repo = ctx.ws, ctx.repo
+    local th = assert(thread.create({ ws_id = ws.id, title = "BufferEditGuard" }))
+
+    local opened = assert(workspace.open_file_safely(repo .. "/notes.lua"))
+    local baseline = assert(thread.begin_step_commit(th.id, "p1"))
+
+    vim.fn.writefile({ "return 2" }, repo .. "/app.lua")
+    assert(thread.record_step_write(th.id, "p1", "app.lua"))
+
+    vim.api.nvim_buf_set_lines(opened.buf, 0, -1, false, { "return 'unsaved user edit'" })
+    assert(vim.bo[opened.buf].modified == true)
+
+    local dirty_res = assert(thread.commit_step(th.id, "p1"))
+    assert(dirty_res.committed == false and dirty_res.reason == "user_edit")
+    assert(vim.trim(assert(util.run_git(repo, { "rev-parse", "HEAD" }))) == baseline.head_sha)
+
+    vim.api.nvim_buf_set_lines(opened.buf, 0, -1, false, { "return 'note'" })
+    vim.api.nvim_buf_call(opened.buf, function()
+      vim.cmd("silent write")
+    end)
+    assert(vim.bo[opened.buf].modified == false)
+
+    local tick_res = assert(thread.commit_step(th.id, "p1"))
+    assert(tick_res.committed == false and tick_res.reason == "user_edit")
+    assert(vim.trim(assert(util.run_git(repo, { "rev-parse", "HEAD" }))) == baseline.head_sha)
+    assert(vim.trim(assert(util.run_git(repo, { "diff", "--cached", "--name-only" }))) == "")
+  end)
+end)
+
+test(
+  "step commit refuses dirty baseline with pre-existing unstaged, staged, or untracked changes",
+  function()
+    helpers.with_workspace({
+      prefix = "step-commit-dirty-baseline",
+      files = {
+        ["app.lua"] = { "return 1" },
+        ["wip.lua"] = { "return 'base'" },
+      },
+    }, function(ctx)
+      local ws, repo = ctx.ws, ctx.repo
+      local th = assert(thread.create({ ws_id = ws.id, title = "DirtyBaselineGuard" }))
+
+      vim.fn.writefile({ "return 'unstaged'" }, repo .. "/wip.lua")
+      local b1 = assert(thread.begin_step_commit(th.id, "p1"))
+      vim.fn.writefile({ "return 2" }, repo .. "/app.lua")
+      assert(thread.record_step_write(th.id, "p1", "app.lua"))
+      local unstaged_res = assert(thread.commit_step(th.id, "p1"))
+      assert(unstaged_res.committed == false and unstaged_res.reason == "dirty_baseline")
+      assert(unstaged_res.message:find("wip.lua", 1, true) ~= nil)
+      assert(vim.trim(assert(util.run_git(repo, { "rev-parse", "HEAD" }))) == b1.head_sha)
+
+      assert(util.run_git(repo, { "add", "--", "wip.lua" }))
+      local b2 = assert(thread.begin_step_commit(th.id, "p2"))
+      assert(thread.record_step_write(th.id, "p2", "app.lua"))
+      local staged_res = assert(thread.commit_step(th.id, "p2"))
+      assert(staged_res.committed == false and staged_res.reason == "dirty_baseline")
+      assert(staged_res.message:find("wip.lua", 1, true) ~= nil)
+      assert(vim.trim(assert(util.run_git(repo, { "rev-parse", "HEAD" }))) == b2.head_sha)
+      assert(util.run_git(repo, { "reset", "-q", "HEAD", "--", "wip.lua" }))
+      assert(util.run_git(repo, { "checkout", "--", "wip.lua", "app.lua" }))
+
+      vim.fn.writefile({ "scratch" }, repo .. "/scratch.txt")
+      local b3 = assert(thread.begin_step_commit(th.id, "p3"))
+      vim.fn.writefile({ "return 3" }, repo .. "/app.lua")
+      assert(thread.record_step_write(th.id, "p3", "app.lua"))
+      local untracked_res = assert(thread.commit_step(th.id, "p3"))
+      assert(untracked_res.committed == false and untracked_res.reason == "dirty_baseline")
+      assert(untracked_res.message:find("scratch.txt", 1, true) ~= nil)
+      assert(vim.trim(assert(util.run_git(repo, { "rev-parse", "HEAD" }))) == b3.head_sha)
+    end)
+  end
+)
+
+test("step commit fails closed on unattributed workspace files", function()
+  with_workspace("step-commit-unattributed", function(ws, repo)
+    local th = assert(thread.create({ ws_id = ws.id, title = "UnattributedGuard" }))
+    local baseline = assert(thread.begin_step_commit(th.id, "p1"))
+
+    vim.fn.writefile({ "return 2" }, repo .. "/app.lua")
+    assert(thread.record_step_write(th.id, "p1", "app.lua"))
+    vim.fn.writefile({ "rogue" }, repo .. "/external.lua")
+
+    local unknown_res = assert(thread.commit_step(th.id, "p1"))
+    assert(unknown_res.committed == false and unknown_res.reason == "unknown_write_set")
+    assert(vim.deep_equal(unknown_res.unknown_paths, { "external.lua" }))
+    assert(unknown_res.message:find("external.lua", 1, true) ~= nil)
+    assert(vim.trim(assert(util.run_git(repo, { "rev-parse", "HEAD" }))) == baseline.head_sha)
+    assert(vim.trim(assert(util.run_git(repo, { "diff", "--cached", "--name-only" }))) == "")
+  end)
+end)
+
+test("step commit fails closed on pre-staged git index entries added during step", function()
+  helpers.with_workspace({
+    prefix = "step-commit-prestaged",
+    files = {
+      ["app.lua"] = { "return 1" },
+      ["other.lua"] = { "return 'base'" },
+    },
+  }, function(ctx)
+    local ws, repo = ctx.ws, ctx.repo
+    local th = assert(thread.create({ ws_id = ws.id, title = "PreStagedGuard" }))
+    local baseline = assert(thread.begin_step_commit(th.id, "p1"))
+
+    vim.fn.writefile({ "return 2" }, repo .. "/app.lua")
+    assert(thread.record_step_write(th.id, "p1", "app.lua"))
+    vim.fn.writefile({ "return 'staged'" }, repo .. "/other.lua")
+    assert(util.run_git(repo, { "add", "--", "other.lua" }))
+
+    local staged_res = assert(thread.commit_step(th.id, "p1"))
+    assert(staged_res.committed == false and staged_res.reason == "external_change")
+    assert(vim.trim(assert(util.run_git(repo, { "rev-parse", "HEAD" }))) == baseline.head_sha)
+    assert(
+      vim.trim(assert(util.run_git(repo, { "diff", "--cached", "--name-only" }))) == "other.lua"
+    )
+  end)
+end)
+
+test("step commit fails closed when unknown write is explicitly recorded", function()
+  with_workspace("step-commit-explicit-unknown", function(ws, repo)
+    local th = assert(thread.create({ ws_id = ws.id, title = "ExplicitUnknownGuard" }))
+    local baseline = assert(thread.begin_step_commit(th.id, "p1"))
+
+    vim.fn.writefile({ "return 2" }, repo .. "/app.lua")
+    assert(thread.record_step_write(th.id, "p1", "app.lua"))
+    assert(thread.record_step_unknown_write(th.id, "p1", "bash command executed"))
+
+    local tool_res = assert(thread.commit_step(th.id, "p1"))
+    assert(tool_res.committed == false and tool_res.reason == "unknown_write_set")
+    assert(tool_res.message:find("bash command executed", 1, true) ~= nil)
+    assert(vim.trim(assert(util.run_git(repo, { "rev-parse", "HEAD" }))) == baseline.head_sha)
+  end)
+end)
+
+test("step commit fails closed when HEAD drifts externally during step", function()
+  with_workspace("step-commit-head-drift", function(ws, repo)
+    local th = assert(thread.create({ ws_id = ws.id, title = "HeadDriftGuard" }))
+    assert(thread.begin_step_commit(th.id, "p1"))
+
+    vim.fn.writefile({ "return 2" }, repo .. "/app.lua")
+    assert(thread.record_step_write(th.id, "p1", "app.lua"))
+    vim.fn.writefile({ "external commit" }, repo .. "/side.txt")
+    assert(util.run_git(repo, { "add", "--", "side.txt" }))
+    assert(util.run_git(repo, { "commit", "-m", "external head advance" }))
+
+    local head_res = assert(thread.commit_step(th.id, "p1"))
+    assert(head_res.committed == false and head_res.reason == "external_change")
+    assert(head_res.message:find("HEAD moved", 1, true) ~= nil)
+  end)
+end)
+
+test("config rejects non-boolean plans.auto_commit", function()
+  local saved_cfg = vim.deepcopy(config.get())
+  local ok_bad = pcall(config.apply, { plans = { auto_commit = "yes" } })
+  config.apply(saved_cfg)
+  assert(not ok_bad, "non-boolean plans.auto_commit must be rejected")
+end)
+
+test("step commit refuses when plans.auto_commit is disabled globally or per-call", function()
+  with_workspace("step-commit-toggle", function(ws, repo)
+    local saved_cfg = vim.deepcopy(config.get())
+    local th = assert(thread.create({ ws_id = ws.id, title = "ToggleGuard" }))
+    local baseline = assert(thread.begin_step_commit(th.id, "p1"))
+    vim.fn.writefile({ "updated" }, repo .. "/app.lua")
+    assert(thread.record_step_write(th.id, "p1", "app.lua"))
+
+    local ok, err = pcall(function()
+      config.apply(vim.tbl_deep_extend("force", vim.deepcopy(saved_cfg), {
+        plans = { auto_commit = false },
+      }))
+      local global_off = assert(thread.commit_step(th.id, "p1"))
+      assert(global_off.committed == false and global_off.reason == "auto_commit_disabled")
+      assert(vim.trim(assert(util.run_git(repo, { "rev-parse", "HEAD" }))) == baseline.head_sha)
+
+      config.apply(vim.tbl_deep_extend("force", vim.deepcopy(saved_cfg), {
+        plans = { auto_commit = true },
+      }))
+      local per_call_off = assert(thread.commit_step(th.id, "p1", { auto_commit = false }))
+      assert(per_call_off.committed == false and per_call_off.reason == "auto_commit_disabled")
+      assert(vim.trim(assert(util.run_git(repo, { "rev-parse", "HEAD" }))) == baseline.head_sha)
+    end)
+    config.apply(saved_cfg)
+    assert(ok, err)
+  end)
+end)
+
+test("step commit refuses on read-only workspace", function()
+  with_workspace("step-commit-ro", function(ws, repo)
+    local th = assert(thread.create({ ws_id = ws.id, title = "ReadOnlyCommitGuard" }))
+    local baseline = assert(thread.begin_step_commit(th.id, "p1"))
+    vim.fn.writefile({ "updated" }, repo .. "/app.lua")
+    assert(thread.record_step_write(th.id, "p1", "app.lua"))
+
+    ws.store.read_only = true
+    local ro_res = assert(thread.commit_step(th.id, "p1"))
+    ws.store.read_only = false
+    assert(ro_res.committed == false and ro_res.reason == "read_only")
+    assert(vim.trim(assert(util.run_git(repo, { "rev-parse", "HEAD" }))) == baseline.head_sha)
+  end)
+end)
+
+test(
+  "step commit attributes real Pi RPC tool_execution_end via tool_call_id without path or args",
+  function()
+    with_workspace("step-commit-rpc-tool-call-id", function(ws, repo)
+      local end_events = {}
+      thread.on_event(function(ev)
+        if ev.type == "tool_execution_end" then
+          table.insert(end_events, ev)
+        end
+      end)
+
+      local th = assert(thread.create({ ws_id = ws.id, title = "RpcToolCallId" }))
+      local baseline = assert(thread.begin_step_commit(th.id, "p1"))
+
+      assert(thread.send(th.id, "EDIT_RPC:app.lua:written-via-real-rpc"))
+      assert(vim.wait(3000, function()
+        return th.status == "idle"
+      end))
+
+      assert(#end_events == 1)
+      assert(type(end_events[1].tool_call_id) == "string" and end_events[1].tool_call_id ~= "")
+      assert(end_events[1].args == nil)
+      assert(type(end_events[1].result) == "table" and end_events[1].result.path == nil)
+
+      local res = assert(thread.commit_step(th.id, "p1", { message = "feat: rpc attribution" }))
+      assert(res.committed == true, tostring(res.message))
+      assert(res.sha ~= nil and res.sha ~= baseline.head_sha)
+      assert(vim.deep_equal(res.files, { "app.lua" }))
+      assert(vim.trim(assert(util.run_git(repo, { "rev-parse", "HEAD" }))) == res.sha)
+    end)
+  end
+)
+
+test(
+  "step commit observes live tool events to attribute writes and fail closed on unknown tools",
+  function()
+    with_workspace("step-commit-live-tools", function(ws, repo)
+      local th = assert(thread.create({ ws_id = ws.id, title = "LiveToolCommit" }))
+      local baseline = assert(thread.begin_step_commit(th.id, "p1"))
+
+      assert(thread.send(th.id, "EDIT:app.lua:written-by-tool"))
+      assert(vim.wait(3000, function()
+        return th.status == "idle"
+      end))
+
+      local ok_res = assert(thread.commit_step(th.id, "p1", { message = "feat: live tool write" }))
+      assert(ok_res.committed == true and ok_res.sha ~= baseline.head_sha)
+      assert(vim.deep_equal(ok_res.files, { "app.lua" }))
+
+      local b2 = assert(thread.begin_step_commit(th.id, "p2"))
+      assert(thread.send(th.id, "SUBAGENT:unknown-side-effects"))
+      assert(vim.wait(3000, function()
+        return th.status == "idle"
+      end))
+
+      local fail_res = assert(thread.commit_step(th.id, "p2"))
+      assert(fail_res.committed == false and fail_res.reason == "unknown_write_set")
+      assert(fail_res.message:find("subagent", 1, true) ~= nil)
+      assert(vim.trim(assert(util.run_git(repo, { "rev-parse", "HEAD" }))) == b2.head_sha)
+    end)
+  end
+)
+
+test(
+  "plan lifecycle captures baseline, auto-commits on done, and stores PR report on completion",
+  function()
+    helpers.with_workspace({
+      prefix = "step-commit-lifecycle",
+      files = {
+        ["a.lua"] = { "return 1" },
+        ["b.lua"] = { "return 1" },
+      },
+    }, function(ctx)
+      local ws, repo = ctx.ws, ctx.repo
+      local committed_events, refused_events, report_events = {}, {}, {}
+      thread.on_event(function(ev)
+        if ev.type == "step_committed" then
+          table.insert(committed_events, ev)
+        elseif ev.type == "step_commit_refused" then
+          table.insert(refused_events, ev)
+        elseif ev.type == "plan_pr_report_ready" then
+          table.insert(report_events, ev)
+        end
+      end)
+
+      local th = assert(thread.create({ ws_id = ws.id, title = "LifecyclePlan" }))
+      local head_initial = vim.trim(assert(util.run_git(repo, { "rev-parse", "HEAD" })))
+
+      local p1 = assert(thread.set_plan(
+        th.id,
+        thread.new_plan({
+          goal = "End-to-end plan lifecycle",
+          items = {
+            { id = "s1", title = "Implement step one", status = "in_progress" },
+            { id = "s2", title = "Implement step two", status = "pending", blocked_by = { "s1" } },
+          },
+        })
+      ))
+      assert(thread.get_plan_pr_report(th.id) == nil)
+
+      vim.fn.writefile({ "return 2" }, repo .. "/a.lua")
+      assert(thread.record_step_write(th.id, "s1", "a.lua") == "a.lua")
+      local done1 = assert(thread.record_plan_step(th.id, "s1", {
+        status = "done",
+        summary = "Finished step one",
+        commit_subject = "feat: step one",
+        verification = { command = "make test", result = "passed", ok = true },
+      }, { item_status = "done", expected_revision = p1.revision }))
+      assert(#committed_events == 1 and committed_events[1].step_id == "s1")
+      local sha1 = committed_events[1].sha
+      assert(sha1 ~= nil and sha1 ~= head_initial)
+      assert(done1.refs and done1.refs.commits and done1.refs.commits[1] == sha1)
+      assert(vim.trim(assert(util.run_git(repo, { "rev-parse", "HEAD" }))) == sha1)
+      assert(thread.get_plan_pr_report(th.id) == nil)
+
+      local cur = assert(thread.get_plan(th.id))
+      cur.items[2].status = "in_progress"
+      assert(thread.set_plan(th.id, cur, { expected_revision = cur.revision }))
+
+      vim.fn.writefile({ "return 99" }, repo .. "/b.lua")
+      local done2 = assert(thread.record_plan_step(th.id, "s2", {
+        status = "done",
+        summary = "Finished step two without attribution",
+      }, { item_status = "done" }))
+      assert(done2.status == "done")
+      assert(#refused_events == 1 and refused_events[1].step_id == "s2")
+      assert(refused_events[1].reason == "unknown_write_set")
+      assert(vim.trim(assert(util.run_git(repo, { "rev-parse", "HEAD" }))) == sha1)
+
+      assert(#report_events == 1)
+      local stored_report = assert(thread.get_plan_pr_report(th.id))
+      assert(stored_report.completed == true)
+      assert(stored_report.counts.done == 2 and stored_report.counts.incomplete == 0)
+      assert(#stored_report.commits == 1 and stored_report.commits[1].sha == sha1)
+      assert(stored_report.summary:find("End-to-end plan lifecycle", 1, true) ~= nil)
+      assert(th.plan_pr_report ~= nil and th.plan_pr_report.completed == true)
+
+      local saved_id = th.id
+      ws.store:close()
+      helpers.reset_all_modules()
+
+      local ws2 = assert(workspace.open_default(repo, { silent = true }))
+      assert(thread.restore_workspace(ws2))
+      local restored_report = assert(thread.get_plan_pr_report(saved_id))
+      assert(restored_report.completed == true and restored_report.commits[1].sha == sha1)
+    end)
+  end
+)
+
+test("build_plan_pr_report generates PR-ready summary, changes, and test notes", function()
+  helpers.with_workspace({
+    prefix = "step-commit-report",
+    files = {
+      ["a.lua"] = { "return 1" },
+      ["b.lua"] = { "return 1" },
+    },
+  }, function(ctx)
+    local ws, repo = ctx.ws, ctx.repo
+    local th = assert(thread.create({ ws_id = ws.id, title = "ReportThread" }))
+    assert(thread.set_plan(
+      th.id,
+      thread.new_plan({
+        goal = "Deliver B3-3 step commit pipeline",
+        items = {
+          {
+            id = "s1",
+            title = "Add baseline capture",
+            completion = "unit tests pass",
+            status = "in_progress",
+          },
+          {
+            id = "s2",
+            title = "Add PR report builder",
+            completion = "markdown formatted",
+            status = "pending",
+            blocked_by = { "s1" },
+          },
+        },
+      })
+    ))
+
+    assert(thread.begin_step_commit(th.id, "s1"))
+    vim.fn.writefile({ "return 2" }, repo .. "/a.lua")
+    assert(thread.record_step_write(th.id, "s1", "a.lua"))
+    local c1 = assert(thread.commit_step(th.id, "s1", { message = "feat: baseline capture" }))
+    assert(c1.committed == true)
+    assert(thread.record_plan_step(th.id, "s1", {
+      status = "done",
+      summary = "Captured baseline snapshot and hashes",
+      verification = { command = "make test", result = "44/44 passed", ok = true },
+    }, { item_status = "done" }))
+
+    local req_res, req_err = thread.build_plan_pr_report(th.id, { require_complete = true })
+    assert(req_res == nil and req_err:find("incomplete", 1, true) ~= nil)
+
+    local partial = assert(thread.build_plan_pr_report(th.id))
+    assert(
+      partial.completed == false and partial.counts.done == 1 and partial.counts.incomplete == 1
+    )
+
+    assert(thread.begin_step_commit(th.id, "s2"))
+    vim.fn.writefile({ "return 2" }, repo .. "/b.lua")
+    assert(thread.record_step_write(th.id, "s2", "b.lua"))
+    local c2 = assert(thread.commit_step(th.id, "s2", { message = "feat: pr report builder" }))
+    assert(c2.committed == true)
+    assert(thread.record_plan_step(th.id, "s2", {
+      status = "done",
+      summary = "Formatted PR summary, changes, and test notes",
+      verification = { command = "make check", result = "0 warnings", ok = true },
+    }, { item_status = "done" }))
+
+    local report = assert(thread.build_plan_pr_report(th.id, { require_complete = true }))
+    assert(report.completed == true)
+    assert(report.counts.total == 2 and report.counts.done == 2 and report.counts.incomplete == 0)
+    assert(#report.commits == 2)
+    assert(vim.deep_equal(report.changed_files, { "a.lua", "b.lua" }))
+
+    assert(report.summary:find("Deliver B3-3 step commit pipeline", 1, true) ~= nil)
+    assert(report.summary:find(c1.short_sha, 1, true) ~= nil)
+    assert(report.summary:find(c2.short_sha, 1, true) ~= nil)
+
+    assert(report.changes:find("`a.lua`", 1, true) ~= nil)
+    assert(report.changes:find("`b.lua`", 1, true) ~= nil)
+    assert(report.changes:find("Add baseline capture", 1, true) ~= nil)
+    assert(report.changes:find("Add PR report builder", 1, true) ~= nil)
+
+    assert(report.tests:find("`make test` (passed): 44/44 passed", 1, true) ~= nil)
+    assert(report.tests:find("`make check` (passed): 0 warnings", 1, true) ~= nil)
+
+    assert(report.markdown:find("## Summary", 1, true) ~= nil)
+    assert(report.markdown:find("## Changes", 1, true) ~= nil)
+    assert(report.markdown:find("## Testing", 1, true) ~= nil)
+  end)
+end)
+
+test(
+  "step commit blocks when a transient concurrent actor runs mid-step or at step start",
+  function()
+    with_workspace("step-commit-transient-actor", function(ws, repo)
+      local th1 = assert(thread.create({ ws_id = ws.id, title = "StepOwner" }))
+      local th2 = assert(thread.create({ ws_id = ws.id, title = "TransientPeer" }))
+
+      local b1 = assert(thread.begin_step_commit(th1.id, "p1"))
+      assert(thread.send(th2.id, "quick transient peer turn"))
+      assert(vim.wait(3000, function()
+        return th2.status == "idle" and #th2.messages >= 2
+      end))
+      vim.fn.writefile({ "return 2" }, repo .. "/app.lua")
+      assert(thread.record_step_write(th1.id, "p1", "app.lua"))
+
+      local peer_res = assert(thread.commit_step(th1.id, "p1"))
+      assert(peer_res.committed == false and peer_res.reason == "active_thread")
+      assert(peer_res.message:find(th2.id, 1, true) ~= nil)
+      assert(vim.trim(assert(util.run_git(repo, { "rev-parse", "HEAD" }))) == b1.head_sha)
+      assert(util.run_git(repo, { "checkout", "--", "app.lua" }))
+
+      local b2 = assert(thread.begin_step_commit(th1.id, "p2"))
+      local sub_run = assert(subagents.spawn({
+        goal = "transient same-workspace check",
+        workspace = { mode = "current" },
+      }, { source_workspace_id = ws.id }))
+      assert(sub_run.execution_workspace_id == ws.id)
+      wait_run_terminal(sub_run.run_id)
+      assert(#subagents.active_runs(ws.id) == 0)
+
+      vim.fn.writefile({ "return 3" }, repo .. "/app.lua")
+      assert(thread.record_step_write(th1.id, "p2", "app.lua"))
+
+      local sub_res = assert(thread.commit_step(th1.id, "p2"))
+      assert(sub_res.committed == false and sub_res.reason == "subagent_run")
+      assert(sub_res.message:find(sub_run.run_id, 1, true) ~= nil)
+      assert(vim.trim(assert(util.run_git(repo, { "rev-parse", "HEAD" }))) == b2.head_sha)
+      assert(util.run_git(repo, { "checkout", "--", "app.lua" }))
+
+      assert(thread.send(th2.id, "HOLD:busy-at-step-start"))
+      assert(th2.status == "running")
+      local b3 = assert(thread.begin_step_commit(th1.id, "p3"))
+      assert(thread.stop(th2.id))
+      assert(th2.status == "idle")
+
+      vim.fn.writefile({ "return 4" }, repo .. "/app.lua")
+      assert(thread.record_step_write(th1.id, "p3", "app.lua"))
+
+      local start_res = assert(thread.commit_step(th1.id, "p3"))
+      assert(start_res.committed == false and start_res.reason == "active_thread")
+      assert(start_res.message:find(th2.id, 1, true) ~= nil)
+      assert(vim.trim(assert(util.run_git(repo, { "rev-parse", "HEAD" }))) == b3.head_sha)
+    end)
+  end
+)
+
+test(
+  "step commit rejects failed write tools and post-tool external modifications on attributed files",
+  function()
+    with_workspace("step-commit-post-tool-hash", function(ws, repo)
+      local th = assert(thread.create({ ws_id = ws.id, title = "PostToolHashGuard" }))
+
+      local b1 = assert(thread.begin_step_commit(th.id, "p1"))
+      assert(thread.send(th.id, "EDIT_FAIL:app.lua:partial-failed-write"))
+      assert(vim.wait(3000, function()
+        return th.status == "idle"
+      end))
+
+      local fail_res = assert(thread.commit_step(th.id, "p1"))
+      assert(fail_res.committed == false and fail_res.reason == "unknown_write_set")
+      assert(vim.deep_equal(fail_res.unknown_paths, { "app.lua" }))
+      assert(vim.trim(assert(util.run_git(repo, { "rev-parse", "HEAD" }))) == b1.head_sha)
+      assert(util.run_git(repo, { "checkout", "--", "app.lua" }))
+
+      local b2 = assert(thread.begin_step_commit(th.id, "p2"))
+      assert(thread.send(th.id, "EDIT_RPC:app.lua:agent-written"))
+      assert(vim.wait(3000, function()
+        return th.status == "idle"
+      end))
+
+      vim.fn.writefile({ "external-tamper" }, repo .. "/app.lua")
+      local ext_res = assert(thread.commit_step(th.id, "p2"))
+      assert(ext_res.committed == false and ext_res.reason == "external_modification_after_tool")
+      assert(ext_res.message:find("app.lua", 1, true) ~= nil)
+      assert(vim.trim(assert(util.run_git(repo, { "rev-parse", "HEAD" }))) == b2.head_sha)
+      assert(util.run_git(repo, { "checkout", "--", "app.lua" }))
+
+      local opened = assert(workspace.open_file_safely(repo .. "/app.lua"))
+      local b3 = assert(thread.begin_step_commit(th.id, "p3"))
+      assert(thread.send(th.id, "EDIT_RPC:app.lua:agent-v2"))
+      assert(vim.wait(3000, function()
+        return th.status == "idle"
+      end))
+
+      vim.api.nvim_buf_set_lines(opened.buf, 0, -1, false, { "agent-v2" })
+      vim.api.nvim_buf_call(opened.buf, function()
+        vim.cmd("silent write")
+      end)
+      local tick_res = assert(thread.commit_step(th.id, "p3"))
+      assert(tick_res.committed == false and tick_res.reason == "external_modification_after_tool")
+      assert(vim.trim(assert(util.run_git(repo, { "rev-parse", "HEAD" }))) == b3.head_sha)
+    end)
+  end
+)
+
+test("build_plan_pr_report does not mutate or persist when workspace.is_read_only", function()
+  with_workspace("step-commit-report-ro", function(ws, repo)
+    local th = assert(thread.create({ ws_id = ws.id, title = "ReadOnlyReportThread" }))
+    assert(thread.set_plan(
+      th.id,
+      thread.new_plan({
+        goal = "Verify read-only report guard",
+        items = { { id = "s1", title = "Pending step", status = "pending" } },
+      })
+    ))
+    assert(thread.get_plan_pr_report(th.id) == nil)
+    local raw_before = helpers.read_file(repo .. "/.pide/threads.json")
+
+    ws.read_only = true
+    local report, err = thread.build_plan_pr_report(th.id)
+    ws.read_only = false
+
+    assert(report ~= nil and err == nil)
+    assert(th.plan_pr_report == nil)
+    assert(thread.get_plan_pr_report(th.id) == nil)
+    assert(helpers.read_file(repo .. "/.pide/threads.json") == raw_before)
   end)
 end)
 

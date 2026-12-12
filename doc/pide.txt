@@ -318,6 +318,9 @@ Call `setup()` to initialize keymaps, hooks, and optional overrides: >lua
       background = {
         log_cap_bytes = 1048576,
       },
+      plans = {
+        auto_commit = true,
+      },
     })
 <
 `agent.command` accepts a string or string list (`--mode rpc` is added
@@ -339,7 +342,9 @@ inspected or stopped with `X`. Optional `max_turns`,
 number) cap per-run budgets (`nil` disables a cap), and
 `budget_summary_timeout_ms` sets the summary timeout in milliseconds after a
 budget cap is reached. `background.log_cap_bytes` sets the per-task retained
-log cap in bytes under `.pide/background/`.
+log cap in bytes under `.pide/background/`. `plans.auto_commit` enables or
+disables automatic per-step Git commits for Shared Plans (default `true`; set
+`false` to disable auto-commit globally).
 
 ==============================================================================
 STORAGE & WORKSPACES                                            *pide-storage*
