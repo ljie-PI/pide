@@ -32,6 +32,7 @@ local thread_status_provider = nil
 local active_tasks_provider = nil
 local tab_augroup_id = nil
 local event_emitter = util.new_emitter()
+local open_emitter = util.new_emitter()
 
 local function slugify(text)
   local slug = (text or ""):lower():gsub("[^a-z0-9]+", "-"):gsub("^%-+", ""):gsub("%-+$", "")
@@ -152,6 +153,7 @@ local function register_workspace(spec)
   }
   workspaces[record.id] = record
   table.insert(workspace_order, record.id)
+  open_emitter.emit(record)
   return record
 end
 
@@ -633,6 +635,12 @@ function M.on_event(fn)
   return event_emitter.on(fn)
 end
 
+---@param fn fun(ws: table)
+---@return fun() unsubscribe
+function M.on_open(fn)
+  return open_emitter.on(fn)
+end
+
 ---@param ws_id string
 ---@return table|nil
 function M.get(ws_id)
@@ -813,6 +821,7 @@ function M.reset()
   thread_status_provider = nil
   active_tasks_provider = nil
   event_emitter.clear()
+  open_emitter.clear()
 end
 
 return M

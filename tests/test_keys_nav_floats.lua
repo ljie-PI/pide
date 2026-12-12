@@ -472,6 +472,7 @@ test(
       "model",
       "attach_image",
       "plan",
+      "review_scope",
       "workspace_attach",
       "workspace_rename",
       "workspace_archive",
@@ -534,6 +535,7 @@ test(
       "model",
       "attach_image",
       "plan",
+      "review_scope",
       "workspace_attach",
       "workspace_rename",
       "workspace_archive",
@@ -548,7 +550,7 @@ test(
     )
 
     menus.reset()
-    assert(#menus.list_items() == 15, "reset must restore only the 15 default menu items")
+    assert(#menus.list_items() == 16, "reset must restore only the 16 default menu items")
   end
 )
 

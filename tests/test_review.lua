@@ -540,6 +540,486 @@ test("relocation skips fixed target_ref comments even when working-tree file cha
   end)
 end)
 
+test("ReviewRun and Finding persist to .pide/reviews.json and restore on restart", function()
+  with_workspace("rev-run-persist", function(ws1, repo, ctx)
+    local review = require("pide.review")
+
+    local sha_a = git(repo, "rev-parse", "HEAD")
+    vim.fn.writefile(
+      { "local a = 1", "local b = 20", "local c = 3", "return a + b + c" },
+      repo .. "/app.lua"
+    )
+    git(repo, "add", "app.lua")
+    git(repo, "commit", "-m", "commit B")
+    local sha_b = git(repo, "rev-parse", "HEAD")
+
+    local run = assert(review.create_review_run({
+      ws_id = ws1.id,
+      thread_id = "th-1",
+      run_id = "run-9",
+      requirement = {
+        kind = "issue",
+        ref = "#164",
+        path = "doc/plans/phase2.md",
+        revision = "r1",
+      },
+      scope = { kind = "refs", base_ref = sha_a, head_ref = sha_b },
+      axes = { standards = true, spec = true },
+    }))
+    assert(run.review_run_id == "revrun-1")
+    assert(run.ws_id == ws1.id and run.thread_id == "th-1" and run.run_id == "run-9")
+    assert(run.status == "running")
+    assert(run.requirement.kind == "issue" and run.requirement.ref == "#164")
+    assert(run.baseline.kind == "commit" and run.baseline.ref == sha_b)
+
+    local updated = assert(review.update_review_run(run.review_run_id, { status = "completed" }))
+    assert(updated.status == "completed" and updated.updated_at >= run.created_at)
+
+    local f1 = assert(review.add_finding(run.review_run_id, {
+      comment_id = "C-1",
+      file = "app.lua",
+      side = "modified",
+      range = { start_line = 2, end_line = 2 },
+      severity = "must_fix",
+      evidence = { kind = "file_line", ref = "app.lua:2", text = "local b = 20" },
+      summary = "Missing input guard",
+    }))
+    assert(f1.finding_id == "finding-1" and f1.review_run_id == run.review_run_id)
+    assert(f1.base_ref == sha_a and f1.target_ref == sha_b and f1.head_ref == sha_b)
+    assert(f1.severity == "must_fix" and f1.revision == sha_b)
+
+    local disk_raw = table.concat(vim.fn.readfile(repo .. "/.pide/reviews.json"), "\n")
+    local disk = vim.json.decode(disk_raw)
+    assert(disk.version == 1)
+    assert(disk.review_runs[run.review_run_id].status == "completed")
+    assert(disk.findings[f1.finding_id].summary == "Missing input guard")
+
+    ctx.restart()
+    local review2 = require("pide.review")
+    local workspace2 = require("pide.workspace")
+
+    local ws2 = assert(workspace2.open_default(repo, { silent = true }))
+    local auto_restored = assert(review2.get_review_run(run.review_run_id, ws2.id))
+    assert(auto_restored.ws_id == ws2.id and auto_restored.status == "completed")
+    assert(auto_restored.requirement.kind == "issue" and auto_restored.requirement.ref == "#164")
+    assert(auto_restored.baseline.kind == "commit" and auto_restored.baseline.ref == sha_b)
+
+    local restored, rerr = review2.restore_workspace(ws2)
+    assert(rerr == nil and #restored.review_runs == 1 and #restored.findings == 1)
+    assert(#review2.list_review_runs(ws2.id) == 1)
+
+    local restored_findings = review2.list_findings(run.review_run_id, ws2.id)
+    assert(#restored_findings == 1)
+    assert(restored_findings[1].finding_id == f1.finding_id)
+    assert(restored_findings[1].comment_id == "C-1")
+    assert(restored_findings[1].evidence.kind == "file_line")
+
+    local run2 = assert(review2.create_review_run({
+      ws_id = ws2.id,
+      thread_id = "th-2",
+      requirement = { kind = "dispatch", ref = "user prompt" },
+      scope = { kind = "commit", commit = sha_b },
+    }))
+    assert(run2.review_run_id == "revrun-2")
+  end)
+end)
+
+test("add_finding validates severity enum and required evidence", function()
+  with_workspace("rev-finding-valid", function(ws)
+    local review = require("pide.review")
+    local run = assert(review.create_review_run({
+      ws_id = ws.id,
+      thread_id = "th-1",
+      axes = { standards = true, spec = false },
+    }))
+
+    local bad_sev, sev_err = review.add_finding(run.review_run_id, {
+      file = "app.lua",
+      range = { start_line = 1, end_line = 1 },
+      severity = "blocker",
+      evidence = { kind = "file_line", ref = "app.lua:1" },
+      summary = "Invalid severity",
+    })
+    assert(bad_sev == nil and sev_err:find("must_fix", 1, true))
+
+    local no_ev, ev_err = review.add_finding(run.review_run_id, {
+      file = "app.lua",
+      range = { start_line = 1, end_line = 1 },
+      severity = "nit",
+      summary = "Missing evidence",
+    })
+    assert(no_ev == nil and ev_err:find("evidence", 1, true))
+  end)
+end)
+
+test("ReviewRun and Finding mutations reject read-only workspaces", function()
+  with_workspace("rev-run-readonly", function(ws)
+    local review = require("pide.review")
+    local run = assert(review.create_review_run({
+      ws_id = ws.id,
+      thread_id = "th-1",
+      axes = { standards = true, spec = false },
+    }))
+
+    ws.read_only = true
+    local ro_run, ro_err = review.create_review_run({
+      ws_id = ws.id,
+      thread_id = "th-2",
+      axes = { standards = true, spec = false },
+    })
+    assert(ro_run == nil and ro_err == "workspace is read-only")
+
+    local ro_upd, ro_upd_err =
+      review.update_review_run(run.review_run_id, { status = "cancelled" }, ws.id)
+    assert(ro_upd == nil and ro_upd_err == "workspace is read-only")
+
+    local ro_find, ro_find_err = review.add_finding(run.review_run_id, {
+      file = "app.lua",
+      range = { start_line = 1, end_line = 1 },
+      severity = "should_fix",
+      evidence = { kind = "spec_clause", ref = "PRD §7.2" },
+      summary = "Blocked by read-only",
+    }, ws.id)
+    assert(ro_find == nil and ro_find_err == "workspace is read-only")
+    ws.read_only = false
+  end)
+end)
+
+test(
+  "Spec-axis ReviewRun rejects missing or malformed requirement and allows Standards-only runs",
+  function()
+    with_workspace("rev-spec-guard", function(ws)
+      local review = require("pide.review")
+
+      local r_missing, err_missing = review.create_review_run({
+        ws_id = ws.id,
+        thread_id = "th-1",
+      })
+      assert(r_missing == nil and err_missing:find("Spec-axis review requires", 1, true))
+
+      local r_bad_kind, err_kind = review.create_review_run({
+        ws_id = ws.id,
+        thread_id = "th-1",
+        requirement = { kind = "notes", ref = "doc-1" },
+      })
+      assert(r_bad_kind == nil and err_kind:find("invalid kind", 1, true))
+
+      local r_empty_ref, err_ref = review.create_review_run({
+        ws_id = ws.id,
+        thread_id = "th-1",
+        requirement = { kind = "plan", ref = "   " },
+      })
+      assert(r_empty_ref == nil and err_ref:find("non-empty ref", 1, true))
+
+      local r_std_only, std_err = review.create_review_run({
+        ws_id = ws.id,
+        thread_id = "th-1",
+        axes = { standards = true, spec = false },
+      })
+      assert(r_std_only ~= nil, tostring(std_err))
+      assert(r_std_only.axes.standards == true and r_std_only.axes.spec == false)
+      assert(r_std_only.requirement == nil)
+
+      local r_enable_spec, enable_err = review.update_review_run(
+        r_std_only.review_run_id,
+        { axes = { standards = true, spec = true } },
+        ws.id
+      )
+      assert(r_enable_spec == nil and enable_err:find("Spec-axis review requires", 1, true))
+
+      local r_both_off, off_err = review.create_review_run({
+        ws_id = ws.id,
+        thread_id = "th-1",
+        axes = { standards = false, spec = false },
+      })
+      assert(r_both_off == nil and off_err:find("at least one review axis", 1, true))
+    end)
+  end
+)
+
+test(
+  "ReviewRun records commit baseline for ref-to-ref and Git snapshot commit for uncommitted",
+  function()
+    with_workspace("rev-baselines", function(ws, repo)
+      local review = require("pide.review")
+      local workspace = require("pide.workspace")
+
+      local sha_1 = git(repo, "rev-parse", "HEAD")
+      vim.fn.writefile(
+        { "local a = 1", "local b = 22", "local c = 3", "return a + b + c" },
+        repo .. "/app.lua"
+      )
+      git(repo, "add", "app.lua")
+      git(repo, "commit", "-m", "commit 2")
+      local sha_2 = git(repo, "rev-parse", "HEAD")
+
+      local ref_run = assert(review.create_review_run({
+        ws_id = ws.id,
+        thread_id = "th-1",
+        requirement = { kind = "task_spec", ref = "B2-8b" },
+        scope = { kind = "refs", base_ref = sha_1, head_ref = sha_2 },
+      }))
+      assert(ref_run.scope.head_ref == sha_2 and ref_run.scope.head_snapshot == nil)
+      assert(ref_run.baseline.kind == "commit" and ref_run.baseline.ref == sha_2)
+
+      vim.fn.writefile(
+        { "local a = 1", "local b = 99 -- wip", "local c = 3", "return a + b + c" },
+        repo .. "/app.lua"
+      )
+      local wip_run = assert(review.create_review_run({
+        ws_id = ws.id,
+        thread_id = "th-1",
+        axes = { standards = true, spec = false },
+        scope = { kind = "uncommitted" },
+      }))
+      local snap_1 = wip_run.scope.head_snapshot
+      assert(type(snap_1) == "string" and snap_1:match("^[0-9a-f]+$") and #snap_1 == 40)
+      assert(wip_run.baseline.kind == "snapshot" and wip_run.baseline.ref == snap_1)
+      assert(workspace.resolve_base_ref(repo, wip_run.baseline.ref) == snap_1)
+
+      local finding = assert(review.add_finding(wip_run.review_run_id, {
+        file = "app.lua",
+        range = { start_line = 2, end_line = 2 },
+        severity = "should_fix",
+        evidence = { kind = "file_line", ref = "app.lua:2" },
+        summary = "WIP baseline finding",
+      }))
+      assert(finding.head_ref == snap_1)
+      assert(workspace.resolve_base_ref(repo, finding.head_ref) == snap_1)
+
+      vim.fn.writefile({ "local extra = true" }, repo .. "/untracked.lua")
+      local refreshed =
+        assert(review.update_review_run(wip_run.review_run_id, { refresh_baseline = true }))
+      assert(refreshed.baseline.kind == "snapshot")
+      assert(refreshed.baseline.ref ~= snap_1)
+      assert(refreshed.scope.head_snapshot == refreshed.baseline.ref)
+      assert(workspace.resolve_base_ref(repo, refreshed.baseline.ref) == refreshed.baseline.ref)
+      assert(
+        git(repo, "rev-parse", refreshed.baseline.ref .. "^{tree}")
+          ~= git(repo, "rev-parse", snap_1 .. "^{tree}")
+      )
+    end)
+  end
+)
+
+test(
+  "uncommitted snapshot commit diffs only post-snapshot fixes without touching index or HEAD",
+  function()
+    with_workspace("rev-snap-diff", function(_, repo)
+      local review = require("pide.review")
+      local workspace = require("pide.workspace")
+
+      vim.fn.writefile({ "local staged = 1" }, repo .. "/staged.lua")
+      git(repo, "add", "staged.lua")
+      git(repo, "commit", "-m", "add staged.lua")
+
+      vim.fn.writefile({ "local staged = 2 -- pre-snap staged" }, repo .. "/staged.lua")
+      git(repo, "add", "staged.lua")
+      vim.fn.writefile(
+        { "local a = 1", "local pre_snap = true", "local c = 3", "return a + c" },
+        repo .. "/app.lua"
+      )
+
+      local head_before = git(repo, "rev-parse", "HEAD")
+      local status_before = git(repo, "status", "--porcelain=v1", "-uall")
+      local cached_before = git(repo, "diff", "--cached")
+      local index_before = assert(workspace.read_file(repo .. "/.git/index"))
+
+      local snap_sha = assert(review.compute_head_snapshot(repo))
+      assert(snap_sha:match("^[0-9a-f]+$") and #snap_sha == 40)
+      assert(workspace.resolve_base_ref(repo, snap_sha) == snap_sha)
+
+      assert(git(repo, "rev-parse", "HEAD") == head_before, "HEAD must stay untouched")
+      assert(
+        git(repo, "status", "--porcelain=v1", "-uall") == status_before,
+        "git status must stay untouched"
+      )
+      assert(git(repo, "diff", "--cached") == cached_before, "staged diff must stay untouched")
+      assert(
+        assert(workspace.read_file(repo .. "/.git/index")) == index_before,
+        ".git/index must stay byte-for-byte untouched"
+      )
+      assert(
+        git(repo, "show", snap_sha .. ":app.lua"):find("local pre_snap = true", 1, true),
+        "git show must read exact snapshotted tracked file content"
+      )
+      assert(git(repo, "diff", snap_sha) == "", "immediate diff against snapshot must be empty")
+
+      vim.fn.writefile({
+        "local a = 1",
+        "local pre_snap = true",
+        "local post_fix = 42",
+        "local c = 3",
+        "return a + c",
+      }, repo .. "/app.lua")
+
+      local post_diff = git(repo, "diff", snap_sha)
+      assert(
+        post_diff:find("+local post_fix = 42", 1, true),
+        "git diff <snap_sha> must include post-snapshot fix delta"
+      )
+      assert(
+        not post_diff:find("+local pre_snap = true", 1, true),
+        "git diff <snap_sha> must exclude pre-snapshot uncommitted change"
+      )
+      assert(
+        not post_diff:find("staged.lua", 1, true),
+        "git diff <snap_sha> must exclude untouched pre-snapshot staged file"
+      )
+
+      vim.fn.writefile({ "local note = 'before'" }, repo .. "/notes.lua")
+      local status_with_untracked = git(repo, "status", "--porcelain=v1", "-uall")
+      local index_with_untracked = assert(workspace.read_file(repo .. "/.git/index"))
+      local snap_with_untracked = assert(review.compute_head_snapshot(repo))
+
+      assert(
+        git(repo, "show", snap_with_untracked .. ":notes.lua") == "local note = 'before'",
+        "git show must read exact snapshotted untracked file content"
+      )
+      assert(
+        git(repo, "status", "--porcelain=v1", "-uall") == status_with_untracked,
+        "untracked file must remain untracked after snapshot"
+      )
+      assert(
+        assert(workspace.read_file(repo .. "/.git/index")) == index_with_untracked,
+        ".git/index must stay untouched when snapshotting untracked files"
+      )
+    end)
+  end
+)
+
+test(":PideReview parses scope arguments and file targets", function()
+  with_workspace("rev-scope-args", function(_, repo)
+    local review = require("pide.review")
+
+    local sha_a = git(repo, "rev-parse", "HEAD")
+    local default_branch = git(repo, "rev-parse", "--abbrev-ref", "HEAD")
+
+    git(repo, "checkout", "-b", "feat/scope-ui")
+    vim.fn.writefile(
+      { "local a = 1", "local b = 44 -- feat", "local c = 3", "return a + b + c" },
+      repo .. "/app.lua"
+    )
+    git(repo, "add", "app.lua")
+    git(repo, "commit", "-m", "feat change")
+    local sha_b = git(repo, "rev-parse", "HEAD")
+
+    review.set_columns_override(140)
+
+    vim.cmd("PideReview commit=" .. sha_b)
+    local snap_commit = assert(review.current())
+    assert(snap_commit.scope.kind == "commit")
+    assert(snap_commit.base_ref == sha_a and snap_commit.head_ref == sha_b)
+    review.close()
+
+    vim.cmd("PideReview branch=" .. default_branch)
+    local snap_branch = assert(review.current())
+    assert(snap_branch.scope.kind == "branch")
+    assert(snap_branch.base_ref == sha_a and snap_branch.head_ref == sha_b)
+    review.close()
+
+    vim.cmd("PideReview merge_base=" .. default_branch .. "..feat/scope-ui")
+    local snap_mb = assert(review.current())
+    assert(snap_mb.scope.kind == "merge_base")
+    assert(snap_mb.base_ref == sha_a and snap_mb.head_ref == sha_b)
+    review.close()
+
+    vim.cmd("PideReview refs=" .. sha_a .. ".." .. sha_b)
+    local snap_refs = assert(review.current())
+    assert(snap_refs.scope.kind == "refs")
+    assert(snap_refs.base_ref == sha_a and snap_refs.head_ref == sha_b)
+    review.close()
+
+    vim.fn.writefile(
+      { "local a = 1", "local b = 55 -- dirty", "local c = 3", "return a + b + c" },
+      repo .. "/app.lua"
+    )
+    vim.cmd("PideReview app.lua")
+    local snap_file = assert(review.current())
+    assert(snap_file.scope.kind == "uncommitted" and snap_file.head_ref == nil)
+    review.close()
+  end)
+end)
+
+test(":PideReviewScope picker selects preset and custom ref scopes", function()
+  with_workspace("rev-scope-picker", function(_, repo)
+    local review = require("pide.review")
+    local ui = require("pide.ui")
+
+    local sha_a = git(repo, "rev-parse", "HEAD")
+    vim.fn.writefile(
+      { "local a = 1", "local b = 44 -- feat", "local c = 3", "return a + b + c" },
+      repo .. "/app.lua"
+    )
+    git(repo, "add", "app.lua")
+    git(repo, "commit", "-m", "feat change")
+    local sha_b = git(repo, "rev-parse", "HEAD")
+
+    review.set_columns_override(140)
+
+    vim.cmd("PideReviewScope")
+    local picker = assert(ui.floats.active_floats()[1])
+    local picker_text = table.concat(vim.api.nvim_buf_get_lines(picker.buf, 0, -1, false), "\n")
+    assert(picker_text:find("Uncommitted changes", 1, true))
+    assert(picker_text:find("Latest commit", 1, true))
+    vim.api.nvim_feedkeys("c", "x", false)
+    local picked_commit = assert(review.current())
+    assert(picked_commit.scope.kind == "commit" and picked_commit.head_ref == sha_b)
+    review.close()
+
+    vim.cmd("PideReviewScope")
+    vim.api.nvim_feedkeys("r", "x", false)
+    local ref_input = assert(ui.floats.active_floats()[1])
+    vim.api.nvim_buf_set_lines(ref_input.buf, 0, -1, false, { sha_a .. ".." .. sha_b })
+    ref_input.submit()
+    local picked_refs = assert(review.current())
+    assert(
+      picked_refs.scope.kind == "refs"
+        and picked_refs.base_ref == sha_a
+        and picked_refs.head_ref == sha_b
+    )
+    review.close()
+  end)
+end)
+
+test("more menu registers and opens Review scope picker", function()
+  with_workspace("rev-scope-menu", function()
+    local menus = require("pide.menus")
+    local ui = require("pide.ui")
+
+    local menu_items = menus.list_items()
+    local has_review_scope = false
+    for _, item in ipairs(menu_items) do
+      if item.id == "review_scope" and item.label == "Review scope" then
+        has_review_scope = true
+        break
+      end
+    end
+    assert(has_review_scope, "more menu must register Review scope item")
+
+    local th = assert(ui.open_thread())
+    local more = assert(menus.open_more_menu(th.id))
+    local more_lines = vim.api.nvim_buf_get_lines(more.buf, 0, -1, false)
+    local scope_row = nil
+    for i, line in ipairs(more_lines) do
+      if line:find("Review scope", 1, true) then
+        scope_row = i
+        break
+      end
+    end
+    assert(scope_row ~= nil)
+    vim.api.nvim_win_set_cursor(more.win, { scope_row, 0 })
+    more.confirm()
+    local menu_picker = assert(ui.floats.active_floats()[1])
+    assert(
+      table
+        .concat(vim.api.nvim_buf_get_lines(menu_picker.buf, 0, -1, false), "\n")
+        :find("Uncommitted changes", 1, true)
+    )
+    menu_picker.close()
+  end)
+end)
+
 local ok_all = true
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)

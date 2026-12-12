@@ -59,9 +59,18 @@ vim.api.nvim_create_user_command("PideTab", function(command)
 end, { nargs = 1, desc = "Switch to Pide workspace tab by index" })
 
 vim.api.nvim_create_user_command("PideReview", function(command)
-  local file = vim.trim(command.args or "")
-  require("pide.review").open(file ~= "" and { file = file } or nil)
-end, { nargs = "?", desc = "Open uncommitted Diff review for active workspace" })
+  local review = require("pide.review")
+  local opts, err = review.parse_review_args(command.args)
+  if not opts then
+    require("pide.util").notify("PideReview: " .. tostring(err), vim.log.levels.WARN)
+    return
+  end
+  review.open(opts)
+end, { nargs = "*", desc = "Open Git diff review for active workspace (optional scope or file)" })
+
+vim.api.nvim_create_user_command("PideReviewScope", function()
+  require("pide.review").open_scope_picker()
+end, { desc = "Open review scope picker for active workspace" })
 
 vim.api.nvim_create_user_command("PideReviewClose", function()
   require("pide.review").close()

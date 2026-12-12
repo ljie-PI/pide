@@ -92,7 +92,9 @@ local function is_root_commit(root, commit_sha)
   return trimmed == commit_sha
 end
 
-local function resolve_default_branch(root)
+---@param root string
+---@return string|nil, string|nil
+function M.resolve_default_branch(root)
   for _, candidate in ipairs({ "main", "master" }) do
     local sha = resolve_commit_sha(root, candidate)
     if sha then
@@ -230,7 +232,7 @@ function M.resolve_scope(root, spec)
         return nil, target_err
       end
     else
-      branch_ref, target_sha = resolve_default_branch(root)
+      branch_ref, target_sha = M.resolve_default_branch(root)
       if not target_sha then
         return nil, "branch scope requires branch or base_ref"
       end

@@ -67,11 +67,18 @@ COMMANDS                                                      *pide-commands*
     Attach an image file (`png`, `jpg`/`jpeg`, `gif`, `webp`) to the active
     Thread draft, or open the image picker float when `[path]` is omitted.
 
-:PideReview [file]                                              *:PideReview*
-    Open uncommitted Git diff review for the active Workspace. Uses a wide
-    side-by-side `Base | Modified` layout (`indent-heuristic`, `inline:char`)
-    when effective code width is >= 78 columns, and a narrow single-column
-    `Base ⇄ Modified` layout below 78 columns.
+:PideReview [scope|file]                                        *:PideReview*
+    Open Git diff review for the active Workspace. Defaults to uncommitted
+    changes; accepts optional scope syntax (`uncommitted[=<base>]`,
+    `branch[=<ref>[..<head>]]`, `commit[=<ref>]`,
+    `merge_base=<base>[..<head>]`, `refs=<base>..<head>`) or a file path.
+    Uses a wide side-by-side `Base | Modified` layout (`indent-heuristic`,
+    `inline:char`) when effective code width is >= 78 columns, and a narrow
+    single-column `Base ⇄ Modified` layout below 78 columns.
+
+:PideReviewScope                                           *:PideReviewScope*
+    Open the floating review scope picker for the active Workspace (also
+    accessible via the Thread Actions `⋯` menu).
 
 :PideReviewToggleSide                                 *:PideReviewToggleSide*
     Toggle between `Base` and `Modified` sides in the active `:PideReview`.
@@ -278,6 +285,7 @@ Each Workspace stores state atomically under `<workspace>/.pide/`:
 
     .pide/threads.json    Persisted Thread metadata, queues, and lineage
     .pide/comments.json   Persisted `[C-<id>]` comments and relocation basis
+    .pide/reviews.json    Persisted ReviewRun records, baselines, and Findings
     .pide/lock            Single-writer PID lockfile
     .pide/sessions/       Pi JSONL session files
     .pide/artifacts/      Workspace metadata (e.g. Managed worktree info)

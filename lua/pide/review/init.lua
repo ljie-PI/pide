@@ -1,7 +1,9 @@
---- `:PideReview` Diff controller, file navigation, and Comment Dock integration.
+--- `:PideReview` Diff controller, ReviewRun/Finding facade, and Comment Dock integration.
 local comments = require("pide.comments")
 local review_diff = require("pide.review.diff")
 local review_refs = require("pide.review.refs")
+local review_run = require("pide.review.run")
+local review_scope_ui = require("pide.review.scope_ui")
 local review_session = require("pide.review.session")
 local ui = require("pide.ui")
 local util = require("pide.util")
@@ -29,6 +31,16 @@ M.resolve_scope = review_refs.resolve_scope
 M.discover_ref_changes = review_refs.discover_ref_changes
 M.open_blob_buf = review_refs.open_blob_buf
 M.EMPTY_TREE_SHA = review_refs.EMPTY_TREE_SHA
+
+M.SEVERITIES = review_run.SEVERITIES
+M.compute_head_snapshot = review_run.compute_head_snapshot
+M.create_review_run = review_run.create_review_run
+M.get_review_run = review_run.get_review_run
+M.list_review_runs = review_run.list_review_runs
+M.update_review_run = review_run.update_review_run
+M.add_finding = review_run.add_finding
+M.list_findings = review_run.list_findings
+M.restore_workspace = review_run.restore_workspace
 
 local function has_visible_review()
   for _, session in pairs(active_reviews) do
@@ -123,6 +135,9 @@ local function bind_listeners()
       for _, session in pairs(active_reviews) do
         session:handle_external_refresh(target, cur_tab)
       end
+    end),
+    workspace.on_open(function(ws)
+      review_run.restore_workspace(ws)
     end),
   })
   listeners_bound = true
@@ -518,6 +533,19 @@ function M.open_for_comment(c)
   return { win = target_win, buf = target_buf }, nil
 end
 
+M.parse_review_args = review_scope_ui.parse_review_args
+
+---@param opts? PideReviewScopePickerOpts
+---@return table|nil, string|nil
+function M.open_scope_picker(opts)
+  opts = opts or {}
+  local ws, ws_err = resolve_target_workspace(opts)
+  if not ws then
+    return nil, ws_err
+  end
+  return review_scope_ui.open_scope_picker(ws, opts, M.open)
+end
+
 -- Statusline `%@` click handlers receive `(minwid, clicks, button, mods)`; discard them.
 function M._toggle_side()
   M.toggle_side()
@@ -538,6 +566,9 @@ end
 function M.enable()
   ensure_hooks()
   bind_listeners()
+  for _, ws in ipairs(workspace.list()) do
+    review_run.restore_workspace(ws)
+  end
 end
 
 function M.reset()
@@ -553,6 +584,7 @@ function M.reset()
     session:teardown()
   end
   active_reviews = {}
+  review_run.reset()
   review_session.set_columns_override(nil)
   restore_diffopt_if_idle()
 end

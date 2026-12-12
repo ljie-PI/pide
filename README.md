@@ -9,7 +9,7 @@ A native agentic IDE inside Neovim 0.12+, powered by `pi --mode rpc`.
 - **Workspaces**: Open a Git repository as a Workspace or spin up isolated Managed Workspaces (`git worktree`), each in its own `:tcd`-isolated Tabpage (`gt` / `gT`).
 - **Dual-Buffer Threads**: Read-only Markdown transcript stacked above an editable composer, sharing a flat per-workspace tabline with your code buffers.
 - **Anchored Code & Diff Comments**: Attach multi-turn `[C-<id>]` comments to files or diff hunks, batch-send them to a Thread, and track replies, resolution, and shifted lines as code changes.
-- **Uncommitted Diff Review (`:PideReview`)**: Side-by-side or single-column diff review (adapts automatically to window width) with integrated comment anchoring.
+- **Diff Review (`:PideReview`, `:PideReviewScope`)**: Side-by-side or single-column diff review (adapts automatically to window width) for uncommitted changes, branches, commits, merge-bases, or explicit ref ranges, with integrated comment anchoring.
 - **Fork & Handoff Merge**: Fork a Thread from its current or any historical node into an independent session, inspect lineage in the Thread Tree (`<leader>at`), or synthesize multiple Threads into a new Handoff Thread (`<leader>am`).
 
 ## Requirements
@@ -73,7 +73,8 @@ workspace.switch(ws.id)
 | --- | --- |
 | `:PideSend[!] [--steer\|--interrupt] [text]` | Send composer draft (or inline `[text]`) to the active Thread; `!` or `--interrupt` aborts and re-prompts; `--steer` steers a running turn. Also saves an active Comment or Merge summary editor. |
 | `:PideAttachImage [path]` | Attach an image file (`png`, `jpg`/`jpeg`, `gif`, `webp`) to the active Thread draft, or open the image picker when `[path]` is omitted. |
-| `:PideReview [file]` | Open uncommitted Git diff review for the active Workspace. |
+| `:PideReview [scope\|file]` | Open Git diff review for the active Workspace (defaults to uncommitted; accepts `branch=<ref>`, `commit=<ref>`, `merge_base=<base>..<head>`, `refs=<base>..<head>`, or `[file]`). |
+| `:PideReviewScope` | Open the floating review scope picker for the active Workspace (also available in the `⋯` actions menu). |
 | `:PideReviewToggleSide` | Toggle between `Base` and `Modified` sides in `:PideReview`. |
 | `:PideReviewClose` | Close `:PideReview` and restore the previous view. |
 | `:PidePlan` | Open editable Plan view (`pide://plan/<id>`) for the active Thread. |

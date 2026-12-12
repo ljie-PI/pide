@@ -250,13 +250,18 @@ end
 
 ---@param cwd string
 ---@param args string[]
+---@param opts? { env?: table<string, string> }
 ---@return string|nil, string|nil
-function M.run_git(cwd, args)
+function M.run_git(cwd, args, opts)
   local cmd = { "git", "-C", cwd }
   for _, arg in ipairs(args) do
     table.insert(cmd, arg)
   end
-  local res = vim.system(cmd, { text = true }):wait()
+  local sys_opts = { text = true }
+  if type(opts) == "table" and type(opts.env) == "table" then
+    sys_opts.env = opts.env
+  end
+  local res = vim.system(cmd, sys_opts):wait()
   if res.code ~= 0 then
     return nil, vim.trim(res.stderr or res.stdout or "git command failed")
   end
