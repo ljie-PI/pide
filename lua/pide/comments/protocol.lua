@@ -149,8 +149,10 @@ function M.format_batch_prompt(comment_list, target_thread)
       end
     end
 
-    -- Follow-ups targeting the original Thread omit prior messages[] already in that Thread.
-    if is_follow_up and not same_thread and type(c.messages) == "table" and #c.messages > 0 then
+    -- Follow-ups targeting the original Thread omit prior messages[] already in that Thread,
+    -- except reviewer findings whose initial agent message originated in a separate reviewer run.
+    local include_prior = is_follow_up and (not same_thread or c.origin == "reviewer")
+    if include_prior and type(c.messages) == "table" and #c.messages > 0 then
       table.insert(out, "Prior context:")
       for _, msg in ipairs(c.messages) do
         local who = msg.role == "agent" and "Agent" or "User"

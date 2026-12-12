@@ -75,7 +75,10 @@ COMMANDS                                                      *pide-commands*
     `merge_base=<base>[..<head>]`, `refs=<base>..<head>`) or a file path.
     Uses a wide side-by-side `Base | Modified` layout (`indent-heuristic`,
     `inline:char`) when effective code width is >= 78 columns, and a narrow
-    single-column `Base ⇄ Modified` layout below 78 columns.
+    single-column `Base ⇄ Modified` layout below 78 columns. Reviewer runs
+    (`require("pide.review").start_reviewer_run(...)`) evaluate both Standards
+    and Spec axes in one pass and land evidence-backed findings as pending
+    `[C-<id>]` comments ready for follow-up or resolution.
 
 :PideReviewScope                                           *:PideReviewScope*
     Open the floating review scope picker for the active Workspace (also

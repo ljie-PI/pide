@@ -4,9 +4,11 @@ local helpers = dofile(tests_dir .. "/helpers.lua")
 
 local git = helpers.git
 
-local function with_workspace(prefix, fn)
+local function with_workspace(prefix, rules_or_fn, maybe_fn)
+  local rules = type(rules_or_fn) == "table" and rules_or_fn or nil
+  local fn = type(rules_or_fn) == "function" and rules_or_fn or maybe_fn
   local orig_cwd = vim.fn.getcwd()
-  helpers.with_workspace({ prefix = prefix }, function(ctx)
+  helpers.with_workspace({ prefix = prefix, reply_rules = rules }, function(ctx)
     ctx.on_cleanup("clear columns override", function()
       require("pide.review").set_columns_override(nil)
     end)
@@ -18,6 +20,11 @@ local function with_workspace(prefix, fn)
     end
     fn(ctx.ws, ctx.repo, { run_dir = ctx.run_dir, restart = restart })
   end)
+end
+
+local function wait_for(pred, timeout_ms)
+  local ok = vim.wait(timeout_ms or 5000, pred, 20)
+  assert(ok, "wait_for timed out")
 end
 
 local tests = {}
@@ -1385,6 +1392,514 @@ test("read-only workspace guard prevents persisting finding dispatch records", f
     ws.read_only = false
   end)
 end)
+
+test("reviewer run rejects Spec-axis start without requirement source", function()
+  with_workspace("rev-spec-guard", function(ws)
+    local review = require("pide.review")
+    local subagents = require("pide.subagents")
+    local thread = require("pide.thread")
+
+    local parent_th = assert(thread.create({ ws_id = ws.id, title = "FeatureThread" }))
+    local blocked, block_err = review.start_reviewer_run({
+      ws_id = ws.id,
+      thread_id = parent_th.id,
+      silent = true,
+    })
+    assert(blocked == nil and block_err:find("Spec-axis review requires", 1, true))
+    assert(#subagents.list(ws.id) == 0)
+  end)
+end)
+
+test("single reviewer run covers Standards and Spec axes and lands findings", function()
+  local reviewer_payload = table.concat({
+    "Review complete.",
+    "```pide-review-findings",
+    vim.json.encode({
+      version = 1,
+      findings = {
+        {
+          axis = "standards",
+          severity = "should_fix",
+          file = "app.lua",
+          side = "modified",
+          range = { start_line = 2, end_line = 2 },
+          title = "Avoid magic constant",
+          summary = "Extract named constant for b",
+          evidence = { kind = "file_line", ref = "app.lua:2", text = "local b = 2" },
+        },
+        {
+          axis = "spec",
+          severity = "must_fix",
+          file = "helper.lua",
+          side = "modified",
+          range = { start_line = 3, end_line = 3 },
+          summary = "Missing nil guard required by #165",
+          evidence = { kind = "spec_clause", ref = "Issue #165 AC #2", text = "must guard nil" },
+          requirement_ref = "#165",
+        },
+        {
+          axis = "standards",
+          severity = "nit",
+          file = "app.lua",
+          range = { start_line = 1, end_line = 1 },
+          summary = "Unverified hunch without evidence",
+        },
+      },
+      observations = { "Might benefit from profiling later" },
+    }),
+    "```",
+  }, "\n")
+
+  with_workspace("rev-single-run", {
+    rules = {
+      { contains = "Axis 2: Spec", reply = reviewer_payload },
+    },
+  }, function(ws)
+    local comments = require("pide.comments")
+    local review = require("pide.review")
+    local subagents = require("pide.subagents")
+    local thread = require("pide.thread")
+
+    local parent_th = assert(thread.create({ ws_id = ws.id, title = "FeatureThread" }))
+
+    local started, start_err = review.start_reviewer_run({
+      ws_id = ws.id,
+      thread_id = parent_th.id,
+      requirement = { kind = "issue", ref = "#165", path = "doc/plans/phase2.md" },
+      requirement_text = "Verify single-run Standards+Spec review and evidence gate.",
+      silent = true,
+    })
+    assert(started ~= nil, tostring(start_err))
+    assert(started.run.role == "reviewer")
+    assert(vim.deep_equal(started.task_package.workspace, { mode = "worktree" }))
+    assert(started.run.execution_workspace_id ~= ws.id)
+    assert(started.run.workspace_resolution.effective_mode == "worktree")
+    assert(#subagents.list(ws.id) == 1)
+    assert(started.child_thread ~= nil and started.child_thread.origin == "subagent")
+    assert(started.child_thread.run_id == started.run.run_id)
+
+    local instr = started.task_package.instructions
+    assert(instr:find("## Axis 1: Standards", 1, true))
+    assert(instr:find("## Axis 2: Spec", 1, true))
+    assert(instr:find("#165", 1, true))
+    assert(instr:find("pide-review-findings", 1, true))
+
+    local rev_id = started.review_run.review_run_id
+    wait_for(function()
+      return review.get_reviewer_result(rev_id) ~= nil
+    end, 5000)
+
+    local res = assert(review.get_reviewer_result(rev_id))
+    assert(res.status == "completed", tostring(res.error))
+    assert(#res.findings == 2 and #res.comments == 2 and res.unverified_count == 2)
+    assert(review.get_review_run(rev_id, ws.id).status == "completed")
+
+    local saved_findings = review.list_findings(rev_id, ws.id)
+    assert(#saved_findings == 2)
+    assert(saved_findings[1].axis == "standards" and saved_findings[1].comment_id == "C-1")
+    assert(saved_findings[2].axis == "spec" and saved_findings[2].comment_id == "C-2")
+    assert(#comments.list(ws.id) == 2)
+  end)
+end)
+
+test(
+  "reviewer workspace defaults to worktree, honors overrides, and downgrades on dirty tree",
+  function()
+    local empty_payload = '```pide-review-findings\n{"version":1,"findings":[]}\n```'
+    with_workspace("rev-workspace-mode", {
+      rules = {
+        { contains = "Axis 2: Spec", reply = empty_payload },
+      },
+    }, function(ws, repo)
+      local review = require("pide.review")
+      local thread = require("pide.thread")
+
+      local parent_th = assert(thread.create({ ws_id = ws.id, title = "WorkspaceModeThread" }))
+      local rev_run = assert(review.create_review_run({
+        ws_id = ws.id,
+        thread_id = parent_th.id,
+        requirement = { kind = "issue", ref = "#165" },
+      }))
+
+      local default_pkg = review.build_reviewer_task_package(rev_run)
+      assert(vim.deep_equal(default_pkg.workspace, { mode = "worktree" }))
+
+      local explicit_ws_pkg = review.build_reviewer_task_package(rev_run, {
+        workspace = { mode = "current", ws_id = ws.id },
+      })
+      assert(vim.deep_equal(explicit_ws_pkg.workspace, { mode = "current", ws_id = ws.id }))
+
+      local same_exec_pkg = review.build_reviewer_task_package(rev_run, {
+        execution_workspace_id = ws.id,
+      })
+      assert(vim.deep_equal(same_exec_pkg.workspace, { mode = "current", ws_id = ws.id }))
+
+      local other_exec_pkg = review.build_reviewer_task_package(rev_run, {
+        execution_workspace_id = "ws-other",
+      })
+      assert(vim.deep_equal(other_exec_pkg.workspace, { mode = "worktree", ws_id = "ws-other" }))
+
+      vim.fn.writefile({ "local dirty = true" }, repo .. "/app.lua")
+      local dirty_started, dirty_err = review.start_reviewer_run({
+        ws_id = ws.id,
+        thread_id = parent_th.id,
+        requirement = { kind = "dispatch", ref = "dirty-check" },
+        silent = true,
+      })
+      assert(dirty_started ~= nil, tostring(dirty_err))
+      assert(vim.deep_equal(dirty_started.task_package.workspace, { mode = "worktree" }))
+      assert(dirty_started.run.execution_workspace_id == ws.id)
+      assert(dirty_started.run.workspace_resolution.effective_mode == "current")
+      assert(dirty_started.run.workspace_resolution.downgraded == true)
+
+      local rev_id = dirty_started.review_run.review_run_id
+      wait_for(function()
+        return review.get_reviewer_result(rev_id) ~= nil
+      end, 5000)
+      assert(review.get_reviewer_result(rev_id).status == "completed")
+    end)
+  end
+)
+
+test("reviewer run fails cleanly when output misses structured findings block", function()
+  with_workspace("rev-malformed-output", {
+    rules = {
+      { contains = "MALFORMED_REVIEW_OUTPUT", reply = "No structured block here." },
+    },
+  }, function(ws)
+    local comments = require("pide.comments")
+    local review = require("pide.review")
+    local thread = require("pide.thread")
+
+    local parent_th = assert(thread.create({ ws_id = ws.id, title = "MalformedThread" }))
+    local bad_started = assert(review.start_reviewer_run({
+      ws_id = ws.id,
+      thread_id = parent_th.id,
+      requirement = { kind = "dispatch", ref = "MALFORMED_REVIEW_OUTPUT" },
+      silent = true,
+    }))
+    local bad_rev_id = bad_started.review_run.review_run_id
+    wait_for(function()
+      return review.get_reviewer_result(bad_rev_id) ~= nil
+    end, 5000)
+
+    local bad_res = assert(review.get_reviewer_result(bad_rev_id))
+    assert(
+      bad_res.status == "failed" and bad_res.error:find("missing pide-review-findings", 1, true)
+    )
+    assert(review.get_review_run(bad_rev_id, ws.id).status == "failed")
+    assert(#review.list_findings(bad_rev_id, ws.id) == 0)
+    assert(#comments.list(ws.id) == 0)
+  end)
+end)
+
+test("reviewer evidence gate drops unverified observations and never creates comments", function()
+  with_workspace("rev-evidence-gate", function(ws)
+    local comments = require("pide.comments")
+    local review = require("pide.review")
+    local thread = require("pide.thread")
+
+    local th = assert(thread.create({ ws_id = ws.id, title = "GateThread" }))
+    local rev_run = assert(review.create_review_run({
+      ws_id = ws.id,
+      thread_id = th.id,
+      requirement = { kind = "issue", ref = "#165" },
+    }))
+
+    local raw_output = table.concat({
+      "```json pide-review-findings",
+      vim.json.encode({
+        version = 1,
+        findings = {
+          {
+            axis = "standards",
+            severity = "P0",
+            path = "app.lua",
+            line_start = 2,
+            line_end = 2,
+            message = "Verified file_line finding",
+            evidence = { kind = "file_line", ref = "app.lua:2", text = "local b = 2" },
+          },
+          {
+            axis = "spec",
+            severity = "P1",
+            file = "helper.lua",
+            range = { start_line = 2, end_line = 4 },
+            summary = "Verified command_output finding",
+            evidence = { kind = "command_output", ref = "make test", text = "FAIL helper.lua:3" },
+          },
+          {
+            axis = "standards",
+            severity = "P2",
+            file = "app.lua",
+            range = { start_line = 1, end_line = 1 },
+            summary = "Dropped: missing evidence",
+          },
+          {
+            axis = "spec",
+            severity = "must_fix",
+            file = "app.lua",
+            range = { start_line = 1, end_line = 1 },
+            summary = "Dropped: placeholder evidence",
+            evidence = { kind = "spec_clause", ref = "TBD" },
+          },
+          {
+            axis = "standards",
+            severity = "should_fix",
+            file = "app.lua",
+            range = { start_line = 1, end_line = 1 },
+            summary = "Dropped: file_line without line number",
+            evidence = { kind = "file_line", ref = "app.lua" },
+          },
+          {
+            axis = "standards",
+            severity = "nit",
+            file = "app.lua",
+            range = { start_line = 1, end_line = 1 },
+            summary = "Dropped: vague prose string",
+            evidence = "looks suspicious",
+          },
+        },
+        observations = { "Follow-up idea with no proof" },
+      }),
+      "```",
+    }, "\n")
+
+    local parsed, perr = review.parse_reviewer_output(raw_output, {
+      axes = rev_run.axes,
+      ws_root = ws.root,
+    })
+    assert(parsed ~= nil, tostring(perr))
+    assert(#parsed.findings == 2)
+    assert(
+      parsed.findings[1].severity == "must_fix" and parsed.findings[2].severity == "should_fix"
+    )
+    assert(parsed.unverified_count == 5 and #parsed.dropped_observations == 5)
+
+    local landed, lerr = review.land_findings(rev_run.review_run_id, parsed, { ws_id = ws.id })
+    assert(landed ~= nil, tostring(lerr))
+    assert(#landed.findings == 2 and #landed.comments == 2 and landed.unverified_count == 5)
+    assert(#review.list_findings(rev_run.review_run_id, ws.id) == 2)
+    assert(#comments.list(ws.id) == 2)
+  end)
+end)
+
+test("parse_reviewer_output rejects duplicate fences and malformed JSON", function()
+  local review = require("pide.review")
+
+  local dup_out =
+    '```pide-review-findings\n{"findings":[]}\n```\n```pide-review-findings\n{"findings":[]}\n```'
+  local dup_parsed, dup_err = review.parse_reviewer_output(dup_out)
+  assert(dup_parsed == nil and dup_err:find("multiple pide-review-findings", 1, true))
+
+  local bad_json, json_err =
+    review.parse_reviewer_output("```pide-review-findings\n{not-json}\n```")
+  assert(bad_json == nil and json_err:find("invalid pide-review-findings JSON", 1, true))
+end)
+
+test("land_findings rejects read-only workspace", function()
+  with_workspace("rev-land-readonly", function(ws)
+    local comments = require("pide.comments")
+    local review = require("pide.review")
+    local thread = require("pide.thread")
+
+    local th = assert(thread.create({ ws_id = ws.id, title = "ReadOnlyThread" }))
+    local rev_run = assert(review.create_review_run({
+      ws_id = ws.id,
+      thread_id = th.id,
+      requirement = { kind = "issue", ref = "#165" },
+    }))
+
+    ws.read_only = true
+    local ro_land, ro_err = review.land_findings(rev_run.review_run_id, {
+      {
+        axis = "standards",
+        severity = "should_fix",
+        file = "app.lua",
+        range = { start_line = 1, end_line = 1 },
+        summary = "Verified finding blocked on read-only workspace",
+        evidence = { kind = "file_line", ref = "app.lua:1", text = "local a = 1" },
+      },
+    }, { ws_id = ws.id })
+    ws.read_only = false
+
+    assert(ro_land == nil and ro_err == "workspace is read-only")
+    assert(#review.list_findings(rev_run.review_run_id, ws.id) == 0)
+    assert(#comments.list(ws.id) == 0)
+  end)
+end)
+
+test("landed reviewer finding comments match D15 fields and add no new comment status", function()
+  with_workspace("rev-finding-comment", function(ws1, repo, ctx)
+    local comments = require("pide.comments")
+    local review = require("pide.review")
+    local thread = require("pide.thread")
+    local workspace = require("pide.workspace")
+
+    local sha_a = git(repo, "rev-parse", "HEAD")
+    vim.fn.writefile(
+      { "local a = 1", "local b = 42 -- reviewed", "local c = 3", "return a + b + c" },
+      repo .. "/app.lua"
+    )
+    git(repo, "add", "app.lua")
+    git(repo, "commit", "-m", "commit B")
+    local sha_b = git(repo, "rev-parse", "HEAD")
+
+    local th = assert(thread.create({ ws_id = ws1.id, title = "OriginThread" }))
+    local rev_run = assert(review.create_review_run({
+      ws_id = ws1.id,
+      thread_id = th.id,
+      run_id = "run-rev-1",
+      requirement = { kind = "issue", ref = "#165" },
+      scope = { kind = "refs", base_ref = sha_a, head_ref = sha_b },
+    }))
+
+    local landed = assert(review.land_findings(rev_run.review_run_id, {
+      {
+        axis = "spec",
+        severity = "must_fix",
+        file = "app.lua",
+        side = "modified",
+        range = { start_line = 2, end_line = 2 },
+        summary = "Constant 42 violates spec",
+        evidence = { kind = "file_line", ref = "app.lua:2", text = "local b = 42 -- reviewed" },
+        suggestion = "Use configured limit",
+      },
+    }, { ws_id = ws1.id }))
+
+    local c = assert(landed.comments[1])
+    assert(c.persisted == "sent")
+    assert(c.confirmation == "pending")
+    assert(#c.messages == 1 and c.messages[1].role == "agent")
+    assert(c.messages[1].text:find("Constant 42 violates spec", 1, true))
+    assert(c.messages[1].text:find("app.lua:2", 1, true))
+    assert(c.origin == "reviewer")
+    assert(c.draft_follow_up == nil)
+    assert(c.selected == false)
+    assert(comments.is_sendable(c) == false)
+    assert(c.target_thread_id == th.id and c.target_label == "OriginThread")
+    assert(c.review_run_id == rev_run.review_run_id)
+    assert(c.base_ref == sha_a and c.target_ref == sha_b and c.head_ref == sha_b)
+    assert(c.revision == sha_b and c.evidence.kind == "file_line")
+
+    local tamper, tamper_err = comments.edit_draft(c.id, "overwrite finding", ws1.id)
+    assert(tamper == nil and tamper_err ~= nil)
+
+    local bad_status, bad_err = comments.create_comment({
+      ws_id = ws1.id,
+      file = "app.lua",
+      start_line = 1,
+      end_line = 1,
+      text = "Invalid status",
+      persisted = "reviewer_finding",
+    })
+    assert(bad_status == nil and bad_err:find("invalid persisted status", 1, true))
+
+    ctx.restart()
+    local ws2 = assert(workspace.open_default(repo, { silent = true }))
+    local restored, rerr = comments.restore_workspace(ws2)
+    assert(rerr == nil and #restored == 1)
+    local rc = assert(comments.get(c.id, ws2.id))
+    assert(rc.persisted == "sent" and rc.confirmation == "pending")
+    assert(#rc.messages == 1 and rc.messages[1].role == "agent")
+    assert(rc.origin == "reviewer" and rc.draft_follow_up == nil and rc.selected == false)
+    assert(comments.is_sendable(rc) == false)
+    assert(rc.review_run_id == rev_run.review_run_id)
+  end)
+end)
+
+test(
+  "reviewer finding supports follow-up, send, and withdraw while preserving original finding",
+  function()
+    with_workspace("rev-finding-followup", {
+      rules = {
+        {
+          contains = "Constant 42 violates spec",
+          reply = "[C-1] Fixed constant 42 per reviewer finding.",
+        },
+      },
+    }, function(ws)
+      local comments = require("pide.comments")
+      local review = require("pide.review")
+      local thread = require("pide.thread")
+
+      local th = assert(thread.create({ ws_id = ws.id, title = "FixThread" }))
+      local rev_run = assert(review.create_review_run({
+        ws_id = ws.id,
+        thread_id = th.id,
+        requirement = { kind = "issue", ref = "#165" },
+      }))
+
+      local landed = assert(review.land_findings(rev_run.review_run_id, {
+        {
+          axis = "spec",
+          severity = "must_fix",
+          file = "app.lua",
+          side = "modified",
+          range = { start_line = 2, end_line = 2 },
+          summary = "Constant 42 violates spec",
+          evidence = { kind = "file_line", ref = "app.lua:2", text = "local b = 2" },
+        },
+      }, { ws_id = ws.id }))
+
+      local c = assert(landed.comments[1])
+      local orig_text = c.messages[1].text
+      assert(comments.is_sendable(c) == false)
+
+      local dock = assert(comments.open_dock())
+      local dock_text = helpers.buf_text(dock.buf)
+      assert(dock_text:find("Agent:", 1, true) and not dock_text:find("User:", 1, true))
+
+      assert(comments.set_follow_up(c.id, "Please fix this and add a guard", ws.id))
+      assert(c.draft_follow_up == "Please fix this and add a guard")
+      assert(c.selected == true and comments.is_sendable(c) == true)
+      assert(#c.messages == 1 and c.messages[1].text == orig_text)
+
+      assert(thread.send(th.id, "HOLD:busy"))
+      wait_for(function()
+        return th.status == "running"
+      end, 3000)
+
+      local sent = assert(comments.send_comments({
+        ws_id = ws.id,
+        comment_ids = { c.id },
+        target_thread_id = th.id,
+      }))
+      assert(sent.queued == true and sent.lane == "follow_up")
+      assert(#c.messages == 2 and c.messages[2].role == "user")
+      assert(c.draft_follow_up == nil and comments.runtime_status(ws.id, c.id) == "queued")
+
+      assert(thread.withdraw_queue_item(th.id, "follow_up", 1))
+      assert(c.persisted == "sent")
+      assert(c.confirmation == "pending")
+      assert(c.origin == "reviewer")
+      assert(#c.messages == 1)
+      assert(c.messages[1].role == "agent" and c.messages[1].text == orig_text)
+      assert(c.draft_follow_up == "Please fix this and add a guard")
+      assert(c.selected == true and comments.is_sendable(c) == true)
+      assert(comments.runtime_status(ws.id, c.id) == nil)
+
+      assert(thread.stop(th.id))
+      local resend = assert(comments.send_comments({
+        ws_id = ws.id,
+        comment_ids = { c.id },
+        target_thread_id = th.id,
+      }))
+      assert(resend.queued == false)
+      wait_for(function()
+        return #c.messages == 3 and c.confirmation == "pending"
+      end, 5000)
+      assert(c.messages[1].role == "agent" and c.messages[1].text == orig_text)
+      assert(
+        c.messages[2].role == "user" and c.messages[2].text == "Please fix this and add a guard"
+      )
+      assert(
+        c.messages[3].role == "agent"
+          and c.messages[3].text == "Fixed constant 42 per reviewer finding."
+      )
+    end)
+  end
+)
 
 local ok_all = true
 for _, t in ipairs(tests) do
