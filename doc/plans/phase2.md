@@ -287,7 +287,7 @@ subagents.on_event(fn)                -- → unsubscribe；fn(ev)
 ---@field role "worker"|"reviewer"
 ---@field status "queued"|"running"|"budget_summarizing"|"completed"|"failed"|"cancelled"|"budget_exhausted"
 ---@field partial boolean|nil
----@field reason string|nil               -- summarize_timeout / summarize_tool_call，其它定稿：B2-2
+---@field reason string|nil               -- budget_exhausted（partial=true）枚举："max_turns"|"max_wall_ms"|"max_tokens"|"max_cost_usd"|"summarize_timeout"|"summarize_steer_unconsumed"|"summarize_tool_call"；cancelled 为 "stopped"|"interrupted" 等；failed 为错误消息
 ---@field parent_thread_id string|nil
 ---@field child_thread_id string|nil      -- adopt 成功后写
 ---@field source_workspace_id string
@@ -310,6 +310,8 @@ subagents.on_event(fn)                -- → unsubscribe；fn(ev)
 父 workspace 的 `<ws>/.pide/runs-index.json`：`{ version = 1, runs = { [run_id] = { run_id, execution_workspace_id, parent_thread_id, status, dedupe_key, summary, updated_at } } }`。source 与 execution 是同一 workspace 时两个文件都写（索引可从完整记录重建）。
 
 写入约定：完整记录走执行 workspace store 的 `write_json("runs.json", …)`（同步、默认 fsync）；索引用 `write_json_debounced("runs-index.json", …)`；读改写在同一 store 上串行完成；只读 workspace 由 `Store` 的可写检查拒绝（返回 `read_only`）。
+
+预算默认值与 `partial` 原因枚举（B2-2 定稿）：`subagents.max_turns = nil`、`max_wall_ms = nil`、`max_tokens = nil`、`max_cost_usd = nil`（未配置即禁用该项），`budget_summary_timeout_ms = 30000`；`opts.budget` 覆写合并在 `config.get().subagents` 之上（传 `false` 可显式禁用配置项）。触顶总结完成或中止进入 `budget_exhausted`（`partial = true`）时，`reason` 固定取 `"max_turns"` / `"max_wall_ms"` / `"max_tokens"` / `"max_cost_usd"` / `"summarize_timeout"` / `"summarize_steer_unconsumed"` / `"summarize_tool_call"`。
 
 ### 4. `queue.system` 项与 `enqueue_system`（B2-3；thread 域唯一写入方）
 
@@ -547,7 +549,7 @@ buffer-local 键（现有键位已核实，新增键均未占用）：
 
 ### 本节未覆盖（由对应任务定稿并回写）
 
-`start_token` 取值来源（B2-4）、`foreground` 语义（B2-7）、reviewer 输出通道（B2-8）、预算默认值与 `partial` 原因枚举（B2-2）、超 `max_concurrency` 的排队策略（B2-5）、日志上限与轮转（B3-6）、用户编辑与外部变化的检测手段（B3-3）、PR 授权交互与提交/兜底（B3-4b）。
+`start_token` 取值来源（B2-4）、`foreground` 语义（B2-7）、reviewer 输出通道（B2-8）、超 `max_concurrency` 的排队策略（B2-5）、日志上限与轮转（B3-6）、用户编辑与外部变化的检测手段（B3-3）、PR 授权交互与提交/兜底（B3-4b）。
 
 ## 状态、所有权、并发、失败与恢复语义
 

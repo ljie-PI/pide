@@ -5,6 +5,7 @@
 --- ever exposes agent-facing dispatch tools to Pi, their names MUST avoid
 --- `subagent*`, `contact_supervisor`, `structured_output`, and `bg_wait`, because
 --- duplicate tool names collide with `pi-subagents` and cause Pi to refuse startup.
+local budget = require("pide.subagents.budget")
 local config = require("pide.config")
 local detect = require("pide.subagents.detect")
 local native = require("pide.subagents.native")
@@ -195,6 +196,7 @@ end
 function M.reset()
   M.stop_all()
   native.reset()
+  budget.reset()
   provider.reset()
   registry.reset()
   settings = nil

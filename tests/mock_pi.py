@@ -494,29 +494,120 @@ class MockPi:
             payload["error"] = error or "error"
         self.emit(payload)
 
-    def _resolve_scripted_reply(self, message):
-        if self.reply_rules:
-            try:
-                with open(self.reply_rules, "r", encoding="utf-8") as f:
-                    spec = json.load(f)
-            except FileNotFoundError:
-                return f"echo:{message}"
-            except (OSError, json.JSONDecodeError) as exc:
-                sys.stderr.write(
-                    f"mock_pi: invalid reply_rules {self.reply_rules}: {exc}\n"
-                )
-                sys.stderr.flush()
-                raise
+    def _load_reply_rules_spec(self):
+        if not self.reply_rules:
+            return None
+        try:
+            with open(self.reply_rules, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except FileNotFoundError:
+            return None
+        except (OSError, json.JSONDecodeError) as exc:
+            sys.stderr.write(
+                f"mock_pi: invalid reply_rules {self.reply_rules}: {exc}\n"
+            )
+            sys.stderr.flush()
+            raise
+
+    def _resolve_scripted_rule(self, message):
+        spec = self._load_reply_rules_spec()
+        if spec:
             for rule in spec.get("rules", []):
                 needle = rule.get("contains")
                 if needle is None or needle in message:
-                    delay_ms = rule.get("delay_ms")
-                    if delay_ms:
-                        self.abort_event.wait(delay_ms / 1000.0)
-                    return rule.get("reply", "")
+                    return rule
             if "default" in spec:
-                return spec["default"]
-        return f"echo:{message}"
+                return {"reply": spec["default"]}
+        return {"reply": f"echo:{message}"}
+
+    def _build_rule_usage(self, step):
+        if isinstance(step.get("usage"), dict):
+            return step["usage"]
+        if "tokens" in step or "cost" in step:
+            return {
+                "input": int(step.get("tokens", 0) or 0),
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "cost": {"total": float(step.get("cost", 0.0) or 0.0)},
+            }
+        return None
+
+    def _emit_scripted_step(self, step, emit_turn_start=False):
+        if emit_turn_start:
+            self.emit({"type": "turn_start"})
+        delay_ms = step.get("delay_ms")
+        if delay_ms:
+            self.abort_event.wait(delay_ms / 1000.0)
+            if self.abort_event.is_set():
+                return False
+        tc = step.get("tool_call")
+        if isinstance(tc, dict):
+            tool_name = tc.get("name", "read")
+            tool_path = tc.get("path", "")
+            self.emit(
+                {
+                    "type": "tool_execution_start",
+                    "toolName": tool_name,
+                    "args": {"path": tool_path},
+                }
+            )
+            tc_delay_ms = tc.get("delay_ms")
+            if tc_delay_ms:
+                self.abort_event.wait(tc_delay_ms / 1000.0)
+                if self.abort_event.is_set():
+                    return False
+            self.emit(
+                {
+                    "type": "tool_execution_end",
+                    "toolName": tool_name,
+                    "result": {"path": tool_path},
+                    "isError": False,
+                }
+            )
+        reply_text = step.get("reply", "")
+        step_usage = self._build_rule_usage(step)
+        self.emit({"type": "message_start", "message": {"role": "assistant", "content": []}})
+        self.emit(
+            {
+                "type": "message_update",
+                "assistantMessageEvent": {"type": "text_delta", "delta": reply_text},
+            }
+        )
+        with self.lock:
+            self._append_entry("assistant", reply_text, usage=step_usage)
+        self.emit(
+            {
+                "type": "message_end",
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": reply_text}],
+                    "usage": {"input": 10, "output": 5},
+                },
+            }
+        )
+        self.emit({"type": "turn_end"})
+        return True
+
+    def _finish_aborted(self):
+        with self.lock:
+            self.is_streaming = False
+        self.emit({"type": "aborted"})
+        self.emit({"type": "agent_end"})
+
+    def _finish_or_drain_queue(self):
+        next_item = None
+        with self.lock:
+            if self.queue_steering:
+                next_item = self.queue_steering.pop(0)
+            elif self.queue_follow_up:
+                next_item = self.queue_follow_up.pop(0)
+            else:
+                self.is_streaming = False
+        if next_item is not None and not self.abort_event.is_set():
+            self._run_turn(next_item["message"], next_item.get("images"))
+        else:
+            self.emit({"type": "agent_end"})
 
     @staticmethod
     def _strip_plan_snapshot(message):
@@ -551,10 +642,7 @@ class MockPi:
             self.emit({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "delta": f"spawned:{child.pid}"}})
             while not self.abort_event.is_set():
                 time.sleep(0.02)
-            with self.lock:
-                self.is_streaming = False
-            self.emit({"type": "aborted"})
-            self.emit({"type": "agent_end"})
+            self._finish_aborted()
             return
 
         if directive.startswith("HANG:"):
@@ -581,10 +669,7 @@ class MockPi:
             )
             while not self.abort_event.is_set():
                 time.sleep(0.02)
-            with self.lock:
-                self.is_streaming = False
-            self.emit({"type": "aborted"})
-            self.emit({"type": "agent_end"})
+            self._finish_aborted()
             return
 
         if directive.startswith("HOLD_ABORTED:"):
@@ -890,14 +975,30 @@ class MockPi:
                 }
             )
         else:
-            reply_text = self._resolve_scripted_reply(message)
-            self.emit({"type": "message_start", "message": {"role": "assistant", "content": []}})
-            self.emit(
-                {
-                    "type": "message_update",
-                    "assistantMessageEvent": {"type": "text_delta", "delta": reply_text},
-                }
-            )
+            rule = self._resolve_scripted_rule(message)
+            steps = rule.get("turns")
+            if isinstance(steps, list) and len(steps) > 0:
+                for idx, step in enumerate(steps):
+                    if self.abort_event.is_set() or not self._emit_scripted_step(
+                        step, emit_turn_start=(idx > 0)
+                    ):
+                        self._finish_aborted()
+                        return
+                    next_steer = None
+                    with self.lock:
+                        if self.queue_steering:
+                            next_steer = self.queue_steering.pop(0)
+                    if next_steer is not None and not self.abort_event.is_set():
+                        self._run_turn(next_steer["message"], next_steer.get("images"))
+                        return
+                self._finish_or_drain_queue()
+                return
+
+            if not self._emit_scripted_step(rule, emit_turn_start=False):
+                self._finish_aborted()
+                return
+            self._finish_or_drain_queue()
+            return
 
         with self.lock:
             self._append_entry("assistant", reply_text, usage=turn_usage)
@@ -914,19 +1015,7 @@ class MockPi:
         )
         self.emit({"type": "turn_end"})
 
-        next_item = None
-        with self.lock:
-            if self.queue_steering:
-                next_item = self.queue_steering.pop(0)
-            elif self.queue_follow_up:
-                next_item = self.queue_follow_up.pop(0)
-            else:
-                self.is_streaming = False
-
-        if next_item is not None and not self.abort_event.is_set():
-            self._run_turn(next_item["message"], next_item.get("images"))
-        else:
-            self.emit({"type": "agent_end"})
+        self._finish_or_drain_queue()
 
     def handle(self, req):
         req_id = req.get("id")
@@ -962,8 +1051,18 @@ class MockPi:
             msg, images = self._parse_message_request(req_id, cmd, req)
             if msg is None:
                 return
-            with self.lock:
-                self.queue_steering.append({"message": msg, "images": images})
+            spec = self._load_reply_rules_spec()
+            if spec and spec.get("fail_steer"):
+                self.respond(
+                    req_id,
+                    cmd,
+                    False,
+                    error=spec.get("fail_steer_error", "steer rejected"),
+                )
+                return
+            if not (spec and spec.get("ignore_steer")):
+                with self.lock:
+                    self.queue_steering.append({"message": msg, "images": images})
             self.respond(req_id, cmd, True)
         elif cmd == "follow_up":
             msg, images = self._parse_message_request(req_id, cmd, req)
