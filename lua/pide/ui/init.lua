@@ -156,6 +156,7 @@ M.open_thread_tree = thread_tree.open
 M.toggle_thread_tree = thread_tree.toggle
 M.open_plan_view = plan_view.open
 M.toggle_plan_view = plan_view.toggle
+M.open_plan_review = plan_view.open_review
 
 ---@param tab? integer
 ---@return table|nil

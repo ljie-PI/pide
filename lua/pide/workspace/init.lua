@@ -721,6 +721,10 @@ function M.find_workspace_for_path(abs_path)
   return best
 end
 
+local function is_plan_doc_rel_path(rel)
+  return type(rel) == "string" and rel:match("^%.pide/plans/.+%.md$") ~= nil
+end
+
 ---@class PideBufferContext
 ---@field ws table
 ---@field file string
@@ -789,8 +793,18 @@ function M.resolve_buffer_context(buf)
   end
 
   local side = vim.b[target_buf].pide_diff_side or "modified"
+  local explicit_source = vim.b[target_buf].pide_source_type
+  local valid_explicit = (
+    explicit_source == "plan"
+    or explicit_source == "diff"
+    or explicit_source == "file"
+  )
+      and explicit_source
+    or nil
   local source_type = vim.b[target_buf].pide_diff_source
-    or (vim.b[target_buf].pide_diff_side and "diff" or "file")
+    or valid_explicit
+    or (vim.b[target_buf].pide_diff_side and "diff" or nil)
+    or (is_plan_doc_rel_path(rel) and "plan" or "file")
   return {
     ws = ws,
     file = rel,

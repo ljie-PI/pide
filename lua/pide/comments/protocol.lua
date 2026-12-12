@@ -137,7 +137,11 @@ function M.format_batch_prompt(comment_list, target_thread)
         comment_format.format_range(c.range)
       )
     )
-    table.insert(out, string.format("Side: %s | Anchor: %s", side_desc, anchor_desc))
+    local meta_line = string.format("Side: %s | Anchor: %s", side_desc, anchor_desc)
+    if c.source_type == "plan" and type(c.doc_hash) == "string" and c.doc_hash ~= "" then
+      meta_line = meta_line .. " | DocHash: " .. c.doc_hash
+    end
+    table.insert(out, meta_line)
     if quote ~= "" then
       table.insert(out, "Quote:")
       for _, qline in ipairs(vim.split(quote, "\n", { plain = true })) do

@@ -1,4 +1,4 @@
---- Strict `<leader>a` 10-entry key boundary and no-timeout which-key guide state machine.
+--- Strict `<leader>a` 11-entry (10 with merged s/S) key boundary and no-timeout guide.
 local menus = require("pide.menus")
 local ui = require("pide.ui")
 local util = require("pide.util")
@@ -74,6 +74,13 @@ M.LEADER_ITEMS = {
     label = "Model & Thinking picker",
     run = function()
       menus.open_model_picker()
+    end,
+  },
+  {
+    key = "p",
+    label = "Open Plan doc for review",
+    run = function()
+      ui.open_plan_review()
     end,
   },
 }

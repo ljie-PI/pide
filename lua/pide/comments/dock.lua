@@ -354,6 +354,10 @@ local function action_open_comment(st)
     util.notify("Failed to open source file: " .. tostring(err), vim.log.levels.WARN)
     return
   end
+  if c.source_type == "plan" then
+    vim.b[opened.buf].pide_source_type = "plan"
+    vim.b[opened.buf].pide_ws_id = ws.id
+  end
   comment_float.open_view(c.id, { ws_id = c.workspace_id, origin_win = opened.win })
 end
 

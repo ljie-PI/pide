@@ -84,6 +84,11 @@ vim.api.nvim_create_user_command("PidePlan", function()
   require("pide.ui").open_plan_view()
 end, { desc = "Open editable Plan view for active Pide Thread" })
 
+vim.api.nvim_create_user_command("PidePlanReview", function(command)
+  local thread_id = vim.trim(command.args or "")
+  require("pide.ui").open_plan_review(thread_id ~= "" and { thread_id = thread_id } or nil)
+end, { nargs = "?", desc = "Load Plan doc into main workspace for review" })
+
 vim.api.nvim_create_user_command("PideWorkspaceAttach", function(command)
   require("pide.menus").workspace_attach(command.args)
 end, {
