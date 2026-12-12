@@ -262,6 +262,7 @@ subagents.spawn(task_package, opts)              -- opts: { parent_thread_id?, s
 subagents.spawn_fanout(task_packages, opts)      -- 逐条独立 spawn；mode == "worktree" 时剥离 execution_workspace_id / workspace.ws_id，每 run 分配独立 Managed worktree → run[]|nil, err|table[]|nil
 subagents.get(run_id)                            -- → run|nil
 subagents.set_child_thread_id(run_id, thread_id) -- → boolean, err（thread adopt 绑定或 D9 回滚写 nil）
+subagents.mark_orphaned(run_id)                  -- → boolean, err（D9：父 thread 缺失时标记 run.orphaned = true）
 subagents.list(ws_id)                            -- → run[]
 subagents.active_runs(ws_id)                     -- → run[]（B3-3 独占检查）
 subagents.status(run_id)                         -- → status|nil
@@ -321,6 +322,7 @@ subagents.format_leave_notice(runs?)             -- → string|nil；格式化�
 ---@field role "worker"|"reviewer"
 ---@field status "queued"|"running"|"budget_summarizing"|"completed"|"failed"|"cancelled"|"budget_exhausted"
 ---@field partial boolean|nil
+---@field orphaned boolean|nil            -- D9：父 thread 缺失未投递时置 true
 ---@field reason string|nil               -- budget_exhausted（partial=true）枚举："max_turns"|"max_wall_ms"|"max_tokens"|"max_cost_usd"|"summarize_timeout"|"summarize_steer_unconsumed"|"summarize_tool_call"；cancelled 为 "stopped"|"interrupted" 等；failed 为错误消息
 ---@field parent_thread_id string|nil
 ---@field child_thread_id string|nil      -- adopt 成功后写
@@ -380,6 +382,7 @@ thread.binding_for_thread(thread_id)     -- → run_id|nil, PideRunBindingInfo|n
 thread.binding_for_client(client)        -- → run_id|nil, PideRunBindingInfo|nil
 thread.stop_bound_run(thread_id, opts?)  -- → boolean, err；按 `run_binding` 或 `th.run_id` 定位关联 run，调用 `subagents.stop(run_id)` 并在无活跃 run 时明确提示
 thread.abort(thread_id)                  -- → { aborted: true }|nil, PideRunGateError|string|nil（取消当前 turn、不排空用户队列；run 活跃期间受命令门控）
+thread.extension_ui_response(thread_id, reply) -- reply: { value?: string, confirmed?: boolean, cancelled?: true } → boolean, PideRunGateError|string|nil（应答 `pending_ui_request` 并恢复 `running`，必要时重折未挂载 `queue.system` 更新；run 活跃期间受命令门控）
 thread.get_history_entries(thread_id)    -- → table[]|nil, err；离线读取指定 thread 当前分支的有序规范化消息（附最新 label，不启动 Pi；无 session 文件时回退 thread.messages）
 thread.adopt_run(run_id, opts)           -- opts: { parent_thread_id?, fork_entry_id?, entry_lineage?, title?, execution_workspace_id?, provider?, model?, thinking? } → thread|nil, err；创建子 thread（origin = "subagent"）并写 run_id
 thread.enqueue_system(thread_id, payload)
@@ -389,7 +392,7 @@ thread.workspace_busy(ws_id)             -- → boolean, reason|nil；reason ∈
 ```
 
 - 绑定表位于 `lua/pide/thread/run_binding.lua`，维护 `by_run` / `by_thread` / `by_client` 三张互斥内存索引表（以 `client.id` 或 client 引用为键），对外返回 `PideRunBindingInfo = { run_id, thread_id, client }` 快照；绑定时订阅 `client` 的 `on_exit` 事件，在 `unbind_run`、client 退出、`thread.reset()` 与重启对账时清理。
-- run 活跃期间由 `run_binding.gate` 门控用户写入入口：`send` 按模式路由到 `controller.prompt` / `steer` / `follow_up`，`withdraw_queue_item` / `abort` / `stop` / `interrupt` / `compact` / `set_model` / `set_thinking` 路由到 `controller` 同名处理器；未提供对应处理器时返回 `PideRunGateError = { code = "run_active", run_id, thread_id, command, message }`。
+- run 活跃期间由 `run_binding.gate` 门控用户写入入口：`send` 按模式路由到 `controller.prompt` / `steer` / `follow_up`，`extension_ui_response` / `withdraw_queue_item` / `abort` / `stop` / `interrupt` / `compact` / `set_model` / `set_thinking` 路由到 `controller` 同名处理器；未提供对应处理器时返回 `PideRunGateError = { code = "run_active", run_id, thread_id, command, message }`。
 - `workspace_busy` 只固定返回形状；用户编辑、外部进程变化与未知写集合的检测手段定稿：B3-3。
 
 ### 6. background 门面（rank 12）与 `background.json`（B3-6）

@@ -610,6 +610,16 @@ class MockPi:
             self.emit({"type": "agent_end"})
 
     @staticmethod
+    def _strip_system_envelope(message):
+        prefix = '<pide-system-updates version="1">\n'
+        closing = "\n</pide-system-updates>\n\n"
+        if message.startswith(prefix):
+            idx = message.find(closing)
+            if idx != -1:
+                return message[idx + len(closing) :]
+        return message
+
+    @staticmethod
     def _strip_plan_snapshot(message):
         if message.startswith("[Plan rev="):
             idx = message.find("\n\n")
@@ -618,7 +628,7 @@ class MockPi:
         return message
 
     def _directive_text(self, message):
-        stripped = self._strip_plan_snapshot(message)
+        stripped = self._strip_plan_snapshot(self._strip_system_envelope(message))
         if stripped.startswith("Role: "):
             for line in stripped.splitlines():
                 if line.startswith("Goal: "):
@@ -1063,6 +1073,10 @@ class MockPi:
         elif cmd == "prompt":
             msg, images = self._parse_message_request(req_id, cmd, req)
             if msg is None:
+                return
+            rule = self._resolve_scripted_rule(msg)
+            if rule.get("disposition") == "handled":
+                self.respond(req_id, cmd, True, {"disposition": "handled"})
                 return
             self.abort_event.clear()
             self.respond(req_id, cmd, True)

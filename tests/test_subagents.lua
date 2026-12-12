@@ -3227,6 +3227,74 @@ test(
   end
 )
 
+test(
+  "run_result enqueues into parent queue.system without LLM calls and marks orphan runs",
+  function()
+    helpers.with_workspace("subagent-run-result-system", function(ctx)
+      local ws = ctx.ws
+      local parent = assert(thread.create({ ws_id = ws.id, title = "Parent" }))
+      assert(parent.backend_session_id == nil and #parent.queue.system == 0)
+
+      local run1, err1 = subagents.spawn({
+        goal = "EDIT:sub_out.txt:hello subagent",
+        dedupe_key = "sub-key-1",
+      }, {
+        source_workspace_id = ws.id,
+        parent_thread_id = parent.id,
+      })
+      assert(run1 ~= nil, tostring(err1))
+      wait_status(run1.run_id, "completed")
+      assert(subagents.get(run1.run_id).orphaned == nil)
+
+      assert(parent.backend_session_id == nil and parent.status == "idle" and #parent.messages == 0)
+      assert(#parent.queue.system == 1)
+      local item1 = parent.queue.system[1]
+      assert(item1.id == "s1" and item1.lane == "system" and item1.kind == "run_result")
+      assert(item1.source.domain == "subagents" and item1.source.run_id == run1.run_id)
+      assert(item1.dedupe_key == "sub-key-1" and item1.delivered == false)
+      assert(vim.tbl_contains(item1.evidence, "sub_out.txt"))
+
+      local run2, err2 = subagents.spawn({
+        goal = "fallback dedupe run",
+      }, {
+        source_workspace_id = ws.id,
+        parent_thread_id = parent.id,
+      })
+      assert(run2 ~= nil, tostring(err2))
+      wait_status(run2.run_id, "completed")
+
+      assert(#parent.queue.system == 2)
+      assert(parent.queue.system[2].dedupe_key == "run_result:" .. run2.run_id)
+      assert(parent.backend_session_id == nil)
+
+      local orphan_run, err3 = subagents.spawn({
+        goal = "orphaned parent run",
+      }, {
+        source_workspace_id = ws.id,
+        parent_thread_id = "th-missing-parent",
+      })
+      assert(orphan_run ~= nil, tostring(err3))
+      wait_status(orphan_run.run_id, "completed")
+      assert(subagents.get(orphan_run.run_id).orphaned == true)
+      assert(#parent.queue.system == 2)
+
+      assert(thread.send(parent.id, "consume results"))
+      assert(vim.wait(4000, function()
+        return parent.status == "idle" and #parent.messages == 2
+      end))
+      assert(
+        parent.messages[1].text:find('^<pide%-system%-updates version="1">\npide%-system%-keys: ')
+      )
+      assert(parent.messages[1].text:find('"sub-key-1"', 1, true))
+      assert(parent.messages[1].text:find('"run_result:' .. run2.run_id .. '"', 1, true))
+      assert(parent.queue.system[1].delivered == true)
+      assert(type(parent.queue.system[1].delivered_at) == "number")
+      assert(parent.queue.system[2].delivered == true)
+      assert(type(parent.queue.system[2].delivered_at) == "number")
+    end)
+  end
+)
+
 test("synchronous spawn after terminal transition cannot jump ahead of queued FIFO runs", function()
   helpers.with_workspace("subagent-fifo-no-jump", function(ctx)
     local ws = ctx.ws
@@ -3425,6 +3493,74 @@ test(
       assert(subagents.status(run.run_id) == "running")
 
       assert(subagents.stop(run.run_id))
+    end)
+  end
+)
+
+test(
+  "cancelled and budget_exhausted run_result enqueue into parent queue.system without LLM calls",
+  function()
+    helpers.with_workspace({
+      prefix = "subagent-non-completed-system",
+      reply_rules = {
+        rules = {
+          {
+            contains = "budget turns parent task",
+            turns = {
+              { reply = "step 1", delay_ms = 20 },
+              { reply = "step 2", delay_ms = 350 },
+            },
+          },
+          { contains = "[pide budget limit reached]", reply = "partial budget summary" },
+        },
+      },
+    }, function(ctx)
+      local ws = ctx.ws
+      local parent = assert(thread.create({ ws_id = ws.id, title = "Parent Non-Completed" }))
+      assert(parent.backend_session_id == nil and #parent.queue.system == 0)
+
+      local cancel_run, err1 = subagents.spawn({
+        goal = "HOLD:cancel-parent-system",
+        dedupe_key = "sub-cancelled-1",
+      }, {
+        source_workspace_id = ws.id,
+        parent_thread_id = parent.id,
+      })
+      assert(cancel_run ~= nil, tostring(err1))
+      local ok_stop, stop_err = subagents.stop(cancel_run.run_id)
+      assert(ok_stop == true and stop_err == nil)
+      wait_status(cancel_run.run_id, "cancelled")
+
+      assert(parent.backend_session_id == nil and parent.status == "idle" and #parent.messages == 0)
+      assert(#parent.queue.system == 1)
+      local cancel_item = parent.queue.system[1]
+      assert(cancel_item.kind == "run_result" and cancel_item.dedupe_key == "sub-cancelled-1")
+      assert(
+        cancel_item.source.domain == "subagents" and cancel_item.source.run_id == cancel_run.run_id
+      )
+      assert(cancel_item.text:find("^status=cancelled") ~= nil)
+      assert(cancel_item.partial == nil and cancel_item.delivered == false)
+
+      local budget_run, err2 = subagents.spawn({
+        goal = "budget turns parent task",
+        dedupe_key = "sub-budget-1",
+      }, {
+        source_workspace_id = ws.id,
+        parent_thread_id = parent.id,
+        budget = { max_turns = 1, summary_timeout_ms = 3000 },
+      })
+      assert(budget_run ~= nil, tostring(err2))
+      wait_status(budget_run.run_id, "budget_exhausted")
+
+      assert(parent.backend_session_id == nil and parent.status == "idle" and #parent.messages == 0)
+      assert(#parent.queue.system == 2)
+      local budget_item = parent.queue.system[2]
+      assert(budget_item.kind == "run_result" and budget_item.dedupe_key == "sub-budget-1")
+      assert(
+        budget_item.source.domain == "subagents" and budget_item.source.run_id == budget_run.run_id
+      )
+      assert(budget_item.text:find("^status=budget_exhausted\npartial budget summary") ~= nil)
+      assert(budget_item.partial == true and budget_item.delivered == false)
     end)
   end
 )

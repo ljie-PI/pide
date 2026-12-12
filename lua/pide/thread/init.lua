@@ -1,7 +1,9 @@
 --- Thread lifecycle, run control, unified queue rollback, and workspace recovery.
 local agent = require("pide.transport_pi")
+local background = require("pide.background")
 local config = require("pide.config")
 local subagents = require("pide.subagents")
+local system_delivery = require("pide.thread.system_delivery")
 local thread_adopt = require("pide.thread.adopt")
 local thread_attachments = require("pide.thread.attachments")
 local thread_fork = require("pide.thread.fork")
@@ -49,6 +51,7 @@ local thread_seq = 0
 local event_emitter = util.new_emitter()
 local turn_complete_emitter = util.new_emitter()
 local comment_rollback_emitter = util.new_emitter()
+local listener_disposables = util.new_disposables()
 local provider_wired = false
 
 local function threads_in_workspace(ws_id)
@@ -77,10 +80,57 @@ local function handle_turn_complete(th, turn_info)
   turn_complete_emitter.emit(th, turn_info)
 end
 
+---@param th table
+---@param opts? table
+---@return table[]|nil
+local function maybe_resync_running_client(th, opts)
+  opts = opts or {}
+  local rt = thread_runtime.get(th.id)
+  if
+    not rt
+    or thread_run_binding.is_bound(th.id)
+    or th.status ~= "running"
+    or not rt.pi_streaming
+    or not rt.client
+    or not rt.client:is_alive()
+  then
+    return nil
+  end
+  if opts.require_user_items and #th.queue.steering == 0 and #th.queue.follow_up == 0 then
+    return nil
+  end
+  if opts.require_non_slash_user_items and not thread_queue.has_non_slash_user_items(th) then
+    return nil
+  end
+  if
+    opts.require_unmounted_system
+    and not system_delivery.has_unmounted_pending(
+      th,
+      thread_queue.collect_mounted_system_ids(th, rt.in_flight_system_ids)
+    )
+  then
+    return nil
+  end
+  local failed = thread_queue.resync_client(th, rt, comment_rollback_emitter.emit)
+  if opts.persist then
+    persist_workspace(th.ws_id)
+  end
+  return failed
+end
+
+local function resync_unmounted_on_resume(th)
+  maybe_resync_running_client(th, {
+    require_non_slash_user_items = true,
+    require_unmounted_system = true,
+    persist = true,
+  })
+end
+
 local runtime_hooks = {
   on_event = event_emitter.emit,
   on_turn_complete = handle_turn_complete,
   on_persist = persist_workspace,
+  on_needs_input_resumed = resync_unmounted_on_resume,
 }
 
 local function runtime_for(th)
@@ -428,10 +478,18 @@ function M.send(thread_id, input, opts)
     return nil, "duplicate_queue_item"
   end
 
+  local had_queued_on_override = false
   if th.status == "needs_input" then
     th.pending_ui_request = nil
-    rt:abort(false)
+    had_queued_on_override = #th.queue.steering > 0 or #th.queue.follow_up > 0
+    if had_queued_on_override then
+      thread_queue.strip_system_folds(th)
+    end
+    rt:abort(had_queued_on_override)
     rt:set_status("idle")
+    if had_queued_on_override then
+      persist_workspace(th.ws_id)
+    end
   end
 
   -- If agent_end already made Pi idle while get_entries reconciliation finishes, wait and prompt.
@@ -448,13 +506,26 @@ function M.send(thread_id, input, opts)
       return nil, prep_err
     end
     local lane = (opts.steer or opts.mode == "steer") and "steering" or "follow_up"
-    local item = thread_queue.enqueue(th, lane, payload)
+    local should_resync = lane == "steering"
+      and not system_delivery.is_slash_command(payload.text)
+      and thread_queue.lane_has_folded_system(th, "follow_up")
+    local excluded = not should_resync
+        and thread_queue.collect_mounted_system_ids(th, rt.in_flight_system_ids)
+      or nil
+    local item = thread_queue.enqueue(th, lane, payload, {
+      excluded_system_ids = excluded,
+      skip_system_fold = should_resync,
+    })
     if rt.client and rt.client:is_alive() then
-      local wire = item.wire_text or item.text
-      if lane == "steering" then
-        rt.client:steer(wire, images)
+      if should_resync then
+        thread_queue.resync_client(th, rt, comment_rollback_emitter.emit)
       else
-        rt.client:follow_up(wire, images)
+        local wire = item.wire_text or item.text
+        if lane == "steering" then
+          rt.client:steer(wire, images)
+        else
+          rt.client:follow_up(wire, images)
+        end
       end
     end
     persist_workspace(th.ws_id)
@@ -467,7 +538,75 @@ function M.send(thread_id, input, opts)
   if not ok_p then
     return nil, p_err
   end
+  if had_queued_on_override then
+    maybe_resync_running_client(th, { persist = true })
+  end
   return { queued = false, immediate = true }, nil
+end
+
+---@param thread_id string
+---@param payload table
+---@return table|nil, string|nil
+function M.enqueue_system(thread_id, payload)
+  local th, _, err = require_writable_thread(thread_id)
+  if not th then
+    return nil, err
+  end
+  local item, added, q_err = thread_queue.enqueue_system(th, payload)
+  if not item then
+    return nil, q_err
+  end
+  if not added then
+    return item, nil
+  end
+  persist_workspace(th.ws_id)
+  maybe_resync_running_client(th, {
+    require_non_slash_user_items = true,
+    persist = true,
+  })
+  event_emitter.emit({
+    type = "queue_changed",
+    thread_id = th.id,
+    lane = "system",
+    item_id = item.id,
+  })
+  return item, nil
+end
+
+---@param thread_id string
+---@param reply { value?: string, confirmed?: boolean, cancelled?: boolean }
+---@return boolean, PideRunGateError|string|nil
+function M.extension_ui_response(thread_id, reply)
+  local th, rt, gate_res, err = gate_writable_thread(thread_id, "extension_ui_response", reply)
+  if not th then
+    return gate_res ~= nil and gate_res ~= false, err
+  end
+  local req = th.pending_ui_request
+  if th.status ~= "needs_input" or type(req) ~= "table" or not util.non_empty(req.id) then
+    return false, "no pending ui request"
+  end
+  if not rt.client or not rt.client:is_alive() then
+    return false, "agent process is not running"
+  end
+  local valid, val_err = agent.validate_ui_reply(reply)
+  if not valid then
+    return false, val_err
+  end
+  th.pending_ui_request = nil
+  rt:set_status("running")
+  resync_unmounted_on_resume(th)
+  if not rt.client or not rt.client:is_alive() then
+    return false, "agent process is not running"
+  end
+  local ok, ui_err = rt.client:extension_ui_response(req.id, reply)
+  if not ok then
+    if rt.client and rt.client:is_alive() then
+      th.pending_ui_request = req
+      rt:set_status("needs_input")
+    end
+    return false, ui_err
+  end
+  return true, nil
 end
 
 ---@param thread_id string
@@ -475,7 +614,7 @@ end
 ---@param index_or_id integer|string
 ---@return table|nil, PideRunGateError|string|nil
 function M.withdraw_queue_item(thread_id, lane, index_or_id)
-  local th, rt, gate_res, err = gate_writable_thread(thread_id, "withdraw_queue_item", {
+  local th, _, gate_res, err = gate_writable_thread(thread_id, "withdraw_queue_item", {
     lane = lane,
     index_or_id = index_or_id,
   })
@@ -486,9 +625,7 @@ function M.withdraw_queue_item(thread_id, lane, index_or_id)
   if not removed then
     return nil, rem_err
   end
-  if th.status == "running" and rt.pi_streaming and rt.client and rt.client:is_alive() then
-    thread_queue.resync_client(th, rt, comment_rollback_emitter.emit)
-  end
+  maybe_resync_running_client(th)
   local rolled = rollback_queued_items(th, { removed })
   event_emitter.emit({ type = "queue_changed", thread_id = th.id })
   return rolled, nil
@@ -743,6 +880,10 @@ function M.reconcile(thread_id, opts)
   end
   if type(data) == "table" then
     thread_pi_subagents.observe_entries(th.id, data.entries, event_emitter.emit)
+    system_delivery.reconcile_delivered(th, data.entries)
+  end
+  if system_delivery.has_undelivered(th) and th.session_file then
+    system_delivery.reconcile_delivered(th, th.session_file)
   end
   persist_workspace(th.ws_id)
   return true, nil
@@ -794,6 +935,12 @@ function M.restore_workspace(ws)
       if not reconciled then
         transcript.load_fallback_messages(th, rt.seen_entries, raw.messages)
         th.leaf_entry_id = raw.leaf_entry_id
+        if not read_only and th.session_file then
+          system_delivery.reconcile_delivered(th, th.session_file)
+        end
+      end
+      if not read_only then
+        thread_queue.strip_system_folds(th)
       end
 
       -- Hanging user turns restore as interrupted and are never auto-resent.
@@ -826,18 +973,10 @@ function M.get_plan(thread_id)
   return thread_plan.normalize(th.plan), nil
 end
 
-local function commit_plan(th, rt, stored)
+local function commit_plan(th, stored)
   th.plan = stored
-  local rolled_queue = false
-  if
-    not thread_run_binding.is_bound(th.id)
-    and th.status == "running"
-    and rt.pi_streaming
-    and (#th.queue.steering > 0 or #th.queue.follow_up > 0)
-  then
-    local failed = thread_queue.resync_client(th, rt, comment_rollback_emitter.emit)
-    rolled_queue = #failed > 0
-  end
+  local failed = maybe_resync_running_client(th, { require_user_items = true })
+  local rolled_queue = failed ~= nil and #failed > 0
   persist_workspace(th.ws_id)
   if rolled_queue then
     event_emitter.emit({ type = "queue_changed", thread_id = th.id })
@@ -867,7 +1006,7 @@ end
 ---@param opts? { expected_revision?: integer, updated_at?: integer }
 ---@return PidePlan|nil, string|nil
 function M.set_plan(thread_id, input_plan, opts)
-  local th, rt, err = require_writable_thread(thread_id)
+  local th, _, err = require_writable_thread(thread_id)
   if not th then
     return nil, err
   end
@@ -877,7 +1016,7 @@ function M.set_plan(thread_id, input_plan, opts)
     return nil, prep_err
   end
 
-  commit_plan(th, rt, stored)
+  commit_plan(th, stored)
   return thread_plan.clone(stored), nil
 end
 
@@ -887,7 +1026,7 @@ end
 ---@param opts? PidePlanStepRecordOpts
 ---@return PidePlanStepRecord|nil, string|nil
 function M.record_plan_step(thread_id, item_id, record, opts)
-  local th, rt, err = require_writable_thread(thread_id)
+  local th, _, err = require_writable_thread(thread_id)
   if not th then
     return nil, err
   end
@@ -897,7 +1036,7 @@ function M.record_plan_step(thread_id, item_id, record, opts)
     return nil, step_err
   end
 
-  commit_plan(th, rt, stored)
+  commit_plan(th, stored)
   return step, nil
 end
 
@@ -906,7 +1045,7 @@ end
 ---@param opts? PidePlanReopenStepOpts
 ---@return PidePlanStepRecord|nil, string|nil
 function M.reopen_plan_step(thread_id, item_id, opts)
-  local th, rt, err = require_writable_thread(thread_id)
+  local th, _, err = require_writable_thread(thread_id)
   if not th then
     return nil, err
   end
@@ -916,7 +1055,7 @@ function M.reopen_plan_step(thread_id, item_id, opts)
     return nil, step_err
   end
 
-  commit_plan(th, rt, stored)
+  commit_plan(th, stored)
   return step, nil
 end
 
@@ -1174,7 +1313,82 @@ function M.on_comment_rollback(fn)
   return comment_rollback_emitter.on(fn)
 end
 
+local function handle_subagent_event(ev)
+  if type(ev) ~= "table" or ev.type ~= "run_result" then
+    return
+  end
+  local run_id = util.non_empty(ev.run_id)
+  if not run_id then
+    return
+  end
+  local parent_thread_id = util.non_empty(ev.parent_thread_id)
+  if not parent_thread_id or not threads[parent_thread_id] then
+    subagents.mark_orphaned(run_id)
+    return
+  end
+  local run = subagents.get(run_id)
+  local child_thread_id = util.non_empty(ev.child_thread_id)
+    or util.non_empty(ev.thread_id)
+    or (run and util.non_empty(run.child_thread_id))
+    or (thread_run_binding.by_run(run_id))
+  local status = util.non_empty(ev.status) or "completed"
+  local summary = util.non_empty(ev.summary)
+  local text = summary and string.format("status=%s\n%s", status, summary)
+    or string.format("status=%s", status)
+  M.enqueue_system(parent_thread_id, {
+    kind = "run_result",
+    text = text,
+    source = {
+      domain = "subagents",
+      run_id = run_id,
+      thread_id = child_thread_id,
+    },
+    evidence = type(ev.evidence) == "table" and ev.evidence or {},
+    partial = ev.partial,
+    dedupe_key = util.non_empty(ev.dedupe_key) or ("run_result:" .. run_id),
+  })
+end
+
+local function handle_background_event(ev)
+  if type(ev) ~= "table" or ev.type ~= "background_result" then
+    return
+  end
+  local parent_thread_id = util.non_empty(ev.thread_id)
+  local task_id = util.non_empty(ev.task_id)
+  if not parent_thread_id or not task_id or not threads[parent_thread_id] then
+    return
+  end
+  local status = util.non_empty(ev.status) or "exited"
+  local header = ev.exit_code ~= nil
+      and string.format("status=%s exit_code=%s", status, tostring(ev.exit_code))
+    or string.format("status=%s", status)
+  local summary = util.non_empty(ev.summary)
+  local text = summary and (header .. "\n" .. summary) or header
+  local evidence = type(ev.evidence) == "table" and ev.evidence
+    or (util.non_empty(ev.log_path) and { ev.log_path } or {})
+  M.enqueue_system(parent_thread_id, {
+    kind = "background_result",
+    text = text,
+    source = {
+      domain = "background",
+      task_id = task_id,
+    },
+    evidence = evidence,
+    partial = nil,
+    dedupe_key = util.non_empty(ev.dedupe_key) or ("background_result:" .. task_id),
+  })
+end
+
+function M.enable()
+  listener_disposables.dispose()
+  listener_disposables.add({
+    subagents.on_event(handle_subagent_event),
+    background.on_event(handle_background_event),
+  })
+end
+
 function M.reset()
+  listener_disposables.dispose()
   thread_adopt.reset()
   thread_pi_subagents.reset()
   thread_run_binding.reset()

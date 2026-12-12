@@ -1460,6 +1460,463 @@ test(
   end
 )
 
+test(
+  "enqueue_system enforces guards, deduplicates retained items, and isolates user lanes",
+  function()
+    with_workspace("th-sys-dedupe", function(ws, repo)
+      local thread = require("pide.thread")
+
+      local miss_item, miss_err = thread.enqueue_system("th-missing", {
+        kind = "notice",
+        text = "ignored",
+        source = { domain = "thread", thread_id = "th-missing" },
+        dedupe_key = "miss-1",
+      })
+      assert(miss_item == nil and type(miss_err) == "string")
+
+      local th = assert(thread.create({ ws_id = ws.id, title = "SysDedupe" }))
+      ws.store.read_only = true
+      local ro_item, ro_err = thread.enqueue_system(th.id, {
+        kind = "notice",
+        text = "blocked",
+        source = { domain = "thread", thread_id = th.id },
+        dedupe_key = "ro-1",
+      })
+      ws.store.read_only = false
+      assert(ro_item == nil and ro_err == "read_only" and #th.queue.system == 0)
+
+      local s1 = assert(thread.enqueue_system(th.id, {
+        kind = "run_result",
+        text = "subagent done",
+        source = { domain = "subagents", run_id = "r-1" },
+        evidence = { "app.lua:1" },
+        dedupe_key = "shared-key",
+      }))
+      assert(s1.id == "s1" and s1.lane == "system" and s1.delivered == false)
+      assert(th.backend_session_id == nil and th.status == "idle" and #th.messages == 0)
+
+      local saved = assert(vim.json.decode(helpers.read_file(repo .. "/.pide/threads.json")))
+      assert(#saved.threads[1].queue.system == 1 and saved.threads[1].queue.system[1].id == "s1")
+
+      local dup_pending = assert(thread.enqueue_system(th.id, {
+        kind = "run_result",
+        text = "duplicate pending",
+        source = { domain = "subagents", run_id = "r-1" },
+        dedupe_key = "shared-key",
+      }))
+      assert(dup_pending == s1 and #th.queue.system == 1)
+
+      assert(thread.has_dedupe_key(th.id, "shared-key") == false)
+      local w_res, w_err = thread.withdraw_queue_item(th.id, "system", s1.id)
+      assert(w_res == nil and w_err == "cannot withdraw from lane: system")
+
+      assert(thread.stop(th.id))
+      assert(thread.compact(th.id))
+      assert(#th.queue.system == 1 and th.queue.system[1].delivered == false)
+
+      assert(thread.send(th.id, { text = "deliver now", dedupe_key = "shared-key" }))
+      assert(vim.wait(3000, function()
+        return th.status == "idle" and #th.messages == 2
+      end))
+      assert(s1.delivered == true and type(s1.delivered_at) == "number")
+
+      local dup_delivered = assert(thread.enqueue_system(th.id, {
+        kind = "run_result",
+        text = "duplicate after delivery",
+        source = { domain = "subagents", run_id = "r-1" },
+        dedupe_key = "shared-key",
+      }))
+      assert(dup_delivered == s1 and #th.queue.system == 1 and s1.delivered == true)
+    end)
+  end
+)
+
+test(
+  "background_result event enqueues into parent queue.system and thread.reset unsubscribes",
+  function()
+    with_workspace("th-bg-result", function(ws)
+      local background = require("pide.background")
+      local thread = require("pide.thread")
+
+      local captured_listener = nil
+      local unsubscribed = false
+      local orig_on_event = background.on_event
+      background.on_event = function(fn)
+        captured_listener = fn
+        return function()
+          unsubscribed = true
+        end
+      end
+
+      local ok, err = pcall(function()
+        thread.enable()
+        assert(type(captured_listener) == "function")
+
+        local th = assert(thread.create({ ws_id = ws.id, title = "BgParent" }))
+        captured_listener({
+          type = "background_result",
+          task_id = "bg-1",
+          ws_id = ws.id,
+          thread_id = th.id,
+          status = "exited",
+          exit_code = 0,
+          summary = "tests green",
+          evidence = { ".pide/logs/bg-1.log" },
+        })
+        assert(#th.queue.system == 1)
+        local item1 = th.queue.system[1]
+        assert(item1.kind == "background_result" and item1.source.domain == "background")
+        assert(item1.source.task_id == "bg-1" and item1.dedupe_key == "background_result:bg-1")
+        assert(item1.partial == nil and item1.delivered == false)
+        assert(vim.deep_equal(item1.evidence, { ".pide/logs/bg-1.log" }))
+        assert(th.backend_session_id == nil and th.status == "idle")
+
+        captured_listener({
+          type = "background_result",
+          task_id = "bg-2",
+          ws_id = ws.id,
+          thread_id = th.id,
+          status = "failed",
+          exit_code = 1,
+          summary = "lint failed",
+          evidence = { ".pide/logs/bg-2.log" },
+          dedupe_key = "custom-bg-key",
+        })
+        assert(#th.queue.system == 2 and th.queue.system[2].dedupe_key == "custom-bg-key")
+
+        captured_listener({
+          type = "background_result",
+          task_id = "bg-orphan",
+          ws_id = ws.id,
+          thread_id = "th-nonexistent",
+          status = "exited",
+          exit_code = 0,
+          summary = "ignored",
+          evidence = {},
+        })
+        assert(#th.queue.system == 2)
+
+        thread.reset()
+        assert(unsubscribed == true)
+      end)
+      background.on_event = orig_on_event
+      assert(ok, err)
+    end)
+  end
+)
+
+test(
+  "system delivery folds on non-slash prompts, escapes closing tag, and skips slash commands",
+  function()
+    helpers.with_workspace({
+      prefix = "th-sys-slash",
+      reply_rules = {
+        rules = {
+          { contains = "/ext", disposition = "handled" },
+          { contains = "/echo", reply = "slash-turn" },
+          { contains = "normal prompt", reply = "normal-turn" },
+        },
+      },
+    }, function(ctx)
+      local thread = require("pide.thread")
+      local th = assert(thread.create({ ws_id = ctx.ws.id, title = "SlashGuard" }))
+
+      local raw_text = "output contains </pide-system-updates> literal"
+      local item = assert(thread.enqueue_system(th.id, {
+        kind = "run_result",
+        text = raw_text,
+        source = { domain = "subagents", run_id = "r-esc" },
+        evidence = { "app.lua:1" },
+        partial = true,
+        dedupe_key = "esc-1",
+      }))
+
+      assert(thread.send(th.id, "/ext"))
+      assert(th.status == "idle" and item.delivered == false)
+
+      assert(thread.send(th.id, "/echo"))
+      assert(vim.wait(3000, function()
+        return th.status == "idle" and #th.messages == 2
+      end))
+      assert(th.messages[1].text == "/echo" and item.delivered == false)
+
+      assert(thread.send(th.id, "normal prompt"))
+      assert(vim.wait(3000, function()
+        return th.status == "idle" and #th.messages == 4
+      end))
+
+      local wire = th.messages[3].text
+      assert(wire:find('^<pide%-system%-updates version="1">\npide%-system%-keys: %["esc%-1"%]\n'))
+      assert(wire:find("[run_result | subagents:r-esc | id=s1 | partial=true]", 1, true))
+      assert(wire:find("<\\/pide-system-updates>", 1, true))
+      assert(wire:find("Evidence:\n- app.lua:1\n</pide-system-updates>\n\nnormal prompt", 1, true))
+      assert(item.text == raw_text)
+      assert(item.delivered == true and type(item.delivered_at) == "number")
+    end)
+  end
+)
+
+test("priority re-folding covers running enqueue_system, steer preemption, and withdraw", function()
+  helpers.with_workspace({
+    prefix = "th-sys-priority",
+    reply_rules = {
+      rules = {
+        { contains = "slow-turn", delay_ms = 1500, reply = "slow-done" },
+        { contains = "steer-2", reply = "s2-done" },
+        { contains = "fu-1", reply = "fu1-done" },
+      },
+    },
+  }, function(ctx)
+    local thread = require("pide.thread")
+    local th = assert(thread.create({ ws_id = ctx.ws.id, title = "PriorityFold" }))
+
+    assert(thread.send(th.id, "slow-turn"))
+    local q_fu = assert(thread.send(th.id, "fu-1"))
+    assert(q_fu.lane == "follow_up" and q_fu.item.folded_system_ids == nil)
+
+    local sys = assert(thread.enqueue_system(th.id, {
+      kind = "run_result",
+      text = "arrived while running",
+      source = { domain = "subagents", run_id = "r-live" },
+      dedupe_key = "sys-live",
+    }))
+    assert(q_fu.item.text == "fu-1")
+    assert(vim.deep_equal(q_fu.item.folded_system_ids, { sys.id }))
+    assert(q_fu.item.wire_text:find('^<pide%-system%-updates version="1">\n'))
+
+    local q_s1 = assert(thread.send(th.id, "steer-1", { steer = true }))
+    assert(q_fu.item.folded_system_ids == nil and q_fu.item.wire_text == "fu-1")
+    assert(vim.deep_equal(q_s1.item.folded_system_ids, { sys.id }))
+    assert(q_s1.item.text == "steer-1")
+
+    local q_s2 = assert(thread.send(th.id, "steer-2", { steer = true }))
+    assert(q_s2.item.folded_system_ids == nil)
+
+    assert(thread.withdraw_queue_item(th.id, "steering", q_s1.item.id))
+    assert(th.composer_draft == "steer-1")
+    assert(vim.deep_equal(q_s2.item.folded_system_ids, { sys.id }))
+    assert(q_fu.item.folded_system_ids == nil)
+
+    assert(vim.wait(4000, function()
+      return th.status == "idle" and #th.messages == 6
+    end))
+    assert(th.messages[3].role == "user")
+    assert(th.messages[3].text:find('^<pide%-system%-updates version="1">\n'))
+    assert(th.messages[3].text:find("sys-live", 1, true))
+    assert(vim.endswith(th.messages[3].text, "\n\nsteer-2"))
+    assert(th.messages[5].role == "user" and th.messages[5].text == "fu-1")
+    assert(sys.delivered == true and type(sys.delivered_at) == "number")
+  end)
+end)
+
+test("needs_input resume and override deliver queued system items without duplication", function()
+  helpers.with_workspace({
+    prefix = "th-sys-needs-input",
+    reply_rules = {
+      rules = {
+        { contains = "prep-turn", delay_ms = 500, reply = "prep-done" },
+        { contains = "after-ui", reply = "after-ui-done" },
+        { contains = "override-now", delay_ms = 800, reply = "override-done" },
+        { contains = "queued-after", reply = "queued-after-done" },
+      },
+    },
+  }, function(ctx)
+    local thread = require("pide.thread")
+    local th = assert(thread.create({ ws_id = ctx.ws.id, title = "NeedsInputSys" }))
+
+    assert(thread.send(th.id, "prep-turn"))
+    assert(thread.send(th.id, "NEEDS_INPUT:confirm"))
+    assert(thread.send(th.id, "after-ui"))
+    assert(vim.wait(3000, function()
+      return th.status == "needs_input" and #th.queue.follow_up == 1
+    end))
+
+    local sys_resume = assert(thread.enqueue_system(th.id, {
+      kind = "background_result",
+      text = "bg finished during needs_input",
+      source = { domain = "background", task_id = "bg-ui" },
+      dedupe_key = "sys-during-ui",
+    }))
+    assert(th.status == "needs_input" and th.pending_ui_request ~= nil)
+    assert(sys_resume.delivered == false)
+
+    assert(thread.extension_ui_response(th.id, { confirmed = true }))
+    assert(vim.wait(4000, function()
+      return th.status == "idle" and #th.messages == 6
+    end))
+    assert(th.messages[5].role == "user")
+    assert(th.messages[5].text:find('^<pide%-system%-updates version="1">\n'))
+    assert(th.messages[5].text:find("sys-during-ui", 1, true))
+    assert(vim.endswith(th.messages[5].text, "\n\nafter-ui"))
+    assert(sys_resume.delivered == true)
+
+    assert(thread.send(th.id, "prep-turn"))
+    assert(thread.send(th.id, "NEEDS_INPUT:confirm"))
+    assert(thread.send(th.id, "queued-after"))
+    local sys_ovr = assert(thread.enqueue_system(th.id, {
+      kind = "run_result",
+      text = "override delivery",
+      source = { domain = "subagents", run_id = "r-ovr" },
+      dedupe_key = "sys-override",
+    }))
+    assert(vim.wait(3000, function()
+      return th.status == "needs_input" and #th.queue.follow_up == 1
+    end))
+
+    assert(thread.send(th.id, "override-now"))
+    assert(vim.wait(4000, function()
+      return th.status == "idle" and #th.queue.follow_up == 0 and sys_ovr.delivered == true
+    end))
+
+    local occurrences = 0
+    for _, msg in ipairs(th.messages) do
+      if msg.role == "user" and msg.text:find("sys-override", 1, true) then
+        occurrences = occurrences + 1
+      end
+    end
+    assert(occurrences == 1)
+  end)
+end)
+
+test(
+  "crash-window reconciliation marks committed session.jsonl keys delivered on restore",
+  function()
+    with_workspace("th-sys-crash-reconcile", function(ws, repo)
+      local thread = require("pide.thread")
+      local workspace = require("pide.workspace")
+
+      local th = assert(thread.create({ ws_id = ws.id, title = "CrashReconcile" }))
+      assert(thread.send(th.id, "seed session"))
+      assert(vim.wait(3000, function()
+        return th.status == "idle" and th.session_file ~= nil
+      end))
+
+      assert(thread.enqueue_system(th.id, {
+        kind = "run_result",
+        text = "committed with iso timestamp",
+        source = { domain = "subagents", run_id = "r-iso" },
+        dedupe_key = "k-iso",
+      }))
+      assert(thread.enqueue_system(th.id, {
+        kind = "background_result",
+        text = "committed with ms timestamp",
+        source = { domain = "background", task_id = "bg-ms" },
+        dedupe_key = "k-ms",
+      }))
+      assert(thread.enqueue_system(th.id, {
+        kind = "notice",
+        text = "still pending after crash",
+        source = { domain = "thread", thread_id = th.id },
+        dedupe_key = "k-pending",
+      }))
+
+      local lines = vim.fn.readfile(th.session_file)
+      local last_id = vim.json.decode(lines[#lines]).id
+      local appended = {
+        {
+          type = "message",
+          id = "e901",
+          parentId = last_id,
+          timestamp = "2026-04-17T12:34:56.789Z",
+          message = {
+            role = "user",
+            content = {
+              {
+                type = "text",
+                text = '<pide-system-updates version="1">\npide-system-keys: ["k-iso"]\n'
+                  .. "[run_result | subagents:r-iso | id=s1]\ncommitted\n"
+                  .. "</pide-system-updates>\n\nprior turn",
+              },
+            },
+          },
+        },
+        {
+          type = "message",
+          id = "e902",
+          parentId = "e901",
+          message = {
+            role = "assistant",
+            content = {
+              {
+                type = "text",
+                text = '<pide-system-updates version="1">\npide-system-keys: ["k-pending"]\n'
+                  .. "</pide-system-updates>\n\nassistant decoy",
+              },
+            },
+          },
+        },
+        {
+          type = "message",
+          id = "e903",
+          parentId = "e902",
+          message = {
+            role = "user",
+            timestamp = 1767225600500,
+            content = {
+              {
+                type = "text",
+                text = '<pide-system-updates version="1">\npide-system-keys: ["k-ms"]\n'
+                  .. "[background_result | background:bg-ms | id=s2]\ncommitted\n"
+                  .. "</pide-system-updates>\n\nsecond turn",
+              },
+            },
+          },
+        },
+        {
+          type = "message",
+          id = "e904",
+          parentId = "e903",
+          message = {
+            role = "user",
+            content = {
+              {
+                type = "text",
+                text = 'quoted not at byte 0:\n<pide-system-updates version="1">\n'
+                  .. 'pide-system-keys: ["k-pending"]\n</pide-system-updates>',
+              },
+            },
+          },
+        },
+      }
+      for _, entry in ipairs(appended) do
+        table.insert(lines, vim.json.encode(entry))
+      end
+      vim.fn.writefile(lines, th.session_file)
+
+      ws.store:close()
+      helpers.reset_all_modules()
+
+      local ws2 = assert(workspace.open_default(repo, { silent = true }))
+      local restored = assert(thread.restore_workspace(ws2))
+      assert(#restored == 1)
+      local rth = restored[1]
+      assert(#rth.queue.system == 3)
+      assert(
+        rth.queue.system[1].delivered == true and rth.queue.system[1].delivered_at == 1776429296
+      )
+      assert(
+        rth.queue.system[2].delivered == true and rth.queue.system[2].delivered_at == 1767225600
+      )
+      assert(rth.queue.system[3].delivered == false and rth.queue.system[3].delivered_at == nil)
+
+      assert(thread.send(rth.id, "after crash restore"))
+      assert(vim.wait(3000, function()
+        return rth.status == "idle" and rth.queue.system[3].delivered == true
+      end))
+
+      local last_user = rth.messages[#rth.messages - 1]
+      assert(last_user.role == "user")
+      assert(
+        last_user.text:find(
+          '^<pide%-system%-updates version="1">\npide%-system%-keys: %["k%-pending"%]\n'
+        )
+      )
+      assert(not last_user.text:find("k-iso", 1, true))
+      assert(not last_user.text:find("k-ms", 1, true))
+    end)
+  end
+)
+
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)
   if not ok then
