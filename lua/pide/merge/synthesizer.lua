@@ -1,4 +1,4 @@
---- Handoff summary synthesizer dispatching between Pi ephemeral and minimal template fallback.
+--- Merge summary synthesizer dispatching between Pi ephemeral and three-part template fallback.
 local merge_format = require("pide.merge.format")
 local thread = require("pide.thread")
 local util = require("pide.util")
@@ -89,6 +89,8 @@ function M.synthesize_with_pi(bundle, opts)
     metadata = {
       source_refs = vim.deepcopy(bundle.source_refs or {}),
       included_summary = reply,
+      strategy = bundle.strategy or "handoff",
+      conflicts = vim.deepcopy(bundle.conflicts or {}),
     },
   },
     nil

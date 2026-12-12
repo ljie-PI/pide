@@ -788,6 +788,7 @@ class MockPi:
             }
             with self.lock:
                 self.entries.append(bash_entry)
+                self._persist_entry(bash_entry)
             reply_text = "bash done"
         elif directive.startswith("TOOL:"):
             self.entry_seq += 1
@@ -917,35 +918,48 @@ class MockPi:
             time.sleep(0.01)
             self.emit_raw(part1[half:] + "\n" + part2 + "\n")
             reply_text = "part-A part-B"
-        elif message.startswith("Synthesize a Handoff Merge summary") and not self.reply_rules:
+        elif (
+            message.startswith("Synthesize a Merge summary")
+            or message.startswith("Synthesize a Handoff Merge summary")
+        ) and not self.reply_rules:
+            prefix_lines = [
+                ln.strip()
+                for ln in message.splitlines()
+                if ln.strip().startswith("- Common Prefix:")
+            ]
             source_lines = [
                 ln.strip()
                 for ln in message.splitlines()
                 if ln.strip().startswith("- Source:") or ln.strip().startswith("- Source Thread:")
             ]
+            conflict_lines = [
+                ln.strip()
+                for ln in message.splitlines()
+                if ln.strip().startswith("- Conflict:")
+            ]
+            prefix_block = (
+                "\n".join(prefix_lines)
+                if prefix_lines
+                else "- No shared common prefix (handoff; no fabricated shared history prefix)."
+            )
             source_block = "\n".join(source_lines) if source_lines else "- Combined source threads"
+            conflict_block = (
+                "\n".join(conflict_lines)
+                if conflict_lines
+                else "- No conflicting claims detected automatically."
+            )
             reply_text = "\n".join(
                 [
-                    "## Shared Goal",
+                    "## 1. Common Prefix Reference",
                     f"- Synthesized by Pi ({self.provider}/{self.model_id}, thinking={self.thinking}).",
+                    prefix_block,
                     "",
-                    "## Source Conclusions",
+                    "## 2. Per-Source Suffix Conclusions & Evidence",
                     source_block,
                     "",
-                    "## Key Decisions",
-                    "- Proceed with unified handoff context without fabricating shared history.",
-                    "",
-                    "## Verification Evidence",
-                    "- See collected tool and command evidence from source Threads.",
-                    "",
-                    "## Open Items",
-                    "- Review unresolved comments and remaining open items in target Workspace.",
-                    "",
-                    "## Conflicts & Assumptions",
-                    "- Context-only Handoff Merge: no source code or git history was merged or moved.",
-                    "",
-                    "## Artifacts & Source Links",
-                    source_block,
+                    "## 3. Conflicts & Unresolved Items",
+                    conflict_block,
+                    "- Context-only Merge: no source code or git history was merged or moved.",
                 ]
             )
             self.emit({"type": "message_start", "message": {"role": "assistant", "content": []}})

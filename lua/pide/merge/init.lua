@@ -1,4 +1,5 @@
 --- Public Merge facade orchestrating core workflow, lineage analysis, source refs, and wizard UI.
+local merge_compare = require("pide.merge.wizard_compare")
 local merge_core = require("pide.merge.core")
 local merge_lineage = require("pide.merge.lineage")
 local merge_sources = require("pide.merge.sources")
@@ -26,6 +27,7 @@ M.trace_session_path = merge_lineage.trace_path
 M.compute_lineage_lcp = merge_lineage.compute_lcp
 M.group_lineage_sources = merge_lineage.group_sources
 M.analyze_lineage = merge_lineage.analyze_lineage
+M.build_comparison = merge_compare.build_comparison
 M.plan_target = merge_core.plan_target
 M.validate_target = merge_core.validate_target
 M.resolve_target_workspace = merge_core.resolve_target_workspace
