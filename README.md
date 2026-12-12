@@ -122,13 +122,13 @@ Insert-mode `<CR>` stays a normal newline by default.
 
 | View | Keys |
 | --- | --- |
-| **Thread transcript** | `i` focus composer · `<Tab>`/`<S-Tab>` switch Thread · `n` new Thread · `a` attach/manage images · `r` withdraw queued prompt · `f` fork · `P` open Plan view · `.` actions menu · `<CR>`/`gf` jump to `file:line` |
+| **Thread transcript** | `i` focus composer · `<Tab>`/`<S-Tab>` switch Thread · `n` new Thread · `a` attach/manage images · `r` withdraw queued prompt · `f` fork · `P` open Plan view · `X` stop subagent run · `.` actions menu · `<CR>`/`gf` jump to `file:line` |
 | **Plan view (`pide://plan/<id>`)** | `j`/`k` move · `g` edit goal · `a`/`A` add item/loose item · `e` edit item · `c` edit completion · `x` set status · `b` edit `blocked_by` · `m` move item/loose · `d` remove item · `q`/`<Esc>` back |
-| **Thread Nav / Queue Shelf** | `j`/`k` move · `<CR>` open (Nav) · `r` withdraw (Queue) · `q`/`<Esc>` close |
+| **Thread Nav / Queue Shelf** | `j`/`k` move · `<CR>` open (Nav) · `X` stop subagent run (Nav) · `r` withdraw (Queue) · `q`/`<Esc>` close |
 | **Comment Dock** | `j`/`k` move · `<Space>` select · `e` edit/follow-up · `T` target Thread · `s`/`S` batch-send (Follow-up/Steer) · `<CR>` jump & view · `t` open Thread · `r`/`R` resolve/reopen · `d` dismiss · `q`/`<Esc>` close |
 | **Comment float** | `e` edit/follow-up · `r`/`R` resolve/reopen · `t` open Thread · `q`/`<Esc>` close |
 | **`:PideReview` (Base pane)** | `<Tab>` toggle Base/Modified · `]f`/`[f` next/prev file · `q` close |
-| **Thread Tree** | `j`/`k` move · `<CR>`/`<Space>` expand history · `p` preview · `f` fork · `m` merge · `q`/`<Esc>` back |
+| **Thread Tree** | `j`/`k` move · `<CR>`/`<Space>` expand history · `p` preview · `f` fork · `m` merge · `X` stop subagent run · `q`/`<Esc>` back |
 | **Merge Wizard** | `j`/`k` move · `<Space>` toggle source/attachment · `o`/`<Tab>`/`l`/`h` expand/collapse branches · `c`/`C` set/add cutoff · `a` attachments · `v` toggle comparison · `w` target workspace · `M`/`T` model/thinking (Steps 2–3) · `e` edit summary · `b`/`<BS>` back · `<CR>` next/confirm · `q`/`<Esc>` cancel |
 | **PR Preview float** | `<C-x>d` toggle draft/ready · `<C-x>m` pick workspace image media · `<C-CR>`/`<C-x><CR>`/`:PideSend` authorize & submit · `<Esc>` cancel |
 | **Subagent creation float** | `j`/`k` move · `<CR>`/`e` edit/pick · `<Space>` toggle/cycle · `<C-CR>`/`<C-x><CR>`/`<C-s>` spawn · `q`/`<Esc>` cancel |
@@ -176,7 +176,7 @@ require("pide").setup({
 - `keys.send_key` / `keys.composer_send_fallback`: Primary and fallback send/save keys (set `composer_send_fallback = false` to disable the fallback).
 - `subagents.provider`: Subagent execution backend (`"pide"` or `"pi-subagents"`).
 - `subagents.extensions` / `tools` / `exclude_tools`: Optional string lists for explicit Pi extensions, tool allowlist, and excluded tools on native subagents.
-- `subagents.max_depth` / `max_concurrency` / `max_spawns_per_thread`: Positive integer limits for subagent nesting depth, concurrent runs, and total spawns per Thread.
+- `subagents.max_depth` / `max_concurrency` / `max_spawns_per_thread`: Positive integer limits for subagent nesting depth, concurrent runs (excess spawns queue in FIFO order), and total spawns per Thread. On exit, Neovim flushes state and reports any still-active runs.
 - `subagents.max_turns` / `max_wall_ms` / `max_tokens` / `max_cost_usd`: Optional per-run budget caps (positive integers, or positive number for `max_cost_usd`; `nil` disables a cap).
 - `subagents.budget_summary_timeout_ms`: Timeout in milliseconds for summarizing a run after it reaches a budget cap.
 - `background.log_cap_bytes`: Maximum buffered output size in bytes retained per background command (default `1048576`).

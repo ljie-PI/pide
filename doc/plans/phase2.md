@@ -198,7 +198,7 @@
 | 域 | 新增子模块 | 职责 |
 | --- | --- | --- |
 | L0 | `lua/pide/transport_pi.lua` | 从 `thread/` 下沉的 Pi RPC 传输与 client（含多播订阅） |
-| subagents | `init.lua` / `detect.lua` / `provider.lua` / `native.lua` / `workspace_select.lua` / `budget.lua` / `runs.lua` / `registry.lua` | 门面、`pi-subagents` 三层检测与外部委派工具识别、provider 契约、native 实现、workspace 选择与 worktree 隔离、预算监管、run 持久化与对账、活跃 run 注册表 |
+| subagents | `init.lua` / `detect.lua` / `provider.lua` / `native.lua` / `workspace_select.lua` / `budget.lua` / `limits.lua` / `runs.lua` / `registry.lua` | 门面、`pi-subagents` 三层检测与外部委派工具识别、provider 契约、native 实现、workspace 选择与 worktree 隔离、预算监管、D8 硬限制与并发 FIFO 排队、run 持久化与对账、活跃 run 注册表 |
 | background | `init.lua` / `runner.lua` / `registry.lua` / `log.lua` | 门面、进程启停、任务注册与只读查询、有界日志 |
 | thread | `attachments.lua` / `run_binding.lua` / `pi_subagents.lua` / `adopt.lua` / `system_delivery.lua` / `usage.lua` / `plan.lua` / `plan_doc.lua` / `plan_steps.lua` / `plan_patch.lua` / `commit.lua` | 图片附件 MIME 校验、base64 编码、Pi `images[]` 载荷构造与模型能力校验；`run_id ↔ thread_id ↔ client` 双向绑定表与单写入方命令门控、`pi-subagents` 线程侧观测/client 探测与离线状态汇总、run ⇄ 子 thread adopt、`queue.system` 信封构造/折叠/消费确认与崩溃对账（`queue.lua` 负责 lane 读写、去重、队列隔离与 `resync_client`；`runtime.lua` 仅保留薄生命周期钩子）、`get_session_stats` 用量归一化与按需刷新、plan 模型与校验、plan doc Markdown 生成/原子写入与修订历史追踪、步骤执行记录与 Nudge 状态分流、结构化 patch 应用与 CAS、分步提交归属证明 |
 | comments | `fanout.lua` | 跨 workspace fan-out 三方映射、路径归一化、未提交隔离策略与审查闭环纯语义模块（经 `require("pide.comments").fanout` 暴露） |
@@ -276,12 +276,19 @@ subagents.detect_pi_subagents(opts)              -- → PidePiSubagentsDetection
 subagents.is_external_delegation_tool(tool_name) -- → boolean（匹配 `pi-subagents` 外部委派工具名）
 subagents.RESERVED_EXTERNAL_TOOL_PATTERNS        -- string[]（保留外部工具命名模式：`subagent*`、`contact_supervisor`、`structured_output`、`bg_wait`，避让 D10 工具名冲突）
 subagents.on_event(fn)                           -- → unsubscribe；fn(ev)
+subagents.on_flush(fn)                           -- → unsubscribe；注册退出前落盘回调（在 `VimLeavePre` 发出退出告知前执行）
+subagents.format_leave_notice(runs?)             -- → string|nil；格式化正常退出时仍在运行的 run 告知（含 `run_id`/`role`/`status`/`execution_workspace_id`/`session_file` 及 D31/B0-4 恢复说明）
 ```
 
 - 未提供 `isolation_policy` 与显式阻塞列表（`dirty_files` / `untracked_files` / `uncommitted_files`）时，`worktree` 模式（含跨 workspace 指定 `execution_workspace_id` / `ws_id`）直接检查 `source_workspace` 的未保存 modified buffer、`git status --porcelain=v1 -uall`（忽略 `.pide/` 运行时元数据，但检查 `task_package.attachments` 引用的 `.pide/plans/*`、`.pide/artifacts/*` 及其他 workspace 本地文件），命中时 fail-closed 降级为 `current` 并附加共享文件风险约束；冲突的 `workspace.mode` 与执行 workspace 指定直接拒绝。
 - 事件：`ev.type == "run_result"`，payload `{ run_id, parent_thread_id, status, summary, evidence = string[], dedupe_key, partial }`（D6）；状态迁移另发 `ev.type == "run_status"`，payload `{ run_id, status, reason? }`。
 - `run` 内存对象字段与 `runs.json` 记录同名（见 3）；门面不暴露 provider 内部句柄。
 - 订阅约定与 `thread.on_event` 一致：`on_event(fn)` 返回幂等 unsubscribe（`util.lua:192-198`）。
+- **硬限制与超 `max_concurrency` FIFO 排队策略（B2-5 定稿）**：
+  - `max_depth`（默认 `2`）：按 `depth = parent_run and (parent_run.depth + 1) or opts.depth or 1` 计算；`depth > max_depth` 时拒绝 spawn 并返回 `max_depth_exceeded`。
+  - `max_spawns_per_thread`（默认 `16`）：按 `parent_thread_id` 累计记录已接收的 spawn 次数（不因完成/取消递减）；达上限后拒绝并返回 `max_spawns_per_thread_exceeded`。
+  - `max_concurrency`（默认 `4`）：统计全局执行中的 run（`running` / `budget_summarizing`）数量；已满时新 run 以 `status = "queued"` 入 FIFO 队列（立即发出 `run_status = "queued"`），待任一执行中 run 进入终态后自动按 FIFO 顺序提升启动；`stop(run_id)` / `stop_all(opts)` 可在启动前直接取消排队中的 run 并移出队列。
+  - 正常退出（`VimLeavePre` / `PideSubagentsLeave`）：不调用 `stop()` 终止 `leave_policy = "detach"` 的运行中 client，先执行 `on_flush` 回调与可写 workspace store 的 `flush()` 落盘，再通过 `format_leave_notice()` 明确告知所有仍活跃的 run。
 
 ### 3. `runs.json` 与父 workspace 索引（B2-4；D31 / D32）
 
@@ -371,6 +378,7 @@ thread.unbind_run(run_id)                -- → boolean；解除绑定并交还 
 thread.run_binding(run_id)               -- → thread_id|nil, PideRunBindingInfo|nil
 thread.binding_for_thread(thread_id)     -- → run_id|nil, PideRunBindingInfo|nil
 thread.binding_for_client(client)        -- → run_id|nil, PideRunBindingInfo|nil
+thread.stop_bound_run(thread_id, opts?)  -- → boolean, err；按 `run_binding` 或 `th.run_id` 定位关联 run，调用 `subagents.stop(run_id)` 并在无活跃 run 时明确提示
 thread.abort(thread_id)                  -- → { aborted: true }|nil, PideRunGateError|string|nil（取消当前 turn、不排空用户队列；run 活跃期间受命令门控）
 thread.get_history_entries(thread_id)    -- → table[]|nil, err；离线读取指定 thread 当前分支的有序规范化消息（附最新 label，不启动 Pi；无 session 文件时回退 thread.messages）
 thread.adopt_run(run_id, opts)           -- opts: { parent_thread_id?, fork_entry_id?, entry_lineage?, title?, execution_workspace_id?, provider?, model?, thinking? } → thread|nil, err；创建子 thread（origin = "subagent"）并写 run_id
@@ -584,7 +592,7 @@ buffer-local 键（现有键位已核实，新增键均未占用）：
 
 ### 本节未覆盖（由对应任务定稿并回写）
 
-`start_token` 取值来源（B2-4）、reviewer 输出通道（B2-8）、超 `max_concurrency` 的排队策略（B2-5）、日志上限与轮转（B3-6）、用户编辑与外部变化的检测手段（B3-3）。
+`start_token` 取值来源（B2-4）、reviewer 输出通道（B2-8）、日志上限与轮转（B3-6）、用户编辑与外部变化的检测手段（B3-3）。
 
 ## 状态、所有权、并发、失败与恢复语义
 

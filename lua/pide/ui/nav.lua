@@ -202,6 +202,20 @@ panel.register("nav", {
           tabline.open_thread(tid)
         end,
       },
+      {
+        "X",
+        function()
+          local row = vim.api.nvim_win_get_cursor(st.win)[1]
+          local tid = st.rows[row]
+          if not tid then
+            util.notify("No Thread selected", vim.log.levels.INFO)
+            return
+          end
+          thread.stop_bound_run(tid)
+          render_nav(st)
+        end,
+        desc = "Stop subagent run for selected Thread",
+      },
     })
   end,
 })

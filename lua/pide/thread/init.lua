@@ -1,6 +1,7 @@
 --- Thread lifecycle, run control, unified queue rollback, and workspace recovery.
 local agent = require("pide.transport_pi")
 local config = require("pide.config")
+local subagents = require("pide.subagents")
 local thread_adopt = require("pide.thread.adopt")
 local thread_attachments = require("pide.thread.attachments")
 local thread_fork = require("pide.thread.fork")
@@ -340,6 +341,39 @@ end
 ---@return table|nil, string|nil
 function M.adopt_run(run_id, opts)
   return thread_adopt.adopt_run(run_id, opts, adopt_hooks())
+end
+
+---@param thread_id string|nil
+---@param opts? table
+---@return boolean, string|nil
+function M.stop_bound_run(thread_id, opts)
+  local th = thread_id and threads[thread_id] or nil
+  if not th then
+    local msg = "unknown thread: " .. tostring(thread_id)
+    util.notify(msg, vim.log.levels.WARN)
+    return false, msg
+  end
+  local bound_run_id = thread_run_binding.by_thread(thread_id)
+  local run_id = bound_run_id or util.non_empty(th.run_id)
+  if not run_id then
+    util.notify("No active subagent run bound to thread " .. th.title, vim.log.levels.INFO)
+    return false, "no_bound_run"
+  end
+  local ok, err = subagents.stop(run_id, opts)
+  if not ok then
+    local status = subagents.status(run_id)
+    local detail = status and string.format("run %s is %s", run_id, status) or tostring(err)
+    util.notify(
+      string.format("No active subagent run bound to thread %s (%s)", th.title, detail),
+      vim.log.levels.INFO
+    )
+    return false, err
+  end
+  if bound_run_id == run_id then
+    thread_run_binding.unbind(run_id)
+  end
+  util.notify(string.format("Stopped subagent run %s (%s)", run_id, th.title), vim.log.levels.INFO)
+  return true, nil
 end
 
 local function normalize_payload_attachments(th, payload)

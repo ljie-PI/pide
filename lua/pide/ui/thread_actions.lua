@@ -152,6 +152,11 @@ function M.attach(thread_id, nav)
         open_plan_fn({ thread_id = thread_id })
       end
     end, vim.tbl_extend("force", t_opts, { desc = "Open Pide Plan view" }))
+
+    vim.keymap.set("n", "X", function()
+      thread.stop_bound_run(thread_id)
+      views.refresh_winbars()
+    end, vim.tbl_extend("force", t_opts, { desc = "Stop bound Pide subagent run" }))
   end
 
   if not attached_cbufs[cbuf] then

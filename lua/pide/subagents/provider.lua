@@ -27,6 +27,15 @@ local REQUIRED_METHODS = {
   "capabilities",
 }
 
+-- Optional provider methods. `prepare(task_package, opts, ctx)` may pre-validate
+-- and return `(run, start_fn, err)` so the facade can enqueue overflow runs with
+-- full provider metadata; `spawn`-only D3 providers are queued by the facade too.
+M.OPTIONAL_METHODS = {
+  "interrupt",
+  "resume",
+  "prepare",
+}
+
 local providers = {
   [NATIVE_PROVIDER] = native,
 }
@@ -73,6 +82,11 @@ function M.validate(impl)
   local missing = {}
   for _, method in ipairs(REQUIRED_METHODS) do
     if type(impl[method]) ~= "function" then
+      table.insert(missing, "method:" .. method)
+    end
+  end
+  for _, method in ipairs(M.OPTIONAL_METHODS) do
+    if impl[method] ~= nil and type(impl[method]) ~= "function" then
       table.insert(missing, "method:" .. method)
     end
   end

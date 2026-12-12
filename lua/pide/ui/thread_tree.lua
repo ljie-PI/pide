@@ -464,6 +464,16 @@ local function bind_tree_keys(st, tab)
     ui_actions.invoke("open_merge")
   end, vim.tbl_extend("force", map_opts, { desc = "Open Handoff Merge" }))
 
+  vim.keymap.set("n", "X", function()
+    local node = focused_node(st)
+    if not node or not node.thread_id then
+      util.notify("No Thread node selected", vim.log.levels.INFO)
+      return
+    end
+    thread.stop_bound_run(node.thread_id)
+    render_state(st, node.key)
+  end, vim.tbl_extend("force", map_opts, { desc = "Stop bound subagent run for selected Thread" }))
+
   local function back()
     view_stack.pop_view(tab)
   end
@@ -523,7 +533,7 @@ function M.open(opts)
 
   local buf_name = "pide://tree/" .. tree_id
   local winbar = string.format(
-    " pide://tree/%s · j/k move · <CR> history · p preview · f fork · m merge · q back ",
+    " pide://tree/%s · j/k move · <CR> history · p preview · f fork · m merge · X stop · q back ",
     util.escape_statusline(tree_id)
   )
   st.frame = view_stack.push_view({

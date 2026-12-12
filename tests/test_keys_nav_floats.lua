@@ -662,6 +662,63 @@ test("ui.floats.open_picker dispatches item shortcut keys and preserves reserved
   end)
 end)
 
+test("Left Nav X stops bound subagent run and notifies when no run is bound", function()
+  with_workspace("knf-nav-stop-run", function(ws)
+    local subagents = require("pide.subagents")
+    local thread = require("pide.thread")
+    local ui = require("pide.ui")
+
+    local notices = {}
+    vim.notify = function(msg)
+      table.insert(notices, tostring(msg))
+    end
+
+    local run = assert(subagents.spawn({ goal = "HOLD:nav-stop" }, { source_workspace_id = ws.id }))
+    local th_bound = assert(thread.create({ ws_id = ws.id, title = "BoundNav" }))
+    assert(thread.bind_run(run.run_id, th_bound.id))
+    local th_plain = assert(thread.create({ ws_id = ws.id, title = "PlainNav" }))
+
+    local panel = assert(ui.open_nav())
+    vim.api.nvim_set_current_win(panel.win)
+
+    vim.api.nvim_feedkeys("X", "x", false)
+    assert(subagents.status(run.run_id) == "cancelled")
+    assert(thread.binding_for_thread(th_bound.id) == nil)
+    assert(notices[#notices]:find(run.run_id, 1, true))
+
+    vim.api.nvim_feedkeys("jX", "x", false)
+    assert(notices[#notices]:find("No active subagent run", 1, true))
+    assert(th_plain.id ~= nil)
+  end)
+end)
+
+test("Thread buffer X stops bound subagent run via th.run_id and notifies when inactive", function()
+  with_workspace("knf-thread-buf-stop-run", function(ws)
+    local subagents = require("pide.subagents")
+    local thread = require("pide.thread")
+    local ui = require("pide.ui")
+
+    local notices = {}
+    vim.notify = function(msg)
+      table.insert(notices, tostring(msg))
+    end
+
+    local run = assert(subagents.spawn({ goal = "HOLD:buf-stop" }, { source_workspace_id = ws.id }))
+    local th = assert(thread.create({ ws_id = ws.id, title = "BoundBuf", run_id = run.run_id }))
+    assert(ui.open_thread(th.id))
+
+    local layout = assert(ui.current_thread_windows())
+    vim.api.nvim_set_current_win(layout.twin)
+
+    vim.api.nvim_feedkeys("X", "x", false)
+    assert(subagents.status(run.run_id) == "cancelled")
+    assert(notices[#notices]:find(run.run_id, 1, true))
+
+    vim.api.nvim_feedkeys("X", "x", false)
+    assert(notices[#notices]:find("No active subagent run", 1, true))
+  end)
+end)
+
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)
   if not ok then
