@@ -159,118 +159,123 @@ test("agent spawn with empty provider omits leading slash in --model", function(
   end)
 end)
 
-test(
-  "agent multicast subscribe fans out events, errors, and exits with idempotent unsubscribe",
-  function()
-    local agent = require("pide.transport_pi")
-    helpers.with_workspace({
-      prefix = "agent-multicast",
-      create_repo = false,
-      setup = false,
-    }, function(ctx)
-      local spawn_ends = 0
-      local client, spawn_err = agent.spawn({
-        command = ctx.cmd,
-        cwd = ctx.run_dir,
-        no_session = true,
-        on_event = function(ev)
-          if ev.type == "agent_end" then
-            spawn_ends = spawn_ends + 1
-          end
-        end,
-      })
-      assert(client, "spawn failed: " .. tostring(spawn_err))
-      ctx.on_cleanup("stop mock agent", function()
-        if client:is_alive() then
-          client:stop({ grace_ms = 50, term_ms = 100 })
+test("agent multicast subscribe fans out events and exits with idempotent unsubscribe", function()
+  local agent = require("pide.transport_pi")
+  helpers.with_workspace({
+    prefix = "agent-multicast",
+    create_repo = false,
+    setup = false,
+  }, function(ctx)
+    local spawn_ends = 0
+    local client, spawn_err = agent.spawn({
+      command = ctx.cmd,
+      cwd = ctx.run_dir,
+      no_session = true,
+      on_event = function(ev)
+        if ev.type == "agent_end" then
+          spawn_ends = spawn_ends + 1
         end
-      end)
-
-      local sub_a_deltas = {}
-      local sub_b_ends = 0
-      local exit_count = 0
-
-      local unsub_a = client:subscribe(function(ev)
-        if
-          ev.type == "message_update"
-          and ev.assistantMessageEvent
-          and ev.assistantMessageEvent.type == "text_delta"
-        then
-          table.insert(sub_a_deltas, ev.assistantMessageEvent.delta)
-        end
-      end)
-      client:subscribe(function()
-        error("failing subscriber must not block peers")
-      end)
-      client:subscribe({
-        on_event = function(ev)
-          if ev.type == "agent_end" then
-            sub_b_ends = sub_b_ends + 1
-          end
-        end,
-        on_exit = function()
-          exit_count = exit_count + 1
-        end,
-      })
-      client:subscribe({
-        on_exit = function()
-          exit_count = exit_count + 1
-        end,
-      })
-
-      assert(client:call_sync("prompt", 3000, "first"))
-      assert(vim.wait(3000, function()
-        return spawn_ends == 1 and sub_b_ends == 1
-      end))
-      assert(table.concat(sub_a_deltas) == "echo:first")
-
-      unsub_a()
-      unsub_a()
-      assert(client:call_sync("prompt", 3000, "second"))
-      assert(vim.wait(3000, function()
-        return spawn_ends == 2 and sub_b_ends == 2
-      end))
-      assert(table.concat(sub_a_deltas) == "echo:first", "unsubscribed listener must stay silent")
-
-      client:stop({ grace_ms = 50, term_ms = 100 })
-      assert(vim.wait(3000, function()
-        return exit_count == 2
-      end))
-
-      -- Verify error channel fan-out across malformed stdout JSONL and stderr.
-      local err_script = table.concat({
-        "import sys",
-        "sys.stdout.write('not-json\\n'); sys.stdout.flush()",
-        "sys.stderr.write('boom-err\\n'); sys.stderr.flush()",
-      }, "; ")
-      local err_client, err_spawn = agent.spawn({
-        command = { helpers.PYTHON, "-u", "-c", err_script },
-        cwd = ctx.run_dir,
-        no_session = true,
-      })
-      assert(err_client, tostring(err_spawn))
-      local errs_1, errs_2 = {}, {}
-      local err_exited = false
-      err_client:subscribe({
-        on_error = function(msg)
-          table.insert(errs_1, msg)
-        end,
-        on_exit = function()
-          err_exited = true
-        end,
-      })
-      err_client:subscribe({
-        on_error = function(msg)
-          table.insert(errs_2, msg)
-        end,
-      })
-      assert(vim.wait(3000, function()
-        return err_exited and #errs_1 >= 2 and #errs_2 >= 2
-      end))
-      assert(vim.deep_equal(errs_1, errs_2))
+      end,
+    })
+    assert(client, "spawn failed: " .. tostring(spawn_err))
+    ctx.on_cleanup("stop mock agent", function()
+      if client:is_alive() then
+        client:stop({ grace_ms = 50, term_ms = 100 })
+      end
     end)
-  end
-)
+
+    local sub_a_deltas = {}
+    local sub_b_ends = 0
+    local exit_count = 0
+
+    local unsub_a = client:subscribe(function(ev)
+      if
+        ev.type == "message_update"
+        and ev.assistantMessageEvent
+        and ev.assistantMessageEvent.type == "text_delta"
+      then
+        table.insert(sub_a_deltas, ev.assistantMessageEvent.delta)
+      end
+    end)
+    client:subscribe(function()
+      error("failing subscriber must not block peers")
+    end)
+    client:subscribe({
+      on_event = function(ev)
+        if ev.type == "agent_end" then
+          sub_b_ends = sub_b_ends + 1
+        end
+      end,
+      on_exit = function()
+        exit_count = exit_count + 1
+      end,
+    })
+    client:subscribe({
+      on_exit = function()
+        exit_count = exit_count + 1
+      end,
+    })
+
+    assert(client:call_sync("prompt", 3000, "first"))
+    assert(vim.wait(3000, function()
+      return spawn_ends == 1 and sub_b_ends == 1
+    end))
+    assert(table.concat(sub_a_deltas) == "echo:first")
+
+    unsub_a()
+    unsub_a()
+    assert(client:call_sync("prompt", 3000, "second"))
+    assert(vim.wait(3000, function()
+      return spawn_ends == 2 and sub_b_ends == 2
+    end))
+    assert(table.concat(sub_a_deltas) == "echo:first", "unsubscribed listener must stay silent")
+
+    client:stop({ grace_ms = 50, term_ms = 100 })
+    assert(vim.wait(3000, function()
+      return exit_count == 2
+    end))
+  end)
+end)
+
+test("agent multicast subscribe fans out malformed stdout and stderr errors", function()
+  local agent = require("pide.transport_pi")
+  helpers.with_workspace({
+    prefix = "agent-multicast-err",
+    create_repo = false,
+    setup = false,
+  }, function(ctx)
+    local err_script = table.concat({
+      "import sys",
+      "sys.stdout.write('not-json\\n'); sys.stdout.flush()",
+      "sys.stderr.write('boom-err\\n'); sys.stderr.flush()",
+    }, "; ")
+    local err_client, err_spawn = agent.spawn({
+      command = { helpers.PYTHON, "-u", "-c", err_script },
+      cwd = ctx.run_dir,
+      no_session = true,
+    })
+    assert(err_client, tostring(err_spawn))
+    local errs_1, errs_2 = {}, {}
+    local err_exited = false
+    err_client:subscribe({
+      on_error = function(msg)
+        table.insert(errs_1, msg)
+      end,
+      on_exit = function()
+        err_exited = true
+      end,
+    })
+    err_client:subscribe({
+      on_error = function(msg)
+        table.insert(errs_2, msg)
+      end,
+    })
+    assert(vim.wait(3000, function()
+      return err_exited and #errs_1 >= 2 and #errs_2 >= 2
+    end))
+    assert(vim.deep_equal(errs_1, errs_2))
+  end)
+end)
 
 test("agent leave_policy detach survives VimLeavePre while default stop terminates", function()
   local agent = require("pide.transport_pi")

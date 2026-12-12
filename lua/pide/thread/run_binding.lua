@@ -55,28 +55,25 @@ end
 
 ---@param binding table
 ---@param command string
----@param detail? string
 ---@return PideRunGateError
-local function make_gate_error(binding, command, detail)
-  local msg = detail
-    or string.format(
-      "thread %s is controlled by active run %s; %s rejected",
-      binding.thread_id,
-      binding.run_id,
-      command
-    )
+local function make_gate_error(binding, command)
   return setmetatable({
     code = "run_active",
     run_id = binding.run_id,
     thread_id = binding.thread_id,
     command = command,
-    message = msg,
+    message = string.format(
+      "thread %s is controlled by active run %s; %s rejected",
+      binding.thread_id,
+      binding.run_id,
+      command
+    ),
   }, GateError)
 end
 
 ---@param run_id string
 ---@param thread_id string
----@param opts? { client?: table, controller?: PideRunController|function }
+---@param opts? { client?: table, controller?: PideRunController }
 ---@return PideRunBindingInfo|nil, string|nil
 function M.bind(run_id, thread_id, opts)
   opts = opts or {}
@@ -152,29 +149,6 @@ function M.unbind(run_id)
   return true
 end
 
----@param thread_id string
----@return boolean
-function M.unbind_thread(thread_id)
-  local binding = by_thread[thread_id]
-  if not binding then
-    return false
-  end
-  return M.unbind(binding.run_id)
-end
-
----@param client table|string|nil
----@return boolean
-function M.unbind_client(client)
-  if client == nil then
-    return false
-  end
-  local binding = by_client[client_key(client)]
-  if not binding then
-    return false
-  end
-  return M.unbind(binding.run_id)
-end
-
 ---@param run_id string
 ---@return string|nil thread_id, PideRunBindingInfo|nil info
 function M.by_run(run_id)
@@ -226,25 +200,16 @@ function M.gate(thread_id, command, payload, opts)
   end
 
   local controller = binding.controller
-  local handler = nil
-  local pass_command = false
-  if type(controller) == "function" then
-    handler = controller
-    pass_command = true
-  elseif type(controller) == "table" and type(controller[command]) == "function" then
-    handler = controller[command]
-  end
+  local handler = type(controller) == "table"
+      and type(controller[command]) == "function"
+      and controller[command]
+    or nil
 
   if not handler then
     return true, nil, make_gate_error(binding, command)
   end
 
-  local res, err
-  if pass_command then
-    res, err = handler(command, payload, opts)
-  else
-    res, err = handler(payload, opts)
-  end
+  local res, err = handler(payload, opts)
   if err ~= nil then
     return true, nil, err
   end

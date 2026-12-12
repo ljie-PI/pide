@@ -387,9 +387,6 @@ function Runtime:attach_client(client)
       if th.status == "running" or th.status == "needs_input" then
         self:set_status(res.code == 0 and "interrupted" or "failed")
       end
-      if self.hooks.on_client_exit then
-        self.hooks.on_client_exit(th, client, res)
-      end
     end,
   })
   self.client_unsub = unsub

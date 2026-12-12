@@ -51,9 +51,6 @@ local runtime_hooks = {
   on_event = event_emitter.emit,
   on_turn_complete = turn_complete_emitter.emit,
   on_persist = persist_workspace,
-  on_client_exit = function(_, client)
-    thread_run_binding.unbind_client(client)
-  end,
 }
 
 local function runtime_for(th)
@@ -207,7 +204,7 @@ end
 
 ---@param run_id string
 ---@param thread_id string
----@param opts? { client?: table, controller?: PideRunController|function }
+---@param opts? { client?: table, controller?: PideRunController }
 ---@return PideRunBindingInfo|nil, string|nil
 function M.bind_run(run_id, thread_id, opts)
   opts = opts or {}
