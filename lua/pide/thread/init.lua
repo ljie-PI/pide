@@ -263,6 +263,7 @@ function M.create(opts)
     target_workspace_id = opts.target_workspace_id,
     handoff_context = opts.handoff_context,
     handoff_injected = opts.handoff_injected,
+    merge_record = opts.merge_record,
     provider = provider,
     model = model,
     thinking = thinking,

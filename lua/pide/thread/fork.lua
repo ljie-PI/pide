@@ -425,28 +425,68 @@ function M.get_history_entries(source)
 end
 
 local function build_child_spec(source, opts, fork_entry_id, overrides)
-  local handoff_injected = nil
-  if source.handoff_context ~= nil then
-    handoff_injected = source.handoff_injected == true
+  local is_merge = opts.origin == "merge"
+  local provider, model, thinking
+  if is_merge then
+    provider = opts.provider
+    model = opts.model
+    thinking = opts.thinking
+  else
+    if opts.model ~= nil then
+      model = opts.model
+      provider = opts.provider
+    else
+      model = source.model
+      provider = opts.provider or source.provider
+    end
+    thinking = opts.thinking or source.thinking
   end
+
+  local handoff_context = source.handoff_context
+  local plan = source.plan
+  local composer_draft = source.composer_draft or ""
+  local composer_refs = source.composer_refs or {}
+  local draft_attachments = source.draft_attachments or {}
+  if is_merge then
+    handoff_context = opts.handoff_context
+    plan = opts.plan
+    composer_draft = opts.composer_draft or ""
+    composer_refs = opts.composer_refs or {}
+    draft_attachments = opts.draft_attachments or {}
+  end
+
+  local handoff_injected = nil
+  if handoff_context ~= nil then
+    if is_merge then
+      handoff_injected = opts.handoff_injected == true
+    else
+      handoff_injected = source.handoff_injected == true
+    end
+  end
+
   -- `thread_store.build_thread` deep-copies messages, composer_refs, plan, parent_ids, and lineage.
   local spec = vim.tbl_extend("force", {
     id = opts.id,
     title = opts.title or (source.title .. " (fork)"),
     parent_id = source.id,
-    parent_ids = { source.id },
+    parent_ids = opts.parent_ids or { source.id },
     fork_entry_id = fork_entry_id,
-    entry_lineage = M.build_entry_lineage(source, fork_entry_id),
-    origin = "fork",
-    provider = source.provider,
-    model = source.model,
-    thinking = source.thinking,
+    entry_lineage = opts.entry_lineage or M.build_entry_lineage(source, fork_entry_id),
+    origin = opts.origin or "fork",
+    strategy = opts.strategy,
+    source_refs = opts.source_refs,
+    included_summary = opts.included_summary,
+    target_workspace_id = opts.target_workspace_id,
+    merge_record = opts.merge_record,
+    provider = provider,
+    model = model,
+    thinking = thinking,
     messages = source.messages or {},
-    composer_draft = source.composer_draft or "",
-    composer_refs = source.composer_refs or {},
-    draft_attachments = source.draft_attachments or {},
-    plan = source.plan,
-    handoff_context = source.handoff_context,
+    composer_draft = composer_draft,
+    composer_refs = composer_refs,
+    draft_attachments = draft_attachments,
+    plan = plan,
+    handoff_context = handoff_context,
     handoff_injected = handoff_injected,
     backend_session_id = nil,
     session_file = nil,
@@ -472,22 +512,49 @@ function M.execute(source, opts, hooks)
   if type(source) ~= "table" then
     return nil, "unknown thread"
   end
-  local ws = workspace.get(source.ws_id)
-  if not ws then
+  local source_ws = workspace.get(source.ws_id)
+  if not source_ws then
     return nil, "unknown workspace: " .. tostring(source.ws_id)
   end
-  if thread_store.is_workspace_read_only(source.ws_id) then
+
+  local target_ws = source_ws
+  if opts.target_ws_id ~= nil then
+    if not is_non_empty_string(opts.target_ws_id) then
+      return nil, "unknown target workspace: " .. tostring(opts.target_ws_id)
+    end
+    target_ws = workspace.get(opts.target_ws_id)
+    if not target_ws then
+      return nil, "unknown target workspace: " .. tostring(opts.target_ws_id)
+    end
+    local source_pid = source_ws.project_id or source.project_id
+    if
+      target_ws.id ~= source_ws.id
+      and (not is_non_empty_string(source_pid) or target_ws.project_id ~= source_pid)
+    then
+      return nil, "Cross-project Fork is not supported"
+    end
+  end
+  if thread_store.is_workspace_read_only(target_ws.id) then
     return nil, "read_only"
   end
 
-  if opts.entry_id ~= nil and not is_non_empty_string(opts.entry_id) then
+  local requested_entry_id = opts.entry_id
+  if requested_entry_id == nil then
+    requested_entry_id = opts.from_entry_id
+  end
+  if requested_entry_id ~= nil and not is_non_empty_string(requested_entry_id) then
     return nil, "invalid entry_id"
   end
 
   local source_running = hooks.source_running == true
     or source.status == "running"
     or source.status == "needs_input"
-  local source_materialized = is_non_empty_string(source.session_file)
+  local explicit_session_file = is_non_empty_string(opts.source_session_file)
+      and vim.fn.filereadable(opts.source_session_file) == 1
+      and opts.source_session_file
+    or nil
+  local source_materialized = explicit_session_file ~= nil
+    or is_non_empty_string(source.session_file)
     or is_non_empty_string(source.backend_session_id)
 
   -- Refuse forking a materialized session mid-turn while Pi is writing to it.
@@ -495,15 +562,15 @@ function M.execute(source, opts, hooks)
     return nil, M.RUNNING_FORK_ERR
   end
 
-  local source_session_file = source_materialized and resolve_source_session_file(ws, source) or nil
+  local source_session_file = explicit_session_file
+    or (source_materialized and resolve_source_session_file(source_ws, source) or nil)
 
   if source_session_file then
-    local requested_entry_id = opts.entry_id
     local target_entry_id = requested_entry_id or M.resolve_fork_entry_id(source)
     local truncated, err = truncate_session_jsonl(
       source_session_file,
       target_entry_id,
-      ws.root,
+      target_ws.root,
       requested_entry_id ~= nil
     )
     if not truncated then
@@ -518,7 +585,7 @@ function M.execute(source, opts, hooks)
       leaf_entry_id = truncated.leaf_id or effective_fork_entry_id,
     })
 
-    local child = hooks.register_thread(ws, spec, function(th, rt)
+    local child = hooks.register_thread(target_ws, spec, function(th, rt)
       transcript.apply_entries(th, rt.seen_entries, truncated.entries, truncated.leaf_id)
     end)
     return child, nil
@@ -530,29 +597,29 @@ function M.execute(source, opts, hooks)
 
   local fork_entry_id = M.resolve_fork_entry_id(source)
   local child_messages = source.messages or {}
-  if opts.entry_id ~= nil then
+  if requested_entry_id ~= nil then
     local cut_idx = nil
     for i, msg in ipairs(child_messages) do
-      if type(msg) == "table" and msg.entry_id == opts.entry_id then
+      if type(msg) == "table" and msg.entry_id == requested_entry_id then
         cut_idx = i
         break
       end
     end
     if not cut_idx then
-      return nil, "entry not found: " .. opts.entry_id
+      return nil, "entry not found: " .. requested_entry_id
     end
     local sliced = {}
     for i = 1, cut_idx do
       sliced[i] = child_messages[i]
     end
     child_messages = sliced
-    fork_entry_id = opts.entry_id
+    fork_entry_id = requested_entry_id
   end
 
   local spec = build_child_spec(source, opts, fork_entry_id, {
     messages = child_messages,
   })
-  return hooks.register_thread(ws, spec), nil
+  return hooks.register_thread(target_ws, spec), nil
 end
 
 return M

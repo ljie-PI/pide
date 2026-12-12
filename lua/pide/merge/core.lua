@@ -1,6 +1,7 @@
---- Core Handoff Merge validation, target Workspace planning, preview, and thread creation.
+--- Core Merge validation, target Workspace planning, preview, and landing delegation.
 local config = require("pide.config")
 local merge_compare = require("pide.merge.wizard_compare")
+local merge_execute = require("pide.merge.execute")
 local merge_format = require("pide.merge.format")
 local merge_lineage = require("pide.merge.lineage")
 local merge_sources = require("pide.merge.sources")
@@ -399,6 +400,7 @@ function M.prepare_preview(opts)
   if not lineage_analysis then
     return nil, lineage_err
   end
+  validation = lineage_analysis.validation or validation
   local comparison = opts.comparison or merge_compare.build_comparison(lineage_analysis)
   local bundle = merge_format.collect_bundle(validation.sources, {
     lineage_analysis = lineage_analysis,
@@ -426,6 +428,7 @@ function M.prepare_preview(opts)
     plan = plan,
     validation = validation,
     lineage_analysis = lineage_analysis,
+    comparison = comparison,
     bundle = bundle,
     summary = summary,
     provider = model_cfg.provider,
@@ -444,6 +447,10 @@ end
 ---@field target_ws_id? string
 ---@field create_managed? table
 ---@field title? string
+---@field backend? string
+---@field landing_mode? "physical_fork"|"fresh_handoff"
+---@field assumptions? string[]
+---@field excluded_items? table[]
 ---@field provider? string
 ---@field model? string
 ---@field thinking? string
@@ -461,11 +468,11 @@ end
 ---@return table|nil, string|nil, table|nil
 function M.merge_threads(opts)
   opts = opts or {}
-  local plan, validation, bundle, summary_res, final_summary_text, metadata
-  local provider, model, thinking
+  local plan, validation, lineage_analysis, comparison, bundle, summary_res
+  local final_summary_text, metadata, provider, model, thinking
 
   if type(opts.summary_text) == "string" and vim.trim(opts.summary_text) ~= "" then
-    local target_err
+    local target_err, lineage_err
     plan, target_err = M.plan_target(opts.validation or opts.source_refs or opts.source_ids, opts)
     if not plan then
       return nil, target_err, nil
@@ -473,14 +480,16 @@ function M.merge_threads(opts)
     validation = plan.validation
     local model_cfg = M.default_model_config(validation.sources, opts)
     provider, model, thinking = model_cfg.provider, model_cfg.model, model_cfg.thinking
-    local lineage_analysis, lineage_err = resolve_lineage_analysis(validation, opts)
+    lineage_analysis, lineage_err = resolve_lineage_analysis(validation, opts)
     if not lineage_analysis then
       return nil, lineage_err, nil
     end
+    validation = lineage_analysis.validation or validation
+    comparison = opts.comparison or merge_compare.build_comparison(lineage_analysis)
     bundle = opts.bundle
       or merge_format.collect_bundle(validation.sources, {
         lineage_analysis = lineage_analysis,
-        comparison = opts.comparison or merge_compare.build_comparison(lineage_analysis),
+        comparison = comparison,
       })
     final_summary_text = vim.trim(opts.summary_text)
     metadata = opts.summary_metadata and vim.deepcopy(opts.summary_metadata)
@@ -500,6 +509,8 @@ function M.merge_threads(opts)
     end
     plan = preview.plan
     validation = preview.validation
+    lineage_analysis = preview.lineage_analysis
+    comparison = preview.comparison
     bundle = preview.bundle
     summary_res = preview.summary
     final_summary_text = summary_res.text
@@ -512,28 +523,26 @@ function M.merge_threads(opts)
     return nil, res_err, nil
   end
 
-  -- Strictly handoff strategy: never fabricate a shared history prefix (`fork_entry_id = nil`).
-  local child, create_err = thread.create({
-    ws_id = target_ws.id,
+  local child, exec_err, merge_record = merge_execute.execute({
+    analysis = lineage_analysis,
+    validation = validation,
+    comparison = comparison,
+    bundle = bundle,
+    target_ws = target_ws,
     title = opts.title or default_merge_title(validation.sources),
-    origin = "merge",
-    strategy = "handoff",
-    parent_id = nil,
-    parent_ids = vim.deepcopy(validation.source_ids),
-    fork_entry_id = nil,
-    entry_lineage = {},
+    summary_text = final_summary_text,
+    summary_res = summary_res,
     source_refs = metadata.source_refs,
-    included_summary = final_summary_text,
-    target_workspace_id = target_ws.id,
-    handoff_context = final_summary_text,
-    handoff_injected = false,
+    backend = opts.backend,
+    landing_mode = opts.landing_mode,
+    assumptions = opts.assumptions,
+    excluded_items = opts.excluded_items,
     provider = provider,
     model = model,
     thinking = thinking,
-    messages = {},
   })
   if not child then
-    return nil, create_err, nil
+    return nil, exec_err, nil
   end
 
   if type(opts.before_open) == "function" then
@@ -543,7 +552,14 @@ function M.merge_threads(opts)
   if opts.open_tab ~= false then
     local ok_open, open_err = M.open_merged_thread(child)
     if not ok_open then
-      return child, open_err, { target_workspace = target_ws, summary = summary_res }
+      return child,
+        open_err,
+        {
+          target_workspace = target_ws,
+          summary = summary_res,
+          bundle = bundle,
+          merge_record = merge_record,
+        }
     end
   end
 
@@ -553,6 +569,7 @@ function M.merge_threads(opts)
       target_workspace = target_ws,
       summary = summary_res,
       bundle = bundle,
+      merge_record = merge_record,
     }
 end
 

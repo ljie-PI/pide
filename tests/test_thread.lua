@@ -1917,6 +1917,68 @@ test(
   end
 )
 
+test(
+  "thread.fork rejects cross-project targets and nil source project_id across workspaces",
+  function()
+    with_workspace("th-fork-cross-project", function(ws_a, _repo_a, run_dir)
+      local thread = require("pide.thread")
+      local workspace = require("pide.workspace")
+
+      local repo_b = helpers.make_git_repo(run_dir, "repo-b")
+      local ws_b = assert(workspace.open_default(repo_b, { silent = true }))
+      assert(ws_a.project_id ~= ws_b.project_id and ws_a.id ~= ws_b.id)
+
+      local session_dir = ws_a.root .. "/.pide/sessions"
+      vim.fn.mkdir(session_dir, "p")
+      local sf = session_dir .. "/xp_fork_a.jsonl"
+      vim.fn.writefile({
+        vim.json.encode({ type = "session", version = 3, id = "xp-fork-a", cwd = ws_a.root }),
+        vim.json.encode({
+          type = "message",
+          id = "e1",
+          parentId = vim.NIL,
+          timestamp = "2026-01-01T00:00:00Z",
+          message = { role = "user", content = { { type = "text", text = "root" } } },
+        }),
+        vim.json.encode({
+          type = "message",
+          id = "e2",
+          parentId = "e1",
+          timestamp = "2026-01-01T00:00:01Z",
+          message = { role = "assistant", content = { { type = "text", text = "reply" } } },
+        }),
+      }, sf)
+
+      local ta = assert(thread.create({ ws_id = ws_a.id, title = "SrcA", session_file = sf }))
+      local b_sessions_before =
+        vim.fn.globpath(ws_b.root .. "/.pide/sessions", "*.jsonl", false, true)
+
+      local f_bad, f_err = thread.fork(ta.id, { target_ws_id = ws_b.id, from_entry_id = "e2" })
+      assert(f_bad == nil and f_err == "Cross-project Fork is not supported")
+      assert(#thread.list(ws_b.id) == 0)
+      assert(
+        vim.deep_equal(
+          vim.fn.globpath(ws_b.root .. "/.pide/sessions", "*.jsonl", false, true),
+          b_sessions_before
+        )
+      )
+
+      -- Missing source project_id also rejects cross-workspace fork but allows same-workspace.
+      local saved_pid = ws_a.project_id
+      ws_a.project_id = nil
+      ta.project_id = nil
+      local f_nil, f_nil_err = thread.fork(ta.id, { target_ws_id = ws_b.id, from_entry_id = "e2" })
+      assert(f_nil == nil and f_nil_err == "Cross-project Fork is not supported")
+
+      local f_same, f_same_err =
+        thread.fork(ta.id, { target_ws_id = ws_a.id, from_entry_id = "e2" })
+      assert(f_same ~= nil, tostring(f_same_err))
+      assert(f_same.ws_id == ws_a.id and f_same.fork_entry_id == "e2")
+      ws_a.project_id = saved_pid
+    end)
+  end
+)
+
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)
   if not ok then
