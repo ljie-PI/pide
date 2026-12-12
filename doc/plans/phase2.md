@@ -422,6 +422,8 @@ thread.adopt_run(run_id, opts)           -- opts: { parent_thread_id?, fork_entr
 thread.enqueue_system(thread_id, payload)
 thread.workspace_pi_subagents_status(ws_id, opts) -- → PidePiSubagentsDetection；汇总 workspace 静态/运行期缓存/session JSONL 与离线消息的 `pi-subagents` 检测状态（不启动 Pi）
 thread.pi_subagents_status(thread_id, opts)       -- → PidePiSubagentsDetection；查询指定 thread 所属 workspace 的 `pi-subagents` 检测状态
+thread.parse_plan_patch(text)                     -- → PidePlanPatch|nil, PidePlanPatchError|nil；从助手回复提取单个 `pide-plan-patch` / `json pide-plan-patch` 围栏 JSON 块（0 块返回 nil, nil；>1 块或非法 JSON 返回错误）
+thread.apply_plan_patch(thread_id, patch, opts)   -- → PidePlanPatchResult, err|nil；按 `expected_revision` CAS + schema/DAG/`in_progress` 校验原子应用结构化计划 patch（已同步 plan doc 时同步更新；冲突记 `queue.system` 并提示，不触发模型调用）
 thread.workspace_busy(ws_id)             -- → boolean, reason|nil；reason ∈ background_task | subagent_run | active_thread | user_edit | external_change | unknown_write_set
 ```
 
@@ -564,12 +566,17 @@ plan 随 `thread.plan` 持久化在 `threads.json`（`thread/store.lua` 的 `bui
 ---@field expected_revision integer
 ---@field ops PidePlanPatchOp[]
 -- op: { op = "set_goal", goal }
---     { op = "add_item", item = { id?, title, completion?, blocked_by? }, loose?: boolean }
---     { op = "update_item", id, set = { title?, completion?, status?, blocked_by?, run_id?, thread_id? } }
+--     { op = "add_item", item = { id?, title, completion?, status?, blocked_by?, run_id?, thread_id? }, loose?: boolean }
+--     { op = "update_item", id, set = { title?, completion?, status?, blocked_by?, run_id?, thread_id?, loose? } }
 --     { op = "remove_item", id }
+--     { op = "set_status", id, status, run_id?, thread_id? }
+--     { op = "set_blocked_by", id, blocked_by }
+--     { op = "reorder", ids, loose?: boolean }
 ```
 
 ```lua
+thread.parse_plan_patch(text)                             -- 提取单个 `pide-plan-patch` / `json pide-plan-patch` 围栏 JSON 块 → PidePlanPatch|nil, PidePlanPatchError|nil
+thread.apply_plan_patch(thread_id, patch, opts)           -- 校验 `expected_revision` CAS、op schema、DAG 与 `in_progress` 约束后原子应用并持久化（已同步 plan doc 时同步更新）→ PidePlanPatchResult, err|nil
 thread.record_plan_step(thread_id, item_id, record, opts) -- 记录/更新当前步骤修订（不可改写旧历史，支持 expected_revision CAS 与单调 revision 递增）→ PidePlanStepRecord|nil, err
 thread.reopen_plan_step(thread_id, item_id, opts)         -- 追加 revision = prev + 1 新记录，不改写旧记录；item 为 done/dropped 时默认置回 pending → PidePlanStepRecord|nil, err
 thread.delegate_plan_item(thread_id, item_id, run_id, child_thread_id, opts) -- 将条目置为 delegated 并持久化 run_id 与 thread_id（同步已生成的 plan doc）→ PidePlanItem|nil, err
