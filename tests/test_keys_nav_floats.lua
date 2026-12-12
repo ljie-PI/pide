@@ -523,14 +523,66 @@ test("menus open_more_menu filters via when predicate and dispatches key shortcu
     vim.api.nvim_feedkeys("x", "x", false)
     assert(not handle.is_open(), "shortcut key must close menu")
     assert(table.concat(calls, ",") == "x:" .. th.id, "shortcut key must invoke handler with ctx")
+  end)
+end)
 
-    -- Legacy register_action(id, fn) overrides an existing item handler without adding a row.
-    menus.register_action("new_thread", function(ctx)
-      table.insert(calls, "override:" .. tostring(ctx.thread_id))
-    end)
-    local handle2 = assert(menus.open_more_menu(th.id))
-    handle2.confirm()
-    assert(calls[2] == "override:" .. th.id)
+test("menus register_action overrides an existing item handler in place", function()
+  with_workspace("knf-menus-override", function(ws)
+    local menus = require("pide.menus")
+    local thread = require("pide.thread")
+    local ui = require("pide.ui")
+
+    local th = assert(thread.create({ ws_id = ws.id, title = "OverrideTarget" }))
+    assert(ui.open_thread(th.id))
+
+    local before_count = #menus.list_items({ thread_id = th.id, thread = th })
+    local called = nil
+    menus.register_action({
+      id = "new_thread",
+      label = "New Thread",
+      group = "thread",
+      order = 10,
+      handler = function(ctx)
+        called = ctx.thread_id
+      end,
+    })
+
+    assert(
+      #menus.list_items({ thread_id = th.id, thread = th }) == before_count,
+      "overriding an existing item must not add a duplicate row"
+    )
+    local handle = assert(menus.open_more_menu(th.id))
+    handle.confirm()
+    assert(called == th.id, "overridden handler must run with active thread ctx")
+  end)
+end)
+
+test("ui.floats.open_picker dispatches item shortcut keys and preserves reserved keys", function()
+  helpers.with_workspace({
+    prefix = "knf-picker-keys",
+    create_repo = false,
+    open_default = false,
+  }, function()
+    local ui = require("pide.ui")
+
+    local picked = nil
+    local handle = ui.floats.open_picker({
+      title = "Shortcut Test",
+      items = {
+        { id = "first", key = "j", label = "First (reserved j)" },
+        { id = "second", key = "x", label = "Second (x)" },
+      },
+      on_select = function(item)
+        picked = item.id
+      end,
+    })
+
+    vim.api.nvim_feedkeys("j", "x", false)
+    assert(handle.is_open() and picked == nil, "reserved key j must keep moving selection")
+    assert(vim.api.nvim_win_get_cursor(handle.win)[1] == 2, "j must move to second row")
+
+    vim.api.nvim_feedkeys("x", "x", false)
+    assert(not handle.is_open() and picked == "second", "non-reserved shortcut key must select")
   end)
 end)
 

@@ -31,18 +31,7 @@ local GROUP_ORDER = {
   other = 100,
 }
 
-local RESERVED_PICKER_KEYS = {
-  j = true,
-  k = true,
-  q = true,
-  ["<CR>"] = true,
-  ["<Esc>"] = true,
-  ["<Down>"] = true,
-  ["<Up>"] = true,
-}
-
 local items_by_id = {}
-local action_overrides = {}
 local item_seq = 0
 
 ---@param thread_id? string
@@ -153,22 +142,11 @@ function M.register_item(spec)
     handler = spec.handler,
     seq = seq,
   }
-  action_overrides[spec.id] = nil
 end
 
----@param name_or_spec string|PideMenuItemSpec
----@param fn? fun(ctx?: PideMenuContext)
-function M.register_action(name_or_spec, fn)
-  if type(name_or_spec) == "table" then
-    M.register_item(name_or_spec)
-    return
-  end
-  assert(
-    type(name_or_spec) == "string" and name_or_spec ~= "",
-    "action name must be a non-empty string"
-  )
-  assert(type(fn) == "function", "action handler must be a function")
-  action_overrides[name_or_spec] = fn
+---@param spec PideMenuItemSpec
+function M.register_action(spec)
+  M.register_item(spec)
 end
 
 local function register_default_items()
@@ -319,15 +297,6 @@ function M.list_items(ctx)
   return out
 end
 
-local function invoke_item(item, ctx)
-  local fn = action_overrides[item.id] or item.handler
-  if type(fn) == "function" then
-    fn(ctx)
-  else
-    util.notify("Action not registered yet: " .. item.label, vim.log.levels.INFO)
-  end
-end
-
 ---@param thread_id? string
 ---@return table|nil, string|nil
 function M.open_more_menu(thread_id)
@@ -347,36 +316,19 @@ function M.open_more_menu(thread_id)
     })
   end
 
-  local handle = ui.floats.open_picker({
+  return ui.floats.open_picker({
     title = "Thread Actions (⋯)",
     footer = "j/k move · Enter run · Esc close",
     items = picker_items,
     on_select = function(item)
-      invoke_item(item._entry, ctx)
+      item._entry.handler(ctx)
     end,
-  })
-
-  if handle and vim.api.nvim_buf_is_valid(handle.buf) then
-    local map_opts = { buffer = handle.buf, silent = true, nowait = true }
-    for _, item in ipairs(resolved) do
-      if item.key and not RESERVED_PICKER_KEYS[item.key] then
-        vim.keymap.set("n", item.key, function()
-          if not handle.is_open() then
-            return
-          end
-          handle.close({ restore_focus = true })
-          invoke_item(item, ctx)
-        end, map_opts)
-      end
-    end
-  end
-
-  return handle, nil
+  }),
+    nil
 end
 
 function M.reset()
   items_by_id = {}
-  action_overrides = {}
   item_seq = 0
   register_default_items()
 end

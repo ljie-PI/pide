@@ -194,12 +194,34 @@ Call `setup()` to initialize keymaps, hooks, and optional overrides: >lua
         send_key = "<C-CR>",
         composer_send_fallback = "<C-x><CR>",
       },
+      subagents = {
+        provider = "pide",
+        max_depth = 2,
+        max_concurrency = 4,
+        max_spawns_per_thread = 16,
+        max_turns = nil,
+        max_wall_ms = nil,
+        max_tokens = nil,
+        max_cost_usd = nil,
+        budget_summary_timeout_ms = 30000,
+      },
+      background = {
+        log_cap_bytes = 1048576,
+      },
     })
 <
 `agent.command` accepts a string or string list (`--mode rpc` is added
 automatically). `agent.thinking` accepts `"off"`, `"minimal"`, `"low"`,
 `"medium"`, `"high"`, or `"xhigh"`. `agent.models` provides optional offline
 `{ provider = "...", id = "..." }` choices for the model picker.
+
+`subagents.provider` selects `"pide"` or `"pi-subagents"`.
+`subagents.max_depth`, `max_concurrency`, and `max_spawns_per_thread` set
+positive integer run limits. Optional `max_turns`, `max_wall_ms`,
+`max_tokens` (positive integers) and `max_cost_usd` (positive number) cap
+per-run budgets (`nil` disables a cap), and `budget_summary_timeout_ms` sets
+the summary timeout in milliseconds after a budget cap is reached.
+`background.log_cap_bytes` sets the per-task retained output cap in bytes.
 
 ==============================================================================
 STORAGE & WORKSPACES                                            *pide-storage*
