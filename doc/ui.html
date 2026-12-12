@@ -682,7 +682,7 @@
       <table class="tbl">
         <tr><th>Buffer 类型</th><th>允许的键位形式</th><th>禁止事项与作用域边界</th></tr>
         <tr><td><strong>可编辑代码 / Diff Buffer</strong></td><td>仅注册 <code>&lt;leader&gt;a…</code> 9 项前缀命令：<code>c</code> 评论、<code>a</code> 打开 Thread、<code>s/S</code> 选区快问（Follow-up/Steer）、<code>r</code> 评论栏、<code>l</code> 左导航、<code>q</code> Queue Shelf、<code>t</code> Thread Tree、<code>m</code> Merge、<code>M</code> 模型；窗口跳转沿用原生 <code>&lt;C-w&gt;h/j/k/l</code>，Workspace 切换沿用原生 <code>gt/gT</code></td><td>严禁占用 <code>c/C</code>（修改）、<code>r</code>（替换）、<code>gd</code>（跳定义）、<code>gt</code>（切 Tabpage）、<code>gq/gw</code>（排版）</td></tr>
-        <tr><td><strong>pide 只读插件 Buffer / 浮窗</strong></td><td>按各自 Buffer 局部绑定短键：<br>• <b>Thread Buffer</b>：<code>j/k</code>、<code>v</code>、<code>Esc</code>、<code>i</code> 进 composer、<code>Tab</code> 切 Thread、<code>n</code> 新建、<code>f</code> Fork、<code>s</code> 拆分 skill <span class="tag tag-dim">Phase 2</span>、<code>m</code> Merge、<code>r</code> 撤回队首、<code>1/2</code> 评论栏（不绑 <code>q</code>，切页签即返回）<br>• <b>右侧评论 Dock</b>：<code>j/k</code> 移动、<code>Space</code> 勾选待发、<code>e</code> 编辑草稿/追加追问、<code>T</code> 发送目标、<code>s/S</code> 批量发送、<code>Enter</code> 定位原文件弹多轮对话浮窗、<code>t</code> 查看所属 Thread、<code>r/R</code> Resolved/Reopen、<code>d</code> 清理、<code>q</code> 收起<br>• <b>Queue Shelf</b>：<code>j/k</code>、<code>r</code> 撤回、<code>q</code> 收起<br>• <b>Thread Tree / Merge</b>：<code>j/k</code>、<code>p</code> 预览（Tree）、<code>f</code> Fork / <code>s</code> 子代理 <span class="tag tag-dim">Phase 2</span>、<code>m</code> Merge、<code>q</code> 栈式返回</td><td>浮窗（评论查看、评论草稿/追问、Merge 摘要、发送目标、模型选择、选区快问）均支持纯键盘闭环；不设工作区选择器浮窗</td></tr>
+        <tr><td><strong>pide 只读插件 Buffer / 浮窗</strong></td><td>按各自 Buffer 局部绑定短键：<br>• <b>Thread Buffer</b>：<code>j/k</code>、<code>v</code>、<code>Esc</code>、<code>i</code> 进 composer、<code>Tab</code> 切 Thread、<code>n</code> 新建、<code>f</code> Fork、<code>s</code> 拆分 skill <span class="tag tag-dim">Phase 2</span>、<code>m</code> Merge、<code>r</code> 撤回队首、<code>1/2</code> 评论栏（不绑 <code>q</code>，切页签即返回）<br>• <b>右侧评论 Dock</b>：<code>j/k</code> 移动、<code>Space</code> 勾选待发、<code>e</code> 编辑草稿/追加追问、<code>T</code> 发送目标、<code>s/S</code> 批量发送、<code>Enter</code> 定位原文件弹多轮对话浮窗、<code>t</code> 查看所属 Thread、<code>r/R</code> Resolved/Reopen、<code>d</code> 清理、<code>q</code> 收起<br>• <b>Queue Shelf</b>：<code>j/k</code>、<code>r</code> 撤回、<code>q</code> 收起<br>• <b>Thread Tree / Merge</b>：<code>j/k</code>、<code>&lt;CR&gt;/&lt;Space&gt;</code> 展开/折叠历史（Tree）、<code>p</code> 预览（Tree）、<code>f</code> Fork / <code>s</code> 子代理 <span class="tag tag-dim">Phase 2</span>、<code>m</code> Merge、<code>q</code> 栈式返回</td><td>浮窗（评论查看、评论草稿/追问、Merge 摘要、发送目标、模型选择、选区快问）均支持纯键盘闭环；不设工作区选择器浮窗</td></tr>
       </table>
     </div>
 
@@ -740,7 +740,7 @@
         <tr><td><strong>Thread 主视图</strong></td><td><code>&lt;Space&gt;aa</code> 在 tabline 打开当前 Thread buffer 页签（无则新建），主区域呈现上方只读 Markdown transcript 与下方可编辑 composer；<code>Tab</code> 切换 Thread，切回文件页签即返回代码（不绑 <code>q</code>）</td></tr>
         <tr><td><strong>评论多轮跟踪与分批投递</strong></td><td>代码/Diff 中 <code>&lt;Space&gt;ac</code> 新建草稿或打开当前行对话浮窗；Dock 只显示摘要，<code>Enter</code> 跳转并弹多轮对话浮窗。所有发送统一经 Dock 勾选批量投递（<code>N = 0</code> 禁发）；已发送消息不可修改，通过追加 <code>user</code> message 形成多轮对话，Resolved 评论后续不再发送。</td></tr>
         <tr><td><strong>运行中发送与撤回</strong></td><td>空闲立即发送，运行中默认 Follow-up，显式 <code>S</code> 才 Steer；发送即真实入队/执行，撤回未消费项统一在 Thread / Queue 完成并精准回滚草稿</td></tr>
-        <tr><td><strong>Fork 与 Skill 拆分</strong></td><td>Thread 内 <code>f</code> 显式 Fork（一期当前节点；历史节点 Fork <span class="tag tag-dim">Phase 2</span>）；<code>s</code> 拆分 skill 派生子 Thread <span class="tag tag-dim">Phase 2</span>；记录 <code>parentId</code>、<code>forkEntryId</code> 与 <code>entryLineage</code></td></tr>
+        <tr><td><strong>Fork 与 Skill 拆分</strong></td><td>Thread 内 <code>f</code> 显式 Fork（当前节点；Thread Tree 支持从任意历史节点 Fork）；<code>s</code> 拆分 skill 派生子 Thread <span class="tag tag-dim">Phase 2</span>；记录 <code>parentId</code>、<code>forkEntryId</code> 与 <code>entryLineage</code></td></tr>
         <tr><td><strong>Merge 边界与目标</strong></td><td>至少选择同一 Project 内两个 Threads，阻止跨 Project Merge。只合并 Thread 上下文，不合并或移动代码；同一 Workspace 直接合并，跨 Workspace 可选现有 target 或新建 Managed Workspace，并配置 backend、模型与 thinking level。</td></tr>
         <tr><td><strong>Handoff 与公共前缀</strong></td><td>Phase 1 默认使用结构化 Handoff Merge，绝不伪造共享历史；<span class="tag tag-dim">Phase 2</span> 支持真实公共前缀复用与混合来源合并。</td></tr>
       </table>
@@ -2320,7 +2320,7 @@ function renderTreePane() {
           <span class="wb-sep">·</span>
           <span class="wb-seg accent" onclick="event.stopPropagation(); spawnSubagentFromTree(true)">s 子代理 [Phase 2]</span>
           <span class="wb-sep">·</span>
-          <span class="wb-seg" onclick="event.stopPropagation(); spawnSubagentFromTree(false)">f Fork（历史节点 [Phase 2]）</span>
+          <span class="wb-seg" onclick="event.stopPropagation(); spawnSubagentFromTree(false)">f Fork</span>
           <span class="wb-sep">·</span>
           <span class="wb-seg" onclick="event.stopPropagation(); openMergeView()">m Merge</span>
           <span class="wb-sep">·</span>

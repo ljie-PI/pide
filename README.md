@@ -10,7 +10,7 @@ A native agentic IDE inside Neovim 0.12+, powered by `pi --mode rpc`.
 - **Dual-Buffer Threads**: Read-only Markdown transcript stacked above an editable composer, sharing a flat per-workspace tabline with your code buffers.
 - **Anchored Code & Diff Comments**: Attach multi-turn `[C-<id>]` comments to files or diff hunks, batch-send them to a Thread, and track replies, resolution, and shifted lines as code changes.
 - **Uncommitted Diff Review (`:PideReview`)**: Side-by-side or single-column diff review (adapts automatically to window width) with integrated comment anchoring.
-- **Fork & Handoff Merge**: Fork a Thread from its current node into an independent session, inspect lineage in the Thread Tree (`<leader>at`), or synthesize multiple Threads into a new Handoff Thread (`<leader>am`).
+- **Fork & Handoff Merge**: Fork a Thread from its current or any historical node into an independent session, inspect lineage in the Thread Tree (`<leader>at`), or synthesize multiple Threads into a new Handoff Thread (`<leader>am`).
 
 ## Requirements
 
@@ -117,7 +117,7 @@ Insert-mode `<CR>` stays a normal newline by default.
 | **Comment Dock** | `j`/`k` move · `<Space>` select · `e` edit/follow-up · `T` target Thread · `s`/`S` batch-send (Follow-up/Steer) · `<CR>` jump & view · `t` open Thread · `r`/`R` resolve/reopen · `d` dismiss · `q`/`<Esc>` close |
 | **Comment float** | `e` edit/follow-up · `r`/`R` resolve/reopen · `t` open Thread · `q`/`<Esc>` close |
 | **`:PideReview` (Base pane)** | `<Tab>` toggle Base/Modified · `]f`/`[f` next/prev file · `q` close |
-| **Thread Tree** | `j`/`k` move · `p` preview · `f` fork · `m` merge · `q`/`<Esc>` back |
+| **Thread Tree** | `j`/`k` move · `<CR>`/`<Space>` expand history · `p` preview · `f` fork · `m` merge · `q`/`<Esc>` back |
 | **Merge Wizard** | `j`/`k` move · `<Space>` toggle source · `w` target workspace · `M`/`T` model/thinking · `e` edit summary · `b`/`<BS>` back · `<CR>` next/confirm · `q`/`<Esc>` cancel |
 
 ## Configuration
