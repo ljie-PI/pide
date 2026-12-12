@@ -115,7 +115,7 @@
 2. 主 thread 进程保持用户原样配置（不 `--no-extensions`、不 `--no-skills`、不注入 pide 自有 extension）。
 3. 已发送的评论消息不可修改；Resolved 评论不再随后续问答发送；reviewer finding 复用既有 `sent` + `pending` 状态参与追问与返工，**不新增评论状态、不按 `origin` 排除 `is_sendable`**。
 4. Merge 只组织上下文，不合并或移动来源代码；源 thread 历史不变；公共前缀只继承或引用一次；一个新 session 只能物理 fork 自一个谱系组。
-5. 隐藏面板不终止 thread、子代理或后台命令；正常退出不终止 POSIX detached 的文件重定向后台命令（B3-6），对活跃 RPC 子代理亦不由 `VimLeavePre` 静默发出显式 `stop()`（但受 Pi stdin EOF / stdout EPIPE 立即退出限制，宿主退出后不持续运行，重启按只读历史 +「未完成」恢复）；退出前必须先落盘状态并明确告知仍在运行的任务（见 D31）。
+5. 隐藏面板不终止 thread、子代理或后台命令；正常退出不终止 POSIX detached 文件重定向后台命令（B3-6），亦不由 `VimLeavePre` 对活跃 RPC 子代理静默发 `stop()`；退出前先落盘并明确告知仍在运行的任务（RPC 退出限制与只读恢复见 D31、B0-4）。
 6. 不覆盖带未保存修改的编辑窗口；插件窗口启用 `winfixbuf`。
 7. 写入 `.pide/` 前必须检查 `workspace.is_read_only`；只读 workspace 拒绝写入。
 8. 不自动 `git add -A`；无法证明改动归属（含未知写集合）时拒绝自动提交。
@@ -125,7 +125,7 @@
 
 ## 批零（B0）：前置工作（阻塞后续批次）
 
-**B0-1 transport 下沉与事件分发**（阻塞 B1-1 与 B2）：把 `lua/pide/thread/transport_pi.lua` 下沉为 L0 `lua/pide/transport_pi.lua`；同步 `tests/arch_guard.lua` 的 `KNOWN_MODULES`（增 `pide.transport_pi = entry("L0", "transport")`）、移除 `tests/test_agent.lua` 的白盒豁免、更新所有 require 路径与 AGENTS.md 架构说明；client 增加多播订阅（`subscribe(fn) → unsubscribe`），`Runtime:attach_client` 改为订阅而非覆盖；定义 run 活跃期间的唯一命令写入方（thread 域门控）与用户侧发送的路由/拒绝规则；建立 `run_id ↔ thread_id ↔ client` 绑定表（thread 域维护）；给 `agent.spawn` 增加 `leave_policy = "stop" | "detach"` 并改造 `transport_pi.lua:12-24` 的 `PideAgentLeave`（当前在 `VimLeavePre` 无条件 `M.stop_all()`），防止 `VimLeavePre` 对 detached run 发出显式 `stop()`（注：B0-4 已证实 `pi --mode rpc` 在 stdin EOF / stdout EPIPE 下会自行退出，因此本项约束的是退出钩子行为而非让 RPC 子进程跨宿主退出存活，见 D31）。验收：守卫与 `make check` / `make test` 全绿；新增测试覆盖「同时更新 transcript、统计预算、停止 run」的并发场景、run 结束后 client 归属切换，以及 `leave_policy = "detach"` 时 `VimLeavePre` 不显式调用 `stop()`。
+**B0-1 transport 下沉与事件分发**（阻塞 B1-1 与 B2）：把 `lua/pide/thread/transport_pi.lua` 下沉为 L0 `lua/pide/transport_pi.lua`；同步 `tests/arch_guard.lua` 的 `KNOWN_MODULES`（增 `pide.transport_pi = entry("L0", "transport")`）、移除 `tests/test_agent.lua` 的白盒豁免、更新所有 require 路径与 AGENTS.md 架构说明；client 增加多播订阅（`subscribe(fn) → unsubscribe`），`Runtime:attach_client` 改为订阅而非覆盖；定义 run 活跃期间的唯一命令写入方（thread 域门控）与用户侧发送的路由/拒绝规则；建立 `run_id ↔ thread_id ↔ client` 绑定表（thread 域维护）；给 `agent.spawn` 增加 `leave_policy = "stop" | "detach"` 并改造 `transport_pi.lua:12-24` 的 `PideAgentLeave`（当前在 `VimLeavePre` 无条件 `M.stop_all()`），使 `VimLeavePre` 不对 detached run 显式调用 `stop()`（退出行为与恢复约束见 D31、B0-4）。验收：守卫与 `make check` / `make test` 全绿；新增测试覆盖「同时更新 transcript、统计预算、停止 run」的并发场景、run 结束后 client 归属切换，以及 `leave_policy = "detach"` 时 `VimLeavePre` 不显式调用 `stop()`。
 
 **B0-2 system 投递协议 spike**（阻塞 B2）：用真实 Pi 确定投递 RPC、payload 与消息角色；父 thread 在 idle / running / needs_input / failed 下的投递行为；「写入不触发模型调用」与「下一个合适步骤被 Agent 接收」如何同时成立（当前倾向：pide 在下一次要发 prompt 时把未投递 system 项折叠进该 prompt）；RPC 已接受但持久化前崩溃的去重策略；子代理与后台命令是否共用同一协议。结论写入本文件或 issue。验收：协议、payload、去重与各状态行为都有明确结论。
 
@@ -161,9 +161,9 @@
 
 **B2-3 结果回传**（按 D6）：subagents 发 `run_result` 事件；thread 域订阅并调用新增的 `enqueue_system(th, payload)` 写 `queue.system`（含去重键，system lane 去重需覆盖 `queue.lua:30` 现有只扫 user lane 的实现）、标记未投递、在父 thread 下一个合适步骤消费、投递后标记已读；用户队列操作不得影响 system 项（`remove_item` 继续拒绝 system lane）。验收：单测覆盖事件→写入链路、投递时机、去重、`Clear queue` 不影响 system、崩溃窗口。
 
-**B2-4 持久化与恢复**（按 D31/D32）：`runs.json` 读写（`Store:read_json` / `write_json` / `write_json_debounced`），记录 `source_workspace_id` / `execution_workspace_id` / `parent_thread_id` / pid / pgid / host / 启动标识；父 workspace 写索引条目；按 D32 的创建与持久化顺序写入并实现对账；重启后未完成 RPC run 按 D31 恢复为只读历史并标注「未完成」（异常残留进程标「失联运行中」并可精确终止）；只读 workspace 拒绝写入。验收：单测覆盖重启恢复、双记录对账、只读拒绝，**外加真实崩溃恢复测试**（真实起进程、杀掉宿主、重启对账）。
+**B2-4 持久化与恢复**（按 D31/D32）：`runs.json` 读写（`Store:read_json` / `write_json` / `write_json_debounced`），记录 `source_workspace_id` / `execution_workspace_id` / `parent_thread_id` / pid / pgid / host / 启动标识；父 workspace 写索引条目；按 D32 顺序写入并对账，重启恢复与残留进程标注按 D31 执行；只读 workspace 拒绝写入。验收：单测覆盖重启恢复、双记录对账、只读拒绝，**外加真实崩溃恢复测试**（真实起进程、杀掉宿主、重启对账）。
 
-**B2-5 硬限制与停止**：`max_depth` / `max_concurrency` / `max_spawns_per_thread` 生效；停止单个 run 与 `subagents.stop_all()`；**停止入口放在左导航 Threads、Thread Buffer 与 Thread Tree 的本地键**（PRD §14.3 规定 Comment Dock 只承载评论列表、§9.2 要求子代理在 Thread 视图可查看与停止）；正常退出前落盘并明确告知仍在运行的 run（D31：`leave_policy = "detach"` 防止 `VimLeavePre` 静默 `stop()`，但 `pi --mode rpc` 在 stdin EOF / stdout EPIPE 下会立即退出，重启后恢复为只读历史 +「未完成」；宿主退出后持续存活仅适用于文件重定向后台命令 B3-6）。验收：单测覆盖上限、停止与退出告知。
+**B2-5 硬限制与停止**：`max_depth` / `max_concurrency` / `max_spawns_per_thread` 生效；停止单个 run 与 `subagents.stop_all()`；**停止入口放在左导航 Threads、Thread Buffer 与 Thread Tree 的本地键**（PRD §14.3 规定 Comment Dock 只承载评论列表、§9.2 要求子代理在 Thread 视图可查看与停止）；正常退出前落盘并明确告知仍在运行的 run（退出与恢复语义见 D31、B0-4）。验收：单测覆盖上限、停止与退出告知。
 
 **B2-6 pi-subagents 检测与标注**（依赖 B0-4）：按 B0-4 结论采用三层检测（`get_commands` + 静态配置 `pi list`/`settings.json` + 运行时工具层 `toolsAdded`/`tool_execution_start`），在 `health.lua` 与 Thread 视图标注；主 thread 内 agent 调用 `subagent` 工具时标为「外部委派」，不纳入谱系与 `queue.system`；命名约束写入 provider 文档与测试注释。验收：单测覆盖三层检测与标注。
 
@@ -508,7 +508,7 @@ buffer-local 键（现有键位已核实，新增键均未占用）：
 - **所有权**：run 归 subagents 域；Thread 记录（含 `run_id`、`parent_id`/`parent_ids`/`entry_lineage`）归 thread 域；评论状态归 comments 域；**`queue.system` 项归 thread 域，只经 `enqueue_system` 写入**（写入方是 thread 域的事件订阅，subagents / background 只发事件）；client 的命令写入方在 run 活跃期间唯一（thread 域门控）；ReviewRun / Finding 归 review 域；后台任务归 background 域；PR 编排归 `pide.pr` 域（rank 50），L4 只注册入口并调门面。
 - **并发**：`max_concurrency` 控同时活跃 run；`max_depth` 控递归；`max_spawns_per_thread` 控单父 thread 派发总量；预算按 run 独立；B3-3 独占检查覆盖 background + subagents + 同 workspace 其他活跃 thread + 用户编辑与外部进程变化。
 - **持久化**：run 完整记录在执行 workspace 的 `.pide/runs.json`（含 `source_workspace_id` / `execution_workspace_id` / `parent_thread_id` / pid / pgid / host / 启动标识 / 去重键 / 结果 / 证据路径），父 workspace 只写索引条目（D32）；子会话与 thread session 同级（D7）；ReviewRun / Finding 持久化在 `<ws>/.pide/reviews.json`（D34）；background 任务记录在 `<ws>/.pide/background.json`（B3-6）；只读 workspace 拒绝写入。
-- **恢复**：重启后从 `.pide/` 恢复 thread、run 与 background 记录并对账；未完成 RPC run 按 D31 恢复为只读历史且标「未完成」，不自动重跑；仍存活的遗留进程（POSIX 文件重定向后台命令或异常残留进程）标「失联运行中」，可继续观察其日志/session 文件或精确终止（D31）；子 thread 记录与 run 记录按 `run_id` 互指，缺一侧按 D32 补记。
+- **恢复**：重启后从 `.pide/` 恢复 thread、run 与 background 记录并对账（分层恢复与遗留进程标注见 D31）；子 thread 与 run 记录按 `run_id` 互指，缺一侧按 D32 补记。
 - **失败**：spawn 失败 → `failed`；adopt 失败 → stop + 回收 + `failed`；父 thread 缺失 → `orphaned`（事件仍发出，thread 域不投递）；provider 不可用 → 回退 native 并提示；投递幂等（去重键，system lane 单独去重）；RPC 已接受但持久化前崩溃按 B0-2 结论去重。
 
 ## 测试与验收
@@ -522,7 +522,7 @@ buffer-local 键（现有键位已核实，新增键均未占用）：
 ## 风险与待验证
 
 - B0-2 的 system 投递协议未验证，结论可能改变 B2-3 与 B3-6 的实现。
-- **RPC 子代理不具备宿主退出后存活能力（B0-4 已确认）**：`pi --mode rpc` 在 stdin EOF / stdout EPIPE 下立即中止退出，RPC 子代理的崩溃/退出恢复收窄为只读历史 +「未完成」；仅文件重定向的后台命令（B3-6）在 POSIX 下支持宿主退出后继续运行。
+- **RPC 子代理不具备宿主退出后存活能力**：已由 B0-4 确认并按 D31 收窄为只读恢复（与文件重定向后台命令 B3-6 分层处理）。
 - B0-4 已核实 Pi 1.8.0 全部目标能力契约（历史 Fork 走离线 JSONL 截断且满足三条硬指标，不触发 D11 验收下调；JSONL v3 header、`id`/`parentId` 与 `label` 结构已验证）；若未来升级 Pi 主版本导致 RPC/JSONL 契约变化，需复测探针。
 - ref↔ref 锚点模型（D34）会改动评论 schema 与序列化；与既有重定位逻辑（`comments/relocate.lua`）的兼容性需在 B2-8 验证。
 - 多个谱系组只有一组能物理 fork（D33）；若 primary lineage 选择不当会造成上下文重复或丢失，需在 B1-4 给出可解释的默认规则（默认取公共前缀最长的一组，其余组结构化引用）。
@@ -565,7 +565,7 @@ buffer-local 键（现有键位已核实，新增键均未占用）：
 | `get_tree` RPC | **可用** | 返回 `{ tree: SessionTreeNode[], leafId: string\|null }`；节点含 `{ entry, children, label?, labelTimestamp? }`，`children` 按时间升序，孤立节点归入根数组；`label` 既作为树节点存在也聚合到目标节点 `label`/`labelTimestamp`。`entry.id` 为 8 位 hex（冲突回退 UUID），须按不透明字符串处理。 |
 | `get_entries` RPC | **可用** | 返回 `{ entries: SessionEntry[], leafId: string\|null }`；`since` 不存在返回 `success=false, error="Entry not found: ..."`。注意其返回跨全部分支的按写入顺序展平列表，**不是**当前叶节点路径；分支/谱系遍历须按 `parentId` 从目标 leaf 逆向回溯。 |
 | `get_session_stats` RPC | **可用** | 返回 `{ sessionFile, sessionId, userMessages, assistantMessages, toolCalls, toolResults, totalMessages, tokens: { input, output, cacheRead, cacheWrite, total }, cost, contextUsage?: { tokens: number\|null, contextWindow: number, percent: number\|null } }`。聚合全部条目（含已 compact 历史、`usage`/`compaction`/`branch_summary`/`toolResult`）；fork/截断后的子 session 打开即可采样历史基线做 delta 计量。刚 compact 且尚无新 assistant 回复时 `contextUsage.tokens` 与 `percent` 为 `null`。 |
-| `get_commands` RPC（检测 `pi-subagents`） | **需退路** | 返回 `{ commands: [{ name, description?, source: "extension"\|"prompt"\|"skill", sourceInfo }] }`，**不含工具列表**。默认配置下可检出 `pi-subagents` 注册的扩展命令（`source="extension"`，`sourceInfo.source="npm:pi-subagents"` 或 `sourceInfo.path` 含 `pi-subagents`，如 `subagents`/`subagents-doctor`/`subagents-stop`/`subagents-fleet`），但若用户关闭 `enableSlashCommands` 或处于 `PI_SUBAGENT_CHILD=1` 环境则为空。须结合静态配置与运行时工具层三层检测（见下方 B2-6 契约）。 |
+| `get_commands` RPC（检测 `pi-subagents`） | **需退路** | 返回 `{ commands: [{ name, description?, source: "extension"\|"prompt"\|"skill", sourceInfo }] }`，**不含工具列表**。默认配置下可检出 `pi-subagents` 注册的扩展命令（`source="extension"`，`sourceInfo.source="npm:pi-subagents"` 或 `sourceInfo.path` 含 `pi-subagents`，如 `subagents`/`subagents-doctor`/`subagents-stop`/`subagents-fleet`），但若用户关闭 `enableSlashCommands` 或处于 `PI_SUBAGENT_CHILD=1` 环境则为空。须结合静态配置与运行时工具层三层检测（见下方实测协议细则）。 |
 | `get_available_thinking_levels` RPC | **可用** | 返回 `{ levels: ThinkingLevel[] }`，按当前模型 `thinkingLevelMap` 动态过滤 7 级 `["off","minimal","low","medium","high","xhigh","max"]`：支持 `max` 的模型（如 `gpt-6.1-sol`）含 `max`，不支持的模型自动省略（如 `gemini-3.8-flash` 返回 `low/medium/high`），非推理模型返回 `["off"]`，无模型时返回全量 7 级。切换模型后须重新拉取。 |
 | 工具隔离 flags（`-xt` vs `-ne`+`-e`） | **需退路** | **单用 `--exclude-tools`/`-xt` 不足以隔离 `pi-subagents`**：`pi-subagents` 0.90.0 除 `subagent`/`contact_supervisor`/`subagent_supervisor` 外还注册非 `subagent*` 前缀且可改名的工具（默认 `bg_wait`），且 `-xt` 不禁用其 19 个斜杠命令、`before_agent_start` 钩子与后台 watcher。**采用 `-ne`（可选显式 `-e <path>` / `-e builtin:mcp` 白名单）为主、`--tools`/`--exclude-tools` 为辅**：`-ne` 彻底阻断发现扩展与内置扩展，保留内建工具（`read`/`bash`/`edit`/`write`）与 skills。 |
 | Prompt `images[]` 附件 | **可用** | `prompt`/`steer`/`follow_up` 均接受 `images: [{ type="image", data="<纯base64>", mimeType }]`。原生支持 `image/png`、`image/jpeg`（含 `image/jpg`）、`image/gif`、`image/webp`，其他格式尝试转 PNG。默认自动缩放（`maxWidth=2000`、`maxHeight=2000`、`maxBytes=4.5 MiB base64 (4,718,592 B)`、`jpegQuality=80`，或取模型 `inputLimits.images.resize`）；转换/压限失败不报 RPC 错，而是静默省略并向文本追加 `[Image omitted: ...]`。归一化后的 base64 **内联存于 session JSONL**；**`clear_queue` 仅返回文本数组（不含 `images`）**，撤回回填须由 pide 本地持久化附件元数据。 |
@@ -583,38 +583,15 @@ buffer-local 键（现有键位已核实，新增键均未占用）：
 
 结论：历史节点 Fork 判定为 **需退路（离线 JSONL 截断）**，三条硬指标全部满足，阶段二验收无需下调。
 
-#### 对下游任务的具体契约
+#### 实测协议细则
 
-- **B1-1（`transport_pi.lua` 方法补齐）**：
-  - 补齐请求-响应方法：`clone`（后接 `get_state`）、`get_tree`、`get_session_stats`、`get_available_thinking_levels`、`get_commands`。
-  - 新增无回执单向写入方法 `client:notify(payload)` 与 `client:extension_ui_response(id, reply)`（直接写 stdin JSONL、不注册 `_pending`），其中 `reply` 为 `{ value = string }`、`{ confirmed = boolean }` 或 `{ cancelled = true }`。
-  - 保留 `lua/pide/thread/runtime.lua:312` 现有的 `INTERACTIVE_UI_METHODS` 过滤（已仅对 4 个阻塞对话框置 `needs_input`，不误触发通知）。
-  - `tests/mock_pi.py` 按上表实测形态补齐上述 RPC、`extension_ui_response` 与 `clear_queue` 行为。
-- **B1-3（历史节点 Fork）与 B1-4（Common-prefix Merge 物理 fork 落地）**：
-  - 历史节点 Fork 与 Merge 的 primary lineage 物理 fork 统一走**离线 JSONL 截断器**：读取源 `session_file`，按 `parentId` 从目标 `entry_id` 回溯至根（`parentId == null`）；过滤路径中 `type == "label"` 条目并重链后续条目的 `parentId`（若 `compaction.firstKeptEntryId` 指向被过滤的 label，则重映射到其后首个保留条目），再将指向保留路径内条目的最新 label 补写到文件末尾；写入新 v3 `SessionHeader`（新 UUID、`parentSession` 指向源文件）。
-  - 不使用 `clone`+`fork{entryId}` 组合；当前节点 fork 可继续用 `--fork` 或统一走离线截断。
-  - 离线谱系解析始终基于 `id`/`parentId` 建图并从目标 `branch_leaf_entry_id` / `cutoff_entry_id` 回溯（勿假定 `get_entries` 为单分支线性序列）。
-- **B1-5（用量展示与 thinking）**：
-  - 用量取 `get_session_stats` 的 `cost` 与 `contextUsage.percent`；`contextUsage == nil` 或 `percent == nil` 时显示占位（如 `ctx --`）。
-  - thinking 候选列表由 `get_available_thinking_levels` 驱动，切换模型后刷新。
-- **B1-7（prompt `images[]` 附件）**：
-  - 随 `prompt`/`steer`/`follow_up` 发送前校验 `model.input` 含 `"image"`；单图超上表自动缩放/大小阈值前给出提示，并注意检查转存消息中的 `[Image omitted: ...]`。
-  - 撤回回填依赖 `thread.queue` 本地持久化附件路径/元信息（避免在 `threads.json` 中重复存巨型 base64；发送时再编码或按内容哈希缓存），撤回时连同 `refs` 一并回填草稿；transcript 渲染与离线 JSONL 解析对内联 `type == "image"` 块仅渲染占位摘要。
-- **B2-1（native provider）与 B2-4 / B0-1（退出与恢复）**：
-  - 子进程默认传 **`-ne`**；若配置了扩展白名单，追加显式 `-e <path>`（含可选 `-e builtin:mcp`），显式允许加载用户扩展时再叠加 `--exclude-tools subagent*,contact_supervisor,structured_output,bg_wait` 作为纵深防御；任务包指定工具集或只读角色时叠加 `--tools` / `--exclude-tools`。
-  - 预算 delta 基线：spawn（尤其 `context_mode="fork"`）后立即调 `get_session_stats` 记录 `tokens.total`、`cost`、`assistantMessages`，后续预算比较一律用 `current - baseline`。
-  - 退出与重启恢复按 D31 收窄语义实现：B0-1 的 `leave_policy="detach"` 防止 `VimLeavePre` 静默 `stop()`，退出前落盘并提示活跃任务；B2-4 重启后将未完成 RPC run 恢复为只读「未完成」，并保留 `pid`/`pgid`/`host`/`start_token` 探测识别异常残留进程。
-- **B2-6（`pi-subagents` 检测与标注）**：
-  - 三层检测：
-    1. **会话 RPC 首选**：`get_commands` 命中上表 `pi-subagents` 扩展命令特征。
-    2. **静态配置补充**（`:checkhealth pide`、未启动会话、或关闭 `enableSlashCommands` 时）：检查 `pi list` 输出或 `~/.pi/agent/settings.json` 与 `<ws>/.pi/settings.json` 的 `packages`/`extensions`。
-    3. **运行时工具层兜底**：检查 `get_entries`/session JSONL 首条 `role == "system"` 消息的 `toolsAdded` 是否含 `subagent`/`subagent_supervisor`/`bg_wait`，并监听 `tool_execution_start`（`toolName == "subagent"`）标注「外部委派」。
-- **B2-7（worker 自治与 `extension_ui_request` 自动应答）**：
-  - 非交互子代理收到上表 5 类通知时静默记录或忽略，不阻塞、不置 `needs_input`。
-  - 收到上表 4 类阻塞对话框时，默认调 `client:extension_ui_response(ev.id, { cancelled = true })` 安全取消（`confirm` 得 `false`，其余得 `undefined`）并记入 run 事件/transcript；仅命中不可逆高危确认策略时转 `needs_input` 交用户决策。
-- **B2-8（reviewer run 隔离与输出）**：
-  - 以 native provider 启动，默认 `-ne` 搭配只读工具集（如 `--tools read,grep,find,ls` 或按配置放行只读 bash）；结构化 findings 沿用 B3-0 的严格围栏 JSON 块解析模式（无自定义 Pi extension）。
-- **B3-0（Shared Plans 结构化 patch 通道，D18）**：
-  - 每条发出 prompt 头部注入 `[Plan rev=N]` 摘要与单行协议提示，约定变更计划时输出单个 `pide-plan-patch` 围栏 JSON 块（schema 见「跨域接口契约 §8」）。
-  - turn 结束提取所有 `pide-plan-patch` 围栏块：0 块视为无变更；超过 1 块、JSON 解析失败、缺 `expected_revision`/`ops`、op 越界、`blocked_by` 引用不存在或成环、超过一个 `in_progress`、或 `delegated` 缺 `run_id`/`thread_id` 时整批拒绝；`expected_revision ~= plan.revision` 按 D18 CAS 拒绝。拒绝时写入 `queue.system`（`kind = "plan_conflict"` 或 `"notice"`）并在 Thread 视图提示，**不自动触发重试 turn**。
+下列细则补充总表与各任务条目未展开的实测协议细节（其余需求与验收见对应任务及「跨域接口契约」）：
+
+- **离线 JSONL 截断步骤（B1-3 / B1-4）**：读源 `session_file`，按 `parentId` 从目标 `entry_id`（或 `cutoff_entry_id`）回溯至 `parentId == null`；过滤路径中 `type == "label"` 条目并重链后续 `parentId`（若 `compaction.firstKeptEntryId` 指向被过滤的 label，重映射到其后首个保留条目）；将指向保留路径内条目的最新 label 补写到文件末尾；写入新 v3 `SessionHeader`（新 UUID、`parentSession` 指向源文件）。当前节点 fork 可继续用 `--fork` 或统一走本截断器。
+- **单向帧与自动应答 payload（B1-1 / B2-7）**：`client:notify(payload)` 与 `client:extension_ui_response(id, reply)` 直接写 stdin JSONL；`reply` 形状为 `{ value = string }`、`{ confirmed = boolean }` 或 `{ cancelled = true }`。非交互子代理对 4 类阻塞对话框默认回 `{ cancelled = true }`（`confirm` 得 `false`，其余得 `undefined`），仅不可逆高危确认转 `needs_input`。
+- **用量空值占位（B1-5）**：`get_session_stats` 的 `contextUsage == nil` 或 `percent == nil` 时在 winbar 显示占位（如 `ctx --`）。
+- **图片附件本地持久化与渲染（B1-7）**：发送前校验 `model.input` 含 `"image"`；`thread.queue` 只存附件路径/元信息（不存大段 base64，发送时编码或按哈希缓存），撤回时与 `refs` 一并回填；transcript 与离线解析对内联 `type == "image"` 块仅渲染占位摘要。
+- **工具隔离纵深防御（B2-1 / B2-8）**：显式放行用户扩展时叠加 `--exclude-tools subagent*,contact_supervisor,structured_output,bg_wait`；B2-8 reviewer 默认 `-ne` 配只读工具集（如 `--tools read,grep,find,ls`，按配置放行只读 bash）。
+- **`pi-subagents` 静/运行时探测路径（B2-6）**：静态层查 `pi list` 及 `~/.pi/agent/settings.json`、`<ws>/.pi/settings.json` 的 `packages`/`extensions`；运行时层查 `get_entries`/JSONL 首条 `role == "system"` 的 `toolsAdded`（含 `subagent`/`subagent_supervisor`/`bg_wait`）并监听 `tool_execution_start`（`toolName == "subagent"`）。
+- **结构化围栏输出与解析边界（B3-0 / B2-8）**：B3-0 在 turn 结束提取 `pide-plan-patch` 围栏块——0 块为无变更，>1 块、JSON 解析失败、缺 `expected_revision`/`ops` 或违反 §8 约束时整批拒绝并写 `queue.system`（`kind = "plan_conflict"` 或 `"notice"`），不自动触发重试 turn。B2-8 建议沿用 B3-0 的严格围栏 JSON 解析模式，最终输出通道、解析失败处理与 `severity` 仍由 B2-8 定稿并回写 §7。
 
