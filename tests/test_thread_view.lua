@@ -355,6 +355,170 @@ test(
   end
 )
 
+test(
+  "composer winbar displays usage after turn end and refreshes on compact without transcript lines",
+  function()
+    with_workspace("tv-usage", function()
+      local thread = require("pide.thread")
+      local ui = require("pide.ui")
+
+      local th = assert(ui.open_thread())
+      local layout = assert(ui.current_thread_windows())
+      local bufs = assert(ui.buffers.get_buffers(th.id))
+      local usage_events = 0
+      thread.on_event(function(ev)
+        if ev.type == "usage_changed" and ev.thread_id == th.id then
+          usage_events = usage_events + 1
+        end
+      end)
+
+      local function composer_bar_str()
+        local eval = vim.api.nvim_eval_statusline(
+          vim.wo[layout.cwin].winbar,
+          { winid = layout.cwin, use_winbar = true }
+        )
+        return eval.str
+      end
+
+      assert(not composer_bar_str():find("ctx ", 1, true))
+
+      assert(thread.send(th.id, "USAGE:84000:0.37"))
+      helpers.wait_for(function()
+        return th.status == "idle"
+          and usage_events == 1
+          and composer_bar_str():find("ctx 42% · $0.37", 1, true) ~= nil
+      end, 3000)
+
+      assert(composer_bar_str():find("mock-sonnet(high) · ctx 42% · $0.37", 1, true))
+      assert(th.usage.context_percent == 42 and th.usage.context_tokens == 84000)
+      assert(th.usage.context_window == 200000 and th.usage.cost == 0.37)
+
+      vim.wait(120, function()
+        return usage_events > 1
+      end, 15)
+      assert(usage_events == 1)
+
+      local tbuf_text = helpers.buf_text(bufs.tbuf)
+      assert(not tbuf_text:find("ctx 42%", 1, true) and not tbuf_text:find("$0.37", 1, true))
+
+      assert(thread.compact(th.id))
+      helpers.wait_for(function()
+        return usage_events == 2 and composer_bar_str():find("ctx -- · $0.37", 1, true) ~= nil
+      end, 3000)
+
+      assert(th.usage.context_percent == nil and th.usage.context_tokens == nil)
+      local compacted_text = helpers.buf_text(bufs.tbuf)
+      assert(
+        not compacted_text:find("ctx --", 1, true) and not compacted_text:find("$0.37", 1, true)
+      )
+    end)
+  end
+)
+
+test("composer winbar highlights context usage at or above 85% with PideWarn", function()
+  with_workspace("tv-usage-warn", function()
+    local thread = require("pide.thread")
+    local ui = require("pide.ui")
+
+    local th = assert(ui.open_thread())
+    local layout = assert(ui.current_thread_windows())
+
+    local function eval_composer_bar()
+      return vim.api.nvim_eval_statusline(
+        vim.wo[layout.cwin].winbar,
+        { winid = layout.cwin, use_winbar = true, highlights = true }
+      )
+    end
+
+    local function warn_slice(eval)
+      for i, hl in ipairs(eval.highlights or {}) do
+        if hl.group == "PideWarn" then
+          local next_hl = eval.highlights[i + 1]
+          local finish = next_hl and next_hl.start or #eval.str
+          return eval.str:sub(hl.start + 1, finish)
+        end
+      end
+      return nil
+    end
+
+    assert(thread.send(th.id, "USAGE:168000:0.12"))
+    helpers.wait_for(function()
+      return th.status == "idle"
+        and eval_composer_bar().str:find("ctx 84% · $0.12", 1, true) ~= nil
+    end, 3000)
+    assert(warn_slice(eval_composer_bar()) == nil)
+
+    assert(thread.send(th.id, "USAGE:170000:0.25"))
+    helpers.wait_for(function()
+      return th.status == "idle"
+        and eval_composer_bar().str:find("ctx 85% · $0.37", 1, true) ~= nil
+    end, 3000)
+
+    local eval = eval_composer_bar()
+    assert(warn_slice(eval) == "ctx 85%")
+    assert(vim.api.nvim_get_hl(0, { name = "PideWarn" }).link == "WarningMsg")
+  end)
+end)
+
+test("composer winbar refreshes usage on turn_end between queued turns before agent_end", function()
+  helpers.with_workspace({
+    prefix = "tv-usage-turn-end",
+    files = REPO_FILES,
+    reply_rules = {
+      rules = {
+        { contains = "FIRST_TURN", delay_ms = 200, reply = "turn-one-done" },
+      },
+    },
+  }, function()
+    local thread = require("pide.thread")
+    local ui = require("pide.ui")
+
+    local th = assert(ui.open_thread())
+    local layout = assert(ui.current_thread_windows())
+    local turn_ends = 0
+    local agent_ends = 0
+    local usage_events = 0
+    thread.on_event(function(ev)
+      if ev.thread_id ~= th.id then
+        return
+      end
+      if ev.type == "turn_end" then
+        turn_ends = turn_ends + 1
+      elseif ev.type == "agent_end" then
+        agent_ends = agent_ends + 1
+      elseif ev.type == "usage_changed" then
+        usage_events = usage_events + 1
+      end
+    end)
+
+    local function composer_bar_str()
+      local eval = vim.api.nvim_eval_statusline(
+        vim.wo[layout.cwin].winbar,
+        { winid = layout.cwin, use_winbar = true }
+      )
+      return eval.str
+    end
+
+    assert(thread.send(th.id, "FIRST_TURN"))
+    local queued = assert(thread.send(th.id, "HOLD:block"))
+    assert(queued.queued == true)
+
+    helpers.wait_for(function()
+      return turn_ends == 1
+        and usage_events == 1
+        and composer_bar_str():find("ctx 0% · $0.00", 1, true) ~= nil
+    end, 3000)
+
+    assert(agent_ends == 0 and th.status == "running")
+    assert(th.usage ~= nil and th.usage.context_tokens == 15)
+
+    assert(thread.stop(th.id))
+    vim.wait(120, function()
+      return usage_events > 1
+    end, 15)
+    assert(usage_events == 1)
+  end)
+end)
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)
   if not ok then

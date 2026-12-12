@@ -288,8 +288,18 @@ local function pick_thinking(st)
   if not st.validation then
     return
   end
+  local first = st.validation.sources[1]
+  local levels = thread.THINKING_LEVELS
+  if
+    first
+    and first.id
+    and st.model == first.model
+    and (st.provider == nil or first.provider == nil or st.provider == first.provider)
+  then
+    levels = thread.get_available_thinking_levels(first.id) or thread.THINKING_LEVELS
+  end
   local items = { { header = true, label = "Thinking Level" } }
-  for _, level in ipairs(thread.THINKING_LEVELS) do
+  for _, level in ipairs(levels) do
     local active = (level == st.thinking) and " *" or ""
     table.insert(items, {
       level = level,

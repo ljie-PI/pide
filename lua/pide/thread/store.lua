@@ -75,6 +75,7 @@ function M.build_thread(ws, spec)
     session_file = spec.session_file,
     leaf_entry_id = spec.leaf_entry_id,
     pending_ui_request = nil,
+    usage = nil,
     tbuf = nil,
     cbuf = nil,
   }

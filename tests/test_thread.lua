@@ -1424,6 +1424,42 @@ test(
   end
 )
 
+test(
+  "get_available_thinking_levels falls back offline and queries live model-scoped levels",
+  function()
+    with_workspace("th-thinking-levels", function(ws)
+      local thread = require("pide.thread")
+
+      local th = assert(thread.create({ ws_id = ws.id, title = "ThinkingLevels" }))
+      local offline = thread.get_available_thinking_levels(th.id)
+      assert(type(offline) == "table" and vim.tbl_contains(offline, "max"))
+      table.insert(offline, "mutated")
+      assert(not vim.tbl_contains(thread.THINKING_LEVELS, "mutated"))
+
+      local unknown = thread.get_available_thinking_levels("missing-thread")
+      assert(type(unknown) == "table" and vim.tbl_contains(unknown, "max"))
+
+      assert(thread.send(th.id, "hello"))
+      assert(vim.wait(3000, function()
+        return th.status == "idle"
+      end))
+
+      local live = thread.get_available_thinking_levels(th.id)
+      assert(vim.tbl_contains(live, "max"))
+
+      assert(thread.set_model(th.id, "anthropic", "claude-sonnet-4-5"))
+      local sonnet = thread.get_available_thinking_levels(th.id)
+      assert(vim.tbl_contains(sonnet, "high"))
+      assert(not vim.tbl_contains(sonnet, "xhigh"))
+      assert(not vim.tbl_contains(sonnet, "max"))
+
+      assert(thread.set_model(th.id, "anthropic", "claude-opus-4-5"))
+      local opus = thread.get_available_thinking_levels(th.id)
+      assert(vim.tbl_contains(opus, "max"))
+    end)
+  end
+)
+
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)
   if not ok then

@@ -218,8 +218,8 @@ Call `setup()` to initialize keymaps, hooks, and optional overrides: >lua
 <
 `agent.command` accepts a string or string list (`--mode rpc` is added
 automatically). `agent.thinking` accepts `"off"`, `"minimal"`, `"low"`,
-`"medium"`, `"high"`, or `"xhigh"`. `agent.models` provides optional offline
-`{ provider = "...", id = "..." }` choices for the model picker.
+`"medium"`, `"high"`, `"xhigh"`, or `"max"`. `agent.models` provides optional
+offline `{ provider = "...", id = "..." }` choices for the model picker.
 
 `subagents.provider` selects `"pide"` or `"pi-subagents"`.
 `subagents.max_depth`, `max_concurrency`, and `max_spawns_per_thread` set

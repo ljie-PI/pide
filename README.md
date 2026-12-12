@@ -154,7 +154,7 @@ require("pide").setup({
 ```
 
 - `agent.command`: String or list of strings invoking `pi` (`--mode rpc` is appended automatically).
-- `agent.provider` / `agent.model` / `agent.thinking`: Optional defaults for new Threads (`thinking`: `"off"`, `"minimal"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`).
+- `agent.provider` / `agent.model` / `agent.thinking`: Optional defaults for new Threads (`thinking`: `"off"`, `"minimal"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"`).
 - `agent.models`: Optional static list of `{ provider = "...", id = "..." }` entries for the model picker when offline.
 - `keys.prefix`: Global action prefix (default `"<leader>a"`).
 - `keys.send_key` / `keys.composer_send_fallback`: Primary and fallback send/save keys (set `composer_send_fallback = false` to disable the fallback).

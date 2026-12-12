@@ -4,6 +4,7 @@ local config = require("pide.config")
 local thread_attachments = require("pide.thread.attachments")
 local thread_queue = require("pide.thread.queue")
 local thread_store = require("pide.thread.store")
+local thread_usage = require("pide.thread.usage")
 local transcript = require("pide.thread.transcript")
 local util = require("pide.util")
 local workspace = require("pide.workspace")
@@ -186,6 +187,7 @@ function Runtime:finish_turn()
   end
   local th = self.thread
   local gen = self.run_gen
+  local client = self.client
   local turn_meta = self.active_turn or {}
   local final_text = self.stream_text
   local usage = self.last_usage
@@ -213,6 +215,12 @@ function Runtime:finish_turn()
       comment_dispatches = turn_meta.comment_dispatches,
     })
   end)
+
+  if client and client:is_alive() then
+    thread_usage.refresh_async(th, client, self.hooks.on_event, function()
+      return self.run_gen == gen and self.client == client
+    end)
+  end
 end
 
 function Runtime:handle_message_event(ev)
@@ -530,6 +538,7 @@ function Runtime:compact()
   if not ok_c then
     return false, c_err
   end
+  thread_usage.refresh_sync(th, client, self.hooks.on_event, 3000)
   return true, nil
 end
 

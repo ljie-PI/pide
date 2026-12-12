@@ -909,6 +909,47 @@ test("model/provider pairing avoids mismatched config provider on explicit model
   end)
 end)
 
+test(
+  "merge wizard thinking picker uses dynamic levels for first source and falls back on override",
+  function()
+    with_workspace("wizard-dynamic-thinking", function(ws)
+      local merge = require("pide.merge")
+      local thread = require("pide.thread")
+
+      local s1 = assert(thread.create({ ws_id = ws.id, title = "LiveSource" }))
+      assert(thread.create({ ws_id = ws.id, title = "OtherSource" }))
+
+      assert(thread.send(s1.id, "hello"))
+      helpers.wait_for(function()
+        return s1.status == "idle"
+      end, 3000)
+      assert(thread.set_model(s1.id, "anthropic", "claude-sonnet-4-5"))
+
+      local wiz = assert(merge.open_wizard({ silent = true }))
+      vim.api.nvim_feedkeys(" j \r", "x", false)
+      assert(wiz.step == 2 and wiz.model == "claude-sonnet-4-5")
+
+      vim.api.nvim_feedkeys("T", "x", false)
+      local dynamic_text = helpers.buf_text(assert(wiz.picker).buf)
+      assert(dynamic_text:find("thinking: high", 1, true))
+      assert(not dynamic_text:find("thinking: xhigh", 1, true))
+      assert(not dynamic_text:find("thinking: max", 1, true))
+      wiz.picker.close()
+
+      -- Override model to claude-opus-4-5 -> picker falls back to full THINKING_LEVELS.
+      vim.api.nvim_feedkeys("Mj\r", "x", false)
+      assert(wiz.model == "claude-opus-4-5")
+      vim.api.nvim_feedkeys("T", "x", false)
+      local fallback_text = helpers.buf_text(assert(wiz.picker).buf)
+      assert(fallback_text:find("thinking: xhigh", 1, true))
+      assert(fallback_text:find("thinking: max", 1, true))
+      wiz.picker.close()
+
+      vim.api.nvim_feedkeys("q", "x", false)
+    end)
+  end
+)
+
 for _, item in ipairs(tests) do
   local ok, err = pcall(item.fn)
   if not ok then
