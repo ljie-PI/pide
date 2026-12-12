@@ -21,6 +21,9 @@ local defaults = {
   },
   subagents = {
     provider = "pide",
+    extensions = nil,
+    tools = nil,
+    exclude_tools = nil,
     max_depth = 2,
     max_concurrency = 4,
     max_spawns_per_thread = 16,
@@ -62,6 +65,27 @@ local function validate_positive_int(path, value, optional)
   end
 end
 
+local function validate_string_list(path, value)
+  if value == nil then
+    return
+  end
+  if type(value) ~= "table" or not vim.islist(value) then
+    error(string.format("pide.config: %s must be a list of strings, got %s", path, tostring(value)))
+  end
+  for i, item in ipairs(value) do
+    if type(item) ~= "string" or vim.trim(item) == "" then
+      error(
+        string.format(
+          "pide.config: %s[%d] must be a non-empty string, got %s",
+          path,
+          i,
+          tostring(item)
+        )
+      )
+    end
+  end
+end
+
 local function validate_subagents(cfg)
   validate_section("subagents", cfg)
   if not VALID_SUBAGENT_PROVIDERS[cfg.provider] then
@@ -72,6 +96,9 @@ local function validate_subagents(cfg)
       )
     )
   end
+  validate_string_list("subagents.extensions", cfg.extensions)
+  validate_string_list("subagents.tools", cfg.tools)
+  validate_string_list("subagents.exclude_tools", cfg.exclude_tools)
   validate_positive_int("subagents.max_depth", cfg.max_depth, false)
   validate_positive_int("subagents.max_concurrency", cfg.max_concurrency, false)
   validate_positive_int("subagents.max_spawns_per_thread", cfg.max_spawns_per_thread, false)

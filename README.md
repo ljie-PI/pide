@@ -144,6 +144,9 @@ require("pide").setup({
   },
   subagents = {
     provider = "pide",
+    extensions = nil,
+    tools = nil,
+    exclude_tools = nil,
     max_depth = 2,
     max_concurrency = 4,
     max_spawns_per_thread = 16,
@@ -165,6 +168,7 @@ require("pide").setup({
 - `keys.prefix`: Global action prefix (default `"<leader>a"`).
 - `keys.send_key` / `keys.composer_send_fallback`: Primary and fallback send/save keys (set `composer_send_fallback = false` to disable the fallback).
 - `subagents.provider`: Subagent execution backend (`"pide"` or `"pi-subagents"`).
+- `subagents.extensions` / `tools` / `exclude_tools`: Optional string lists for explicit Pi extensions, tool allowlist, and excluded tools on native subagents.
 - `subagents.max_depth` / `max_concurrency` / `max_spawns_per_thread`: Positive integer limits for subagent nesting depth, concurrent runs, and total spawns per Thread.
 - `subagents.max_turns` / `max_wall_ms` / `max_tokens` / `max_cost_usd`: Optional per-run budget caps (positive integers, or positive number for `max_cost_usd`; `nil` disables a cap).
 - `subagents.budget_summary_timeout_ms`: Timeout in milliseconds for summarizing a run after it reaches a budget cap.

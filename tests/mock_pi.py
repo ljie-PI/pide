@@ -22,10 +22,16 @@ def parse_args(argv):
         "session": None,
         "fork": None,
         "no_session": False,
+        "no_tools": False,
+        "no_extensions": False,
+        "extensions": [],
+        "exclude_tools": None,
+        "tools": None,
         "model": "mock-sonnet",
         "provider": "mock-provider",
         "thinking": "high",
         "reply_rules": None,
+        "raw_argv": list(argv),
     }
     i = 0
     while i < len(argv):
@@ -45,6 +51,21 @@ def parse_args(argv):
         elif arg == "--no-session":
             opts["no_session"] = True
             i += 1
+        elif arg == "--no-tools":
+            opts["no_tools"] = True
+            i += 1
+        elif arg in ("-ne", "--no-extensions"):
+            opts["no_extensions"] = True
+            i += 1
+        elif arg in ("-e", "--extension") and i + 1 < len(argv):
+            opts["extensions"].append(argv[i + 1])
+            i += 2
+        elif arg == "--exclude-tools" and i + 1 < len(argv):
+            opts["exclude_tools"] = argv[i + 1]
+            i += 2
+        elif arg == "--tools" and i + 1 < len(argv):
+            opts["tools"] = argv[i + 1]
+            i += 2
         elif arg == "--model" and i + 1 < len(argv):
             val = argv[i + 1]
             if "/" in val:
@@ -71,6 +92,7 @@ class MockPi:
     def __init__(self, opts):
         self.lock = threading.Lock()
         self.write_lock = threading.Lock()
+        self.raw_argv = list(opts.get("raw_argv") or [])
         self.no_session = opts["no_session"]
         self.session_dir = None if self.no_session else (opts["session_dir"] or os.getcwd())
         if self.session_dir:
@@ -161,6 +183,7 @@ class MockPi:
             "id": self.session_id,
             "pid": os.getpid(),
             "cwd": os.getcwd(),
+            "argv": self.raw_argv,
             "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         }
         if parent_session:
@@ -462,7 +485,6 @@ class MockPi:
         return f"echo:{message}"
 
     def _run_turn(self, message, images=None):
-        self.abort_event.clear()
         turn_usage = None
         with self.lock:
             self.is_streaming = True
@@ -518,6 +540,46 @@ class MockPi:
             with self.lock:
                 self.is_streaming = False
             self.emit({"type": "aborted"})
+            self.emit({"type": "agent_end"})
+            return
+
+        if message.startswith("HOLD_ABORTED:"):
+            self.emit({"type": "message_start", "message": {"role": "assistant", "content": []}})
+            self.emit(
+                {
+                    "type": "message_update",
+                    "assistantMessageEvent": {"type": "text_delta", "delta": "partial"},
+                }
+            )
+            while not self.abort_event.is_set():
+                time.sleep(0.02)
+            with self.lock:
+                self.is_streaming = False
+            self.emit(
+                {
+                    "type": "message_end",
+                    "message": {
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": "partial"}],
+                        "stopReason": "aborted",
+                    },
+                }
+            )
+            self.emit({"type": "turn_end"})
+            self.emit({"type": "agent_end"})
+            return
+
+        if message.startswith("ABORT_END:"):
+            with self.lock:
+                self.is_streaming = False
+            self.emit({"type": "agent_end", "aborted": True})
+            return
+
+        if message.startswith("RPC_ERROR:"):
+            err_msg = message.split(":", 1)[1] or "rpc error"
+            with self.lock:
+                self.is_streaming = False
+            self.emit({"type": "error", "error": err_msg})
             self.emit({"type": "agent_end"})
             return
 
@@ -790,6 +852,7 @@ class MockPi:
             msg, images = self._parse_message_request(req_id, cmd, req)
             if msg is None:
                 return
+            self.abort_event.clear()
             self.respond(req_id, cmd, True)
             t = threading.Thread(target=self._run_turn, args=(msg, images), daemon=True)
             t.start()
