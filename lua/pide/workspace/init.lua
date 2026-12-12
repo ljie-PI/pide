@@ -13,6 +13,7 @@ M.refresh_external_changes = buffer_guard.refresh_external_changes
 M.on_buffer_refresh = buffer_guard.on_refresh
 M.close_all_stores = storage.close_all
 
+M.EMPTY_TREE_SHA = workspace_source.EMPTY_TREE_SHA
 M.read_file = workspace_source.read_file
 M.relative_path = workspace_source.relative_path
 M.resolve_base_ref = workspace_source.resolve_base_ref
@@ -541,6 +542,8 @@ function M.resolve_buffer_context(buf)
       side = side,
       source_type = vim.b[target_buf].pide_diff_source or "diff",
       base_ref = vim.b[target_buf].pide_diff_base_ref,
+      target_ref = vim.b[target_buf].pide_diff_target_ref,
+      head_ref = vim.b[target_buf].pide_diff_head_ref,
     },
       nil
   end
@@ -579,6 +582,8 @@ function M.resolve_buffer_context(buf)
     side = side,
     source_type = source_type,
     base_ref = vim.b[target_buf].pide_diff_base_ref,
+    target_ref = vim.b[target_buf].pide_diff_target_ref,
+    head_ref = vim.b[target_buf].pide_diff_head_ref,
   },
     nil
 end

@@ -1,6 +1,7 @@
---- `:PideReview` uncommitted Diff controller, file navigation, and Comment Dock integration.
+--- `:PideReview` Diff controller, file navigation, and Comment Dock integration.
 local comments = require("pide.comments")
 local review_diff = require("pide.review.diff")
+local review_refs = require("pide.review.refs")
 local review_session = require("pide.review.session")
 local ui = require("pide.ui")
 local util = require("pide.util")
@@ -24,6 +25,10 @@ M.column_count = review_session.column_count
 M.format_winbar = review_session.format_winbar
 M.get_narrow_diff_extmarks = review_diff.get_narrow_diff_extmarks
 M.compute_narrow_markers = review_diff.compute_narrow_markers
+M.resolve_scope = review_refs.resolve_scope
+M.discover_ref_changes = review_refs.discover_ref_changes
+M.open_blob_buf = review_refs.open_blob_buf
+M.EMPTY_TREE_SHA = review_refs.EMPTY_TREE_SHA
 
 local function has_visible_review()
   for _, session in pairs(active_reviews) do
@@ -211,8 +216,40 @@ end
 ---@field side? "base"|"modified"
 ---@field line? integer
 ---@field base_ref? string
+---@field head_ref? string
+---@field scope? PideReviewScopeSpec
 ---@field ws_id? string
 ---@field silent? boolean
+
+local function build_scope_spec(opts)
+  if opts.scope ~= nil then
+    return opts.scope
+  end
+  if type(opts.head_ref) == "string" and opts.head_ref ~= "" then
+    return {
+      kind = opts.base_ref and "refs" or "commit",
+      base_ref = opts.base_ref,
+      head_ref = opts.head_ref,
+      commit = opts.head_ref,
+    }
+  end
+  return { kind = "uncommitted" }
+end
+
+local function register_review_diff_tab(ws_id, scope)
+  local tab_scope = review_refs.should_follow_head(scope, scope and scope.head_ref or nil)
+      and { kind = "uncommitted" }
+    or (scope and vim.deepcopy(scope) or nil)
+  ui.register_diff_tab({
+    id = REVIEW_TAB_ID,
+    label = "Review (Diff)",
+    ws_id = ws_id,
+    open = function()
+      M.open({ ws_id = ws_id, scope = tab_scope })
+    end,
+  })
+  ui.set_active_diff_tab(ws_id, REVIEW_TAB_ID)
+end
 
 ---@param opts? PideReviewOpenOpts
 ---@return PideReviewSnapshot|nil, string|nil
@@ -225,6 +262,14 @@ function M.open(opts)
     return nil, ws_err
   end
 
+  local resolved_scope, scope_err = review_refs.resolve_scope(ws.root, build_scope_spec(opts))
+  if not resolved_scope then
+    if not opts.silent then
+      util.notify("PideReview: " .. tostring(scope_err), vim.log.levels.WARN)
+    end
+    return nil, scope_err
+  end
+
   local tab = vim.api.nvim_get_current_tabpage()
   local requested_rel = opts.file and workspace.relative_path(ws.root, opts.file) or nil
   local existing = active_reviews[tab]
@@ -233,11 +278,17 @@ function M.open(opts)
       file = requested_rel,
       side = opts.side,
       line = opts.line,
-      base_ref = opts.base_ref,
-      diff_tab_id = REVIEW_TAB_ID,
+      base_ref = resolved_scope.head_ref == nil and opts.base_ref or nil,
+      scope = resolved_scope,
     })
     if outcome == "reopened" then
+      register_review_diff_tab(ws.id, snap and snap.scope or resolved_scope)
       return snap, nil
+    elseif outcome == "error" then
+      if not opts.silent then
+        util.notify("PideReview: " .. tostring(snap), vim.log.levels.INFO)
+      end
+      return nil, tostring(snap)
     elseif outcome == "stale" then
       if active_reviews[tab] == existing then
         active_reviews[tab] = nil
@@ -247,7 +298,8 @@ function M.open(opts)
     end
   end
 
-  local discovered, disc_err = review_diff.discover_changes(ws, { file = requested_rel })
+  local discovered, disc_err =
+    review_diff.discover_changes(ws, { file = requested_rel, scope = resolved_scope })
   if not discovered then
     if not opts.silent then
       util.notify("PideReview: " .. tostring(disc_err), vim.log.levels.INFO)
@@ -301,9 +353,11 @@ function M.open(opts)
     tab = tab,
     ws_id = ws.id,
     base_ref = discovered.base_ref,
+    head_ref = discovered.head_ref,
+    scope = discovered.scope,
     files = discovered.files,
     requested_rel = requested_rel,
-    pin_base_ref = opts.base_ref,
+    pin_base_ref = discovered.head_ref == nil and opts.base_ref or nil,
     narrow_side = initial_side,
     primary_win = frame.win,
     frame = frame,
@@ -312,15 +366,7 @@ function M.open(opts)
   })
   active_reviews[tab] = session
 
-  ui.register_diff_tab({
-    id = REVIEW_TAB_ID,
-    label = "Review (Diff)",
-    ws_id = ws.id,
-    open = function()
-      M.open({ ws_id = ws.id })
-    end,
-  })
-  ui.set_active_diff_tab(ws.id, REVIEW_TAB_ID)
+  register_review_diff_tab(ws.id, discovered.scope)
 
   capture_diffopt()
   session:render({ focus_side = initial_side, line = opts.line })
@@ -427,19 +473,33 @@ function M.open_for_comment(c)
   end
 
   local cur_review = M.current()
-  if c.side ~= "base" and not cur_review then
+  local target_ref = util.non_empty(c.target_ref)
+  local head_ref = util.non_empty(c.head_ref)
+  local pinned_head = target_ref or (c.side == "base" and head_ref or nil)
+  if c.side ~= "base" and not target_ref and not cur_review then
     return nil, nil
   end
 
   local line = c.range and c.range.start_line or 1
-  local snap, err = M.open({
+  local open_opts = {
     ws_id = c.workspace_id,
     file = c.file,
     side = c.side,
     line = line,
-    base_ref = c.side == "base" and c.base_ref or nil,
     silent = true,
-  })
+  }
+  if pinned_head then
+    local base_ref = util.non_empty(c.base_ref)
+    if base_ref then
+      open_opts.scope = { kind = "refs", base_ref = base_ref, head_ref = pinned_head }
+    else
+      open_opts.scope = { kind = "commit", commit = pinned_head }
+    end
+  elseif c.side == "base" then
+    open_opts.base_ref = c.base_ref
+  end
+
+  local snap, err = M.open(open_opts)
   if not snap then
     return nil, err
   end

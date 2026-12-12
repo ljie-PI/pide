@@ -20,6 +20,12 @@
 ---@field source_type "file"|"diff"|"plan"
 ---@field side "modified"|"base"
 ---@field base_ref string|nil
+---@field target_ref string|nil
+---@field head_ref string|nil
+---@field review_run_id string|nil
+---@field origin string|nil
+---@field evidence table|nil
+---@field revision string|nil
 ---@field range PideCommentRange
 ---@field orig_range PideCommentRange
 ---@field quote string
@@ -56,6 +62,8 @@
 ---@field side? "modified"|"base"
 ---@field source_type? "file"|"diff"|"plan"
 ---@field include_dismissed? boolean
+---@field match_target_ref? boolean
+---@field target_ref? string|nil
 
 ---@class PideCommentRelocationPatch
 ---@field id? string
@@ -362,8 +370,36 @@ function M.create_comment(opts)
     return nil, "failed to resolve base_ref"
   end
 
-  local captured =
-    comment_store.capture_source(ws, rel_file, side, base_ref, opts.start_line, opts.end_line, buf)
+  local raw_target_ref = opts.target_ref or (buf_ctx and buf_ctx.target_ref)
+  local target_ref = nil
+  if type(raw_target_ref) == "string" and vim.trim(raw_target_ref) ~= "" then
+    target_ref = workspace.resolve_base_ref(ws.root, raw_target_ref)
+    if not target_ref then
+      return nil, "failed to resolve target_ref"
+    end
+  end
+
+  local raw_head_ref = opts.head_ref or (buf_ctx and buf_ctx.head_ref)
+  local head_ref = nil
+  if type(raw_head_ref) == "string" and vim.trim(raw_head_ref) ~= "" then
+    head_ref = workspace.resolve_base_ref(ws.root, raw_head_ref)
+    if not head_ref then
+      return nil, "failed to resolve head_ref"
+    end
+  elseif target_ref ~= nil then
+    head_ref = target_ref
+  end
+
+  local captured = comment_store.capture_source(
+    ws,
+    rel_file,
+    side,
+    base_ref,
+    opts.start_line,
+    opts.end_line,
+    buf,
+    target_ref
+  )
 
   local ws_store = ensure_ws_store(ws.id)
   local seq = ws_store.next_seq
@@ -380,6 +416,12 @@ function M.create_comment(opts)
     source_type = source_type,
     side = side,
     base_ref = base_ref,
+    target_ref = target_ref,
+    head_ref = head_ref,
+    review_run_id = util.non_empty(opts.review_run_id),
+    origin = util.non_empty(opts.origin),
+    evidence = type(opts.evidence) == "table" and vim.deepcopy(opts.evidence) or nil,
+    revision = util.non_empty(opts.revision),
     range = captured.range,
     orig_range = captured.orig_range,
     quote = captured.quote,
@@ -965,7 +1007,8 @@ function M.find_at_line(ws_id, file, line, opts)
       local ok_dismissed = opts.include_dismissed == true or c.persisted ~= "dismissed"
       local ok_side = opts.side == nil or c.side == opts.side
       local ok_source = opts.source_type == nil or c.source_type == opts.source_type
-      if ok_dismissed and ok_side and ok_source then
+      local ok_target = opts.match_target_ref ~= true or c.target_ref == opts.target_ref
+      if ok_dismissed and ok_side and ok_source and ok_target then
         if line >= c.range.start_line and line <= c.range.end_line then
           table.insert(matches, c)
         end

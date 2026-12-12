@@ -142,10 +142,19 @@ function M.relative_path(ws_root, abs_path)
   return util.strip_root(real_path, real_root)
 end
 
+local EMPTY_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+M.EMPTY_TREE_SHA = EMPTY_TREE_SHA
+
 ---@param ws_root string
 ---@param requested_ref? string
 ---@return string|nil
 function M.resolve_base_ref(ws_root, requested_ref)
+  if requested_ref == EMPTY_TREE_SHA then
+    local tree_out = util.run_git(ws_root, { "rev-parse", "--verify", EMPTY_TREE_SHA .. "^{tree}" })
+    if tree_out and vim.trim(tree_out) == EMPTY_TREE_SHA then
+      return EMPTY_TREE_SHA
+    end
+  end
   local args = requested_ref and { "rev-parse", "--verify", requested_ref .. "^{commit}" }
     or { "rev-parse", "HEAD" }
   local out = util.run_git(ws_root, args)

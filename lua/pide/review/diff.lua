@@ -1,6 +1,6 @@
---- Git uncommitted diff discovery, Base/Modified buffer lifecycle, and narrow diff extmarks.
+--- Git diff discovery, Base/Modified buffer lifecycle, and narrow diff extmarks.
 local comments = require("pide.comments")
-local ui = require("pide.ui")
+local review_refs = require("pide.review.refs")
 local util = require("pide.util")
 local workspace = require("pide.workspace")
 
@@ -43,24 +43,6 @@ function M.ensure_diffopt(current_diffopt)
   return table.concat(parts, ",")
 end
 
-local function parse_name_status_z(raw)
-  local entries = {}
-  if type(raw) ~= "string" or raw == "" then
-    return entries
-  end
-  local tokens = vim.split(raw, "\0", { plain = true })
-  local i = 1
-  while i + 1 <= #tokens do
-    local code = tokens[i]
-    local path = tokens[i + 1]
-    if code ~= "" and path ~= "" then
-      table.insert(entries, { status = code:sub(1, 1), path = path })
-    end
-    i = i + 2
-  end
-  return entries
-end
-
 local function parse_nul_paths(raw)
   local paths = {}
   if type(raw) ~= "string" or raw == "" then
@@ -74,25 +56,79 @@ local function parse_nul_paths(raw)
   return paths
 end
 
+---@class PideReviewDiscoverResult
+---@field base_ref string
+---@field head_ref string|nil
+---@field scope PideResolvedReviewScope
+---@field files PideReviewFileEntry[]
+
+---@class PideReviewDiscoverOpts
+---@field file? string
+---@field base_ref? string
+---@field head_ref? string
+---@field scope? PideReviewScopeSpec|PideResolvedReviewScope
+
 ---@param ws table
----@param opts? { file?: string, base_ref?: string }
----@return { base_ref: string, files: PideReviewFileEntry[] }|nil, string|nil
+---@param opts? PideReviewDiscoverOpts
+---@return PideReviewDiscoverResult|nil, string|nil
 function M.discover_changes(ws, opts)
   opts = opts or {}
   if not ws or type(ws.root) ~= "string" then
     return nil, "no active workspace"
   end
 
-  local head_sha = workspace.resolve_base_ref(ws.root, opts.base_ref)
-  if not head_sha then
-    return nil, "failed to resolve HEAD commit"
+  local scope_spec = opts.scope
+  if not scope_spec then
+    if type(opts.head_ref) == "string" and opts.head_ref ~= "" then
+      scope_spec = {
+        kind = opts.base_ref and "refs" or "commit",
+        base_ref = opts.base_ref,
+        head_ref = opts.head_ref,
+        commit = opts.head_ref,
+      }
+    else
+      scope_spec = { kind = "uncommitted", base_ref = opts.base_ref }
+    end
   end
 
+  local scope, scope_err
+  if review_refs.is_resolved_scope(scope_spec) then
+    scope = vim.deepcopy(scope_spec)
+  else
+    scope, scope_err = review_refs.resolve_scope(ws.root, scope_spec)
+  end
+  if not scope then
+    return nil, scope_err or "failed to resolve review scope"
+  end
+
+  if scope.head_ref ~= nil then
+    local files, ref_err = review_refs.discover_ref_changes(
+      ws.root,
+      scope.base_ref,
+      scope.head_ref,
+      { file = opts.file }
+    )
+    if not files then
+      return nil, ref_err
+    end
+    if #files == 0 then
+      return nil, "no changes in review scope"
+    end
+    return {
+      base_ref = scope.base_ref,
+      head_ref = scope.head_ref,
+      scope = scope,
+      files = files,
+    },
+      nil
+  end
+
+  local head_sha = scope.base_ref
   local by_path = {}
   -- Always pass resolved commit SHA rather than literal "HEAD".
   local diff_out =
     util.run_git(ws.root, { "diff", "--name-status", "--no-renames", "-z", head_sha })
-  for _, item in ipairs(parse_name_status_z(diff_out)) do
+  for _, item in ipairs(review_refs.parse_name_status_z(diff_out)) do
     by_path[item.path] = { path = item.path, status = item.status }
   end
 
@@ -141,50 +177,11 @@ function M.discover_changes(ws, opts)
 
   return {
     base_ref = head_sha,
+    head_ref = nil,
+    scope = scope,
     files = files,
-  }, nil
-end
-
----@param ws table
----@param rel_path string
----@param base_ref string
----@return { lines: string[], exists: boolean }
-function M.load_base_lines(ws, rel_path, base_ref)
-  local valid_ref = type(base_ref) == "string" and base_ref ~= "" and base_ref ~= "HEAD"
-  local out = valid_ref and util.run_git(ws.root, { "show", base_ref .. ":" .. rel_path }) or nil
-  if out ~= nil then
-    return { lines = workspace.lines_from_text(out), exists = true }
-  end
-  return { lines = { "" }, exists = false }
-end
-
-local function create_scratch_diff_buf(name, lines, meta, bind_readonly_keys)
-  local existing = vim.fn.bufnr("^" .. vim.fn.escape(name, "\\.*[]^$~") .. "$")
-  local reused = existing ~= -1 and vim.api.nvim_buf_is_valid(existing)
-  local buf = ui.create_scratch_buf({ name = name, reuse = true })
-  if reused then
-    -- Unlock before filetype autocmds fire; write_readonly_lines re-unlocks at write time.
-    vim.bo[buf].modifiable = true
-  end
-
-  local ok_ft, ft = pcall(vim.filetype.match, { filename = meta.file })
-  if ok_ft and type(ft) == "string" and ft ~= "" then
-    vim.bo[buf].filetype = ft
-  end
-
-  util.write_readonly_lines(buf, lines)
-
-  vim.b[buf].pide_ws_id = meta.ws_id
-  vim.b[buf].pide_diff_file = meta.file
-  vim.b[buf].pide_diff_side = meta.side
-  vim.b[buf].pide_diff_base_ref = meta.base_ref
-  vim.b[buf].pide_diff_source = "diff"
-
-  if type(bind_readonly_keys) == "function" then
-    bind_readonly_keys(buf)
-  end
-  comments.refresh_anchors(buf)
-  return buf
+  },
+    nil
 end
 
 ---@class PideReviewBufOpts
@@ -192,26 +189,43 @@ end
 ---@field ws table
 ---@field path string
 ---@field base_ref string
+---@field head_ref? string|nil
 ---@field base_data? { lines: string[], exists: boolean }
+---@field head_data? { lines: string[], exists: boolean }
 ---@field bind_readonly_keys? fun(buf: integer)
 
 ---@param opts PideReviewBufOpts
 ---@return { buf: integer, is_scratch: boolean, base_data: { lines: string[], exists: boolean } }
 function M.open_base_buf(opts)
-  local data = opts.base_data or M.load_base_lines(opts.ws, opts.path, opts.base_ref)
   local name = string.format("pide://diff/base/%d/%s", opts.tab, opts.path)
-  local buf = create_scratch_diff_buf(name, data.lines, {
+  local opened = review_refs.open_blob_buf(opts.ws.root, opts.base_ref, opts.path, "base", {
+    tab = opts.tab,
     ws_id = opts.ws.id,
-    file = opts.path,
-    side = "base",
     base_ref = opts.base_ref,
-  }, opts.bind_readonly_keys)
-  return { buf = buf, is_scratch = true, base_data = data }
+    head_ref = opts.head_ref,
+    name = name,
+    blob_data = opts.base_data,
+    bind_readonly_keys = opts.bind_readonly_keys,
+  })
+  return { buf = opened.buf, is_scratch = true, base_data = opened.blob_data }
 end
 
 ---@param opts PideReviewBufOpts
----@return { buf: integer, is_scratch: boolean }
+---@return { buf: integer, is_scratch: boolean, head_data?: { lines: string[], exists: boolean } }
 function M.open_modified_buf(opts)
+  if type(opts.head_ref) == "string" and opts.head_ref ~= "" then
+    local opened = review_refs.open_blob_buf(opts.ws.root, opts.head_ref, opts.path, "modified", {
+      tab = opts.tab,
+      ws_id = opts.ws.id,
+      base_ref = opts.base_ref,
+      target_ref = opts.head_ref,
+      head_ref = opts.head_ref,
+      blob_data = opts.head_data,
+      bind_readonly_keys = opts.bind_readonly_keys,
+    })
+    return { buf = opened.buf, is_scratch = true, head_data = opened.blob_data }
+  end
+
   local abs_path = opts.ws.root .. "/" .. opts.path
   local buf = workspace.find_loaded_file_buf(abs_path)
 
@@ -226,13 +240,15 @@ function M.open_modified_buf(opts)
       vim.fn.bufload(buf)
     else
       local name = string.format("pide://diff/deleted/%d/%s", opts.tab, opts.path)
-      local deleted_buf = create_scratch_diff_buf(name, { "" }, {
+      local deleted = review_refs.open_blob_buf(opts.ws.root, nil, opts.path, "modified", {
+        tab = opts.tab,
         ws_id = opts.ws.id,
-        file = opts.path,
-        side = "modified",
         base_ref = opts.base_ref,
-      }, opts.bind_readonly_keys)
-      return { buf = deleted_buf, is_scratch = true }
+        name = name,
+        blob_data = { lines = { "" }, exists = false },
+        bind_readonly_keys = opts.bind_readonly_keys,
+      })
+      return { buf = deleted.buf, is_scratch = true }
     end
   end
 
@@ -260,6 +276,8 @@ function M.untag_modified_bufs(bufs)
       vim.b[buf].pide_diff_side = nil
       vim.b[buf].pide_diff_source = nil
       vim.b[buf].pide_diff_base_ref = nil
+      vim.b[buf].pide_diff_target_ref = nil
+      vim.b[buf].pide_diff_head_ref = nil
       pcall(vim.api.nvim_buf_clear_namespace, buf, DIFF_NS, 0, -1)
       comments.refresh_anchors(buf)
     end
@@ -362,6 +380,7 @@ end
 ---@field buf integer
 ---@field is_scratch? boolean
 ---@field base_data { lines: string[], exists: boolean }
+---@field head_data? { lines: string[], exists: boolean }|nil
 
 ---@param opts PideNarrowMarkersOpts
 ---@return boolean marked
@@ -371,7 +390,9 @@ function M.render_narrow_diff_markers(opts)
   end
   local base_lines = (opts.base_data and opts.base_data.exists) and opts.base_data.lines or {}
   local mod_lines
-  if opts.side == "modified" then
+  if opts.head_data ~= nil then
+    mod_lines = opts.head_data.exists and opts.head_data.lines or {}
+  elseif opts.side == "modified" then
     mod_lines = opts.is_scratch and {} or vim.api.nvim_buf_get_lines(opts.buf, 0, -1, false)
   else
     mod_lines = workspace.read_current_lines(opts.ws, opts.path) or {}

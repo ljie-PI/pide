@@ -36,7 +36,14 @@ local function read_buffer_lines(buf)
   return #out > 0 and out or { "" }
 end
 
-local function read_source_lines(ws, rel_path, side, base_ref, explicit_buf)
+local function read_source_lines(ws, rel_path, side, base_ref, explicit_buf, target_ref)
+  if side == "modified" and type(target_ref) == "string" and target_ref ~= "" then
+    local out = util.run_git(ws.root, { "show", target_ref .. ":" .. rel_path })
+    if out then
+      return workspace.lines_from_text(out)
+    end
+    return { "" }
+  end
   if
     explicit_buf
     and vim.api.nvim_buf_is_valid(explicit_buf)
@@ -74,9 +81,19 @@ end
 ---@param start_line integer
 ---@param end_line integer
 ---@param explicit_buf? integer
+---@param target_ref? string|nil
 ---@return table
-function M.capture_source(ws, rel_path, side, base_ref, start_line, end_line, explicit_buf)
-  local lines = read_source_lines(ws, rel_path, side, base_ref, explicit_buf)
+function M.capture_source(
+  ws,
+  rel_path,
+  side,
+  base_ref,
+  start_line,
+  end_line,
+  explicit_buf,
+  target_ref
+)
+  local lines = read_source_lines(ws, rel_path, side, base_ref, explicit_buf, target_ref)
   local line_count = math.max(1, #lines)
 
   local s = math.floor(tonumber(start_line) or 1)
@@ -129,6 +146,12 @@ function M.serialize(c)
     source_type = c.source_type,
     side = c.side,
     base_ref = c.base_ref,
+    target_ref = c.target_ref,
+    head_ref = c.head_ref,
+    review_run_id = c.review_run_id,
+    origin = c.origin,
+    evidence = type(c.evidence) == "table" and vim.deepcopy(c.evidence) or nil,
+    revision = c.revision,
     range = copy_range(c.range),
     orig_range = copy_range(c.orig_range),
     quote = c.quote,
@@ -207,8 +230,22 @@ function M.normalize_restored(ws, raw)
   end
 
   local base_ref = nil_if_json_null(raw.base_ref)
-  if base_ref == "HEAD" then
+  if base_ref == "HEAD" or base_ref == "" then
     base_ref = nil
+  end
+  local target_ref = nil_if_json_null(raw.target_ref)
+  if target_ref == "HEAD" or target_ref == "" then
+    target_ref = nil
+  end
+  local head_ref = nil_if_json_null(raw.head_ref)
+  if head_ref == "HEAD" or head_ref == "" then
+    head_ref = nil
+  end
+  local evidence = nil_if_json_null(raw.evidence)
+  if type(evidence) == "table" then
+    evidence = vim.deepcopy(evidence)
+  else
+    evidence = nil
   end
 
   local confirmation = nil_if_json_null(raw.confirmation)
@@ -223,6 +260,12 @@ function M.normalize_restored(ws, raw)
     source_type = VALID_SOURCE_TYPES[raw.source_type] and raw.source_type or "file",
     side = VALID_SIDES[raw.side] and raw.side or "modified",
     base_ref = base_ref,
+    target_ref = target_ref,
+    head_ref = head_ref,
+    review_run_id = util.non_empty(nil_if_json_null(raw.review_run_id)),
+    origin = util.non_empty(nil_if_json_null(raw.origin)),
+    evidence = evidence,
+    revision = util.non_empty(nil_if_json_null(raw.revision)),
     range = range,
     orig_range = orig_range,
     quote = quote,

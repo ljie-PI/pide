@@ -1,6 +1,7 @@
 --- Private `:PideReview` session state, pure layout planner, winbar formatting, and rendering.
 local comments = require("pide.comments")
 local review_diff = require("pide.review.diff")
+local review_refs = require("pide.review.refs")
 local ui = require("pide.ui")
 local util = require("pide.util")
 local workspace = require("pide.workspace")
@@ -41,6 +42,7 @@ Session.__index = Session
 ---@field idx integer
 ---@field total integer
 ---@field base_ref string
+---@field head_ref? string|nil
 ---@field width? integer
 ---@field handlers? PideReviewClickHandlers
 
@@ -70,6 +72,7 @@ Session.__index = Session
 ---@field side? "base"|"modified"
 ---@field line? integer
 ---@field base_ref? string
+---@field scope? PideResolvedReviewScope
 ---@field diff_tab_id? string
 
 ---@class PideReviewSuspendedState
@@ -93,6 +96,8 @@ Session.__index = Session
 ---@field tab integer
 ---@field ws_id string
 ---@field base_ref string
+---@field head_ref string|nil
+---@field scope PideResolvedReviewScope|nil
 ---@field files PideReviewFileEntry[]
 ---@field file_idx integer
 ---@field narrow_side "base"|"modified"
@@ -109,6 +114,8 @@ Session.__index = Session
 ---@field tab integer
 ---@field ws_id string
 ---@field base_ref string
+---@field head_ref? string|nil
+---@field scope? PideResolvedReviewScope
 ---@field files PideReviewFileEntry[]
 ---@field file_idx? integer
 ---@field requested_rel? string
@@ -130,7 +137,10 @@ function M.format_winbar(opts)
   local h = opts.handlers or DEFAULT_HANDLERS
   local mod = h.module or DEFAULT_HANDLERS.module
   local short_sha = tostring(opts.base_ref or ""):sub(1, 7)
-  local side_label = opts.side == "base" and string.format("Base (%s)", short_sha) or "Modified"
+  local mod_label = (type(opts.head_ref) == "string" and opts.head_ref ~= "")
+      and string.format("Modified (%s)", tostring(opts.head_ref):sub(1, 7))
+    or "Modified"
+  local side_label = opts.side == "base" and string.format("Base (%s)", short_sha) or mod_label
   local idx_tag = string.format("[%d/%d]", opts.idx, opts.total)
   local status_tag = (type(opts.status) == "string" and opts.status ~= "")
       and string.format("[%s] ", opts.status)
@@ -484,17 +494,6 @@ local function jump_win_cursor(win, buf, line, col)
   pcall(vim.api.nvim_win_set_cursor, win, { target_line, target_col })
 end
 
-local function get_cached_base(st, ws, path, base_ref)
-  local key = tostring(base_ref or "") .. "\0" .. path
-  local cached = st.base_cache[key]
-  if cached then
-    return cached
-  end
-  local loaded = review_diff.load_base_lines(ws, path, base_ref)
-  st.base_cache[key] = loaded
-  return loaded
-end
-
 local function clear_session_narrow_markers(st)
   review_diff.clear_narrow_diff_markers(buf_list(st.diff_marked_bufs))
   st.diff_marked_bufs = {}
@@ -519,7 +518,10 @@ local function render_session_narrow_markers(st, ws)
     return
   end
   local base_ref = st.file_base_refs[entry.path] or st.base_ref
-  local base_data = get_cached_base(st, ws, entry.path, base_ref)
+  local base_data =
+    review_refs.get_cached_blob_lines(st.base_cache, ws.root, base_ref, entry.path, true)
+  local head_data =
+    review_refs.get_cached_blob_lines(st.head_cache, ws.root, st.head_ref, entry.path)
   local marked = review_diff.render_narrow_diff_markers({
     ws = ws,
     path = entry.path,
@@ -527,6 +529,7 @@ local function render_session_narrow_markers(st, ws)
     buf = target_buf,
     is_scratch = st.scratch_bufs[target_buf] == true,
     base_data = base_data,
+    head_data = head_data,
   })
   if marked then
     st.diff_marked_bufs[target_buf] = true
@@ -550,6 +553,7 @@ local function refresh_winbars(st)
       idx = st.file_idx,
       total = #st.files,
       base_ref = base_ref,
+      head_ref = st.head_ref,
       width = vim.api.nvim_win_get_width(st.primary_win),
     })
   elseif st.layout == "wide" then
@@ -562,6 +566,7 @@ local function refresh_winbars(st)
         idx = st.file_idx,
         total = #st.files,
         base_ref = base_ref,
+        head_ref = st.head_ref,
         width = vim.api.nvim_win_get_width(st.base_win),
       })
     end
@@ -574,6 +579,7 @@ local function refresh_winbars(st)
         idx = st.file_idx,
         total = #st.files,
         base_ref = base_ref,
+        head_ref = st.head_ref,
         width = vim.api.nvim_win_get_width(st.mod_win),
       })
     end
@@ -586,7 +592,14 @@ local function open_base_for_session(st, ws, entry, base_ref)
     ws = ws,
     path = entry.path,
     base_ref = base_ref,
-    base_data = get_cached_base(st, ws, entry.path, base_ref),
+    head_ref = st.head_ref,
+    base_data = review_refs.get_cached_blob_lines(
+      st.base_cache,
+      ws.root,
+      base_ref,
+      entry.path,
+      true
+    ),
     bind_readonly_keys = st.bind_readonly_keys,
   })
   st.scratch_bufs[opened.buf] = true
@@ -599,6 +612,8 @@ local function open_modified_for_session(st, ws, entry, base_ref)
     ws = ws,
     path = entry.path,
     base_ref = base_ref,
+    head_ref = st.head_ref,
+    head_data = review_refs.get_cached_blob_lines(st.head_cache, ws.root, st.head_ref, entry.path),
     bind_readonly_keys = st.bind_readonly_keys,
   })
   if opened.is_scratch then
@@ -929,6 +944,8 @@ function M.new(opts)
     tab = opts.tab,
     ws_id = opts.ws_id,
     base_ref = opts.base_ref,
+    head_ref = opts.head_ref,
+    scope = opts.scope and vim.deepcopy(opts.scope) or nil,
     file_base_refs = {},
     files = files,
     file_idx = opts.file_idx or find_file_index(files, opts.requested_rel) or 1,
@@ -943,6 +960,7 @@ function M.new(opts)
     pre_dock_open = opts.pre_dock_open == true,
     bind_readonly_keys = opts.bind_readonly_keys,
     base_cache = {},
+    head_cache = {},
     tagged_mod_bufs = {},
     diff_marked_bufs = {},
     scratch_bufs = {},
@@ -999,22 +1017,28 @@ function Session:refresh_files(requested_rel)
     return false
   end
 
-  local latest_head = workspace.resolve_base_ref(ws.root)
-  if latest_head and latest_head ~= st.base_ref then
-    st.base_ref = latest_head
-    st.base_cache = {}
+  if review_refs.should_follow_head(st.scope, st.head_ref) then
+    local latest_head = workspace.resolve_base_ref(ws.root)
+    if latest_head and latest_head ~= st.base_ref then
+      st.base_ref = latest_head
+      if st.scope then
+        st.scope.base_ref = latest_head
+      end
+      st.base_cache = {}
+    end
   end
 
   local prev_path = st.files[st.file_idx] and st.files[st.file_idx].path or nil
-  local discovered = review_diff.discover_changes(ws, {
+  local discover_opts = {
     file = requested_rel,
     base_ref = st.base_ref,
-  })
+    head_ref = st.head_ref,
+    scope = st.scope,
+  }
+  local discovered = review_diff.discover_changes(ws, discover_opts)
   if not discovered and prev_path then
-    discovered = review_diff.discover_changes(ws, {
-      file = prev_path,
-      base_ref = st.base_ref,
-    })
+    discover_opts.file = prev_path
+    discovered = review_diff.discover_changes(ws, discover_opts)
   end
   if not discovered then
     return false
@@ -1033,7 +1057,7 @@ end
 
 ---@param ws_id string
 ---@param opts? PideReviewReopenOpts
----@return "reopened"|"stale"|"none", PideReviewSnapshot|nil
+---@return "reopened"|"stale"|"none"|"error", PideReviewSnapshot|string|nil
 function Session:try_reopen(ws_id, opts)
   opts = opts or {}
   local st = states[self]
@@ -1053,8 +1077,31 @@ function Session:try_reopen(ws_id, opts)
   if not ws then
     return "stale", nil
   end
-  self:refresh_files(opts.file)
-  pin_current_base_ref(st, ws, opts.base_ref)
+
+  local next_scope = opts.scope
+  local scope_changed = review_refs.scopes_differ(st.scope, st.base_ref, st.head_ref, next_scope)
+  if scope_changed then
+    local discovered, disc_err =
+      review_diff.discover_changes(ws, { file = opts.file, scope = next_scope })
+    if not discovered then
+      return "error", disc_err
+    end
+    untag_session_modified_bufs(st)
+    st.scope = vim.deepcopy(discovered.scope)
+    st.base_ref = discovered.base_ref
+    st.head_ref = discovered.head_ref
+    st.base_cache = {}
+    st.head_cache = {}
+    st.file_base_refs = {}
+    st.files = discovered.files
+    st.file_idx = find_file_index(st.files, opts.file) or 1
+  else
+    self:refresh_files(opts.file)
+  end
+  if st.head_ref == nil then
+    pin_current_base_ref(st, ws, opts.base_ref)
+  end
+
   render_session(st, ws, {
     focus_side = opts.side or st.narrow_side or "modified",
     line = opts.line,
@@ -1070,7 +1117,7 @@ end
 ---@return boolean refreshed
 function Session:handle_external_refresh(target, cur_tab)
   local st = states[self]
-  if not can_auto_refresh(st) then
+  if st.head_ref ~= nil or not can_auto_refresh(st) then
     return false
   end
   local ws = active_ws(st)
@@ -1362,6 +1409,8 @@ function Session:snapshot()
     tab = st.tab,
     ws_id = st.ws_id,
     base_ref = st.base_ref,
+    head_ref = st.head_ref,
+    scope = st.scope and vim.deepcopy(st.scope) or nil,
     files = files,
     file_idx = st.file_idx,
     narrow_side = st.narrow_side,
