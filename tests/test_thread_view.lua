@@ -466,7 +466,7 @@ test("composer winbar refreshes usage on turn_end between queued turns before ag
     files = REPO_FILES,
     reply_rules = {
       rules = {
-        { contains = "FIRST_TURN", delay_ms = 200, reply = "turn-one-done" },
+        { contains = "FIRST_TURN", delay_ms = 800, reply = "turn-one-done" },
       },
     },
   }, function()
