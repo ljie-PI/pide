@@ -61,6 +61,12 @@ M.SEVERITIES = { "must_fix", "should_fix", "nit" }
 ---@field ref string
 ---@field text? string
 
+---@class PideFindingDispatch
+---@field run_id string
+---@field thread_id string|nil
+---@field role string|nil
+---@field created_at integer
+
 ---@class PideFinding
 ---@field finding_id string
 ---@field review_run_id string
@@ -75,6 +81,10 @@ M.SEVERITIES = { "must_fix", "should_fix", "nit" }
 ---@field evidence PideFindingEvidence
 ---@field summary string
 ---@field revision string|nil
+---@field dispatched_run_id string|nil
+---@field dispatched_thread_id string|nil
+---@field dispatched_at integer|nil
+---@field dispatched_runs PideFindingDispatch[]|nil
 
 ---@class PideReviewRunStore
 ---@field runs table<string, PideReviewRun>
@@ -251,6 +261,42 @@ function M.validate_range(r)
   return { start_line = s, end_line = e }, nil
 end
 
+---@param dispatch any
+---@param fallback_ts? integer
+---@return PideFindingDispatch|nil, string|nil
+function M.validate_dispatch(dispatch, fallback_ts)
+  dispatch = M.nil_if_json_null(dispatch)
+  if type(dispatch) ~= "table" then
+    return nil, "dispatch record must be a table"
+  end
+  local run_id = M.trim_non_empty(dispatch.run_id)
+  if not run_id then
+    return nil, "dispatch.run_id is required"
+  end
+  local thread_id = M.nil_if_json_null(dispatch.thread_id)
+  if thread_id ~= nil then
+    thread_id = M.trim_non_empty(thread_id)
+    if not thread_id then
+      return nil, "dispatch.thread_id must be a non-empty string when provided"
+    end
+  end
+  local role = M.nil_if_json_null(dispatch.role)
+  if role ~= nil then
+    role = M.trim_non_empty(role)
+    if not role then
+      return nil, "dispatch.role must be a non-empty string when provided"
+    end
+  end
+  local created_at = math.floor(tonumber(dispatch.created_at) or fallback_ts or os.time())
+  return {
+    run_id = run_id,
+    thread_id = thread_id,
+    role = role,
+    created_at = created_at,
+  },
+    nil
+end
+
 ---@param ws_id string
 ---@return PideReviewRunStore
 function M.ensure_ws_store(ws_id)
@@ -295,30 +341,56 @@ function M.resolve_workspace(ws_or_id)
   return ws, nil
 end
 
+---@param ws_id? string
+---@return { ws_id: string, store: PideReviewRunStore }[]
+function M.iter_stores(ws_id)
+  local out = {}
+  if ws_id then
+    local st = stores_by_ws[ws_id]
+    if st then
+      table.insert(out, { ws_id = ws_id, store = st })
+    end
+    return out
+  end
+  local seen = {}
+  local cur = workspace.current()
+  if cur and stores_by_ws[cur.id] then
+    seen[cur.id] = true
+    table.insert(out, { ws_id = cur.id, store = stores_by_ws[cur.id] })
+  end
+  for id, st in pairs(stores_by_ws) do
+    if not seen[id] then
+      table.insert(out, { ws_id = id, store = st })
+    end
+  end
+  return out
+end
+
+local function find_in_stores(collection, id, ws_id)
+  if type(id) ~= "string" or id == "" then
+    return nil, nil, nil
+  end
+  for _, item in ipairs(M.iter_stores(ws_id)) do
+    local entry = item.store[collection][id]
+    if entry then
+      return entry, item.store, item.ws_id
+    end
+  end
+  return nil, nil, nil
+end
+
 ---@param review_run_id string
 ---@param ws_id? string
 ---@return PideReviewRun|nil, PideReviewRunStore|nil, string|nil
 function M.find_run_location(review_run_id, ws_id)
-  if type(review_run_id) ~= "string" or review_run_id == "" then
-    return nil, nil, nil
-  end
-  if ws_id then
-    local st = stores_by_ws[ws_id]
-    if st and st.runs[review_run_id] then
-      return st.runs[review_run_id], st, ws_id
-    end
-    return nil, nil, nil
-  end
-  local cur = workspace.current()
-  if cur and stores_by_ws[cur.id] and stores_by_ws[cur.id].runs[review_run_id] then
-    return stores_by_ws[cur.id].runs[review_run_id], stores_by_ws[cur.id], cur.id
-  end
-  for id, st in pairs(stores_by_ws) do
-    if st.runs[review_run_id] then
-      return st.runs[review_run_id], st, id
-    end
-  end
-  return nil, nil, nil
+  return find_in_stores("runs", review_run_id, ws_id)
+end
+
+---@param finding_id string
+---@param ws_id? string
+---@return PideFinding|nil, PideReviewRunStore|nil, string|nil
+function M.find_finding_location(finding_id, ws_id)
+  return find_in_stores("findings", finding_id, ws_id)
 end
 
 local function ordered_map(tbl, order)
@@ -394,11 +466,56 @@ local function normalize_restored_run(ws, id, raw)
   }
 end
 
+local function normalize_restored_dispatches(raw)
+  local raw_list = M.nil_if_json_null(raw.dispatched_runs)
+  local out = {}
+  local seen = {}
+  if type(raw_list) == "table" then
+    for _, item in ipairs(raw_list) do
+      if type(item) == "table" then
+        local run_id = M.trim_non_empty(item.run_id)
+        if run_id and not seen[run_id] then
+          seen[run_id] = true
+          table.insert(out, {
+            run_id = run_id,
+            thread_id = M.trim_non_empty(item.thread_id),
+            role = M.trim_non_empty(item.role),
+            created_at = math.floor(tonumber(item.created_at) or 0),
+          })
+        end
+      end
+    end
+  end
+
+  local latest_run_id = M.trim_non_empty(raw.dispatched_run_id)
+  local latest_thread_id = M.trim_non_empty(raw.dispatched_thread_id)
+  local latest_at = tonumber(M.nil_if_json_null(raw.dispatched_at))
+  if latest_run_id and not seen[latest_run_id] then
+    table.insert(out, {
+      run_id = latest_run_id,
+      thread_id = latest_thread_id,
+      role = nil,
+      created_at = math.floor(latest_at or 0),
+    })
+  end
+
+  if #out == 0 then
+    return nil, nil, nil, nil
+  end
+  local last = out[#out]
+  return out,
+    latest_run_id or last.run_id,
+    latest_thread_id or last.thread_id,
+    math.floor(latest_at or last.created_at)
+end
+
 local function normalize_restored_finding(id, raw)
   local range_raw = type(raw.range) == "table" and raw.range or {}
   local s = math.max(1, math.floor(tonumber(range_raw.start_line) or 1))
   local e = math.max(s, math.floor(tonumber(range_raw.end_line) or s))
   local ev_raw = type(raw.evidence) == "table" and raw.evidence or {}
+  local dispatched_runs, dispatched_run_id, dispatched_thread_id, dispatched_at =
+    normalize_restored_dispatches(raw)
   return {
     finding_id = id,
     review_run_id = M.trim_non_empty(raw.review_run_id) or "",
@@ -417,6 +534,10 @@ local function normalize_restored_finding(id, raw)
     },
     summary = M.trim_non_empty(raw.summary) or "",
     revision = M.trim_non_empty(raw.revision),
+    dispatched_run_id = dispatched_run_id,
+    dispatched_thread_id = dispatched_thread_id,
+    dispatched_at = dispatched_at,
+    dispatched_runs = dispatched_runs,
   }
 end
 

@@ -202,7 +202,7 @@
 | background | `init.lua` / `runner.lua` / `registry.lua` / `log.lua` | 门面、进程启停、任务注册与只读查询、有界日志 |
 | thread | `attachments.lua` / `run_binding.lua` / `pi_subagents.lua` / `adopt.lua` / `system_delivery.lua` / `usage.lua` / `plan.lua` / `plan_doc.lua` / `plan_steps.lua` / `plan_patch.lua` / `commit.lua` | 图片附件 MIME 校验、base64 编码、Pi `images[]` 载荷构造与模型能力校验；`run_id ↔ thread_id ↔ client` 双向绑定表与单写入方命令门控、`pi-subagents` 线程侧观测/client 探测与离线状态汇总、run ⇄ 子 thread adopt、`queue.system` 信封构造/折叠/消费确认与崩溃对账（`queue.lua` 负责 lane 读写、去重、队列隔离与 `resync_client`；`runtime.lua` 仅保留薄生命周期钩子）、`get_session_stats` 用量归一化与按需刷新、plan 模型与校验、plan doc Markdown 生成/原子写入与修订历史追踪、步骤执行记录与 Nudge 状态分流、结构化 patch 应用与 CAS、分步提交归属证明 |
 | comments | `fanout.lua` | 跨 workspace fan-out 三方映射、路径归一化、未提交隔离策略与审查闭环纯语义模块（经 `require("pide.comments").fanout` 暴露） |
-| review | `refs.lua` / `snapshot.lua` / `run_store.lua` / `run.lua` / `scope_ui.lua` / `reviewer.lua` | ref↔ref diff 与 blob 只读 buffer、临时 `GIT_INDEX_FILE` 快照提交、`reviews.json` 持久化与 schema 校验、ReviewRun / Finding 生命周期、范围参数解析与选择浮窗、审查编排与 blast radius（B2-8/B2-9，避免 `review/init.lua` 与 `run.lua` 过重） |
+| review | `refs.lua` / `snapshot.lua` / `run_store.lua` / `run.lua` / `scope_ui.lua` / `subagent.lua` / `reviewer.lua` | ref↔ref diff 与 blob 只读 buffer、临时 `GIT_INDEX_FILE` 快照提交、`reviews.json` 持久化与 schema 校验、ReviewRun / Finding 生命周期与派发追溯、范围参数解析与选择浮窗、review finding 子代理任务包与派发入口、审查编排与 blast radius（B2-8/B2-9，避免 `review/init.lua` 与 `run.lua` 过重） |
 | merge | `lineage.lua` / `sources.lua` / `wizard_sources.lua` / `wizard_compare.lua` | session JSONL 谱系解析、`MergeSourceRef` 与谱系分组、向导第 1 步来源/分支/截断/附件选择、第 2/3 步 Comparison First 与冲突提取 |
 | pr | `init.lua` / `preflight.lua` / `body.lua` / `preview.lua` / `gh.lua` | PR 编排；rank 50 封闭域，门面 `pide.pr`（见 D28） |
 | ui | `attachments.lua` / `subagent_create.lua` / `shelf.lua` / `plan_view.lua` | prompt 图片附件选择浮窗（B1-7）；统一「创建子代理任务」浮窗（供 comments / review / menus 复用）；Queue ⇄ Background 双页 Shelf（从 `ui/nav.lua` 拆出，B3-6）；plan 可编辑视图（B3-0）与 Plan Review 文档加载入口（B3-1） |
@@ -450,6 +450,12 @@ background.on_event(fn)          -- → unsubscribe
 ---@field created_at integer
 ---@field updated_at integer
 
+---@class PideFindingDispatch
+---@field run_id string
+---@field thread_id string|nil
+---@field role string|nil
+---@field created_at integer
+
 ---@class PideFinding
 ---@field finding_id string
 ---@field review_run_id string
@@ -464,7 +470,13 @@ background.on_event(fn)          -- → unsubscribe
 ---@field evidence { kind: "file_line"|"command_output"|"spec_clause", ref: string, text?: string }
 ---@field summary string
 ---@field revision string|nil               -- 产生时的基线 revision
+---@field dispatched_run_id string|nil      -- 最近一次派发修复子代理的 run_id
+---@field dispatched_thread_id string|nil   -- 最近一次派发修复子代理的 child thread_id
+---@field dispatched_at integer|nil         -- 最近一次派发时间戳
+---@field dispatched_runs PideFindingDispatch[]|nil -- 全量派发追溯列表
 ```
+
+- `review` 门面提供 `build_finding_subagent_opts(ws_id, review_run_id, finding_id, opts)`、`dispatch_finding_subagent(ws_id, review_run_id, finding_id, opts)`（统一经 `ui.build_task_package` + `ui.open_subagent_create` 发起并在 `on_spawn` 写回 `reviews.json`）、`get_finding_dispatches(ws_id, review_run_id, finding_id)` 与 `find_by_run_id(ws_id, run_id)` 双向追溯。
 
 - `requirement` 是 Spec 轴的原始要求来源：当 `axes.spec ~= false` 时强制要求合法 `requirement`（`kind ∈ { "issue", "plan", "task_spec", "dispatch" }` 且 `ref` 非空），缺失或格式非法时拒绝发起并给出清晰错误提示；`axes.spec = false`（仅 Standards 轴）时允许省略 `requirement`。
 - `severity` 枚举定稿为 `"must_fix" | "should_fix" | "nit"`。
@@ -587,7 +599,8 @@ buffer-local 键（现有键位已核实，新增键均未占用）：
 | Thread Tree | `j` `k` `<Down>` `<Up>` `p` `f` `m` `q` `<Esc>` | `<CR>` / `<Space>` 展开/折叠历史节点；`f` 改为任意节点 fork；`s` 历史节点派生子代理；`X` 停止 | B1-3 / B2-7 / B2-5 |
 | 左导航 Threads | `<CR>` | `X` 停止选中 thread 的 run | B2-5 |
 | Queue Shelf | `r` | `<Tab>` Queue ⇄ Background 切页 | B3-6 |
-| Comment Dock | `<Space>` `e` `T` `s` `S` `<CR>` `t` `r` `R` `d` | `a` 用选中评论打开创建浮窗（合并为一个任务 / 逐条 fan-out） | B2-7 |
+| Comment Dock | `<Space>` `e` `T` `s` `S` `<CR>` `t` `r` `R` `d` | `a` 用选中评论 / review finding 打开统一子代理创建浮窗 | B2-7 / B2-8 |
+| `:PideReview` 只读 diff 窗格 | `q` `<Tab>` `]f` `[f` | `a` 为当前光标或选中的 review finding 打开修复子代理创建浮窗 | B2-8 |
 | plan 视图（主区域） | — | `j` `k` `<Down>` `<Up>` 移动；`g` 编辑目标；`a` 新增结构化条目；`A` 新增 loose 条目；`e` 编辑选中条目；`c` 编辑完成条件；`x` 选择状态；`b` 编辑 `blocked_by`；`m` 在 `items`/`loose` 间移动；`d` 删除条目；`q` `<Esc>` 返回 | B3-0 |
 | PR 预览浮窗 | — | `<C-x>d` 切换 `--draft`/`--ready`；`<C-x>m` 选择 workspace 图片媒体；`<C-CR>`/`<C-x><CR>`/`:PideSend` 打开显式授权确认；`<Esc>` 关闭 | B3-4 |
 

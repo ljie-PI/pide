@@ -76,6 +76,7 @@ end
 ---@field width integer
 ---@field is_sendable fun(c: PideComment): boolean
 ---@field runtime_status fun(ws_id: string|nil, comment_id: string): ("queued"|"processing"|nil)
+---@field review_badge? fun(c: PideComment): string|nil
 
 ---@class PideDockEntrySpan
 ---@field id string
@@ -90,6 +91,7 @@ function M.render(opts)
   local width = math.max(20, opts.width or 42)
   local is_sendable = opts.is_sendable
   local runtime_status = opts.runtime_status
+  local review_badge = type(opts.review_badge) == "function" and opts.review_badge or nil
 
   local selected_count = 0
   for _, c in ipairs(list) do
@@ -148,6 +150,16 @@ function M.render(opts)
         lines,
         "     Agent: " .. util.truncate_display_width(agent_text, math.max(8, width - 13))
       )
+    end
+
+    if review_badge then
+      local badge_text = review_badge(c)
+      if type(badge_text) == "string" and vim.trim(badge_text) ~= "" then
+        table.insert(
+          lines,
+          "     Subagent: " .. util.truncate_display_width(badge_text, math.max(8, width - 16))
+        )
+      end
     end
 
     table.insert(entry_spans, {

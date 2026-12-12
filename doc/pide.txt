@@ -192,6 +192,7 @@ Comment Dock (`pide://comments`):
     e               Edit draft or write multi-line follow-up
     T               Switch target Thread
     s / S           Batch-send selected comments (Follow-up / Steer)
+    a               Dispatch fix subagent for focused review finding comment
     <CR>            Locate anchor (auto-opens `:PideReview` for Base) & view
     t               Open target Thread
     r / R           Mark Resolved / Reopen back to Pending
@@ -208,6 +209,7 @@ Anchored Comment conversation float:
 `:PideReview` read-only Base pane (Modified buffer stays clean):
     <Tab>           Toggle Base / Modified side
     ]f / [f         Next / previous changed file
+    a               Dispatch fix subagent for review finding at cursor / picker
     q               Close `:PideReview`
 
 Plan view (`pide://plan/<id>`):
