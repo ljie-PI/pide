@@ -8,10 +8,12 @@
 local budget = require("pide.subagents.budget")
 local config = require("pide.config")
 local detect = require("pide.subagents.detect")
+local limits = require("pide.subagents.limits")
 local native = require("pide.subagents.native")
 local provider = require("pide.subagents.provider")
 local registry = require("pide.subagents.registry")
 local util = require("pide.util")
+local workspace = require("pide.workspace")
 local workspace_select = require("pide.subagents.workspace_select")
 
 local M = {}
@@ -19,9 +21,198 @@ local M = {}
 M.RESERVED_EXTERNAL_TOOL_PATTERNS = vim.deepcopy(detect.RESERVED_EXTERNAL_TOOL_PATTERNS)
 
 local settings = nil
+local flush_emitter = util.new_emitter()
+local leave_augroup = nil
+local leave_autocmd_id = nil
+local workspace_open_unsub = nil
+local wired_stores = setmetatable({}, { __mode = "k" })
+local flush_in_progress = false
+local flushed_in_tick = false
+local flush_generation = 0
 
 local function current_settings()
   return settings or config.get().subagents
+end
+
+local function flush_state()
+  if flush_in_progress or flushed_in_tick then
+    return
+  end
+  flush_in_progress = true
+  flushed_in_tick = true
+  local gen = flush_generation
+  local active = registry.active_runs()
+  pcall(flush_emitter.emit, active)
+  for _, ws in ipairs(workspace.list()) do
+    if not workspace.is_read_only(ws) then
+      pcall(ws.store.flush, ws.store)
+    end
+  end
+  flush_in_progress = false
+  vim.schedule(function()
+    if gen == flush_generation then
+      flushed_in_tick = false
+    end
+  end)
+end
+
+local function handle_leave()
+  -- Persist latest state first without stopping detached runs (D31 / B0-1).
+  pcall(flush_state)
+  local notice = M.format_leave_notice()
+  if notice then
+    pcall(util.notify, notice, vim.log.levels.WARN)
+    pcall(vim.api.nvim_echo, { { notice, "WarningMsg" } }, true, {})
+  end
+end
+
+local function wire_workspace_close_hook(ws)
+  if workspace.is_read_only(ws) or wired_stores[ws.store] then
+    return
+  end
+  wired_stores[ws.store] = true
+  ws.store:on_before_close(function()
+    if not leave_autocmd_id then
+      return
+    end
+    pcall(flush_state)
+  end)
+end
+
+local function ensure_leave_hooks()
+  for _, ws in ipairs(workspace.list()) do
+    wire_workspace_close_hook(ws)
+  end
+  if not workspace_open_unsub then
+    workspace_open_unsub = workspace.on_open(wire_workspace_close_hook)
+  end
+  if leave_autocmd_id then
+    return
+  end
+  leave_augroup = vim.api.nvim_create_augroup("PideSubagentsLeave", { clear = true })
+  leave_autocmd_id = vim.api.nvim_create_autocmd("VimLeavePre", {
+    group = leave_augroup,
+    callback = function()
+      -- One unhandled throw in VimLeavePre cancels later handlers and VimLeave.
+      pcall(handle_leave)
+    end,
+  })
+end
+
+local function clear_leave_hooks()
+  if workspace_open_unsub then
+    local unsub = workspace_open_unsub
+    workspace_open_unsub = nil
+    pcall(unsub)
+  end
+  if leave_augroup then
+    pcall(vim.api.nvim_del_augroup_by_id, leave_augroup)
+    leave_augroup = nil
+  end
+  leave_autocmd_id = nil
+  flush_generation = flush_generation + 1
+  flush_in_progress = false
+  flushed_in_tick = false
+end
+
+local function finish_queued_run(run, to_status, reason)
+  if run.status ~= "queued" then
+    return false
+  end
+  return registry.finalize_terminal(run, to_status, { reason = reason })
+end
+
+local function build_spawn_only_runner(selection, task_package, opts, ctx, check)
+  if type(task_package) ~= "table" then
+    return nil, nil, "task_package must be a table"
+  end
+
+  local source_ws_id = opts.source_workspace_id
+  if not source_ws_id then
+    local cur = workspace.current()
+    source_ws_id = cur and cur.id or nil
+  end
+  local exec_ws_id = opts.execution_workspace_id
+    or (type(task_package.workspace) == "table" and task_package.workspace.ws_id)
+    or source_ws_id
+
+  local now = os.time()
+  local run = {
+    run_id = util.non_empty(opts.run_id) or ("run-" .. util.unique_token()),
+    provider = selection.name,
+    role = util.non_empty(task_package.role) or "worker",
+    status = "queued",
+    partial = nil,
+    reason = nil,
+    parent_thread_id = opts.parent_thread_id,
+    child_thread_id = nil,
+    source_workspace_id = source_ws_id,
+    execution_workspace_id = exec_ws_id,
+    depth = check.depth,
+    parent_run_id = opts.parent_run_id,
+    session_file = opts.session_file,
+    pid = nil,
+    pgid = nil,
+    dedupe_key = task_package.dedupe_key or opts.dedupe_key,
+    result = nil,
+    created_at = now,
+    updated_at = now,
+    ended_at = nil,
+  }
+  if selection.fallback_notice then
+    run.fallback_notice = selection.fallback_notice
+    run.requested_provider = selection.requested
+  end
+
+  local spawn_opts = vim.tbl_extend("force", {}, opts, {
+    run_id = run.run_id,
+  })
+
+  local function start_fn(is_queued)
+    if is_queued and run.status ~= "queued" then
+      return nil, "run is no longer queued"
+    end
+    local emitted_ids = {}
+    local unsub = registry.on_event(function(ev)
+      if type(ev) == "table" and ev.type == "run_status" and ev.run_id then
+        emitted_ids[ev.run_id] = true
+      end
+    end)
+    local started, spawn_err = selection.impl.spawn(task_package, spawn_opts, ctx)
+    unsub()
+    if not started then
+      if is_queued then
+        finish_queued_run(run, "failed", tostring(spawn_err or "spawn_failed"))
+      end
+      return nil, spawn_err
+    end
+
+    started.run_id = started.run_id or run.run_id
+    started.provider = started.provider or selection.name
+    if is_queued and run.status ~= "queued" then
+      pcall(selection.impl.stop, started.run_id, { reason = run.reason or "stopped" })
+      return nil, "run cancelled before start"
+    end
+    if started ~= run then
+      for k, v in pairs(started) do
+        run[k] = v
+      end
+    end
+    registry.put(started)
+    if not emitted_ids[started.run_id] and started.status and started.status ~= "queued" then
+      registry.emit_status(started)
+    end
+    return started, nil
+  end
+
+  return run, start_fn, nil
+end
+
+local function prepare_spawn(selection, task_package, opts, ctx, check)
+  if type(selection.impl.prepare) == "function" then
+    return selection.impl.prepare(task_package, opts, ctx)
+  end
+  return build_spawn_only_runner(selection, task_package, opts, ctx, check)
 end
 
 local function resolve_run_provider(run_id)
@@ -45,6 +236,8 @@ function M.setup(opts)
   else
     settings = base
   end
+  ensure_leave_hooks()
+  limits.set_settings_getter(current_settings)
   return vim.deepcopy(settings)
 end
 
@@ -52,16 +245,59 @@ end
 ---@param opts? table
 ---@return table|nil, string|nil
 function M.spawn(task_package, opts)
+  opts = opts or {}
   local cfg = current_settings()
+  ensure_leave_hooks()
+
+  local check, limit_err = limits.check_spawn(opts, cfg)
+  if not check then
+    return nil, limit_err
+  end
+
   local selection, sel_err = provider.select(opts, cfg)
   if not selection then
     return nil, sel_err
   end
-  return selection.impl.spawn(task_package, opts, {
+
+  local ctx = {
     settings = cfg,
+    depth = check.depth,
     fallback_notice = selection.fallback_notice,
     requested_provider = selection.requested,
-  })
+  }
+
+  local run, start_fn, prep_err = prepare_spawn(selection, task_package, opts, ctx, check)
+  if not run then
+    return nil, prep_err
+  end
+
+  limits.record_spawn(check.parent_thread_id)
+
+  if limits.has_queued() or not limits.has_slot(cfg) then
+    registry.put(run)
+    limits.enqueue(run, function()
+      return start_fn(true)
+    end, current_settings)
+    registry.emit_status(run)
+    if limits.has_slot(cfg) then
+      limits.schedule_drain()
+    end
+    return run, nil
+  end
+
+  limits.mark_starting(run.run_id)
+  local started, start_err = start_fn(false)
+  limits.unmark_starting(run.run_id)
+  if not started then
+    if not registry.get(run.run_id) then
+      limits.rollback_spawn(check.parent_thread_id)
+    end
+    if limits.has_queued() and limits.has_slot(cfg) then
+      limits.schedule_drain()
+    end
+    return nil, start_err
+  end
+  return started, nil
 end
 
 ---@param task_packages table[]
@@ -148,8 +384,11 @@ function M.status(run_id)
   if not run then
     return nil
   end
+  if run.status == "queued" then
+    return run.status
+  end
   if impl then
-    return impl.status(run.run_id)
+    return impl.status(run.run_id) or run.status
   end
   return run.status
 end
@@ -178,15 +417,38 @@ function M.interrupt(run_id)
   return impl.interrupt(run.run_id)
 end
 
+local STOP_TERMINAL_STATUSES = {
+  cancelled = true,
+  failed = true,
+}
+
 ---@param run_id string|nil
 ---@param opts? table
 ---@return boolean, string|nil
 function M.stop(run_id, opts)
+  opts = opts or {}
+  local target_status = opts.status == nil and "cancelled" or opts.status
+  if not STOP_TERMINAL_STATUSES[target_status] then
+    return false, "invalid stop status: " .. tostring(opts.status)
+  end
   local run, impl, err = resolve_run_provider(run_id)
   if not impl then
     return false, err
   end
+  if limits.remove_queued(run.run_id) then
+    return finish_queued_run(run, target_status, opts.reason or "stopped"), nil
+  end
   return impl.stop(run.run_id, opts)
+end
+
+local function stop_runs(runs, opts)
+  local count = 0
+  for _, run in ipairs(runs) do
+    if M.stop(run.run_id, opts) then
+      count = count + 1
+    end
+  end
+  return count
 end
 
 ---@param opts? table
@@ -194,14 +456,18 @@ end
 function M.stop_all(opts)
   opts = opts or {}
   local active = registry.active_runs(opts.ws_id)
-  local count = 0
+  local queued = {}
+  local running = {}
   for _, run in ipairs(active) do
-    local impl = provider.get(run.provider)
-    if impl and impl.stop(run.run_id, opts) then
-      count = count + 1
+    if run.status == "queued" then
+      table.insert(queued, run)
+    else
+      table.insert(running, run)
     end
   end
-  return count
+
+  -- Cancel queued runs first so stopping running runs cannot promote them.
+  return stop_runs(queued, opts) + stop_runs(running, opts)
 end
 
 ---@param run_id string|nil
@@ -225,7 +491,10 @@ function M.result(run_id)
     return nil
   end
   if impl then
-    return impl.result(run.run_id)
+    local res = impl.result(run.run_id)
+    if res ~= nil then
+      return res
+    end
   end
   return run.result and vim.deepcopy(run.result) or nil
 end
@@ -254,8 +523,53 @@ function M.on_event(fn)
   return registry.on_event(fn)
 end
 
+---@param fn fun(active_runs: table[])
+---@return fun() unsubscribe
+function M.on_flush(fn)
+  assert(type(fn) == "function", "subagents.on_flush expects a function")
+  ensure_leave_hooks()
+  return flush_emitter.on(fn)
+end
+
+---@param runs? table[]
+---@return string|nil
+function M.format_leave_notice(runs)
+  local active = runs or registry.active_runs()
+  if type(active) ~= "table" or #active == 0 then
+    return nil
+  end
+  local lines = {
+    string.format(
+      "pide.nvim exiting with %d active subagent run(s) (detached; not stopped by VimLeavePre):",
+      #active
+    ),
+  }
+  for _, run in ipairs(active) do
+    table.insert(
+      lines,
+      string.format(
+        "  - %s [role=%s, status=%s, workspace=%s, session=%s]",
+        tostring(run.run_id),
+        tostring(run.role or "worker"),
+        tostring(run.status or "unknown"),
+        tostring(run.execution_workspace_id or "(none)"),
+        tostring(run.session_file or "(pending)")
+      )
+    )
+  end
+  table.insert(
+    lines,
+    "Note: Pi RPC subagents terminate when stdio closes; restart reconciles .pide/ state"
+      .. " and restores them as read-only incomplete history (no auto-rerun)."
+  )
+  return table.concat(lines, "\n")
+end
+
 function M.reset()
+  clear_leave_hooks()
+  flush_emitter.clear()
   M.stop_all()
+  limits.reset()
   native.reset()
   budget.reset()
   provider.reset()

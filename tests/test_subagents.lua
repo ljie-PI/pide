@@ -2,6 +2,7 @@ local pide = require("pide")
 local config = require("pide.config")
 local health = require("pide.health")
 local menus = require("pide.menus")
+local process = require("pide.process")
 local subagents = require("pide.subagents")
 local thread = require("pide.thread")
 local ui = require("pide.ui")
@@ -3062,6 +3063,371 @@ test(":PideSubagent and actions menu open the subagent creation float", function
     open_floats[1].close()
   end)
 end)
+
+test("max_depth accepts depth within cap and rejects spawns exceeding max_depth", function()
+  helpers.with_workspace("subagent-limit-depth", function(ctx)
+    local ws = ctx.ws
+    local cur_ws = { mode = "current" }
+
+    local r1, err1 = subagents.spawn(
+      { goal = "depth one", workspace = cur_ws },
+      { source_workspace_id = ws.id }
+    )
+    assert(r1 ~= nil and err1 == nil and r1.depth == 1)
+    wait_status(r1.run_id, "completed")
+
+    local r2, err2 = subagents.spawn({ goal = "depth two", workspace = cur_ws }, {
+      source_workspace_id = ws.id,
+      parent_run_id = r1.run_id,
+    })
+    assert(r2 ~= nil and err2 == nil and r2.depth == 2)
+    wait_status(r2.run_id, "completed")
+
+    local r3, err3 = subagents.spawn({ goal = "depth three via parent", workspace = cur_ws }, {
+      source_workspace_id = ws.id,
+      parent_run_id = r2.run_id,
+    })
+    assert(r3 == nil and type(err3) == "string" and err3:find("max_depth_exceeded", 1, true))
+
+    local r_explicit_ok, err_ok = subagents.spawn(
+      { goal = "explicit depth 2", workspace = cur_ws },
+      {
+        source_workspace_id = ws.id,
+        depth = 2,
+      }
+    )
+    assert(r_explicit_ok ~= nil and err_ok == nil and r_explicit_ok.depth == 2)
+    wait_status(r_explicit_ok.run_id, "completed")
+
+    local r_explicit_bad, err_bad = subagents.spawn(
+      { goal = "explicit depth 3", workspace = cur_ws },
+      {
+        source_workspace_id = ws.id,
+        depth = 3,
+      }
+    )
+    assert(
+      r_explicit_bad == nil
+        and type(err_bad) == "string"
+        and err_bad:find("max_depth_exceeded", 1, true)
+    )
+  end)
+end)
+
+test("max_spawns_per_thread enforces cumulative cap isolated per parent thread", function()
+  helpers.with_workspace("subagent-limit-spawns-per-thread", function(ctx)
+    local ws = ctx.ws
+    local cur_ws = { mode = "current" }
+    subagents.setup({ max_spawns_per_thread = 2 })
+
+    local a1, err_a1 = subagents.spawn(
+      { goal = "thread A first", workspace = cur_ws },
+      { source_workspace_id = ws.id, parent_thread_id = "th-cap-a" }
+    )
+    assert(a1 ~= nil and err_a1 == nil)
+    wait_status(a1.run_id, "completed")
+
+    local a2, err_a2 = subagents.spawn(
+      { goal = "thread A second", workspace = cur_ws },
+      { source_workspace_id = ws.id, parent_thread_id = "th-cap-a" }
+    )
+    assert(a2 ~= nil and err_a2 == nil)
+    wait_status(a2.run_id, "completed")
+
+    local a3, err_a3 = subagents.spawn(
+      { goal = "thread A third exceeds cap", workspace = cur_ws },
+      { source_workspace_id = ws.id, parent_thread_id = "th-cap-a" }
+    )
+    assert(
+      a3 == nil
+        and type(err_a3) == "string"
+        and err_a3:find("max_spawns_per_thread_exceeded", 1, true)
+    )
+
+    local b1, err_b1 = subagents.spawn(
+      { goal = "thread B isolated", workspace = cur_ws },
+      { source_workspace_id = ws.id, parent_thread_id = "th-cap-b" }
+    )
+    assert(b1 ~= nil and err_b1 == nil)
+    wait_status(b1.run_id, "completed")
+  end)
+end)
+
+test(
+  "max_concurrency queues overflow runs in FIFO order and promotes on terminal transition",
+  function()
+    helpers.with_workspace("subagent-limit-concurrency", function(ctx)
+      local ws = ctx.ws
+      local cur_ws = { mode = "current" }
+      subagents.setup({ max_concurrency = 1 })
+
+      local events_by_run = {}
+      local unsub = subagents.on_event(function(ev)
+        if ev.type == "run_status" then
+          events_by_run[ev.run_id] = events_by_run[ev.run_id] or {}
+          table.insert(events_by_run[ev.run_id], ev.status)
+        end
+      end)
+
+      local r1 = assert(
+        subagents.spawn(
+          { goal = "HOLD:slot-1", workspace = cur_ws },
+          { source_workspace_id = ws.id }
+        )
+      )
+      local r2 = assert(
+        subagents.spawn(
+          { goal = "HOLD:slot-2", workspace = cur_ws },
+          { source_workspace_id = ws.id }
+        )
+      )
+      local r3 = assert(
+        subagents.spawn(
+          { goal = "HOLD:slot-3", workspace = cur_ws },
+          { source_workspace_id = ws.id }
+        )
+      )
+      local r4 = assert(
+        subagents.spawn(
+          { goal = "fifo-final-4", workspace = cur_ws },
+          { source_workspace_id = ws.id }
+        )
+      )
+
+      assert(subagents.status(r1.run_id) == "running")
+      assert(subagents.status(r2.run_id) == "queued")
+      assert(subagents.status(r3.run_id) == "queued")
+      assert(subagents.status(r4.run_id) == "queued")
+      assert(vim.deep_equal(events_by_run[r2.run_id], { "queued" }))
+      assert(vim.deep_equal(events_by_run[r3.run_id], { "queued" }))
+      assert(vim.deep_equal(events_by_run[r4.run_id], { "queued" }))
+
+      local stopped_q, stop_q_err = subagents.stop(r3.run_id)
+      assert(stopped_q == true and stop_q_err == nil)
+      assert(subagents.status(r3.run_id) == "cancelled")
+      assert(vim.deep_equal(events_by_run[r3.run_id], { "queued", "cancelled" }))
+      assert(subagents.status(r1.run_id) == "running")
+      assert(subagents.status(r2.run_id) == "queued")
+
+      assert(subagents.stop(r1.run_id))
+      wait_status(r2.run_id, "running")
+      assert(subagents.status(r4.run_id) == "queued")
+
+      assert(subagents.stop(r2.run_id))
+      wait_status(r4.run_id, "completed")
+      unsub()
+
+      assert(vim.deep_equal(events_by_run[r2.run_id], { "queued", "running", "cancelled" }))
+      assert(vim.deep_equal(events_by_run[r4.run_id], { "queued", "running", "completed" }))
+      assert(
+        subagents.result(r4.run_id).summary:find("echo:Role: worker\nGoal: fifo-final-4", 1, true)
+      )
+      assert(#subagents.active_runs(ws.id) == 0)
+    end)
+  end
+)
+
+test("synchronous spawn after terminal transition cannot jump ahead of queued FIFO runs", function()
+  helpers.with_workspace("subagent-fifo-no-jump", function(ctx)
+    local ws = ctx.ws
+    local cur_ws = { mode = "current" }
+    subagents.setup({ max_concurrency = 1 })
+
+    local running_order = {}
+    local unsub = subagents.on_event(function(ev)
+      if ev.type == "run_status" and ev.status == "running" then
+        table.insert(running_order, ev.run_id)
+      end
+    end)
+
+    local r1 = assert(
+      subagents.spawn({ goal = "HOLD:jump-1", workspace = cur_ws }, { source_workspace_id = ws.id })
+    )
+    local r2 = assert(
+      subagents.spawn({ goal = "HOLD:jump-2", workspace = cur_ws }, { source_workspace_id = ws.id })
+    )
+    assert(subagents.status(r1.run_id) == "running")
+    assert(subagents.status(r2.run_id) == "queued")
+
+    -- Free the slot and immediately spawn r3 before the scheduled drain executes.
+    assert(subagents.stop(r1.run_id))
+    local r3 = assert(
+      subagents.spawn({ goal = "fifo-jump-3", workspace = cur_ws }, { source_workspace_id = ws.id })
+    )
+    assert(
+      subagents.status(r3.run_id) == "queued",
+      "synchronous spawn must enqueue behind existing queued FIFO runs"
+    )
+
+    wait_status(r2.run_id, "running")
+    assert(subagents.status(r3.run_id) == "queued")
+
+    assert(subagents.stop(r2.run_id))
+    wait_status(r3.run_id, "completed")
+    unsub()
+
+    assert(vim.deep_equal(running_order, { r1.run_id, r2.run_id, r3.run_id }))
+    assert(
+      subagents.result(r3.run_id).summary:find("echo:Role: worker\nGoal: fifo-jump-3", 1, true)
+    )
+    assert(#subagents.active_runs(ws.id) == 0)
+  end)
+end)
+
+test("stop_all cancels running and queued runs without promoting queued entries", function()
+  helpers.with_workspace("subagent-stop-all-queued", function(ctx)
+    local ws = ctx.ws
+    local cur_ws = { mode = "current" }
+    subagents.setup({ max_concurrency = 1 })
+
+    local started_queued = {}
+    local unsub = subagents.on_event(function(ev)
+      if ev.type == "run_status" and ev.status == "running" then
+        started_queued[ev.run_id] = true
+      end
+    end)
+
+    local r1 = assert(
+      subagents.spawn({ goal = "HOLD:all-1", workspace = cur_ws }, { source_workspace_id = ws.id })
+    )
+    local r2 = assert(
+      subagents.spawn({ goal = "HOLD:all-2", workspace = cur_ws }, { source_workspace_id = ws.id })
+    )
+    local r3 = assert(
+      subagents.spawn({ goal = "HOLD:all-3", workspace = cur_ws }, { source_workspace_id = ws.id })
+    )
+    assert(subagents.status(r1.run_id) == "running")
+    assert(subagents.status(r2.run_id) == "queued" and subagents.status(r3.run_id) == "queued")
+
+    local count = subagents.stop_all({ ws_id = ws.id })
+    vim.wait(100, function()
+      return false
+    end, 10)
+    unsub()
+
+    assert(count == 3)
+    assert(subagents.status(r1.run_id) == "cancelled")
+    assert(subagents.status(r2.run_id) == "cancelled")
+    assert(subagents.status(r3.run_id) == "cancelled")
+    assert(not started_queued[r2.run_id] and not started_queued[r3.run_id])
+    assert(#subagents.active_runs(ws.id) == 0)
+  end)
+end)
+
+test("VimLeavePre flushes state before notifying and leaves detached runs running", function()
+  helpers.with_workspace("subagent-vim-leave", function(ctx)
+    local ws = ctx.ws
+    local run = assert(
+      subagents.spawn(
+        { goal = "HOLD:leave-detached", role = "reviewer", workspace = { mode = "current" } },
+        { source_workspace_id = ws.id }
+      )
+    )
+    assert(subagents.status(run.run_id) == "running")
+    assert(type(run.pid) == "number" and process.is_pid_alive(run.pid))
+
+    local order = {}
+    local flush_active_count = 0
+    local unsub_flush = subagents.on_flush(function(active)
+      flush_active_count = #active
+      table.insert(order, "flush")
+    end)
+
+    local notices = {}
+    vim.notify = function(msg, level)
+      if level == vim.log.levels.WARN then
+        table.insert(order, "notify")
+        table.insert(notices, tostring(msg))
+      end
+    end
+
+    assert(ws.store:write_json_debounced("leave-flush.json", { persisted = true }, 5000))
+    assert(vim.fn.filereadable(ws.root .. "/.pide/leave-flush.json") == 0)
+
+    vim.api.nvim_exec_autocmds("VimLeavePre", {})
+    unsub_flush()
+
+    assert(flush_active_count == 1)
+    assert(#order >= 2 and order[1] == "flush" and order[2] == "notify")
+    assert(vim.fn.filereadable(ws.root .. "/.pide/leave-flush.json") == 1)
+    local flushed = vim.json.decode(helpers.read_file(ws.root .. "/.pide/leave-flush.json"))
+    assert(flushed.persisted == true)
+
+    assert(subagents.status(run.run_id) == "running")
+    assert(process.is_pid_alive(run.pid))
+
+    assert(#notices >= 1)
+    local notice = notices[1]
+    assert(notice:find(run.run_id, 1, true))
+    assert(notice:find("reviewer", 1, true))
+    assert(notice:find(ws.id, 1, true))
+    assert(notice:find(run.session_file, 1, true))
+    assert(notice:find("read-only", 1, true))
+
+    assert(subagents.stop(run.run_id))
+    assert(subagents.format_leave_notice() == nil)
+
+    subagents.reset()
+    local ok_group = pcall(vim.api.nvim_get_autocmds, { group = "PideSubagentsLeave" })
+    assert(not ok_group, "reset must clear PideSubagentsLeave augroup")
+  end)
+end)
+
+test(
+  "on_flush runs before ws.store closes even when workspace opened prior to subagents.reset/setup",
+  function()
+    helpers.with_workspace("subagent-flush-before-close", function(ctx)
+      local ws = ctx.ws
+
+      -- Re-register PideSubagentsLeave after PideStorageLeave already exists for ws.
+      subagents.reset()
+      subagents.setup()
+
+      local run = assert(
+        subagents.spawn(
+          { goal = "HOLD:before-close", role = "worker", workspace = { mode = "current" } },
+          { source_workspace_id = ws.id }
+        )
+      )
+      assert(subagents.status(run.run_id) == "running")
+
+      local flush_calls = 0
+      local store_closed_during_flush = nil
+      local write_ok = nil
+      local unsub_flush = subagents.on_flush(function(active)
+        flush_calls = flush_calls + 1
+        store_closed_during_flush = ws.store.closed
+        write_ok = ws.store:write_json("flush-before-close.json", { active = #active })
+      end)
+
+      local notices = {}
+      vim.notify = function(msg, level)
+        if level == vim.log.levels.WARN then
+          table.insert(notices, tostring(msg))
+        end
+      end
+
+      vim.api.nvim_exec_autocmds("VimLeavePre", {})
+      unsub_flush()
+
+      assert(flush_calls == 1, "on_flush must run once idempotently across close hook + leave")
+      assert(
+        store_closed_during_flush == false,
+        "on_flush must execute before PideStorageLeave closes ws.store"
+      )
+      assert(write_ok == true, "on_flush write into ws.store must succeed before close")
+      assert(ws.store.closed == true, "PideStorageLeave must close ws.store during VimLeavePre")
+
+      local persisted =
+        vim.json.decode(helpers.read_file(ws.root .. "/.pide/flush-before-close.json"))
+      assert(persisted.active == 1)
+      assert(#notices >= 1 and notices[1]:find(run.run_id, 1, true) ~= nil)
+      assert(subagents.status(run.run_id) == "running")
+
+      assert(subagents.stop(run.run_id))
+    end)
+  end
+)
 
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)

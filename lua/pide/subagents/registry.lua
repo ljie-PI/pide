@@ -191,6 +191,19 @@ function M.emit_result(run)
   })
 end
 
+---@param run table
+---@param to_status string
+---@param opts? { reason?: string|nil, partial?: boolean|nil }
+---@return boolean
+function M.finalize_terminal(run, to_status, opts)
+  if not M.transition(run, to_status, opts) then
+    return false
+  end
+  M.emit_status(run, opts and opts.reason or nil)
+  M.emit_result(run)
+  return true
+end
+
 ---@param fn fun(ev: table)
 ---@return fun() unsubscribe
 function M.on_event(fn)

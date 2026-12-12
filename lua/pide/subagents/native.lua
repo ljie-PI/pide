@@ -470,116 +470,79 @@ local function is_supported_context_mode(mode)
   return vim.tbl_contains(supported, mode)
 end
 
----@param task_package table
----@param opts? table
----@param ctx? table
----@return table|nil, string|nil
-function M.spawn(task_package, opts, ctx)
-  if type(task_package) ~= "table" then
-    return nil, "task_package must be a table"
-  end
-  opts = opts or {}
-  ctx = ctx or {}
-  local settings = ctx.settings or config.get().subagents
-
-  if not has_prompt_content(task_package) then
-    return nil, "task_package requires goal, completion, instructions, or comment_block"
+local function start_prepared(prepared, is_queued)
+  local run = prepared.run
+  if is_queued and run.status ~= "queued" then
+    return nil, "run is no longer queued"
   end
 
-  local context_mode = task_package.context_mode == nil and "fresh" or task_package.context_mode
-  if type(context_mode) ~= "string" or not is_supported_context_mode(context_mode) then
-    return nil, "unsupported context_mode: " .. tostring(context_mode)
+  local function abort_start(err, client)
+    if client then
+      pcall(client.stop, client, DEFAULT_STOP_OPTS)
+    end
+    if is_queued and run.status == "queued" then
+      registry.finalize_terminal(run, "failed", { reason = tostring(err) })
+    end
+    return nil, err
   end
 
-  local budget_cfg, budget_err = budget.resolve(opts, settings)
-  if not budget_cfg then
-    return nil, budget_err
-  end
-
-  local exec_ws, resolution, ws_err = workspace_select.resolve(task_package, opts)
+  local exec_ws = workspace.get(run.execution_workspace_id)
   if not exec_ws then
-    return nil, ws_err
+    return abort_start("unknown execution workspace: " .. tostring(run.execution_workspace_id))
+  end
+  if workspace.is_read_only(exec_ws) then
+    return abort_start("read_only")
   end
 
-  local isolation = build_isolation_opts(task_package, opts, settings)
-  local prompt_text, prompt_err = build_initial_prompt(task_package, isolation, resolution)
-  if not prompt_text then
-    return nil, prompt_err
-  end
-
-  local model, model_provider = resolve_model_opts(task_package, opts)
-  local thinking = util.non_empty(task_package.thinking)
-    or util.non_empty(opts.thinking)
-    or util.non_empty(config.get().agent.thinking)
-  local timeout_ms = opts.timeout_ms or DEFAULT_TIMEOUT_MS
-
+  local timeout_ms = prepared.timeout_ms
   -- Flat peer layout with thread sessions under `<ws>/.pide/sessions`.
   local session_dir = exec_ws.root .. "/.pide/sessions"
 
   local client, spawn_err = agent.spawn({
-    command = opts.command or config.get().agent.command,
+    command = prepared.command,
     cwd = exec_ws.root,
     session_dir = session_dir,
-    session_file = opts.session_file,
-    fork_session = opts.fork_session,
-    leave_policy = opts.leave_policy or "detach",
-    provider = model_provider,
-    model = model,
-    thinking = thinking,
-    no_extensions = isolation.no_extensions,
-    extensions = isolation.extensions,
-    exclude_tools = isolation.exclude_tools,
-    tools = isolation.tools,
+    session_file = prepared.session_file,
+    fork_session = prepared.fork_session,
+    leave_policy = prepared.leave_policy,
+    provider = prepared.model_provider,
+    model = prepared.model,
+    thinking = prepared.thinking,
+    no_extensions = prepared.isolation.no_extensions,
+    extensions = prepared.isolation.extensions,
+    exclude_tools = prepared.isolation.exclude_tools,
+    tools = prepared.isolation.tools,
   })
   if not client then
-    return nil, spawn_err
+    return abort_start(spawn_err)
   end
 
   local state, state_err = client:call_sync("get_state", timeout_ms)
   if not state then
+    return abort_start(state_err, client)
+  end
+
+  if is_queued and run.status ~= "queued" then
     pcall(client.stop, client, DEFAULT_STOP_OPTS)
-    return nil, state_err
+    return nil, "run cancelled before start"
   end
 
   -- Capture usage baseline immediately after client readiness, before the initial prompt runs.
   local stats, stats_err = client:call_sync("get_session_stats", timeout_ms)
   if not stats then
-    pcall(client.stop, client, DEFAULT_STOP_OPTS)
-    return nil, "failed to capture baseline session stats: " .. tostring(stats_err)
+    return abort_start("failed to capture baseline session stats: " .. tostring(stats_err), client)
   end
 
-  budget_cfg.baseline = budget.capture_baseline(stats)
-  local now = os.time()
-  local run = {
-    run_id = util.non_empty(opts.run_id) or ("run-" .. util.unique_token()),
-    provider = "pide",
-    role = util.non_empty(task_package.role) or "worker",
-    status = "queued",
-    partial = nil,
-    reason = nil,
-    parent_thread_id = opts.parent_thread_id,
-    child_thread_id = nil,
-    source_workspace_id = resolution.source_workspace_id,
-    execution_workspace_id = exec_ws.id,
-    workspace_resolution = workspace_select.snapshot(resolution),
-    depth = tonumber(opts.depth) or 1,
-    parent_run_id = opts.parent_run_id,
-    session_file = state.sessionFile or client.session_file or stats.sessionFile,
-    pid = client.pid,
-    pgid = client.pgid,
-    host = process.hostname(),
-    start_token = util.unique_token(),
-    budget = budget_cfg,
-    dedupe_key = task_package.dedupe_key or opts.dedupe_key,
-    result = nil,
-    created_at = now,
-    updated_at = now,
-    ended_at = nil,
-  }
-  if ctx.fallback_notice then
-    run.fallback_notice = ctx.fallback_notice
-    run.requested_provider = ctx.requested_provider
+  if is_queued and run.status ~= "queued" then
+    pcall(client.stop, client, DEFAULT_STOP_OPTS)
+    return nil, "run cancelled before start"
   end
+
+  run.budget.baseline = budget.capture_baseline(stats)
+  run.session_file = state.sessionFile or client.session_file or stats.sessionFile
+  run.pid = client.pid
+  run.pgid = client.pgid
+  run.updated_at = os.time()
 
   local handle = {
     run_id = run.run_id,
@@ -638,7 +601,9 @@ function M.spawn(task_package, opts, ctx)
     end,
   })
   handles[run.run_id] = handle
-  registry.put(run)
+  if not is_queued then
+    registry.put(run)
+  end
   attach_client_events(run, handle, exec_ws.root)
 
   -- Transition to running before prompt RPC so fast completions emit running -> completed in order.
@@ -646,13 +611,118 @@ function M.spawn(task_package, opts, ctx)
   handle.budget_monitor:start()
   registry.emit_status(run)
 
-  local ok_prompt, rpc_err = call_client_sync(handle, "prompt", timeout_ms, prompt_text)
+  local ok_prompt, rpc_err = call_client_sync(handle, "prompt", timeout_ms, prepared.prompt_text)
   if not ok_prompt then
     finalize_and_stop(run, handle, "failed", tostring(rpc_err))
     return nil, rpc_err
   end
 
   return run, nil
+end
+
+---@param task_package table
+---@param opts? table
+---@param ctx? table
+---@return table|nil, (fun(is_queued?: boolean): table|nil, string|nil)|nil, string|nil
+function M.prepare(task_package, opts, ctx)
+  if type(task_package) ~= "table" then
+    return nil, nil, "task_package must be a table"
+  end
+  opts = opts or {}
+  ctx = ctx or {}
+  local settings = ctx.settings or config.get().subagents
+
+  if not has_prompt_content(task_package) then
+    return nil, nil, "task_package requires goal, completion, instructions, or comment_block"
+  end
+
+  local context_mode = task_package.context_mode == nil and "fresh" or task_package.context_mode
+  if type(context_mode) ~= "string" or not is_supported_context_mode(context_mode) then
+    return nil, nil, "unsupported context_mode: " .. tostring(context_mode)
+  end
+
+  local budget_cfg, budget_err = budget.resolve(opts, settings)
+  if not budget_cfg then
+    return nil, nil, budget_err
+  end
+
+  local exec_ws, resolution, ws_err = workspace_select.resolve(task_package, opts)
+  if not exec_ws then
+    return nil, nil, ws_err
+  end
+
+  local isolation = build_isolation_opts(task_package, opts, settings)
+  local prompt_text, prompt_err = build_initial_prompt(task_package, isolation, resolution)
+  if not prompt_text then
+    return nil, nil, prompt_err
+  end
+  local model, model_provider = resolve_model_opts(task_package, opts)
+  local thinking = util.non_empty(task_package.thinking)
+    or util.non_empty(opts.thinking)
+    or util.non_empty(config.get().agent.thinking)
+  local timeout_ms = opts.timeout_ms or DEFAULT_TIMEOUT_MS
+
+  local now = os.time()
+  local run = {
+    run_id = util.non_empty(opts.run_id) or ("run-" .. util.unique_token()),
+    provider = "pide",
+    role = util.non_empty(task_package.role) or "worker",
+    status = "queued",
+    partial = nil,
+    reason = nil,
+    parent_thread_id = opts.parent_thread_id,
+    child_thread_id = nil,
+    source_workspace_id = resolution.source_workspace_id,
+    execution_workspace_id = exec_ws.id,
+    workspace_resolution = workspace_select.snapshot(resolution),
+    depth = tonumber(ctx.depth) or tonumber(opts.depth) or 1,
+    parent_run_id = opts.parent_run_id,
+    session_file = opts.session_file,
+    pid = nil,
+    pgid = nil,
+    host = process.hostname(),
+    start_token = util.unique_token(),
+    budget = budget_cfg,
+    dedupe_key = task_package.dedupe_key or opts.dedupe_key,
+    result = nil,
+    created_at = now,
+    updated_at = now,
+    ended_at = nil,
+  }
+  if ctx.fallback_notice then
+    run.fallback_notice = ctx.fallback_notice
+    run.requested_provider = ctx.requested_provider
+  end
+
+  local prepared = {
+    run = run,
+    prompt_text = prompt_text,
+    command = opts.command or config.get().agent.command,
+    session_file = opts.session_file,
+    fork_session = opts.fork_session,
+    leave_policy = opts.leave_policy or "detach",
+    model = model,
+    model_provider = model_provider,
+    thinking = thinking,
+    isolation = isolation,
+    timeout_ms = timeout_ms,
+  }
+
+  return run, function(is_queued)
+    return start_prepared(prepared, is_queued == true)
+  end, nil
+end
+
+---@param task_package table
+---@param opts? table
+---@param ctx? table
+---@return table|nil, string|nil
+function M.spawn(task_package, opts, ctx)
+  local run, start_fn, prep_err = M.prepare(task_package, opts, ctx)
+  if not run then
+    return nil, prep_err
+  end
+  return start_fn(false)
 end
 
 ---@param run_id string|nil
@@ -715,10 +785,7 @@ function M.stop(run_id, opts)
   end
   local handle = handles[run.run_id]
   if not handle then
-    local reason = opts.reason or "stopped"
-    registry.transition(run, target_status, { reason = reason })
-    registry.emit_status(run, reason)
-    registry.emit_result(run)
+    registry.finalize_terminal(run, target_status, { reason = opts.reason or "stopped" })
     return true, nil
   end
   handle.stop_requested = true

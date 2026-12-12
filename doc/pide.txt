@@ -171,12 +171,14 @@ Thread transcript (`pide://thread/<id>`, does not bind `q`):
     r               Withdraw head queued user prompt into Composer
     f               Fork from current node
     P               Open editable Plan view (`pide://plan/<id>`)
+    X               Stop bound subagent run
     .               Open Thread Actions (`⋯`) menu
     <CR> / gf       Jump to `file:line` citation under cursor
 
 Left Thread Nav (`pide://nav/<tab>`):
     j / k           Move across Threads
     <CR>            Open selected Thread
+    X               Stop bound subagent run for selected Thread
     q / <Esc>       Close panel and restore focus
 
 Queue Shelf (`pide://queue/<tab>`):
@@ -226,6 +228,7 @@ Thread Tree (`pide://tree/<id>`):
     p               Toggle node summary preview
     f               Fork from selected Thread or history node
     m               Open Merge wizard
+    X               Stop bound subagent run for selected Thread
     q / <Esc>       Pop view stack back to previous view
 
 Merge wizard (`pide://merge`):
@@ -302,8 +305,10 @@ offline `{ provider = "...", id = "..." }` choices for the model picker.
 `subagents.provider` selects `"pide"` or `"pi-subagents"`. Optional
 `subagents.extensions`, `tools`, and `exclude_tools` accept string lists for
 explicit Pi extensions, tool allowlists, and excluded tools on native
-subagents. `subagents.max_depth`, `max_concurrency`, and
-`max_spawns_per_thread` set positive integer run limits. Optional `max_turns`,
+subagents. `subagents.max_depth`, `max_concurrency`, and `max_spawns_per_thread` set
+positive integer run limits; runs beyond `max_concurrency` wait in a FIFO
+queue and start as active runs finish. On exit, Neovim flushes workspace state
+and reports any still-active runs. Optional `max_turns`,
 `max_wall_ms`, `max_tokens` (positive integers) and `max_cost_usd` (positive
 number) cap per-run budgets (`nil` disables a cap), and
 `budget_summary_timeout_ms` sets the summary timeout in milliseconds after a

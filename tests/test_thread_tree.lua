@@ -1010,6 +1010,37 @@ test("multi-tabpage Thread Trees isolate buffers and discard cleans external spl
   end)
 end)
 
+test("Thread Tree X stops bound subagent run and notifies when no run is bound", function()
+  with_workspace("tree-stop-run", function(ws)
+    local subagents = require("pide.subagents")
+    local thread = require("pide.thread")
+    local ui = require("pide.ui")
+
+    local notices = {}
+    vim.notify = function(msg)
+      table.insert(notices, tostring(msg))
+    end
+
+    local run =
+      assert(subagents.spawn({ goal = "HOLD:tree-stop" }, { source_workspace_id = ws.id }))
+    local th_bound = assert(thread.create({ ws_id = ws.id, title = "BoundTree" }))
+    assert(thread.bind_run(run.run_id, th_bound.id))
+    local th_plain = assert(thread.create({ ws_id = ws.id, title = "PlainTree" }))
+
+    local st = assert(ui.open_thread_tree({ thread_id = th_bound.id }))
+    vim.api.nvim_win_set_cursor(st.frame.win, { st.row_by_key["thread:" .. th_bound.id], 0 })
+    vim.api.nvim_feedkeys("X", "x", false)
+    assert(subagents.status(run.run_id) == "cancelled")
+    assert(thread.binding_for_thread(th_bound.id) == nil)
+    assert(notices[#notices]:find(run.run_id, 1, true))
+
+    st = assert(ui.current_thread_tree())
+    vim.api.nvim_win_set_cursor(st.frame.win, { st.row_by_key["thread:" .. th_plain.id], 0 })
+    vim.api.nvim_feedkeys("X", "x", false)
+    assert(notices[#notices]:find("No active subagent run", 1, true))
+  end)
+end)
+
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)
   if not ok then
