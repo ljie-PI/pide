@@ -473,6 +473,7 @@ test(
       "attach_image",
       "plan",
       "create_subagent",
+      "split_skill",
       "review_scope",
       "workspace_attach",
       "workspace_rename",
@@ -498,36 +499,36 @@ test(
       handler = function() end,
     })
     menus.register_item({
-      id = "split_skill",
-      key = "s",
-      label = "Split skill",
+      id = "custom_thread_item",
+      key = "c",
+      label = "Custom thread action",
       group = "thread",
       order = 25,
       handler = function() end,
     })
     -- Re-register idempotently with updated label; position and count must stay stable.
     menus.register_item({
-      id = "split_skill",
-      key = "s",
-      label = "Split skill (updated)",
+      id = "custom_thread_item",
+      key = "c",
+      label = "Custom thread action (updated)",
       group = "thread",
       order = 25,
       handler = function() end,
     })
 
     local ids = {}
-    local split_label = nil
+    local custom_label = nil
     for _, item in ipairs(menus.list_items()) do
       table.insert(ids, item.id)
-      if item.id == "split_skill" then
-        split_label = item.label
+      if item.id == "custom_thread_item" then
+        custom_label = item.label
       end
     end
-    assert(split_label == "Split skill (updated)")
+    assert(custom_label == "Custom thread action (updated)")
     local expected_ids = table.concat({
       "new_thread",
       "fork",
-      "split_skill",
+      "custom_thread_item",
       "merge",
       "steer",
       "interrupt",
@@ -537,6 +538,7 @@ test(
       "attach_image",
       "plan",
       "create_subagent",
+      "split_skill",
       "review_scope",
       "workspace_attach",
       "workspace_rename",
@@ -552,7 +554,7 @@ test(
     )
 
     menus.reset()
-    assert(#menus.list_items() == 17, "reset must restore only the 17 default menu items")
+    assert(#menus.list_items() == 18, "reset must restore only the 18 default menu items")
   end
 )
 

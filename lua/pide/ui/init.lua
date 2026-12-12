@@ -21,6 +21,12 @@ local views = require("pide.ui.views")
 local M = {}
 
 thread_actions.set_open_plan(plan_view.open)
+thread_actions.set_open_subagent(function(opts)
+  return M.open_subagent_create(opts)
+end)
+thread_tree.set_open_subagent(function(opts)
+  return M.open_subagent_create(opts)
+end)
 
 function M.enable()
   tabline.enable()
@@ -155,6 +161,7 @@ M.open_selection_ask = selection_ask.open
 M.capture_selection_ref = selection_ask.capture_ref
 M.build_task_package = subagent_create.build_task_package
 M.open_subagent_create = subagent_create.open
+M.open_split_skill = thread_actions.open_split_skill
 M.open_thread_tree = thread_tree.open
 M.toggle_thread_tree = thread_tree.toggle
 M.open_plan_view = plan_view.open

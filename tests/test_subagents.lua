@@ -3565,6 +3565,479 @@ test(
   end
 )
 
+local function create_branched_thread(ws, title, entry_lineage)
+  local sessions_dir = ws.root .. "/.pide/sessions"
+  vim.fn.mkdir(sessions_dir, "p")
+  local sid = "99999999-aaaa-bbbb-cccc-dddddddddddd"
+  local session_path = sessions_dir .. "/2026-04-04T00-00-00Z_" .. sid .. ".jsonl"
+  vim.fn.writefile({
+    vim.json.encode({ type = "session", version = 3, id = sid, cwd = ws.root }),
+    vim.json.encode({
+      type = "message",
+      id = "e1",
+      parentId = vim.NIL,
+      message = { role = "user", content = { { type = "text", text = "shared root spec" } } },
+    }),
+    vim.json.encode({
+      type = "message",
+      id = "e2",
+      parentId = "e1",
+      message = {
+        role = "assistant",
+        content = { { type = "text", text = "root options A and B" } },
+      },
+    }),
+    vim.json.encode({
+      type = "message",
+      id = "e3a",
+      parentId = "e2",
+      message = { role = "user", content = { { type = "text", text = "explore branch A" } } },
+    }),
+    vim.json.encode({
+      type = "message",
+      id = "e4a",
+      parentId = "e3a",
+      message = {
+        role = "assistant",
+        content = { { type = "text", text = "branch A conclusion: use tree-sitter" } },
+      },
+    }),
+    vim.json.encode({
+      type = "label",
+      id = "la",
+      parentId = "e4a",
+      targetId = "e4a",
+      label = "branch-a",
+    }),
+    vim.json.encode({
+      type = "message",
+      id = "e3b",
+      parentId = "e2",
+      message = { role = "user", content = { { type = "text", text = "explore branch B" } } },
+    }),
+    vim.json.encode({
+      type = "message",
+      id = "e4b",
+      parentId = "e3b",
+      message = {
+        role = "assistant",
+        content = { { type = "text", text = "branch B conclusion: use regex" } },
+      },
+    }),
+    vim.json.encode({
+      type = "label",
+      id = "lb",
+      parentId = "e4b",
+      targetId = "e4b",
+      label = "branch-b",
+    }),
+  }, session_path)
+
+  return assert(thread.create({
+    ws_id = ws.id,
+    title = title or "BranchedResearch",
+    backend_session_id = sid,
+    session_file = session_path,
+    leaf_entry_id = "e4b",
+    entry_lineage = entry_lineage,
+  }))
+end
+
+local function create_merged_thread(ws)
+  local merge = require("pide.merge")
+  local th_a = assert(thread.create({
+    ws_id = ws.id,
+    title = "BranchAlpha",
+    messages = {
+      { role = "user", text = "Choose config format" },
+      {
+        role = "assistant",
+        text = "Conclusion: use JSON for config storage (app.lua:1).",
+      },
+    },
+  }))
+  local th_b = assert(thread.create({
+    ws_id = ws.id,
+    title = "BranchBeta",
+    messages = {
+      { role = "user", text = "Choose config format" },
+      {
+        role = "assistant",
+        text = "Conclusion: do not use JSON; use TOML instead (app.lua:2).",
+      },
+    },
+  }))
+
+  local conflict_summary = table.concat({
+    "Merge summary (strategy: handoff, deterministic template).",
+    "",
+    "## 1. Common Prefix Reference",
+    "- No shared common prefix across selected sources.",
+    "",
+    "## 2. Per-Source Suffix Conclusions & Evidence",
+    "### BranchAlpha",
+    "- Use JSON for config storage.",
+    "### BranchBeta",
+    "- Use TOML for config storage.",
+    "",
+    "## 3. Conflicts & Unresolved Items",
+    "- Conflict 1 (config format) — pending user decision / 待裁决",
+    "  - Source A conclusion (BranchAlpha): use JSON for config storage",
+    "  - Source B conclusion (BranchBeta): use TOML instead",
+    "  - Evidence paths: app.lua:1, app.lua:2",
+  }, "\n")
+
+  local merged, merge_err = merge.merge_threads({
+    source_ids = { th_a.id, th_b.id },
+    target_ws_id = ws.id,
+    summary_text = conflict_summary,
+    skip_pi_summary = true,
+    open_tab = false,
+    silent = true,
+  })
+  assert(merged ~= nil and merge_err == nil, tostring(merge_err))
+  assert(merged.origin == "merge")
+  return merged, th_a, th_b
+end
+
+local function pick_row_matching(picker, predicate, msg)
+  local lines = vim.api.nvim_buf_get_lines(picker.buf, 0, -1, false)
+  local target_row = nil
+  for i, line in ipairs(lines) do
+    if predicate(line) then
+      target_row = i
+      break
+    end
+  end
+  assert(target_row ~= nil, msg)
+  vim.api.nvim_win_set_cursor(picker.win, { target_row, 0 })
+  picker.confirm()
+end
+
+test("Thread buffer s split-skill routes through open_subagent_create and spawns child", function()
+  helpers.with_workspace("subagent-split-skill-buf", function(ctx)
+    local ws = ctx.ws
+    local parent = assert(thread.create({
+      ws_id = ws.id,
+      title = "SkillParent",
+      messages = {
+        { role = "user", entry_id = "u-1", text = "Design auth module" },
+        { role = "assistant", entry_id = "a-1", text = "Split token parser and tests" },
+      },
+      leaf_entry_id = "a-1",
+    }))
+    assert(ui.open_thread(parent.id))
+    ui.buffers.set_composer_text(parent.id, "Implement token parser skill")
+
+    local routed = {}
+    local orig_open = ui.open_subagent_create
+    ui.open_subagent_create = function(opts)
+      table.insert(routed, vim.deepcopy(opts))
+      return orig_open(opts)
+    end
+
+    local ok, err = pcall(function()
+      local layout = assert(ui.current_thread_windows())
+      vim.api.nvim_set_current_win(layout.twin)
+      vim.api.nvim_feedkeys("s", "x", false)
+
+      local form = assert(ui.floats.active_floats()[1])
+      local st = form.get_state()
+      assert(st.role == "worker" and st.context_mode == "fresh")
+      assert(st.source_thread_id == parent.id and st.source_entry_id == "a-1")
+      assert(st.goal == "Implement token parser skill")
+      assert(form.set_field("skills", "token-parser"))
+      assert(form.set_field("workspace", { mode = "current", ws_id = ws.id }))
+
+      local res, submit_err = form.submit()
+      assert(res ~= nil and submit_err == nil, tostring(submit_err))
+      assert(res.thread.origin == "subagent" and res.thread.parent_id == parent.id)
+      assert(res.thread.fork_entry_id == "a-1")
+      assert(vim.deep_equal(res.task_package.skills, { "token-parser" }))
+      wait_status(res.run.run_id, "completed")
+      local prompt = read_first_user_prompt(res.run.session_file)
+      assert(prompt:find("Source: thread=" .. parent.id, 1, true) ~= nil)
+      assert(prompt:find("Split token parser and tests", 1, true) ~= nil)
+      assert(#routed == 1 and routed[1].split_skill == true)
+    end)
+
+    ui.open_subagent_create = orig_open
+    assert(ok, tostring(err))
+  end)
+end)
+
+test("more menu s split-skill routes through open_subagent_create and spawns child", function()
+  helpers.with_workspace("subagent-split-skill-menu", function(ctx)
+    local ws = ctx.ws
+    local parent = assert(thread.create({
+      ws_id = ws.id,
+      title = "SkillParentMenu",
+      messages = {
+        { role = "user", entry_id = "u-1", text = "Design auth module" },
+        { role = "assistant", entry_id = "a-1", text = "Split token parser and tests" },
+      },
+      leaf_entry_id = "a-1",
+    }))
+    assert(ui.open_thread(parent.id))
+
+    local routed = {}
+    local orig_open = ui.open_subagent_create
+    ui.open_subagent_create = function(opts)
+      table.insert(routed, vim.deepcopy(opts))
+      return orig_open(opts)
+    end
+
+    local ok, err = pcall(function()
+      local layout = assert(ui.current_thread_windows())
+      vim.api.nvim_set_current_win(layout.twin)
+      local menu = assert(menus.open_more_menu(parent.id))
+      assert(helpers.buf_text(menu.buf):find("[s] Split skill", 1, true) ~= nil)
+      vim.api.nvim_feedkeys("s", "x", false)
+
+      local form = assert(ui.floats.active_floats()[1])
+      assert(form.get_state().source_thread_id == parent.id)
+      assert(form.set_field("goal", "Write parser unit tests"))
+      assert(form.set_field("workspace", { mode = "current", ws_id = ws.id }))
+      local res, submit_err = form.submit()
+      assert(res ~= nil and submit_err == nil, tostring(submit_err))
+      assert(res.thread.origin == "subagent" and res.thread.parent_id == parent.id)
+      wait_status(res.run.run_id, "completed")
+      assert(#routed == 1 and routed[1].split_skill == true)
+    end)
+
+    ui.open_subagent_create = orig_open
+    assert(ok, tostring(err))
+  end)
+end)
+
+test("thread.list_branches enumerates active and non-active session branches", function()
+  helpers.with_workspace("subagent-list-branches", function(ctx)
+    local other = create_branched_thread(ctx.ws)
+    local branches = assert(thread.list_branches(other.id))
+    assert(#branches == 2)
+    local by_id = {}
+    for _, b in ipairs(branches) do
+      by_id[b.entry_id] = b
+    end
+    assert(by_id.e4a ~= nil and by_id.e4a.label == "branch-a" and not by_id.e4a.is_active)
+    assert(by_id.e4b ~= nil and by_id.e4b.label == "branch-b" and by_id.e4b.is_active)
+  end)
+end)
+
+test("build_task_package extracts branch cutoff excerpt from another thread", function()
+  helpers.with_workspace("subagent-branch-cutoff-pkg", function(ctx)
+    local other = create_branched_thread(ctx.ws)
+    local pkg, err = ui.build_task_package({
+      goal = "Continue from branch A cutoff",
+      source_thread_id = other.id,
+      source_branch_leaf_id = "e4a",
+      source_entry_id = "e3a",
+    })
+    assert(pkg ~= nil and err == nil, tostring(err))
+    assert(pkg.source_thread_id == other.id)
+    assert(pkg.source_branch_leaf_id == "e4a" and pkg.source_entry_id == "e3a")
+    assert(pkg.source_ref ~= nil)
+    assert(pkg.source_ref.excerpt:find("explore branch A", 1, true) ~= nil)
+    assert(pkg.source_ref.excerpt:find("branch A conclusion", 1, true) == nil)
+    assert(pkg.source_ref.excerpt:find("branch B", 1, true) == nil)
+  end)
+end)
+
+test(
+  "open_subagent_create Source Thread and Source Branch pickers attach selected branch context",
+  function()
+    helpers.with_workspace("subagent-source-pickers", function(ctx)
+      local ws = ctx.ws
+      local parent = assert(thread.create({ ws_id = ws.id, title = "ParentMain" }))
+      local other = create_branched_thread(ws)
+
+      local form = assert(ui.open_subagent_create({
+        parent_thread_id = parent.id,
+        task = {
+          goal = "Implement branch A prototype",
+          workspace = { mode = "current", ws_id = ws.id },
+        },
+      }))
+
+      vim.api.nvim_win_set_cursor(form.win, { form.field_rows.source_thread_id, 0 })
+      form.edit_current()
+      pick_row_matching(ui.floats.active_floats()[2], function(line)
+        return line:find("BranchedResearch", 1, true) ~= nil
+      end, "Source Thread picker must list other thread")
+      assert(form.get_state().source_thread_id == other.id)
+
+      vim.api.nvim_win_set_cursor(form.win, { form.field_rows.source_branch, 0 })
+      form.edit_current()
+      pick_row_matching(ui.floats.active_floats()[2], function(line)
+        return line:find("e4a", 1, true) ~= nil and line:find("branch-a", 1, true) ~= nil
+      end, "Source Branch picker must list non-active branch e4a")
+      assert(form.get_state().source_branch_leaf_id == "e4a")
+
+      local res, submit_err = form.submit()
+      assert(res ~= nil and submit_err == nil, tostring(submit_err))
+      assert(res.thread.parent_id == parent.id)
+      assert(res.task_package.source_thread_id == other.id)
+      assert(res.task_package.source_branch_leaf_id == "e4a")
+      assert(res.task_package.source_ref.excerpt:find("use tree-sitter", 1, true) ~= nil)
+      assert(res.task_package.source_ref.excerpt:find("use regex", 1, true) == nil)
+      local has_att = false
+      for _, att in ipairs(res.task_package.attachments or {}) do
+        if att.kind == "thread_branch" and att.id == other.id .. "@e4a" then
+          has_att = true
+          break
+        end
+      end
+      assert(has_att, "task package must include thread_branch attachment for picked branch")
+
+      wait_status(res.run.run_id, "completed")
+      local sent = read_first_user_prompt(res.run.session_file)
+      assert(sent:find("Source: thread=" .. other.id, 1, true) ~= nil)
+      assert(sent:find("branch=e4a", 1, true) ~= nil)
+      assert(sent:find("use tree-sitter", 1, true) ~= nil)
+      assert(sent:find("use regex", 1, true) == nil)
+      assert(sent:find("kind=thread_branch", 1, true) ~= nil)
+    end)
+  end
+)
+
+test(
+  "switching Source Thread/Branch updates entry_lineage without cross-thread fork_entry_id",
+  function()
+    helpers.with_workspace("subagent-lineage-switch", function(ctx)
+      local ws = ctx.ws
+      local parent = assert(thread.create({
+        ws_id = ws.id,
+        title = "ParentSource",
+        messages = {
+          { role = "user", entry_id = "p1", text = "parent seed" },
+        },
+        leaf_entry_id = "p1",
+      }))
+      local other_lineage = { { thread_id = "ancestor-1", entry_id = "anc-1" } }
+      local other = create_branched_thread(ws, "BranchedResearch", other_lineage)
+
+      local cross_form = assert(ui.open_subagent_create({
+        parent_thread_id = parent.id,
+        source_thread_id = parent.id,
+        source_entry_id = "p1",
+        entry_lineage = { { thread_id = parent.id, entry_id = "p1" } },
+        task = {
+          goal = "Cross-thread branch work",
+          source_thread_id = parent.id,
+          source_entry_id = "p1",
+          workspace = { mode = "current", ws_id = ws.id },
+        },
+      }))
+      vim.api.nvim_win_set_cursor(cross_form.win, { cross_form.field_rows.source_thread_id, 0 })
+      cross_form.edit_current()
+      pick_row_matching(ui.floats.active_floats()[2], function(line)
+        return line:find("BranchedResearch", 1, true) ~= nil
+      end, "Source Thread picker must list BranchedResearch")
+      vim.api.nvim_win_set_cursor(cross_form.win, { cross_form.field_rows.source_branch, 0 })
+      cross_form.edit_current()
+      pick_row_matching(ui.floats.active_floats()[2], function(line)
+        return line:find("e4a", 1, true) ~= nil and line:find("branch-a", 1, true) ~= nil
+      end, "Source Branch picker must list branch-a")
+
+      local cross_res, cross_err = cross_form.submit()
+      assert(cross_res ~= nil and cross_err == nil, tostring(cross_err))
+      assert(cross_res.thread.parent_id == parent.id)
+      assert(cross_res.thread.fork_entry_id == nil)
+      assert(vim.deep_equal(cross_res.thread.entry_lineage, {
+        { thread_id = "ancestor-1", entry_id = "anc-1" },
+        { thread_id = other.id, entry_id = "e4a" },
+      }))
+      wait_status(cross_res.run.run_id, "completed")
+
+      local same_form = assert(ui.open_subagent_create({
+        parent_thread_id = other.id,
+        source_thread_id = other.id,
+        source_entry_id = "e3b",
+        entry_lineage = {
+          { thread_id = "ancestor-1", entry_id = "anc-1" },
+          { thread_id = other.id, entry_id = "e3b" },
+        },
+        task = {
+          goal = "Same-thread branch switch",
+          source_thread_id = other.id,
+          source_entry_id = "e3b",
+          workspace = { mode = "current", ws_id = ws.id },
+        },
+      }))
+      vim.api.nvim_win_set_cursor(same_form.win, { same_form.field_rows.source_branch, 0 })
+      same_form.edit_current()
+      pick_row_matching(ui.floats.active_floats()[2], function(line)
+        return line:find("e4a", 1, true) ~= nil and line:find("branch-a", 1, true) ~= nil
+      end, "Source Branch picker must list branch-a")
+
+      local same_res, same_err = same_form.submit()
+      assert(same_res ~= nil and same_err == nil, tostring(same_err))
+      assert(same_res.thread.parent_id == other.id)
+      assert(same_res.thread.fork_entry_id == "e4a")
+      assert(vim.deep_equal(same_res.thread.entry_lineage, {
+        { thread_id = "ancestor-1", entry_id = "anc-1" },
+        { thread_id = other.id, entry_id = "e4a" },
+      }))
+      wait_status(same_res.run.run_id, "completed")
+    end)
+  end
+)
+
+test(
+  "build_task_package extracts merged thread summary, lineage, and unresolved conflicts",
+  function()
+    helpers.with_workspace("subagent-merged-pkg", function(ctx)
+      local merged, th_a, th_b = create_merged_thread(ctx.ws)
+      local pkg, pkg_err = ui.build_task_package({
+        goal = "Resolve config format trade-offs",
+        source_thread_id = merged.id,
+      })
+      assert(pkg ~= nil and pkg_err == nil, tostring(pkg_err))
+      local ref = assert(pkg.source_ref)
+      assert(ref.is_merged == true and ref.thread_id == merged.id)
+      assert(ref.strategy == "handoff")
+      assert(vim.deep_equal(ref.parent_ids, { th_a.id, th_b.id }))
+      assert(#(ref.lineage or {}) >= 2)
+      assert(ref.merge_summary:find("Use JSON for config storage", 1, true) ~= nil)
+      assert(#(ref.unresolved_conflicts or {}) == 1)
+      assert(ref.unresolved_conflicts[1]:find("config format", 1, true) ~= nil)
+      assert(ref.unresolved_conflicts[1]:find("use TOML instead", 1, true) ~= nil)
+    end)
+  end
+)
+
+test("open_subagent_create displays and sends merged thread context to subagent", function()
+  helpers.with_workspace("subagent-merged-spawn", function(ctx)
+    local ws = ctx.ws
+    local merged, th_a, th_b = create_merged_thread(ws)
+
+    local form = assert(ui.open_subagent_create({
+      parent_thread_id = merged.id,
+      task = {
+        goal = "Draft config migration plan",
+        workspace = { mode = "current", ws_id = ws.id },
+      },
+    }))
+    local form_text = helpers.buf_text(form.buf)
+    assert(form_text:find("merged(2 sources, 1 conflicts)", 1, true) ~= nil)
+
+    local res, submit_err = form.submit()
+    assert(res ~= nil and submit_err == nil, tostring(submit_err))
+    assert(res.thread.parent_id == merged.id and res.thread.origin == "subagent")
+    wait_status(res.run.run_id, "completed")
+
+    local prompt = read_first_user_prompt(res.run.session_file)
+    assert(prompt:find("merged=true", 1, true) ~= nil)
+    assert(prompt:find("parents=" .. th_a.id .. "," .. th_b.id, 1, true) ~= nil)
+    assert(prompt:find("Source Context (Merged Thread):", 1, true) ~= nil)
+    assert(prompt:find("Lineage:", 1, true) ~= nil)
+    assert(prompt:find("Merge Summary:", 1, true) ~= nil)
+    assert(prompt:find("Unresolved Conflicts:", 1, true) ~= nil)
+    assert(prompt:find("Conflict 1 (config format)", 1, true) ~= nil)
+    assert(prompt:find("kind=thread_branch", 1, true) ~= nil)
+  end)
+end)
+
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)
   if not ok then

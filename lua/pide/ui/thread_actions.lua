@@ -16,10 +16,31 @@ local attached_tbufs = {}
 local attached_cbufs = {}
 local nav_by_thread = {}
 local open_plan_fn = nil
+local open_subagent_fn = nil
 
 ---@param fn fun(opts?: { thread_id?: string })
 function M.set_open_plan(fn)
   open_plan_fn = fn
+end
+
+---@param fn fun(opts?: table): table|nil, string|nil
+function M.set_open_subagent(fn)
+  open_subagent_fn = fn
+end
+
+---@param thread_id? string
+---@param opts? table
+---@return table|nil, string|nil
+function M.open_split_skill(thread_id, opts)
+  if type(open_subagent_fn) ~= "function" then
+    return nil, "subagent creation unavailable"
+  end
+  local tid = util.non_empty(thread_id) or views.active_thread_id()
+  local merged = vim.tbl_extend("force", {}, opts or {}, {
+    parent_thread_id = tid,
+    split_skill = true,
+  })
+  return open_subagent_fn(merged)
 end
 
 local function cycle_workspace_thread(thread_id, delta)
@@ -157,6 +178,10 @@ function M.attach(thread_id, nav)
       thread.stop_bound_run(thread_id)
       views.refresh_winbars()
     end, vim.tbl_extend("force", t_opts, { desc = "Stop bound Pide subagent run" }))
+
+    vim.keymap.set("n", "s", function()
+      M.open_split_skill(thread_id)
+    end, vim.tbl_extend("force", t_opts, { desc = "Split skill into subagent Thread" }))
   end
 
   if not attached_cbufs[cbuf] then

@@ -122,16 +122,16 @@ Insert-mode `<CR>` stays a normal newline by default.
 
 | View | Keys |
 | --- | --- |
-| **Thread transcript** | `i` focus composer · `<Tab>`/`<S-Tab>` switch Thread · `n` new Thread · `a` attach/manage images · `r` withdraw queued prompt · `f` fork · `P` open Plan view · `X` stop subagent run · `.` actions menu · `<CR>`/`gf` jump to `file:line` |
+| **Thread transcript** | `i` focus composer · `<Tab>`/`<S-Tab>` switch Thread · `n` new Thread · `a` attach/manage images · `r` withdraw queued prompt · `f` fork · `s` split skill into subagent · `P` open Plan view · `X` stop subagent run · `.` actions menu · `<CR>`/`gf` jump to `file:line` |
 | **Plan view (`pide://plan/<id>`)** | `j`/`k` move · `g` edit goal · `a`/`A` add item/loose item · `e` edit item · `c` edit completion · `x` set status · `b` edit `blocked_by` · `m` move item/loose · `d` remove item · `q`/`<Esc>` back |
 | **Thread Nav / Queue Shelf** | `j`/`k` move · `<CR>` open (Nav) · `X` stop subagent run (Nav) · `r` withdraw (Queue) · `q`/`<Esc>` close |
 | **Comment Dock** | `j`/`k` move · `<Space>` select · `e` edit/follow-up · `T` target Thread · `s`/`S` batch-send (Follow-up/Steer) · `a` dispatch fix subagent for review finding · `<CR>` jump & view · `t` open Thread · `r`/`R` resolve/reopen · `d` dismiss · `q`/`<Esc>` close |
 | **Comment float** | `e` edit/follow-up · `r`/`R` resolve/reopen · `t` open Thread · `q`/`<Esc>` close |
 | **`:PideReview` (Base pane)** | `<Tab>` toggle Base/Modified · `]f`/`[f` next/prev file · `a` dispatch fix subagent for review finding · `q` close |
-| **Thread Tree** | `j`/`k` move · `<CR>`/`<Space>` expand history · `p` preview · `f` fork · `m` merge · `X` stop subagent run · `q`/`<Esc>` back |
+| **Thread Tree** | `j`/`k` move · `<CR>`/`<Space>` expand history · `p` preview · `f` fork · `s` spawn subagent from node · `m` merge · `X` stop subagent run · `q`/`<Esc>` back |
 | **Merge Wizard** | `j`/`k` move · `<Space>` toggle source/attachment · `o`/`<Tab>`/`l`/`h` expand/collapse branches · `c`/`C` set/add cutoff · `a` attachments · `v` toggle comparison · `w` target workspace · `M`/`T` model/thinking (Steps 2–3) · `e` edit summary · `b`/`<BS>` back · `<CR>` next/confirm · `q`/`<Esc>` cancel |
 | **PR Preview float** | `<C-x>d` toggle draft/ready · `<C-x>m` pick workspace image media · `<C-CR>`/`<C-x><CR>`/`:PideSend` authorize & submit · `<Esc>` cancel |
-| **Subagent creation float** | `j`/`k` move · `<CR>`/`e` edit/pick · `<Space>` toggle/cycle · `<C-CR>`/`<C-x><CR>`/`<C-s>` spawn · `q`/`<Esc>` cancel |
+| **Subagent creation float** | `j`/`k` move · `<CR>`/`e` edit or pick (including source Thread, branch/cutoff, workspace) · `<Space>` toggle/cycle · `<C-CR>`/`<C-x><CR>`/`<C-s>` spawn · `q`/`<Esc>` cancel |
 
 ## Configuration
 

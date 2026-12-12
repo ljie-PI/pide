@@ -1041,6 +1041,235 @@ test("Thread Tree X stops bound subagent run and notifies when no run is bound",
   end)
 end)
 
+local function create_history_thread(ws)
+  local thread = require("pide.thread")
+  local sessions_dir = ws.root .. "/.pide/sessions"
+  vim.fn.mkdir(sessions_dir, "p")
+  local bg_sid = "88888888-9999-aaaa-bbbb-cccccccccccc"
+  local bg_path = sessions_dir .. "/2026-04-03T00-00-00Z_" .. bg_sid .. ".jsonl"
+  vim.fn.writefile({
+    vim.json.encode({ type = "session", version = 3, id = bg_sid, cwd = ws.root }),
+    vim.json.encode({
+      type = "message",
+      id = "e1",
+      parentId = vim.NIL,
+      timestamp = "2026-04-03T00:00:01Z",
+      message = {
+        role = "user",
+        content = { { type = "text", text = "early design prompt" } },
+      },
+    }),
+    vim.json.encode({
+      type = "message",
+      id = "e2",
+      parentId = "e1",
+      timestamp = "2026-04-03T00:00:02Z",
+      message = {
+        role = "assistant",
+        content = { { type = "text", text = "checkpoint design answer" } },
+      },
+    }),
+    vim.json.encode({
+      type = "message",
+      id = "e3",
+      parentId = "e2",
+      timestamp = "2026-04-03T00:00:03Z",
+      message = {
+        role = "user",
+        content = { { type = "text", text = "later unrelated turn" } },
+      },
+    }),
+    vim.json.encode({
+      type = "message",
+      id = "e4",
+      parentId = "e3",
+      timestamp = "2026-04-03T00:00:04Z",
+      message = {
+        role = "assistant",
+        content = { { type = "text", text = "later unrelated reply" } },
+      },
+    }),
+  }, bg_path)
+
+  return assert(thread.create({
+    ws_id = ws.id,
+    title = "InactiveHistory",
+    backend_session_id = bg_sid,
+    session_file = bg_path,
+  }))
+end
+
+test("Thread Tree s routes active thread node through open_subagent_create", function()
+  with_workspace("tree-subagent-active", function()
+    local keys = require("pide.keys")
+    local ui = require("pide.ui")
+
+    vim.notify = function() end
+    local active_th = assert(ui.open_thread(nil, { create_new = true }))
+    assert(ui.active_thread_id() == active_th.id)
+
+    local captured = {}
+    local orig_open = ui.open_subagent_create
+    ui.open_subagent_create = function(opts)
+      table.insert(captured, vim.deepcopy(opts))
+      return orig_open(opts)
+    end
+
+    local ok, err = pcall(function()
+      keys.dispatch_key("t")
+      local st = assert(ui.current_thread_tree())
+      local active_row = assert(st.row_by_key["thread:" .. active_th.id])
+      vim.api.nvim_win_set_cursor(st.frame.win, { active_row, 0 })
+      vim.api.nvim_feedkeys("s", "x", false)
+
+      local form = assert(ui.floats.active_floats()[1])
+      assert(form.get_state().source_thread_id == active_th.id)
+      assert(#captured == 1 and captured[1].parent_thread_id == active_th.id)
+      form.close()
+    end)
+
+    ui.open_subagent_create = orig_open
+    assert(ok, tostring(err))
+  end)
+end)
+
+test("Thread Tree s spawns subagent from inactive unloaded thread node", function()
+  with_workspace("tree-subagent-inactive", function(ws)
+    local keys = require("pide.keys")
+    local subagents = require("pide.subagents")
+    local ui = require("pide.ui")
+
+    vim.notify = function() end
+    local inactive_th = create_history_thread(ws)
+    assert(ui.open_thread(nil, { create_new = true }))
+
+    keys.dispatch_key("t")
+    local st = assert(ui.current_thread_tree())
+    local inactive_row = assert(st.row_by_key["thread:" .. inactive_th.id])
+    vim.api.nvim_win_set_cursor(st.frame.win, { inactive_row, 0 })
+    vim.api.nvim_feedkeys("s", "x", false)
+
+    local form = assert(ui.floats.active_floats()[1])
+    assert(form.get_state().source_thread_id == inactive_th.id)
+    assert(form.set_field("goal", "implement from inactive thread"))
+    assert(form.set_field("workspace", { mode = "current", ws_id = ws.id }))
+    local res, submit_err = form.submit()
+    assert(res ~= nil and submit_err == nil, tostring(submit_err))
+    assert(res.thread.parent_id == inactive_th.id)
+    assert(res.thread.fork_entry_id == "e4")
+    assert(
+      type(res.thread.entry_lineage) == "table"
+        and #res.thread.entry_lineage == 1
+        and res.thread.entry_lineage[1].thread_id == inactive_th.id
+        and res.thread.entry_lineage[1].entry_id == "e4"
+    )
+    assert(res.task_package.source_ref.branch_leaf_id == "e4")
+    assert(res.task_package.source_ref.excerpt:find("later unrelated reply", 1, true) ~= nil)
+    helpers.wait_for(function()
+      return subagents.status(res.run.run_id) == "completed"
+    end, 4000)
+  end)
+end)
+
+test("Thread Tree s spawns subagent from expanded historical entry node", function()
+  with_workspace("tree-subagent-history", function(ws)
+    local keys = require("pide.keys")
+    local subagents = require("pide.subagents")
+    local ui = require("pide.ui")
+
+    vim.notify = function() end
+    local inactive_th = create_history_thread(ws)
+    assert(ui.open_thread(nil, { create_new = true }))
+
+    local captured = {}
+    local orig_open = ui.open_subagent_create
+    ui.open_subagent_create = function(opts)
+      table.insert(captured, vim.deepcopy(opts))
+      return orig_open(opts)
+    end
+
+    local ok, err = pcall(function()
+      keys.dispatch_key("t")
+      local st = assert(ui.current_thread_tree())
+      local inactive_row = assert(st.row_by_key["thread:" .. inactive_th.id])
+      vim.api.nvim_win_set_cursor(st.frame.win, { inactive_row, 0 })
+      vim.api.nvim_feedkeys(vim.keycode("<CR>"), "x", false)
+
+      st = assert(ui.current_thread_tree())
+      local hist_row = assert(st.row_by_key["history:" .. inactive_th.id .. ":e2"])
+      vim.api.nvim_win_set_cursor(st.frame.win, { hist_row, 0 })
+      vim.api.nvim_feedkeys("s", "x", false)
+
+      local form = assert(ui.floats.active_floats()[1])
+      local hstate = form.get_state()
+      assert(hstate.source_thread_id == inactive_th.id and hstate.source_entry_id == "e2")
+      assert(form.set_field("goal", "derive from historical checkpoint"))
+      assert(form.set_field("workspace", { mode = "current", ws_id = ws.id }))
+      local res, submit_err = form.submit()
+      assert(res ~= nil and submit_err == nil, tostring(submit_err))
+      assert(res.thread.origin == "subagent")
+      assert(res.thread.parent_id == inactive_th.id)
+      assert(res.thread.fork_entry_id == "e2")
+      assert(vim.deep_equal(res.thread.entry_lineage, {
+        { thread_id = inactive_th.id, entry_id = "e2" },
+      }))
+      local src_ref = res.task_package.source_ref
+      assert(src_ref ~= nil and src_ref.thread_id == inactive_th.id and src_ref.entry_id == "e2")
+      assert(src_ref.excerpt:find("checkpoint design answer", 1, true) ~= nil)
+      assert(src_ref.excerpt:find("later unrelated", 1, true) == nil)
+      local saw_branch_att = false
+      for _, att in ipairs(res.task_package.attachments or {}) do
+        if att.kind == "thread_branch" and att.id == inactive_th.id .. "@e2" then
+          saw_branch_att = true
+          break
+        end
+      end
+      assert(saw_branch_att, "history node subagent must include thread_branch attachment")
+      assert(
+        #captured == 1
+          and captured[1].source_workspace_id == ws.id
+          and captured[1].source_entry_id == "e2"
+      )
+      helpers.wait_for(function()
+        return subagents.status(res.run.run_id) == "completed"
+      end, 4000)
+    end)
+
+    ui.open_subagent_create = orig_open
+    assert(ok, tostring(err))
+  end)
+end)
+
+test("Thread Tree s warns and returns on history node without entry_id", function()
+  with_workspace("tree-subagent-history-no-eid", function(ws)
+    local thread = require("pide.thread")
+    local ui = require("pide.ui")
+
+    local notices = {}
+    vim.notify = function(msg, level)
+      table.insert(notices, { msg = tostring(msg), level = level })
+    end
+
+    local th = assert(thread.create({
+      ws_id = ws.id,
+      title = "NoEntryIds",
+      messages = {
+        { role = "user", text = "first message without entry_id" },
+        { role = "assistant", text = "second message without entry_id" },
+      },
+    }))
+
+    local st = assert(ui.open_thread_tree({ thread_id = th.id }))
+    local hist_row = assert(st.row_by_key["history:" .. th.id .. ":1"])
+    vim.api.nvim_win_set_cursor(st.frame.win, { hist_row, 0 })
+    vim.api.nvim_feedkeys("s", "x", false)
+
+    assert(#ui.floats.active_floats() == 0)
+    assert(#notices >= 1 and notices[#notices].level == vim.log.levels.WARN)
+    assert(notices[#notices].msg:find("entry_id", 1, true) ~= nil)
+  end)
+end)
+
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)
   if not ok then

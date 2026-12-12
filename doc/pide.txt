@@ -170,9 +170,10 @@ Thread transcript (`pide://thread/<id>`, does not bind `q`):
     a               Attach or manage prompt image attachments
     r               Withdraw head queued user prompt into Composer
     f               Fork from current node
+    s               Split skill into a subagent Thread
     P               Open editable Plan view (`pide://plan/<id>`)
     X               Stop bound subagent run
-    .               Open Thread Actions (`⋯`) menu
+    .               Open Thread Actions (`⋯`) menu (`s` splits skill)
     <CR> / gf       Jump to `file:line` citation under cursor
 
 Left Thread Nav (`pide://nav/<tab>`):
@@ -229,6 +230,7 @@ Thread Tree (`pide://tree/<id>`):
     <CR> / <Space>  Expand or collapse Thread history nodes
     p               Toggle node summary preview
     f               Fork from selected Thread or history node
+    s               Spawn subagent from selected Thread or history node
     m               Open Merge wizard
     X               Stop bound subagent run for selected Thread
     q / <Esc>       Pop view stack back to previous view
@@ -257,7 +259,7 @@ PR preview float (`:PidePrCreate`):
 
 Subagent creation float (`:PideSubagent`):
     j / k           Move across configuration fields
-    <CR> / e        Edit field, open picker, or submit on `[ Spawn Subagent ]`
+    <CR> / e        Edit field, pick source Thread/branch/workspace, or submit
     <Space>         Toggle/cycle delivery, role, context mode, or workspace
     <C-CR>          Spawn subagent (`<C-x><CR>` and `<C-s>` also submit)
     q / <Esc>       Cancel and restore focus

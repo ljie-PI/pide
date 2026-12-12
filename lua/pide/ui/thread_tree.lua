@@ -15,6 +15,12 @@ local MAX_SNIPPET_LEN = 64
 local open_trees = {}
 local listeners_bound = false
 local listener_disposables = util.new_disposables()
+local open_subagent_fn = nil
+
+---@param fn fun(opts?: table): table|nil, string|nil
+function M.set_open_subagent(fn)
+  open_subagent_fn = fn
+end
 
 local function snippet(text, max_len)
   local clean = vim.trim((tostring(text or "")):gsub("%s+", " "))
@@ -279,7 +285,7 @@ local function build_tree_lines(ws, active_id, preview_key, expanded_threads)
   local ctx = {
     lines = {
       string.format(
-        "Thread Tree · %s  (★ current thread · <CR> expand history · f fork node)",
+        "Thread Tree · %s  (★ current thread · <CR> expand history · f fork · s subagent)",
         ws.name or ws.id
       ),
       string.rep("─", 74),
@@ -395,7 +401,6 @@ end
 
 local function bind_tree_keys(st, tab)
   local map_opts = { buffer = st.frame.buf, silent = true, nowait = true }
-  -- Never bind `s` (Phase 2 Skill split is out of scope for Phase 1).
   vim.keymap.set("n", "j", function()
     move_selection(st, 1)
   end, vim.tbl_extend("force", map_opts, { desc = "Next tree node" }))
@@ -459,6 +464,51 @@ local function bind_tree_keys(st, tab)
     end
     tabline.fork_and_open(node.thread_id)
   end, vim.tbl_extend("force", map_opts, { desc = "Fork from selected node" }))
+
+  vim.keymap.set("n", "s", function()
+    local node = focused_node(st)
+    if not node then
+      util.notify("No Thread node selected", vim.log.levels.WARN)
+      return
+    end
+    if node.kind == "history" and not node.entry_id then
+      util.notify("Selected history node has no entry_id to spawn subagent", vim.log.levels.WARN)
+      return
+    end
+    local th = thread.get(node.thread_id) or node.thread
+    if not th then
+      util.notify("Selected Thread no longer exists", vim.log.levels.WARN)
+      return
+    end
+    if type(open_subagent_fn) ~= "function" then
+      util.notify("Subagent creation unavailable", vim.log.levels.WARN)
+      return
+    end
+    local active_leaf = thread.resolve_fork_entry_id(th)
+    local target_entry_id = node.kind == "history" and node.entry_id or active_leaf
+    local lineage = th.entry_lineage and vim.deepcopy(th.entry_lineage) or {}
+    if target_entry_id then
+      table.insert(lineage, {
+        thread_id = th.id,
+        entry_id = target_entry_id,
+      })
+    end
+    open_subagent_fn({
+      parent_thread_id = th.id,
+      source_workspace_id = th.ws_id,
+      source_thread_id = th.id,
+      source_branch_leaf_id = active_leaf,
+      source_entry_id = target_entry_id,
+      entry_lineage = target_entry_id and lineage or nil,
+      task = {
+        role = "worker",
+        context_mode = "fresh",
+        source_thread_id = th.id,
+        source_branch_leaf_id = active_leaf,
+        source_entry_id = target_entry_id,
+      },
+    })
+  end, vim.tbl_extend("force", map_opts, { desc = "Spawn subagent from selected node" }))
 
   vim.keymap.set("n", "m", function()
     ui_actions.invoke("open_merge")
@@ -533,7 +583,8 @@ function M.open(opts)
 
   local buf_name = "pide://tree/" .. tree_id
   local winbar = string.format(
-    " pide://tree/%s · j/k move · <CR> history · p preview · f fork · m merge · X stop · q back ",
+    " pide://tree/%s · j/k move · <CR> history · p preview"
+      .. " · f fork · s subagent · m merge · X stop · q back ",
     util.escape_statusline(tree_id)
   )
   st.frame = view_stack.push_view({

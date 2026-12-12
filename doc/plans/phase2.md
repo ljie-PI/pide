@@ -205,7 +205,7 @@
 | review | `refs.lua` / `snapshot.lua` / `run_store.lua` / `run.lua` / `scope_ui.lua` / `subagent.lua` / `reviewer.lua` | ref↔ref diff 与 blob 只读 buffer、临时 `GIT_INDEX_FILE` 快照提交、`reviews.json` 持久化与 schema 校验、ReviewRun / Finding 生命周期与派发追溯、范围参数解析与选择浮窗、review finding 子代理任务包与派发入口、审查编排与 blast radius（B2-8/B2-9，避免 `review/init.lua` 与 `run.lua` 过重） |
 | merge | `lineage.lua` / `sources.lua` / `wizard_sources.lua` / `wizard_compare.lua` | session JSONL 谱系解析、`MergeSourceRef` 与谱系分组、向导第 1 步来源/分支/截断/附件选择、第 2/3 步 Comparison First 与冲突提取 |
 | pr | `init.lua` / `preflight.lua` / `body.lua` / `preview.lua` / `gh.lua` | PR 编排；rank 50 封闭域，门面 `pide.pr`（见 D28） |
-| ui | `attachments.lua` / `subagent_create.lua` / `shelf.lua` / `plan_view.lua` | prompt 图片附件选择浮窗（B1-7）；统一「创建子代理任务」浮窗（供 comments / review / menus 复用）；Queue ⇄ Background 双页 Shelf（从 `ui/nav.lua` 拆出，B3-6）；plan 可编辑视图（B3-0）与 Plan Review 文档加载入口（B3-1） |
+| ui | `attachments.lua` / `subagent_create.lua` / `subagent_source.lua` / `shelf.lua` / `plan_view.lua` | prompt 图片附件选择浮窗（B1-7）；统一「创建子代理任务」浮窗与来源上下文提取（供 comments / review / menus / tree / thread 复用）；Queue ⇄ Background 双页 Shelf（从 `ui/nav.lua` 拆出，B3-6）；plan 可编辑视图（B3-0）与 Plan Review 文档加载入口（B3-1） |
 
 ## 跨域接口契约（schema 与 API）
 
@@ -215,11 +215,26 @@
 
 ```lua
 ---@class PideContextAttachment
----@field kind "comment"|"plan"|"artifact"|"decision"
----@field id string|nil        -- comment id 或 plan item id
+---@field kind "comment"|"plan"|"artifact"|"decision"|"thread_branch"
+---@field id string|nil        -- comment id、plan item id 或 thread/branch/entry 标识
 ---@field path string|nil     -- workspace 相对路径（plan doc、artifact）
----@field revision string|nil -- plan revision 或内容 hash
+---@field revision string|nil -- plan revision、内容 hash 或 branch_leaf_id
 ---@field note string|nil
+
+---@class PideTaskSourceRef
+---@field thread_id string
+---@field title string|nil
+---@field ws_id string|nil
+---@field origin string|nil
+---@field branch_leaf_id string|nil
+---@field entry_id string|nil
+---@field is_merged boolean|nil
+---@field strategy string|nil
+---@field parent_ids string[]|nil
+---@field lineage table[]|nil
+---@field merge_summary string|nil
+---@field unresolved_conflicts string[]|nil
+---@field excerpt string|nil
 
 ---@class PideIsolationPolicy
 ---@field decision "use_worktree"|"use_current"|"disable_isolation"|nil
@@ -237,6 +252,9 @@
 ---@field context_mode "fresh"|"fork"|"compact"
 ---@field fork_entry_id string|nil
 ---@field source_thread_id string|nil
+---@field source_branch_leaf_id string|nil
+---@field source_entry_id string|nil
+---@field source_ref PideTaskSourceRef|nil
 ---@field comment_ids string[]
 ---@field comment_block string|nil
 ---@field attachments PideContextAttachment[]
@@ -383,7 +401,8 @@ thread.binding_for_client(client)        -- → run_id|nil, PideRunBindingInfo|n
 thread.stop_bound_run(thread_id, opts?)  -- → boolean, err；按 `run_binding` 或 `th.run_id` 定位关联 run，调用 `subagents.stop(run_id)` 并在无活跃 run 时明确提示
 thread.abort(thread_id)                  -- → { aborted: true }|nil, PideRunGateError|string|nil（取消当前 turn、不排空用户队列；run 活跃期间受命令门控）
 thread.extension_ui_response(thread_id, reply) -- reply: { value?: string, confirmed?: boolean, cancelled?: true } → boolean, PideRunGateError|string|nil（应答 `pending_ui_request` 并恢复 `running`，必要时重折未挂载 `queue.system` 更新；run 活跃期间受命令门控）
-thread.get_history_entries(thread_id)    -- → table[]|nil, err；离线读取指定 thread 当前分支的有序规范化消息（附最新 label，不启动 Pi；无 session 文件时回退 thread.messages）
+thread.get_history_entries(thread_id, opts) -- opts?: { branch_leaf_id?: string, entry_id?: string } → table[]|nil, err；离线读取指定 thread 分支/截断点的有序规范化消息（附最新 label，不启动 Pi；无 session 文件时回退 thread.messages）
+thread.list_branches(thread_id)          -- → table[]|nil, err；离线读取指定 thread 会话 JSONL 的全部非 label 分支叶节点
 thread.adopt_run(run_id, opts)           -- opts: { parent_thread_id?, fork_entry_id?, entry_lineage?, title?, execution_workspace_id?, provider?, model?, thinking? } → thread|nil, err；创建子 thread（origin = "subagent"）并写 run_id
 thread.enqueue_system(thread_id, payload)
 thread.workspace_pi_subagents_status(ws_id, opts) -- → PidePiSubagentsDetection；汇总 workspace 静态/运行期缓存/session JSONL 与离线消息的 `pi-subagents` 检测状态（不启动 Pi）
