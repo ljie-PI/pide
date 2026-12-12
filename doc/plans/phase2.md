@@ -203,7 +203,7 @@
 | thread | `attachments.lua` / `run_binding.lua` / `pi_subagents.lua` / `adopt.lua` / `ui_requests.lua` / `system_delivery.lua` / `usage.lua` / `plan.lua` / `plan_doc.lua` / `plan_steps.lua` / `plan_patch.lua` / `commit.lua` | 图片附件 MIME 校验、base64 编码、Pi `images[]` 载荷构造与模型能力校验；`run_id ↔ thread_id ↔ client` 双向绑定表与单写入方命令门控、`pi-subagents` 线程侧观测/client 探测与离线状态汇总、run ⇄ 子 thread adopt、`extension_ui_request` 线程侧通知/对话分发与 `respond_ui` 应答处理（`runtime.lua` 仅保留单行调用钩子）、`queue.system` 信封构造/折叠/消费确认与崩溃对账（`queue.lua` 负责 lane 读写、去重、队列隔离与 `resync_client`；`runtime.lua` 仅保留薄生命周期钩子）、`get_session_stats` 用量归一化与按需刷新、plan 模型与校验、plan doc Markdown 生成/原子写入与修订历史追踪、步骤执行记录与 Nudge 状态分流、结构化 patch 应用与 CAS、分步提交归属证明 |
 | comments | `fanout.lua` | 跨 workspace fan-out 三方映射、路径归一化、未提交隔离策略与审查闭环纯语义模块（经 `require("pide.comments").fanout` 暴露） |
 | review | `refs.lua` / `snapshot.lua` / `run_store.lua` / `run.lua` / `scope_ui.lua` / `subagent.lua` / `reviewer.lua` | ref↔ref diff 与 blob 只读 buffer、临时 `GIT_INDEX_FILE` 快照提交、`reviews.json` 持久化与 schema 校验、ReviewRun / Finding 生命周期与派发追溯、范围参数解析与选择浮窗、review finding 子代理任务包与派发入口、单 run Standards+Spec reviewer 编排 / 结构化输出解析 / finding 落评论与 blast radius（B2-8/B2-9，避免 `review/init.lua` 与 `run.lua` 过重） |
-| merge | `lineage.lua` / `sources.lua` / `execute.lua` / `wizard_sources.lua` / `wizard_compare.lua` | session JSONL 谱系解析、`MergeSourceRef` 与谱系分组、Common-prefix 物理 fork 落地与结构化 `merge_record` 构建、向导第 1 步来源/分支/截断/附件选择、第 2/3 步 Comparison First 与冲突提取 |
+| merge | `lineage.lua` / `sources.lua` / `execute.lua` / `wizard_sources.lua` / `wizard_compare.lua` / `handoff.lua` | session JSONL 谱系解析、`MergeSourceRef` 与谱系分组、Common-prefix 物理 fork 落地与结构化 `merge_record` 构建、向导第 1 步来源/分支/截断/附件选择、第 2/3 步 Comparison First 与冲突提取、Managed worktree 上下文交接与 side workspace 请求解析/fail-closed 授权 |
 | pr | `init.lua` / `preflight.lua` / `body.lua` / `preview.lua` / `gh.lua` | PR 编排；rank 50 封闭域，门面 `pide.pr`（见 D28） |
 | ui | `attachments.lua` / `subagent_create.lua` / `subagent_source.lua` / `shelf.lua` / `plan_view.lua` / `plan_dispatch.lua` | prompt 图片附件选择浮窗（B1-7）；统一「创建子代理任务」浮窗与来源上下文提取（供 comments / review / menus / tree / thread / plan 复用）；Queue ⇄ Background 双页 Shelf（从 `ui/nav.lua` 拆出，B3-6）；plan 可编辑视图（B3-0）与 Plan Review 文档加载入口（B3-1）；plan item 子代理任务包适配器与无阻塞步骤并行派发（B3-0d） |
 
@@ -630,6 +630,7 @@ pr.set_push_runner(fn)    -- 可注入 mock `git push` 执行器（nil 还原为
 | `:PidePrCreate` | B3-4 | PR 编排（preflight → 预览 → 授权 → `gh`） |
 | `:PideWorkspaceAttach` | B3-5 | External 接管已有 worktree |
 | `:PideWorkspaceRename` / `:PideWorkspaceArchive` / `:PideWorkspaceRestore` | B3-5 | Workspace 生命周期 |
+| `:PideWorktreeHandoff [branch]` | B3-5 | 从已有或合并 thread 创建 Managed worktree 并交接上下文 |
 | `:PideBackground` | B3-6 | 打开 Shelf 的 Background 页 |
 
 buffer-local 键（现有键位已核实，新增键均未占用）：
@@ -646,6 +647,22 @@ buffer-local 键（现有键位已核实，新增键均未占用）：
 | PR 预览浮窗 | — | `<C-x>d` 切换 `--draft`/`--ready`；`<C-x>m` 选择 workspace 图片媒体；`<C-CR>`/`<C-x><CR>`/`:PideSend` 打开显式授权确认；`<Esc>` 关闭 | B3-4 |
 
 除 `<leader>ap` 外不新增 leader 键；Comment Dock 仍只承载评论列表，子代理入口只打开浮窗。
+
+### 11. Worktree 上下文交接与 `pide-side-workspace-request` 协议（B3-5；D22）
+
+```lua
+merge.enable()                                   -- 订阅 thread.on_turn_complete（L4 组合根仅调 enable/reset）
+merge.reset()                                    -- 退订 on_turn_complete 并重置 merge wizard
+merge.build_handoff_package(source_thread_id, opts) -- → pkg|nil, err, plan_copy
+merge.format_handoff_context(pkg)                -- → Markdown 上下文文本
+merge.parse_side_workspace_request(text)         -- → req|nil（仅接受白名单字段，丢弃伪造的 authorized/requested_by）
+merge.handoff_to_worktree(opts, cb)              -- 创建 Managed worktree、执行 Thread、.pide/handoff.json 与 plan doc
+merge.request_side_workspace(opts, cb)           -- fail-closed 授权弹窗（默认 Cancel），批准后执行 handoff 并启动首轮
+```
+
+- **围栏块协议**：非中止助手轮次完成时（`turn_info.stop_reason ~= "aborted"`），`merge/handoff.lua` 扫描首个闭合的 ```` ```pide-side-workspace-request ```` 或 `~~~pide-side-workspace-request` 围栏块，支持 JSON 对象或 `key: value` / `key = value`（含缩进列表 `- ...`）载荷。
+- **白名单字段**：字符串 `name` / `branch` / `path` / `base_ref` / `reason` / `goal` / `summary` / `task` / `initial_prompt` / `title`；布尔 `start` / `open`；字符串列表 `assumptions` / `acceptance_criteria` / `done_criteria`；冲突列表 `unresolved_conflicts` / `conflicts`（至少包含 `branch` / `name` / `reason` / `goal` / `task` / `initial_prompt` / `summary` 之一才生效）。
+- **fail-closed 授权与错误提示**：解析器丢弃任何模型伪造的 `authorized` / `requested_by` 字段；回调固定以 `requested_by = "agent"`, `authorized = false` 调用 `merge.request_side_workspace`。授权确认默认停在 `Cancel / Deny (default)`，拒绝返回 `"side_workspace_denied"` 且零 worktree/workspace/thread 副作用；批准后同步 plan doc，按 `pkg.execution.plan_doc_path` 重新格式化 `handoff_context`，经 `thread.update_handoff` 持久化至 `threads.json` 与 `handoff.json` 并启动首轮执行，批准后执行失败经 `util.notify(..., vim.log.levels.WARN)` 提示用户。
 
 ### 本节未覆盖（由对应任务定稿并回写）
 

@@ -2053,6 +2053,43 @@ test("thread.respond_ui replies to blocking dialog requests and resumes the turn
   end)
 end)
 
+test(
+  "thread.update_handoff updates handoff fields, persists, and enforces writable workspace",
+  function()
+    with_workspace("th-update-handoff", function(ws)
+      local thread = require("pide.thread")
+      local th = assert(thread.create({ ws_id = ws.id, title = "HandoffTarget" }))
+
+      local pkg = { version = 1, execution = { plan_doc_path = ".pide/plans/" .. th.id .. ".md" } }
+      local updated, err = thread.update_handoff(th.id, {
+        handoff_context = "Synced context",
+        handoff_package = pkg,
+      })
+      assert(updated == th and err == nil)
+      assert(th.handoff_context == "Synced context" and th.handoff_injected == false)
+      assert(th.handoff_package.execution.plan_doc_path == ".pide/plans/" .. th.id .. ".md")
+
+      pkg.execution.plan_doc_path = "mutated-externally"
+      assert(th.handoff_package.execution.plan_doc_path == ".pide/plans/" .. th.id .. ".md")
+
+      local disk = assert(ws.store:read_json("threads.json"))
+      assert(disk.threads[1].handoff_context == "Synced context")
+      assert(
+        disk.threads[1].handoff_package.execution.plan_doc_path == ".pide/plans/" .. th.id .. ".md"
+      )
+
+      local miss, miss_err = thread.update_handoff("missing-thread", { handoff_context = "nope" })
+      assert(miss == nil and miss_err:find("unknown thread", 1, true))
+
+      ws.store.read_only = true
+      local ro_res, ro_err = thread.update_handoff(th.id, { handoff_context = "blocked" })
+      ws.store.read_only = false
+      assert(ro_res == nil and ro_err == "read_only")
+      assert(th.handoff_context == "Synced context")
+    end)
+  end
+)
+
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)
   if not ok then

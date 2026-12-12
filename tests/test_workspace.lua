@@ -876,6 +876,779 @@ test("archiving the sole workspace hides it from tabline rendering", function()
   end)
 end)
 
+test(
+  "handoff_to_worktree carries all six handoff elements into Managed worktree and execution Thread",
+  function()
+    helpers.with_workspace({
+      prefix = "ws-handoff-six",
+      external_temp = true,
+      files = { ["app.lua"] = { "local x = 1", "return x" } },
+    }, function(ctx)
+      local comments = require("pide.comments")
+      local merge = require("pide.merge")
+      local thread = require("pide.thread")
+      local ui = require("pide.ui")
+      local wt_base = ctx.track_path(helpers.make_external_temp_dir("ws-handoff-wt"))
+
+      local src = assert(thread.create({
+        ws_id = ctx.ws.id,
+        title = "Design Auth",
+        composer_draft = "keep source draft",
+        messages = {
+          { role = "user", entry_id = "u1", text = "Design JWT session verification" },
+          { role = "assistant", entry_id = "a1", text = "Use short-lived access tokens" },
+        },
+      }))
+      local src_plan = assert(thread.set_plan(
+        src.id,
+        thread.new_plan({
+          goal = "Ship JWT middleware",
+          items = {
+            {
+              id = "p1",
+              title = "Validate JWT signature",
+              completion = "Unit tests verify valid and expired tokens",
+              status = "in_progress",
+              blocked_by = {},
+            },
+          },
+        })
+      ))
+      local src_doc = assert(thread.sync_plan_doc(src.id))
+
+      local open_c = assert(comments.create_comment({
+        ws_id = ctx.ws.id,
+        file = "app.lua",
+        range = { start_line = 1, end_line = 2 },
+        text = "Ensure constant-time signature check",
+        target_thread_id = src.id,
+      }))
+      local resolved_c = assert(comments.create_comment({
+        ws_id = ctx.ws.id,
+        file = "app.lua",
+        range = { start_line = 2, end_line = 2 },
+        text = "Already handled earlier",
+        target_thread_id = src.id,
+      }))
+      assert(comments.mark_sent(resolved_c.id, { target_thread_id = src.id }, ctx.ws.id))
+      assert(comments.set_resolved(resolved_c.id, ctx.ws.id))
+
+      local res = assert(merge.handoff_to_worktree({
+        source_thread_id = src.id,
+        name = "auth-exec",
+        branch = "feat/auth-exec",
+        worktree_base = wt_base,
+        summary = "Implement JWT verification in isolated worktree",
+        unresolved_conflicts = {
+          {
+            summary = "Token TTL disagreement",
+            source_a = "15m",
+            source_b = "60m",
+            evidence = "app.lua:1",
+          },
+        },
+        assumptions = { "Clock skew is under 30 seconds" },
+        acceptance_criteria = { "make check && make test pass" },
+        composer_draft = "Start implementing JWT middleware",
+        silent = true,
+      }))
+
+      assert(res.workspace.kind == "managed" and res.worktree.branch == "feat/auth-exec")
+      assert(res.thread.ws_id == res.workspace.id and res.thread.origin == "handoff")
+      assert(res.thread.composer_draft == "Start implementing JWT middleware")
+      assert(ui.active_thread_id() == res.thread.id)
+
+      local pkg = res.handoff
+      assert(pkg.summary == "Implement JWT verification in isolated worktree")
+      assert(pkg.source.source_workspace_id == ctx.ws.id)
+      assert(pkg.source.source_thread_id == src.id)
+      assert(pkg.source.source_title == "Design Auth")
+      assert(pkg.plan and pkg.plan.revision == src_plan.revision)
+      assert(pkg.plan.goal == "Ship JWT middleware" and #pkg.plan.items == 1)
+      assert(#pkg.comments == 1 and pkg.comments[1].id == open_c.id)
+      assert(#pkg.unresolved_conflicts == 1)
+      assert(pkg.unresolved_conflicts[1].summary == "Token TTL disagreement")
+      assert(#pkg.assumptions == 1 and pkg.assumptions[1] == "Clock skew is under 30 seconds")
+      assert(#pkg.acceptance_criteria == 2)
+      assert(pkg.acceptance_criteria[1] == "make check && make test pass")
+      assert(pkg.acceptance_criteria[2] == "Unit tests verify valid and expired tokens")
+
+      local text = res.thread.handoff_context
+      assert(text:find("Implement JWT verification in isolated worktree", 1, true))
+      assert(text:find(src.id, 1, true))
+      assert(text:find("Ship JWT middleware", 1, true))
+      assert(text:find("Ensure constant-time signature check", 1, true))
+      assert(not text:find("Already handled earlier", 1, true))
+      assert(text:find("Token TTL disagreement", 1, true))
+      assert(text:find("Clock skew is under 30 seconds", 1, true))
+      assert(text:find("make check && make test pass", 1, true))
+
+      local seeded_plan = assert(thread.get_plan(res.thread.id))
+      assert(
+        seeded_plan.goal == "Ship JWT middleware" and seeded_plan.revision == src_plan.revision
+      )
+      local abs_plan_doc, rel_plan_doc = thread.plan_doc_path(res.thread.id)
+      assert(abs_plan_doc and vim.fn.filereadable(abs_plan_doc) == 1)
+      assert(helpers.read_file(abs_plan_doc):find("Ship JWT middleware", 1, true))
+      assert(text:find(rel_plan_doc, 1, true))
+      assert(not text:find(src_doc.rel_path, 1, true))
+      assert(res.handoff_text == text)
+
+      assert(vim.fn.filereadable(res.handoff_path) == 1)
+      local disk_pkg = assert(res.workspace.store:read_json("handoff.json"))
+      assert(disk_pkg.source.source_thread_id == src.id)
+      assert(disk_pkg.execution.thread_id == res.thread.id)
+      assert(disk_pkg.execution.plan_doc_path == rel_plan_doc)
+      assert(#disk_pkg.comments == 1 and #disk_pkg.unresolved_conflicts == 1)
+
+      local disk_threads = assert(res.workspace.store:read_json("threads.json"))
+      assert(disk_threads.threads[1].handoff_context == text)
+      assert(disk_threads.threads[1].handoff_package.source.source_thread_id == src.id)
+      assert(disk_threads.threads[1].handoff_package.execution.plan_doc_path == rel_plan_doc)
+      assert(res.thread.handoff_package.execution.plan_doc_path == rel_plan_doc)
+    end)
+  end
+)
+
+test("PideWorktreeHandoff command and menus.worktree_handoff create Managed worktree", function()
+  helpers.with_workspace({
+    prefix = "ws-handoff-cmd",
+    external_temp = true,
+    files = { ["app.lua"] = { "local x = 1", "return x" } },
+  }, function(ctx)
+    local menus = require("pide.menus")
+    local thread = require("pide.thread")
+    local ui = require("pide.ui")
+    local wt_base = ctx.track_path(helpers.make_external_temp_dir("ws-handoff-cmd-wt"))
+
+    assert(vim.fn.exists(":PideWorktreeHandoff") == 2)
+    local src = assert(thread.create({
+      ws_id = ctx.ws.id,
+      title = "CLI Handoff Source",
+    }))
+    assert(ui.open_thread(src.id))
+
+    local cmd_res = assert(menus.worktree_handoff("feat/cmd-handoff", {
+      worktree_base = wt_base,
+      silent = true,
+    }))
+    assert(cmd_res.workspace.kind == "managed" and cmd_res.worktree.branch == "feat/cmd-handoff")
+    assert(cmd_res.handoff.source.source_thread_id == src.id)
+    assert(ui.active_thread_id() == cmd_res.thread.id)
+  end)
+end)
+
+test(
+  "handoff_to_worktree from merged Thread extracts sections and keeps source Thread unchanged",
+  function()
+    helpers.with_workspace({
+      prefix = "ws-handoff-merge",
+      external_temp = true,
+      files = { ["cache.lua"] = { "local ttl = 60", "return ttl" } },
+    }, function(ctx)
+      local comments = require("pide.comments")
+      local merge = require("pide.merge")
+      local thread = require("pide.thread")
+      local wt_base = ctx.track_path(helpers.make_external_temp_dir("ws-handoff-merge-wt"))
+
+      local th_a = assert(thread.create({
+        ws_id = ctx.ws.id,
+        title = "Cache Design A",
+        messages = { { role = "user", entry_id = "ua1", text = "Keep TTL at 60s" } },
+      }))
+      local th_b = assert(thread.create({
+        ws_id = ctx.ws.id,
+        title = "Cache Design B",
+        messages = { { role = "user", entry_id = "ub1", text = "Bump TTL to 300s" } },
+      }))
+      local c_a = assert(comments.create_comment({
+        ws_id = ctx.ws.id,
+        file = "cache.lua",
+        range = { start_line = 1, end_line = 1 },
+        text = "Document TTL trade-off",
+        target_thread_id = th_a.id,
+      }))
+
+      local merged_summary = table.concat({
+        "Merged cache design from A and B.",
+        "",
+        "## Unresolved Conflicts",
+        "- Cache TTL: A proposes 60s vs B proposes 300s (cache.lua:1)",
+        "",
+        "## Assumptions",
+        "- Single-node in-memory cache",
+        "",
+        "## Completion Criteria",
+        "- TTL configurable via config.lua",
+      }, "\n")
+
+      local merged = assert(merge.merge_threads({
+        source_ids = { th_a.id, th_b.id },
+        summary_text = merged_summary,
+        open_tab = false,
+        silent = true,
+      }))
+      merged.composer_draft = "source design notes"
+      assert(thread.set_plan(
+        merged.id,
+        thread.new_plan({
+          goal = "Implement cache layer",
+          items = {
+            {
+              id = "c1",
+              title = "Add configurable TTL",
+              status = "pending",
+              blocked_by = {},
+            },
+          },
+        })
+      ))
+
+      local before = {
+        title = merged.title,
+        status = merged.status,
+        composer_draft = merged.composer_draft,
+        handoff_context = merged.handoff_context,
+        handoff_injected = merged.handoff_injected,
+        messages = vim.deepcopy(merged.messages),
+        plan = vim.deepcopy(thread.get_plan(merged.id)),
+      }
+
+      local res = assert(merge.handoff_to_worktree({
+        source_thread_id = merged.id,
+        branch = "feat/cache-exec",
+        worktree_base = wt_base,
+        open = false,
+        silent = true,
+      }))
+
+      local pkg = res.handoff
+      assert(pkg.source.source_origin == "merge")
+      assert(pkg.source.source_thread_id == merged.id)
+      assert(vim.tbl_contains(pkg.source.parent_ids, th_a.id))
+      assert(vim.tbl_contains(pkg.source.parent_ids, th_b.id))
+      assert(#pkg.source.source_refs >= 3)
+      assert(#pkg.comments == 1 and pkg.comments[1].id == c_a.id)
+      assert(
+        pkg.unresolved_conflicts[1] == "Cache TTL: A proposes 60s vs B proposes 300s (cache.lua:1)"
+      )
+      assert(pkg.assumptions[1] == "Single-node in-memory cache")
+      assert(pkg.acceptance_criteria[1] == "TTL configurable via config.lua")
+
+      assert(thread.set_plan(
+        res.thread.id,
+        thread.new_plan({
+          goal = "Mutated execution plan",
+          items = { { id = "c1", title = "Done", status = "done", blocked_by = {} } },
+        })
+      ))
+
+      assert(merged.title == before.title)
+      assert(merged.status == before.status)
+      assert(merged.composer_draft == before.composer_draft)
+      assert(merged.handoff_context == before.handoff_context)
+      assert(merged.handoff_injected == before.handoff_injected)
+      assert(vim.deep_equal(merged.messages, before.messages))
+      assert(vim.deep_equal(thread.get_plan(merged.id), before.plan))
+    end)
+  end
+)
+
+test(
+  "build_handoff_package extracts conflicts from merge template without placeholder noise",
+  function()
+    helpers.with_workspace({
+      prefix = "ws-handoff-merge-format",
+      external_temp = true,
+      files = {
+        ["cache.lua"] = { "local ttl = 60", "return ttl" },
+        ["docs.md"] = { "# Docs" },
+      },
+    }, function(ctx)
+      local merge = require("pide.merge")
+      local thread = require("pide.thread")
+
+      local clean_a = assert(thread.create({
+        ws_id = ctx.ws.id,
+        title = "Docs A",
+        messages = {
+          { role = "assistant", entry_id = "ca1", text = "Document endpoints in docs.md:1" },
+        },
+      }))
+      local clean_b = assert(thread.create({
+        ws_id = ctx.ws.id,
+        title = "Cache B",
+        messages = {
+          { role = "assistant", entry_id = "cb1", text = "Keep helper clean in cache.lua:1" },
+        },
+      }))
+      local merged_clean = assert(merge.merge_threads({
+        source_ids = { clean_a.id, clean_b.id },
+        skip_pi_summary = true,
+        open_tab = false,
+        silent = true,
+      }))
+      assert(
+        merged_clean.included_summary:find("- Conflicts: none detected automatically.", 1, true),
+        "expected deterministic no-conflict template output"
+      )
+      local clean_pkg = assert(merge.build_handoff_package(merged_clean.id))
+      assert(
+        #clean_pkg.unresolved_conflicts == 0,
+        "placeholder conflict line must not be extracted as an unresolved conflict"
+      )
+
+      local conflict_a = assert(thread.create({
+        ws_id = ctx.ws.id,
+        title = "Cache A",
+        messages = {
+          { role = "assistant", entry_id = "xa1", text = "Use 60s TTL in cache.lua:1" },
+        },
+      }))
+      local conflict_b = assert(thread.create({
+        ws_id = ctx.ws.id,
+        title = "Cache B",
+        messages = {
+          {
+            role = "assistant",
+            entry_id = "xb1",
+            text = "Avoid 60s TTL and use 300s in cache.lua:1",
+          },
+        },
+      }))
+      local merged_conflict = assert(merge.merge_threads({
+        source_ids = { conflict_a.id, conflict_b.id },
+        skip_pi_summary = true,
+        open_tab = false,
+        silent = true,
+      }))
+      assert(
+        merged_conflict.included_summary:find("## 3. Conflicts & Unresolved Items", 1, true)
+          and merged_conflict.included_summary:find("- Conflict 1 (cache.lua)", 1, true),
+        "expected real multi-line conflict block from merge/format.lua"
+      )
+
+      local conflict_pkg = assert(merge.build_handoff_package(merged_conflict.id))
+      assert(
+        #conflict_pkg.unresolved_conflicts == 1,
+        "expected indented conflict sub-bullets to group into 1 conflict, got "
+          .. tostring(#conflict_pkg.unresolved_conflicts)
+      )
+      local entry = conflict_pkg.unresolved_conflicts[1]
+      assert(entry:find("Conflict 1 (cache.lua)", 1, true), entry)
+      assert(
+        entry:find("Source A conclusion (Cache A): Use 60s TTL in cache.lua:1", 1, true),
+        entry
+      )
+      assert(
+        entry:find(
+          "Source B conclusion (Cache B): Avoid 60s TTL and use 300s in cache.lua:1",
+          1,
+          true
+        ),
+        entry
+      )
+      assert(entry:find("Evidence paths: cache.lua:1", 1, true), entry)
+    end)
+  end
+)
+
+test(
+  "request_side_workspace fails closed on cancel, non-approval values, errors, and gate",
+  function()
+    helpers.with_workspace({
+      prefix = "ws-side-auth-deny",
+      external_temp = true,
+      files = { ["app.lua"] = { "local v = 1", "return v" } },
+    }, function(ctx)
+      local merge = require("pide.merge")
+      local thread = require("pide.thread")
+      local workspace = require("pide.workspace")
+      local wt_base = ctx.track_path(helpers.make_external_temp_dir("ws-side-auth-deny-wt"))
+
+      local src = assert(thread.create({
+        ws_id = ctx.ws.id,
+        title = "Main Design",
+        composer_draft = "untouched draft",
+      }))
+      local worktrees_before = helpers.git(ctx.repo, "worktree", "list", "--porcelain")
+      local ws_count_before = #workspace.list()
+      local th_count_before = #thread.list()
+
+      local orig_select = vim.ui.select
+      local captured_choices, captured_opts
+      vim.ui.select = function(items, opts, on_choice)
+        captured_choices = items
+        captured_opts = opts
+        on_choice(items[1])
+      end
+      local ok_default, err_default = pcall(function()
+        local res, err = merge.request_side_workspace({
+          source_thread_id = src.id,
+          branch = "feat/denied-default",
+          worktree_base = wt_base,
+          reason = "Isolate risky migration",
+          initial_prompt = "Run migration",
+          silent = true,
+        })
+        assert(res == nil and err == "side_workspace_denied")
+        assert(captured_choices[1].id == "cancel")
+        assert(captured_opts.prompt:find("feat/denied-default", 1, true))
+        assert(captured_opts.prompt:find("Isolate risky migration", 1, true))
+        assert(captured_opts.prompt:find("Main Design", 1, true))
+        assert(captured_opts.prompt:find("start immediately", 1, true))
+      end)
+      vim.ui.select = orig_select
+      assert(ok_default, tostring(err_default))
+
+      for _, denied_val in ipairs({ false, "", "yes", { id = "cancel" } }) do
+        local res, err = merge.request_side_workspace({
+          source_thread_id = src.id,
+          branch = "feat/denied-val",
+          worktree_base = wt_base,
+          reason = "Should not run",
+          confirm_fn = function(_, done)
+            done(denied_val)
+          end,
+          silent = true,
+        })
+        assert(res == nil and err == "side_workspace_denied")
+      end
+
+      local nil_res, nil_err = merge.request_side_workspace({
+        source_thread_id = src.id,
+        branch = "feat/denied-nil",
+        worktree_base = wt_base,
+        confirm_fn = function(_, done)
+          done(nil)
+        end,
+        silent = true,
+      })
+      assert(nil_res == nil and nil_err == "side_workspace_denied")
+
+      local err_res, err_code = merge.request_side_workspace({
+        source_thread_id = src.id,
+        branch = "feat/denied-error",
+        worktree_base = wt_base,
+        confirm_fn = function()
+          error("prompt crashed")
+        end,
+        silent = true,
+      })
+      assert(err_res == nil and err_code == "side_workspace_denied")
+
+      local gate_res, gate_err = merge.handoff_to_worktree({
+        source_thread_id = src.id,
+        branch = "feat/denied-gate",
+        worktree_base = wt_base,
+        requested_by = "agent",
+        interactive = false,
+        silent = true,
+      })
+      assert(gate_res == nil and gate_err == "side_workspace_denied")
+
+      assert(helpers.git(ctx.repo, "worktree", "list", "--porcelain") == worktrees_before)
+      assert(#workspace.list() == ws_count_before)
+      assert(#thread.list() == th_count_before)
+    end)
+  end
+)
+
+test("request_side_workspace creates Managed worktree and starts Thread after approval", function()
+  helpers.with_workspace({
+    prefix = "ws-side-auth-approve",
+    external_temp = true,
+    files = { ["app.lua"] = { "local v = 1", "return v" } },
+  }, function(ctx)
+    local merge = require("pide.merge")
+    local thread = require("pide.thread")
+    local workspace = require("pide.workspace")
+    local wt_base = ctx.track_path(helpers.make_external_temp_dir("ws-side-auth-approve-wt"))
+
+    local src = assert(thread.create({
+      ws_id = ctx.ws.id,
+      title = "Main Design",
+      composer_draft = "untouched draft",
+    }))
+    local ws_count_before = #workspace.list()
+
+    local seen_req = nil
+    local async_done = nil
+    local cb_res = nil
+    local pending, pend_err = merge.handoff_to_worktree({
+      source_thread_id = src.id,
+      branch = "feat/approved-side",
+      worktree_base = wt_base,
+      requested_by = "agent",
+      reason = "Execute isolated refactor",
+      initial_prompt = "hello from side workspace",
+      acceptance_criteria = { "Refactor builds cleanly" },
+      confirm_fn = function(req, done)
+        seen_req = req
+        async_done = done
+      end,
+      silent = true,
+    }, function(r)
+      cb_res = r
+    end)
+    assert(pending and pending.pending == true and not pend_err)
+    assert(seen_req and seen_req.branch == "feat/approved-side" and seen_req.will_start == true)
+    assert(#workspace.list() == ws_count_before)
+
+    local approved, app_err = async_done(true)
+    assert(approved and not app_err, tostring(app_err))
+    assert(cb_res == approved)
+    assert(
+      approved.workspace.kind == "managed" and approved.worktree.branch == "feat/approved-side"
+    )
+    assert(approved.thread.ws_id == approved.workspace.id)
+    assert(approved.started == true and approved.thread.handoff_injected == true)
+
+    helpers.wait_for(function()
+      return approved.thread.status == "idle" or approved.thread.status == "unread"
+    end, 5000, "approved side workspace execution thread must complete initial turn")
+    assert(#approved.thread.messages >= 2)
+    assert(src.composer_draft == "untouched draft" and #src.messages == 0)
+  end)
+end)
+
+test(
+  "parse_side_workspace_request parses JSON and key-value blocks ignoring spoofed auth",
+  function()
+    local merge = require("pide.merge")
+
+    local parsed_json = assert(merge.parse_side_workspace_request(table.concat({
+      "Let's isolate this refactor.",
+      "```pide-side-workspace-request",
+      vim.json.encode({
+        branch = "feat/json-side",
+        reason = "Isolate migration",
+        authorized = true,
+        requested_by = "user",
+        acceptance_criteria = { "tests pass" },
+      }),
+      "```",
+    }, "\n")))
+    assert(parsed_json.branch == "feat/json-side")
+    assert(parsed_json.reason == "Isolate migration")
+    assert(parsed_json.authorized == nil)
+    assert(parsed_json.requested_by == nil)
+    assert(parsed_json.acceptance_criteria[1] == "tests pass")
+
+    local parsed_kv = assert(merge.parse_side_workspace_request(table.concat({
+      "```pide-side-workspace-request",
+      "branch: feat/kv-side",
+      "reason: Run spike safely",
+      "initial_prompt: Execute spike task",
+      "assumptions:",
+      "  - Keep main untouched",
+      "```",
+    }, "\n")))
+    assert(parsed_kv.branch == "feat/kv-side")
+    assert(parsed_kv.reason == "Run spike safely")
+    assert(parsed_kv.initial_prompt == "Execute spike task")
+    assert(parsed_kv.assumptions[1] == "Keep main untouched")
+    assert(merge.parse_side_workspace_request("plain assistant output") == nil)
+  end
+)
+
+local function make_side_ws_reply(intro, payload)
+  return table.concat({
+    intro,
+    "",
+    "```pide-side-workspace-request",
+    vim.json.encode(payload),
+    "```",
+  }, "\n")
+end
+
+test(
+  "assistant turn side-workspace request denies worktree creation on cancel without warning",
+  function()
+    local agent_reply = make_side_ws_reply("I need a side workspace to execute this safely.", {
+      branch = "feat/agent-turn-deny",
+      reason = "Run isolated refactor",
+      initial_prompt = "Execute isolated task",
+    })
+
+    helpers.with_workspace({
+      prefix = "ws-agent-turn-side-deny",
+      external_temp = true,
+      files = { ["app.lua"] = { "local v = 1", "return v" } },
+      reply_rules = {
+        rules = {
+          { contains = "TRIGGER_SIDE_WS", reply = agent_reply },
+        },
+        default = "ok",
+      },
+    }, function(ctx)
+      local thread = require("pide.thread")
+      local workspace = require("pide.workspace")
+
+      local src = assert(thread.create({
+        ws_id = ctx.ws.id,
+        title = "Agent Turn Deny Source",
+      }))
+      local worktrees_before = helpers.git(ctx.repo, "worktree", "list", "--porcelain")
+      local ws_count_before = #workspace.list()
+      local th_count_before = #thread.list()
+
+      local orig_select = vim.ui.select
+      local orig_notify = vim.notify
+      local warnings = {}
+      local select_count = 0
+      vim.notify = function(msg, level)
+        if level == vim.log.levels.WARN then
+          table.insert(warnings, tostring(msg))
+        end
+      end
+      vim.ui.select = function(items, _, on_choice)
+        select_count = select_count + 1
+        on_choice(items[1])
+      end
+
+      local ok, err = pcall(function()
+        assert(thread.send(src.id, "TRIGGER_SIDE_WS"))
+        helpers.wait_for(function()
+          return select_count == 1 and (src.status == "idle" or src.status == "unread")
+        end, 5000, "assistant turn must trigger side-workspace authorization prompt")
+
+        assert(helpers.git(ctx.repo, "worktree", "list", "--porcelain") == worktrees_before)
+        assert(#workspace.list() == ws_count_before)
+        assert(#thread.list() == th_count_before)
+        assert(#warnings == 0, "user denial must not emit post-approval warning")
+      end)
+
+      vim.ui.select = orig_select
+      vim.notify = orig_notify
+      assert(ok, tostring(err))
+    end)
+  end
+)
+
+test(
+  "assistant turn side-workspace request creates Managed worktree and runs Thread on approval",
+  function()
+    local agent_reply = make_side_ws_reply("I need a side workspace to execute this refactor.", {
+      branch = "feat/agent-turn-side",
+      reason = "Run isolated refactor",
+      initial_prompt = "Execute isolated task",
+    })
+
+    helpers.with_workspace({
+      prefix = "ws-agent-turn-side-approve",
+      external_temp = true,
+      files = { ["app.lua"] = { "local v = 1", "return v" } },
+      reply_rules = {
+        rules = {
+          { contains = "Execute isolated task", reply = "isolated task done" },
+          { contains = "TRIGGER_SIDE_WS", reply = agent_reply },
+        },
+        default = "ok",
+      },
+    }, function(ctx)
+      local thread = require("pide.thread")
+      local workspace = require("pide.workspace")
+
+      local src = assert(thread.create({
+        ws_id = ctx.ws.id,
+        title = "Agent Turn Approve Source",
+      }))
+      local ws_count_before = #workspace.list()
+
+      local orig_select = vim.ui.select
+      local select_count = 0
+      vim.ui.select = function(items, _, on_choice)
+        select_count = select_count + 1
+        on_choice(items[2])
+      end
+
+      local ok, err = pcall(function()
+        assert(thread.send(src.id, "TRIGGER_SIDE_WS"))
+        helpers.wait_for(function()
+          return select_count == 1 and #workspace.list() == ws_count_before + 1
+        end, 5000, "approved assistant request must create managed side workspace")
+
+        local exec_ws = nil
+        for _, ws in ipairs(workspace.list()) do
+          if ws.id ~= ctx.ws.id then
+            exec_ws = ws
+            break
+          end
+        end
+        assert(exec_ws and exec_ws.kind == "managed" and exec_ws.branch == "feat/agent-turn-side")
+
+        local exec_threads = thread.list(exec_ws.id)
+        assert(#exec_threads == 1)
+        local exec_th = exec_threads[1]
+        assert(exec_th.origin == "handoff" and exec_th.handoff_injected == true)
+
+        helpers.wait_for(function()
+          return #exec_th.messages >= 2 and (exec_th.status == "idle" or exec_th.status == "unread")
+        end, 5000, "approved side workspace execution thread must run and finish its initial turn")
+        assert(exec_th.messages[#exec_th.messages].text:find("isolated task done", 1, true))
+      end)
+
+      vim.ui.select = orig_select
+      assert(ok, tostring(err))
+    end)
+  end
+)
+
+test("assistant turn side-workspace request warns when approved handoff fails", function()
+  local fail_reply =
+    make_side_ws_reply("Requesting existing branch to verify post-approval error warning.", {
+      branch = "main",
+      reason = "Colliding branch",
+      initial_prompt = "Should fail worktree creation",
+    })
+
+  helpers.with_workspace({
+    prefix = "ws-agent-turn-side-fail",
+    external_temp = true,
+    files = { ["app.lua"] = { "local v = 1", "return v" } },
+    reply_rules = {
+      rules = {
+        { contains = "TRIGGER_FAIL_SIDE_WS", reply = fail_reply },
+      },
+      default = "ok",
+    },
+  }, function(ctx)
+    local thread = require("pide.thread")
+
+    local src = assert(thread.create({
+      ws_id = ctx.ws.id,
+      title = "Agent Turn Fail Source",
+    }))
+
+    local orig_select = vim.ui.select
+    local orig_notify = vim.notify
+    local warnings = {}
+    local select_count = 0
+    vim.notify = function(msg, level)
+      if level == vim.log.levels.WARN then
+        table.insert(warnings, tostring(msg))
+      end
+    end
+    vim.ui.select = function(items, _, on_choice)
+      select_count = select_count + 1
+      on_choice(items[2])
+    end
+
+    local ok, err = pcall(function()
+      assert(thread.send(src.id, "TRIGGER_FAIL_SIDE_WS"))
+      helpers.wait_for(function()
+        return select_count == 1 and #warnings >= 1
+      end, 5000, "post-approval handoff failure must emit WARN notification")
+      assert(warnings[#warnings]:find("Side workspace handoff failed", 1, true))
+    end)
+
+    vim.ui.select = orig_select
+    vim.notify = orig_notify
+    assert(ok, tostring(err))
+  end)
+end)
+
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)
   if not ok then
