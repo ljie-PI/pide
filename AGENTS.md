@@ -2,8 +2,8 @@
 
 `lua/pide/` is an acyclic DAG enforced by `tests/smoke.lua` (`tests/arch_guard.lua`):
 
-- **Layers (higher depends only on lower)**: `L0` (`config`, `lifecycle`, `process`, `transport_pi`, `util`) < `L1` (`workspace/` < `background/` < `subagents/` < `thread/`) < `L2` (`ui/` < `comments/`) < `L3` (`review/` ∥ `merge/`, no mutual dependency) < `L4` (`plugin/pide.lua`, `init`, `keys`, `menus`, `health`).
-- **Closed domains**: `workspace/`, `background/`, `subagents/`, `thread/`, `ui/`, `comments/`, `review/`, `merge/` expose public APIs only via `<domain>/init.lua`; submodules never `require` their own `<domain>/init.lua` and contain no intra-domain cycles.
+- **Layers (higher depends only on lower)**: `L0` (`config`, `lifecycle`, `process`, `transport_pi`, `util`) < `L1` (`workspace/` < `background/` < `subagents/` < `thread/`) < `L2` (`ui/` < `comments/`) < `L3` (`review/` ∥ `merge/`, no mutual dependency) < `L4` (`pr/` ∥ `plugin/pide.lua`, `init`, `keys`, `menus`, `health`; `L4` entry points call only `pide.pr`, and `pr/` cannot depend on `L4`).
+- **Closed domains**: `workspace/`, `background/`, `subagents/`, `thread/`, `ui/`, `comments/`, `review/`, `merge/`, `pr/` expose public APIs only via `<domain>/init.lua`; submodules never `require` their own `<domain>/init.lua` and contain no intra-domain cycles.
 - **Composition root**: `lua/pide/init.lua` registers lifecycle hooks and injects cross-domain callbacks.
 - **Shared primitives**: L0 `util` hosts the emitter, disposables, cross-platform path and small UI-neutral helpers; L2 `ui` hosts `panel` (dock lifecycle, scratch buffers, buffer keymaps) and `list` (sparse-row navigation, index selection, range highlight) primitives consumed by `ui/`, `comments/`, `review/` and `merge/`.
 

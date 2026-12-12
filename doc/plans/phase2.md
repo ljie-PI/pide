@@ -492,12 +492,21 @@ Nudge 触发条件与分流规则（定稿：B3-2）：
 ### 9. `pide.pr` 门面（rank 50；L4 入口只调门面）
 
 ```lua
-pr.preflight(ws_id)      -- → { ok: boolean, blockers: string[], base_ref?: string, head_ref?: string, upstream?: string }
-pr.compose(ws_id, opts)  -- opts: { base_ref, head_ref, media?: string[] } → { title, body, evidence = string[] }|nil, err（复用 run_ephemeral）
-pr.submit(ws_id, opts)   -- opts: { title, body, draft?: boolean, authorized: boolean } → { url?: string, compare_url?: string, error?: string }
+pr.preflight(ws_id, opts) -- opts?: { base_ref?: string } → { ok, blockers, warnings, base_ref, head_ref, branch, upstream, dirty, unpushed, has_conflicts, ahead, behind, repo? }
+pr.compose(ws_id, opts)   -- opts: { base_ref?, head_ref?, media?: string[], extra_evidence?: string|string[], ephemeral_runner?: fun(opts): table } → { title, body, evidence = string[], source, fallback, fallback_reason?, template_path?, base_ref, head_ref, changed_files, media }|nil, err（复用 run_ephemeral）
+pr.submit(ws_id, opts)    -- opts: { title, body, draft?: boolean, authorized: boolean } → { url?: string, compare_url?: string, error?: string }
+pr.create(opts)           -- L4 入口（:PidePrCreate 与 ⋯ 菜单「Create PR」）；preflight → compose
+pr.set_gh_runner(fn)      -- 可注入 mock `gh` 执行器（nil 还原为默认 `pide.process` 路径）
 ```
 
-`pr.submit` 在 `authorized ~= true` 时直接拒绝、不执行 push（授权交互形式定稿：B3-4）。preflight 判定项、PR 模板查找顺序与 body 各段输入来源定稿：B3-4。
+- **preflight 判定项（已定稿）**：
+  - **Blockers（任一命中即 `ok = false`）**：`no_workspace`（无活跃 workspace）、`not_git_repo`（非 git 工作区）、`no_head_commit`（无 HEAD 提交）、`detached_head`（HEAD 游离）、`dirty_tree`（`git status --porcelain` 非空）、`missing_base_ref`（无法解析基准引用）、`no_commits_ahead`（`base_ref..HEAD` 提交数为 0）、`base_conflict`（`git merge-tree` 检测到与 `base_ref` 冲突）、`gh_unavailable`（未找到 `gh` CLI）、`gh_auth`（`gh auth status` 失败）、`gh_repo`（`gh repo view` 失败）。
+  - **Warnings（提示但不阻塞）**：`no_upstream`（分支无 `@{u}`，置 `upstream = nil, unpushed = true`）、`unpushed_commits`（相对 `@{u}` 有未推送提交，置 `unpushed = true`）、`base_behind`（`behind > 0` 但无合并冲突）。
+  - **`base_ref` 默认解析顺序**：显式 `opts.base_ref` → `gh repo view` 返回的 `defaultBranchRef`（优先 `origin/<branch>`，否则 `<branch>`）→ `refs/remotes/origin/HEAD` → `origin/main` / `origin/master` / `main` / `master` → `ws.base_ref`。
+- **PR 模板查找顺序与 body 合成（已定稿）**：
+  - 模板按固定顺序查找首个可读非空文件：`.github/pull_request_template.md` → `.github/PULL_REQUEST_TEMPLATE.md` → `docs/pull_request_template.md` → `PULL_REQUEST_TEMPLATE.md`。
+  - 证据收集优先通过 `review.resolve_scope` 解析 `merge_base` 范围（解析失败时回退为 `"refs"` 范围，取 `scope.base_ref..scope.head_ref` 真实变更，结合 `review.discover_ref_changes`、`git diff --stat`、`git log`、可选 `extra_evidence` 与 plan 验证记录）；通过 `thread.run_ephemeral` 合成，失败时回退确定性结构化模板（包含 `Summary` / `Changes` / `Testing` / `Merge Danger`）；`media` 归一化为仓库内相对路径，**仅在 `media` 非空时包含 `UI Media` 段，空则省略**。
+- `pr.submit` 在 `authorized ~= true` 时直接拒绝（返回 `{ error = "pr_submit_unauthorized" }`）、不执行 push；授权交互与实际 push/`gh pr create`/compare URL 兜底由 B3-4b 交付。
 
 ### 10. Ex 命令与 buffer-local 键位
 
@@ -530,7 +539,7 @@ buffer-local 键（现有键位已核实，新增键均未占用）：
 
 ### 本节未覆盖（由对应任务定稿并回写）
 
-`start_token` 取值来源（B2-4）、`foreground` 语义（B2-7）、reviewer 输出通道与 `severity` 取值（B2-8）、uncommitted 快照 ID 生成（B2-8）、预算默认值与 `partial` 原因枚举（B2-2）、超 `max_concurrency` 的排队策略（B2-5）、日志上限与轮转（B3-6）、用户编辑与外部变化的检测手段（B3-3）、PR preflight 判定项与授权交互（B3-4）。
+`start_token` 取值来源（B2-4）、`foreground` 语义（B2-7）、reviewer 输出通道与 `severity` 取值（B2-8）、uncommitted 快照 ID 生成（B2-8）、预算默认值与 `partial` 原因枚举（B2-2）、超 `max_concurrency` 的排队策略（B2-5）、日志上限与轮转（B3-6）、用户编辑与外部变化的检测手段（B3-3）、PR 授权交互与提交/兜底（B3-4b）。
 
 ## 状态、所有权、并发、失败与恢复语义
 

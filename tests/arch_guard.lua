@@ -10,6 +10,7 @@ local DOMAINS = {
   "comments",
   "review",
   "merge",
+  "pr",
 }
 
 local ALLOWED_VLUA_FACADES = {
@@ -65,6 +66,7 @@ local KNOWN_MODULES = {
   ["pide.comments"] = entry("comments", "init"),
   ["pide.review"] = entry("review", "init"),
   ["pide.merge"] = entry("merge", "init"),
+  ["pide.pr"] = entry("pr", "init"),
 }
 
 local function set_of(list)
@@ -675,7 +677,7 @@ function M.run_self_tests()
       and DOMAIN_RANK.pr == DOMAIN_RANK.L4,
     "DOMAIN_RANK must preserve the Phase 2 layer ordering"
   )
-  for _, domain in ipairs({ "background", "subagents" }) do
+  for _, domain in ipairs({ "background", "subagents", "pr" }) do
     assert(DOMAIN_SET[domain], domain .. " must be registered in DOMAINS")
     local internal = classify_module("pide." .. domain .. ".sub")
     assert(
@@ -683,11 +685,46 @@ function M.run_self_tests()
       "registered domain " .. domain .. " must classify internal modules"
     )
   end
-  assert(not DOMAIN_SET["pr"], "pr must not be registered in DOMAINS yet")
+
+  local r_pr_ok = check_snapshot({
+    ["lua/pide/init.lua"] = 'local pr = require("pide.pr")\n',
+    ["lua/pide/menus.lua"] = 'local pr = require("pide.pr")\n',
+    ["plugin/pide.lua"] = 'local pr = require("pide.pr")\n',
+    ["lua/pide/pr/init.lua"] = 'local r = require("pide.review")\n'
+      .. 'local m = require("pide.merge")\n'
+      .. 'local b = require("pide.pr.body")\n',
+    ["lua/pide/pr/body.lua"] = 'local r = require("pide.review")\n'
+      .. 'local t = require("pide.thread")\n',
+  }, partial)
   assert(
-    classify_module("pide.pr.sub") == nil,
-    "unregistered domain pr must not classify internal modules"
+    #r_pr_ok == 0,
+    "L4 must be allowed to require pide.pr and pr must be allowed to require review/merge"
   )
+
+  local r_pr_l4_internal = check_snapshot({
+    ["lua/pide/menus.lua"] = 'local gh = require("pide.pr.gh")\n',
+    ["plugin/pide.lua"] = 'local pf = require("pide.pr.preflight")\n',
+    ["tests/test_pr.lua"] = 'local gh = require("pide.pr.gh")\n',
+  }, partial)
+  assert(
+    #r_pr_l4_internal == 3,
+    "rule2 must block L4 and test penetration into closed pr internals"
+  )
+
+  local r_pr_to_l4 = check_snapshot({
+    ["lua/pide/pr/init.lua"] = 'local p = require("pide")\n'
+      .. 'local m = require("pide.menus")\n'
+      .. 'local k = require("pide.keys")\n'
+      .. 'local h = require("pide.health")\n',
+    ["lua/pide/pr/preflight.lua"] = 'local m = require("pide.menus")\n',
+  }, partial)
+  assert(#r_pr_to_l4 == 5, "rule1 must block pr domain from requiring any L4 module")
+
+  local r_pr_reverse = check_snapshot({
+    ["lua/pide/review/init.lua"] = 'local pr = require("pide.pr")\n',
+    ["lua/pide/merge/init.lua"] = 'local pr = require("pide.pr")\n',
+  }, partial)
+  assert(#r_pr_reverse == 2, "rule3 must block review and merge from requiring pide.pr")
 
   local r3_b2_errs = check_snapshot({
     ["lua/pide/background/init.lua"] = 'local t = require("pide.thread")\n'

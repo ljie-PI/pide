@@ -739,6 +739,7 @@ test("pide lifecycle registers and resets domains in D28 dependency order", func
     "comments",
     "review",
     "merge",
+    "pr",
     "menus",
     "keys",
   }
@@ -760,7 +761,7 @@ test("pide lifecycle registers and resets domains in D28 dependency order", func
 
   assert(
     table.concat(reset_order, ",")
-      == "keys,menus,merge,review,comments,ui,thread,subagents,background,workspace",
+      == "keys,menus,pr,merge,review,comments,ui,thread,subagents,background,workspace",
     "unexpected reset order: " .. table.concat(reset_order, ",")
   )
 end)

@@ -83,6 +83,10 @@ COMMANDS                                                      *pide-commands*
 :PidePlan                                                         *:PidePlan*
     Open the editable Plan view (`pide://plan/<id>`) for the active Thread.
 
+:PidePrCreate [base_ref]                                      *:PidePrCreate*
+    Run PR preflight checks and compose a PR title and body draft for the
+    active Workspace (also available via the Thread Actions `⋯` menu).
+
 :PideTabNext                                                   *:PideTabNext*
     Switch to the next peer tab in the current Workspace.
 
