@@ -271,6 +271,8 @@ local function prepare_editor_spec(opts)
     side = side,
     source_type = source_type,
     base_ref = opts.base_ref or (buf_ctx and buf_ctx.base_ref),
+    target_ref = opts.target_ref or (buf_ctx and buf_ctx.target_ref),
+    head_ref = opts.head_ref or (buf_ctx and buf_ctx.head_ref),
     start_line = start_line,
     end_line = end_line,
     title = string.format("New Comment · %s", loc),
@@ -396,6 +398,8 @@ function M.open_editor(opts)
         source_type = spec.source_type,
         side = spec.side,
         base_ref = spec.base_ref,
+        target_ref = spec.target_ref,
+        head_ref = spec.head_ref,
       })
     elseif spec.mode == "edit_draft" then
       saved, err = comment_state.edit_draft(spec.comment.id, text, spec.ws_id)
@@ -484,10 +488,15 @@ function M.open_at_cursor(ctx)
     start_line, end_line = end_line, start_line
   end
 
+  local find_opts = {
+    side = buf_ctx.side,
+    match_target_ref = buf_ctx.side == "modified",
+    target_ref = buf_ctx.target_ref,
+  }
   local existing
   if ctx.visual == true and start_line ~= end_line then
     local _, matches =
-      comment_state.find_at_line(buf_ctx.ws.id, buf_ctx.file, start_line, { side = buf_ctx.side })
+      comment_state.find_at_line(buf_ctx.ws.id, buf_ctx.file, start_line, find_opts)
     for _, c in ipairs(matches) do
       if c.range.start_line == start_line and c.range.end_line == end_line then
         if
@@ -498,8 +507,7 @@ function M.open_at_cursor(ctx)
       end
     end
   else
-    existing =
-      comment_state.find_at_line(buf_ctx.ws.id, buf_ctx.file, start_line, { side = buf_ctx.side })
+    existing = comment_state.find_at_line(buf_ctx.ws.id, buf_ctx.file, start_line, find_opts)
   end
 
   if not existing then
@@ -512,6 +520,8 @@ function M.open_at_cursor(ctx)
       side = buf_ctx.side,
       source_type = buf_ctx.source_type,
       base_ref = buf_ctx.base_ref,
+      target_ref = buf_ctx.target_ref,
+      head_ref = buf_ctx.head_ref,
       origin_win = origin_win,
     })
   end

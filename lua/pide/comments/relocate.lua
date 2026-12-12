@@ -161,7 +161,7 @@ end
 
 ---@param c PideComment
 ---@param current_lines_or_nil string[]|nil
----@param opts? { base_unreadable?: boolean }
+---@param opts? { base_unreadable?: boolean, target_unreadable?: boolean }
 ---@return PideRelocationResult
 function M.relocate_comment(c, current_lines_or_nil, opts)
   opts = opts or {}
@@ -169,10 +169,21 @@ function M.relocate_comment(c, current_lines_or_nil, opts)
     return make_result(c, c.range, c.anchor, c.basis)
   end
 
-  -- `side == "base"` comments anchor to fixed commit SHA `base_ref` and never drift with worktree.
+  -- Fixed commit SHA anchors (`side == "base"` with `base_ref`, or `target_ref ~= nil` on
+  -- Modified side) never drift with live worktree edits.
   if c.side == "base" then
     local missing_ref = type(c.base_ref) ~= "string" or c.base_ref == "" or c.base_ref == "HEAD"
     if missing_ref or opts.base_unreadable == true then
+      return make_result(c, c.range, "outdated", c.basis)
+    end
+    return make_result(c, c.range, "anchored", c.basis)
+  end
+
+  if c.target_ref ~= nil then
+    local missing_ref = type(c.target_ref) ~= "string"
+      or c.target_ref == ""
+      or c.target_ref == "HEAD"
+    if missing_ref or opts.target_unreadable == true then
       return make_result(c, c.range, "outdated", c.basis)
     end
     return make_result(c, c.range, "anchored", c.basis)
@@ -248,7 +259,7 @@ local function collect_file_patches(ws, rel, id_set, base_cache, patches, result
   for _, c in ipairs(list) do
     if not id_set or id_set[c.id] then
       table.insert(targets, c)
-      if c.side ~= "base" then
+      if c.side ~= "base" and c.target_ref == nil then
         need_worktree_lines = true
       end
     end
@@ -263,6 +274,9 @@ local function collect_file_patches(ws, rel, id_set, base_cache, patches, result
     if c.side == "base" then
       local readable = is_base_ref_readable(ws, c.base_ref, base_cache)
       res = M.relocate_comment(c, nil, { base_unreadable = not readable })
+    elseif c.target_ref ~= nil then
+      local readable = is_base_ref_readable(ws, c.target_ref, base_cache)
+      res = M.relocate_comment(c, nil, { target_unreadable = not readable })
     else
       res = M.relocate_comment(c, current_lines)
     end
@@ -380,7 +394,7 @@ local function relocate_buf_now(buf, sync)
     return
   end
   local ctx = workspace.resolve_buffer_context(buf)
-  if not ctx or ctx.side == "base" then
+  if not ctx or ctx.side == "base" or ctx.target_ref ~= nil then
     return
   end
   M.relocate_file(ctx.ws.id, ctx.file, { sync = sync == true })
@@ -396,7 +410,7 @@ local function sync_live_ranges(buf)
     return
   end
   local ctx = workspace.resolve_buffer_context(buf)
-  if not ctx or ctx.side == "base" then
+  if not ctx or ctx.side == "base" or ctx.target_ref ~= nil then
     return
   end
   local live = anchors.live_ranges(buf)
@@ -404,7 +418,7 @@ local function sync_live_ranges(buf)
   local current_text = workspace.build_basis(current_lines)
   local comments = comment_state.list(ctx.ws.id, { file = ctx.file, include_dismissed = false })
   for _, c in ipairs(comments) do
-    if c.side ~= "base" and live[c.id] then
+    if c.side ~= "base" and c.target_ref == nil and live[c.id] then
       comment_state.update_live_range(c.id, live[c.id], current_text, ctx.ws.id)
     end
   end

@@ -60,20 +60,23 @@ local function render_buffer(bufnr, ctx)
   end
 
   for _, c in ipairs(list) do
-    local s = math.max(1, math.min(c.range.start_line, line_count))
-    local e = math.max(s, math.min(c.range.end_line, line_count))
-    local end_line_text = vim.api.nvim_buf_get_lines(bufnr, e - 1, e, false)[1] or ""
-    local style = style_for_comment(c)
+    local target_match = ctx.side ~= "modified" or c.target_ref == ctx.target_ref
+    if target_match then
+      local s = math.max(1, math.min(c.range.start_line, line_count))
+      local e = math.max(s, math.min(c.range.end_line, line_count))
+      local end_line_text = vim.api.nvim_buf_get_lines(bufnr, e - 1, e, false)[1] or ""
+      local style = style_for_comment(c)
 
-    -- Strictly sign + range underline highlight only; never virt_lines or ASCII boxes.
-    marks[c.id] = vim.api.nvim_buf_set_extmark(bufnr, NS, s - 1, 0, {
-      end_row = e - 1,
-      end_col = #end_line_text,
-      hl_group = style.hl_group,
-      sign_text = style.sign_text,
-      sign_hl_group = style.sign_hl_group,
-      priority = style.priority,
-    })
+      -- Strictly sign + range underline highlight only; never virt_lines or ASCII boxes.
+      marks[c.id] = vim.api.nvim_buf_set_extmark(bufnr, NS, s - 1, 0, {
+        end_row = e - 1,
+        end_col = #end_line_text,
+        hl_group = style.hl_group,
+        sign_text = style.sign_text,
+        sign_hl_group = style.sign_hl_group,
+        priority = style.priority,
+      })
+    end
   end
   marks_by_buf[bufnr] = marks
 end

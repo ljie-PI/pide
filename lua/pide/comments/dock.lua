@@ -328,6 +328,7 @@ local function action_open_comment(st)
   if not ws then
     return
   end
+  local needs_review = c.side == "base" or c.target_ref ~= nil
   local review_opener = comment_state.get_review_opener()
   if type(review_opener) == "function" then
     local handled, open_err = review_opener(c, ws)
@@ -338,12 +339,14 @@ local function action_open_comment(st)
     if handled == true then
       return
     end
-    if c.side == "base" then
-      util.notify("Failed to open Base diff: " .. tostring(open_err), vim.log.levels.WARN)
+    if needs_review then
+      util.notify("Failed to open review diff: " .. tostring(open_err), vim.log.levels.WARN)
       return
     end
-  elseif c.side == "base" then
-    util.notify("Review opener not configured; cannot open Base diff", vim.log.levels.WARN)
+  elseif needs_review then
+    local msg = c.side == "base" and "Review opener not configured; cannot open Base diff"
+      or "Review opener not configured; cannot open ref diff"
+    util.notify(msg, vim.log.levels.WARN)
     return
   end
   local opened, err = workspace.open_file_safely(ws.root .. "/" .. c.file, c.range.start_line)
