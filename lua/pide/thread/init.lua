@@ -3,6 +3,7 @@ local agent = require("pide.transport_pi")
 local config = require("pide.config")
 local thread_attachments = require("pide.thread.attachments")
 local thread_fork = require("pide.thread.fork")
+local thread_pi_subagents = require("pide.thread.pi_subagents")
 local thread_plan = require("pide.thread.plan")
 local thread_plan_steps = require("pide.thread.plan_steps")
 local thread_queue = require("pide.thread.queue")
@@ -658,9 +659,12 @@ function M.reconcile(thread_id, opts)
   if not client then
     return false, client_err
   end
-  local ok, rec_err = transcript.reconcile_client(th, rt.seen_entries, client, opts)
+  local ok, rec_err, data = transcript.reconcile_client(th, rt.seen_entries, client, opts)
   if not ok then
     return false, rec_err
+  end
+  if type(data) == "table" then
+    thread_pi_subagents.observe_entries(th.id, data.entries, event_emitter.emit)
   end
   persist_workspace(th.ws_id)
   return true, nil
@@ -1012,6 +1016,29 @@ function M.list(ws_id)
   return out
 end
 
+---@param ws_id string
+---@param opts? table
+---@return PidePiSubagentsDetection
+function M.workspace_pi_subagents_status(ws_id, opts)
+  local ws = workspace.get(ws_id)
+  return thread_pi_subagents.workspace_status(
+    ws and ws.root or nil,
+    threads_in_workspace(ws_id),
+    opts
+  )
+end
+
+---@param thread_id string
+---@param opts? table
+---@return PidePiSubagentsDetection
+function M.pi_subagents_status(thread_id, opts)
+  local th = threads[thread_id]
+  if not th then
+    return { enabled = false, sources = {}, details = {} }
+  end
+  return M.workspace_pi_subagents_status(th.ws_id, opts)
+end
+
 ---@param thread_id string
 ---@param key string|nil
 ---@return boolean
@@ -1042,6 +1069,7 @@ function M.on_comment_rollback(fn)
 end
 
 function M.reset()
+  thread_pi_subagents.reset()
   thread_run_binding.reset()
   thread_runtime.reset()
   agent.stop_all({ grace_ms = 50, term_ms = 100 })

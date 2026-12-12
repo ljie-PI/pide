@@ -519,6 +519,257 @@ test("composer winbar refreshes usage on turn_end between queued turns before ag
     assert(usage_events == 1)
   end)
 end)
+
+test("transcript_format.format_live_tools marks external delegation tools", function()
+  local thread = require("pide.thread")
+  local live = thread.transcript_format.format_live_tools({
+    { name = "subagent", args = { task = "scan" }, running = true },
+    { name = "read", args = { path = "app.lua" }, running = false, summary = "ok" },
+  })
+  assert(live[1]:find("[external delegation]", 1, true))
+  assert(not live[2]:find("[external delegation]", 1, true))
+end)
+
+test(
+  "main thread marks subagent calls as external delegation without lineage or queue.system",
+  function()
+    local empty_agent_dir = helpers.make_temp_dir("empty-pi-agent")
+    local orig_agent_dir = vim.env.PI_CODING_AGENT_DIR
+    vim.env.PI_CODING_AGENT_DIR = empty_agent_dir
+    local ok, err = pcall(function()
+      with_workspace("tv-ext-delegation", function(ws)
+        local thread = require("pide.thread")
+        local ui = require("pide.ui")
+
+        local th = assert(ui.open_thread())
+        local layout = assert(ui.current_thread_windows())
+        assert(
+          not vim.wo[layout.twin].winbar:find("[pi-subagents]", 1, true),
+          "winbar must not show pi-subagents before detection"
+        )
+
+        assert(thread.send(th.id, "SUBAGENT:audit-api"))
+        helpers.wait_for(function()
+          return th.status == "idle" and #th.messages >= 4
+        end, 3000)
+        helpers.wait_for(function()
+          return vim.wo[layout.twin].winbar:find("[pi-subagents]", 1, true) ~= nil
+        end, 1500)
+
+        local det = thread.pi_subagents_status(th.id)
+        assert(det.enabled == true)
+        local has_runtime_event = false
+        for _, src in ipairs(det.sources) do
+          if src == "runtime_event" then
+            has_runtime_event = true
+          end
+        end
+        assert(has_runtime_event)
+
+        local tbuf = assert(ui.buffers.get_buffers(th.id)).tbuf
+        local rendered = table.concat(vim.api.nvim_buf_get_lines(tbuf, 0, -1, false), "\n")
+        assert(rendered:find("- tool `subagent` [external delegation]", 1, true))
+        assert(rendered:find("#### Tool `subagent` [external delegation]", 1, true))
+
+        assert(th.parent_id == nil and th.parent_ids == nil and #th.entry_lineage == 0)
+        assert(#th.queue.system == 0)
+        assert(#thread.list(ws.id) == 1)
+      end)
+    end)
+    vim.env.PI_CODING_AGENT_DIR = orig_agent_dir
+    helpers.finalize(ok, err, {
+      function()
+        helpers.rm_rf(empty_agent_dir)
+      end,
+    })
+  end
+)
+
+test("main thread winbar shows pi-subagents badge when detected via get_commands", function()
+  local empty_agent_dir = helpers.make_temp_dir("empty-pi-agent-cmd")
+  local orig_agent_dir = vim.env.PI_CODING_AGENT_DIR
+  vim.env.PI_CODING_AGENT_DIR = empty_agent_dir
+  local ok, err = pcall(function()
+    helpers.with_workspace({
+      prefix = "tv-pi-sub-cmd",
+      files = REPO_FILES,
+      setup_opts = {
+        agent = {
+          command = { helpers.PYTHON, "-u", helpers.MOCK_PI, "--with-subagents-cmd" },
+          thinking = "high",
+        },
+      },
+    }, function(ctx)
+      local thread = require("pide.thread")
+      local ui = require("pide.ui")
+
+      local th = assert(ui.open_thread())
+      local layout = assert(ui.current_thread_windows())
+      assert(not vim.wo[layout.twin].winbar:find("[pi-subagents]", 1, true))
+
+      assert(thread.send(th.id, "hello"))
+      helpers.wait_for(function()
+        return th.status == "idle" and thread.pi_subagents_status(th.id).enabled == true
+      end, 3000)
+      helpers.wait_for(function()
+        return vim.wo[layout.twin].winbar:find("[pi-subagents]", 1, true) ~= nil
+      end, 1500)
+
+      local det = thread.pi_subagents_status(th.id)
+      local has_commands = false
+      for _, src in ipairs(det.sources) do
+        if src == "commands" then
+          has_commands = true
+        end
+      end
+      assert(has_commands)
+      assert(th.parent_id == nil and #th.entry_lineage == 0 and #th.queue.system == 0)
+      assert(#thread.list(ctx.ws.id) == 1)
+    end)
+  end)
+  vim.env.PI_CODING_AGENT_DIR = orig_agent_dir
+  helpers.finalize(ok, err, {
+    function()
+      helpers.rm_rf(empty_agent_dir)
+    end,
+  })
+end)
+
+test("main thread winbar shows pi-subagents badge when detected via system toolsAdded", function()
+  local empty_agent_dir = helpers.make_temp_dir("empty-pi-agent-tools")
+  local orig_agent_dir = vim.env.PI_CODING_AGENT_DIR
+  vim.env.PI_CODING_AGENT_DIR = empty_agent_dir
+  local ok, err = pcall(function()
+    helpers.with_workspace({
+      prefix = "tv-pi-sub-tools",
+      files = REPO_FILES,
+      setup_opts = {
+        agent = {
+          command = { helpers.PYTHON, "-u", helpers.MOCK_PI, "--with-subagents-tools" },
+          thinking = "high",
+        },
+      },
+    }, function(ctx)
+      local thread = require("pide.thread")
+      local ui = require("pide.ui")
+
+      local th = assert(ui.open_thread())
+      local layout = assert(ui.current_thread_windows())
+      assert(not vim.wo[layout.twin].winbar:find("[pi-subagents]", 1, true))
+
+      assert(thread.send(th.id, "hello"))
+      helpers.wait_for(function()
+        return th.status == "idle" and thread.pi_subagents_status(th.id).enabled == true
+      end, 3000)
+      helpers.wait_for(function()
+        return vim.wo[layout.twin].winbar:find("[pi-subagents]", 1, true) ~= nil
+      end, 1500)
+
+      local det = thread.pi_subagents_status(th.id)
+      local has_runtime_tools = false
+      for _, src in ipairs(det.sources) do
+        if src == "runtime_tools" then
+          has_runtime_tools = true
+        end
+      end
+      assert(has_runtime_tools)
+      assert(th.parent_id == nil and #th.entry_lineage == 0 and #th.queue.system == 0)
+      assert(#thread.list(ctx.ws.id) == 1)
+    end)
+  end)
+  vim.env.PI_CODING_AGENT_DIR = orig_agent_dir
+  helpers.finalize(ok, err, {
+    function()
+      helpers.rm_rf(empty_agent_dir)
+    end,
+  })
+end)
+
+test(
+  "offline thread detects pi-subagents from session_file JSONL toolsAdded without live client",
+  function()
+    local empty_agent_dir = helpers.make_temp_dir("empty-pi-agent-offline")
+    local orig_agent_dir = vim.env.PI_CODING_AGENT_DIR
+    vim.env.PI_CODING_AGENT_DIR = empty_agent_dir
+    local ok, err = pcall(function()
+      with_workspace("tv-pi-sub-offline", function(ws)
+        local thread = require("pide.thread")
+        local ui = require("pide.ui")
+
+        local sessions_dir = ws.root .. "/.pide/sessions"
+        vim.fn.mkdir(sessions_dir, "p")
+        local session_file = sessions_dir .. "/offline_tools.jsonl"
+        vim.fn.writefile({
+          vim.json.encode({ type = "session", id = "offline-s1", cwd = ws.root }),
+          vim.json.encode({
+            type = "message",
+            id = "e1",
+            message = { role = "system", toolsAdded = { "subagent", "bg_wait" } },
+          }),
+        }, session_file)
+
+        local th = assert(thread.create({
+          ws_id = ws.id,
+          title = "Offline JSONL",
+          session_file = session_file,
+        }))
+
+        local det = thread.pi_subagents_status(th.id)
+        assert(det.enabled == true)
+        local has_runtime_tools = false
+        for _, src in ipairs(det.sources) do
+          if src == "runtime_tools" then
+            has_runtime_tools = true
+          end
+        end
+        assert(has_runtime_tools)
+
+        assert(ui.open_thread(th.id))
+        local layout = assert(ui.current_thread_windows())
+        assert(vim.wo[layout.twin].winbar:find("[pi-subagents]", 1, true) ~= nil)
+      end)
+    end)
+    vim.env.PI_CODING_AGENT_DIR = orig_agent_dir
+    helpers.finalize(ok, err, {
+      function()
+        helpers.rm_rf(empty_agent_dir)
+      end,
+    })
+  end
+)
+
+test("offline thread detects pi-subagents from message tool_calls without session_file", function()
+  local empty_agent_dir = helpers.make_temp_dir("empty-pi-agent-offline-msg")
+  local orig_agent_dir = vim.env.PI_CODING_AGENT_DIR
+  vim.env.PI_CODING_AGENT_DIR = empty_agent_dir
+  local ok, err = pcall(function()
+    with_workspace("tv-pi-sub-offline-msg", function(ws)
+      local thread = require("pide.thread")
+
+      local th_msg = assert(thread.create({
+        ws_id = ws.id,
+        title = "Offline Messages",
+        messages = {
+          { role = "assistant", text = "delegating", tool_calls = { { name = "subagent" } } },
+        },
+      }))
+      local det_msg = thread.pi_subagents_status(th_msg.id)
+      local has_runtime_event = false
+      for _, src in ipairs(det_msg.sources) do
+        if src == "runtime_event" then
+          has_runtime_event = true
+        end
+      end
+      assert(det_msg.enabled == true and has_runtime_event)
+    end)
+  end)
+  vim.env.PI_CODING_AGENT_DIR = orig_agent_dir
+  helpers.finalize(ok, err, {
+    function()
+      helpers.rm_rf(empty_agent_dir)
+    end,
+  })
+end)
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)
   if not ok then

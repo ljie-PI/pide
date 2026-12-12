@@ -53,6 +53,15 @@ local function test(name, fn)
   table.insert(tests, { name = name, fn = fn })
 end
 
+local function has_item(list, needle)
+  for _, v in ipairs(list or {}) do
+    if v == needle then
+      return true
+    end
+  end
+  return false
+end
+
 test("subagents facade exposes native capabilities, read-only queries, and error paths", function()
   config.apply({})
   local cfg = subagents.setup()
@@ -764,6 +773,299 @@ test("pide lifecycle registers and resets domains in D28 dependency order", func
     "unexpected reset order: " .. table.concat(reset_order, ",")
   )
 end)
+
+test(
+  "detect_pi_subagents Layer 1 matches extension commands by sourceInfo and known names",
+  function()
+    local by_source = subagents.detect_pi_subagents({
+      check_static = false,
+      commands = {
+        commands = {
+          {
+            name = "custom-cmd",
+            source = "extension",
+            sourceInfo = { source = "npm:pi-subagents" },
+          },
+        },
+      },
+    })
+    assert(by_source.enabled == true and has_item(by_source.sources, "commands"))
+    assert(#by_source.details == 1 and by_source.details[1]:find("pi-subagents", 1, true))
+
+    local by_path = subagents.detect_pi_subagents({
+      check_static = false,
+      commands = {
+        {
+          name = "dispatch",
+          source = "extension",
+          sourceInfo = { path = "/home/user/.pi/agent/npm/node_modules/pi-subagents/index.ts" },
+        },
+      },
+    })
+    assert(by_path.enabled == true and has_item(by_path.sources, "commands"))
+
+    for _, cmd_name in ipairs({
+      "subagents",
+      "subagents-doctor",
+      "subagents-stop",
+      "subagents-fleet",
+    }) do
+      local by_name = subagents.detect_pi_subagents({
+        check_static = false,
+        commands = { { name = cmd_name, source = "extension" } },
+      })
+      assert(by_name.enabled == true and has_item(by_name.sources, "commands"))
+    end
+
+    local prompt_cmd = subagents.detect_pi_subagents({
+      check_static = false,
+      commands = { { name = "subagents", source = "prompt" } },
+    })
+    assert(prompt_cmd.enabled == false and #prompt_cmd.sources == 0)
+  end
+)
+
+test(
+  "detect_pi_subagents Layer 2 inspects user/workspace settings.json and pi list output",
+  function()
+    local dir = helpers.make_temp_dir("subagents-static")
+    local ok, err = pcall(function()
+      local user_home = dir .. "/home"
+      local ws_root = dir .. "/ws"
+      vim.fn.mkdir(user_home .. "/.pi/agent", "p")
+      vim.fn.mkdir(ws_root .. "/.pi", "p")
+
+      vim.fn.writefile({
+        vim.json.encode({ packages = { "npm:pi-web-access", "npm:pi-subagents" } }),
+      }, user_home .. "/.pi/agent/settings.json")
+
+      local from_user = subagents.detect_pi_subagents({
+        home = user_home,
+        ws_root = ws_root,
+        run_pi_list = false,
+      })
+      assert(from_user.enabled == true and has_item(from_user.sources, "settings"))
+
+      vim.fn.writefile(
+        { vim.json.encode({ packages = {} }) },
+        user_home .. "/.pi/agent/settings.json"
+      )
+      vim.fn.writefile({
+        vim.json.encode({
+          extensions = {
+            { source = "npm:pi-subagents", enabled = false },
+            "./extensions/pi-subagents/index.ts",
+          },
+        }),
+      }, ws_root .. "/.pi/settings.json")
+
+      local from_ws = subagents.detect_pi_subagents({
+        home = user_home,
+        ws_root = ws_root,
+        run_pi_list = false,
+      })
+      assert(from_ws.enabled == true and has_item(from_ws.sources, "settings"))
+      assert(#from_ws.details == 1 and from_ws.details[1]:find("extensions", 1, true))
+
+      local from_list = subagents.detect_pi_subagents({
+        settings_paths = {},
+        run_pi_list = function()
+          return "User packages:\n  npm:pi-subagents\n    /tmp/node_modules/pi-subagents\n"
+        end,
+      })
+      assert(from_list.enabled == true and has_item(from_list.sources, "pi_list"))
+    end)
+    helpers.finalize(ok, err, {
+      function()
+        helpers.rm_rf(dir)
+      end,
+    })
+  end
+)
+
+-- D10 tool-naming avoidance constraint:
+-- Any future agent-facing dispatch tools exposed by pide MUST avoid colliding with
+-- `subagent*`, `contact_supervisor`, `structured_output`, and `bg_wait`, because
+-- duplicate tool names collide with `pi-subagents` and cause Pi to refuse startup.
+test(
+  "detect_pi_subagents Layer 3 observes system toolsAdded entries and tool_execution_start",
+  function()
+    local expected_patterns = {
+      "subagent*",
+      "contact_supervisor",
+      "structured_output",
+      "bg_wait",
+    }
+    for _, pattern in ipairs(expected_patterns) do
+      assert(has_item(subagents.RESERVED_EXTERNAL_TOOL_PATTERNS, pattern))
+    end
+
+    assert(subagents.is_external_delegation_tool("subagent") == true)
+    assert(subagents.is_external_delegation_tool("subagent_supervisor") == true)
+    assert(subagents.is_external_delegation_tool("read") == false)
+    assert(subagents.is_external_delegation_tool("bg_wait") == false)
+    assert(subagents.is_external_delegation_tool(nil) == false)
+
+    for _, tool_name in ipairs({ "subagent", "subagent_supervisor", "bg_wait" }) do
+      local from_entries = subagents.detect_pi_subagents({
+        check_static = false,
+        entries = {
+          {
+            type = "message",
+            id = "e1",
+            message = { role = "system", toolsAdded = { tool_name } },
+          },
+        },
+      })
+      assert(from_entries.enabled == true and has_item(from_entries.sources, "runtime_tools"))
+    end
+
+    local from_event = subagents.detect_pi_subagents({
+      check_static = false,
+      tool_events = {
+        { type = "tool_execution_start", toolName = "subagent", args = { task = "scan" } },
+      },
+    })
+    assert(from_event.enabled == true and has_item(from_event.sources, "runtime_event"))
+
+    local from_single_event = subagents.detect_pi_subagents({
+      check_static = false,
+      tool_event = { type = "tool_execution_start", toolName = "subagent_supervisor" },
+    })
+    assert(
+      from_single_event.enabled == true and has_item(from_single_event.sources, "runtime_event")
+    )
+
+    local from_names = subagents.detect_pi_subagents({
+      check_static = false,
+      tool_names = { "read", "subagent" },
+    })
+    assert(from_names.enabled == true and has_item(from_names.sources, "runtime_event"))
+
+    local from_session_jsonl = subagents.detect_pi_subagents({
+      check_static = false,
+      session_files = { "/mock/session.jsonl" },
+      read_file = function(path)
+        if path == "/mock/session.jsonl" then
+          return table.concat({
+            vim.json.encode({ type = "session", id = "s1" }),
+            vim.json.encode({
+              type = "message",
+              id = "e1",
+              message = { role = "system", toolsAdded = { "bg_wait" } },
+            }),
+          }, "\n")
+        end
+        return nil
+      end,
+    })
+    assert(
+      from_session_jsonl.enabled == true and has_item(from_session_jsonl.sources, "runtime_tools")
+    )
+
+    -- D1 separation: detect_pi_subagents inspects only Pi-native schemas, not thread messages.
+    local ignored_thread_schema = subagents.detect_pi_subagents({
+      check_static = false,
+      messages = {
+        { role = "assistant", tool_calls = { { name = "subagent" } } },
+        { role = "toolResult", tool_name = "subagent" },
+      },
+      tool_events = {
+        { type = "tool_execution_start", tool_name = "subagent" },
+      },
+    })
+    assert(ignored_thread_schema.enabled == false and #ignored_thread_schema.sources == 0)
+  end
+)
+
+test("detect_pi_subagents returns disabled when no layer matches", function()
+  local res = subagents.detect_pi_subagents({
+    commands = {
+      { name = "help", source = "prompt", sourceInfo = { source = "builtin" } },
+      { name = "other", source = "extension", sourceInfo = { source = "npm:pi-web-access" } },
+    },
+    settings_paths = {},
+    run_pi_list = false,
+    entries = {
+      {
+        type = "message",
+        id = "e1",
+        message = { role = "system", toolsAdded = { "read", "bash" } },
+      },
+    },
+    tool_events = {
+      { type = "tool_execution_start", toolName = "read" },
+    },
+  })
+  assert(res.enabled == false and #res.sources == 0 and #res.details == 0)
+end)
+
+test(
+  "health check reports pi-subagents enabled and disabled status with coexistence note",
+  function()
+    local function run_health(detect_opts)
+      local reports = {}
+      local orig = vim.health
+      vim.health = {
+        start = function(msg)
+          table.insert(reports, { kind = "start", msg = msg })
+        end,
+        ok = function(msg)
+          table.insert(reports, { kind = "ok", msg = msg })
+        end,
+        info = function(msg)
+          table.insert(reports, { kind = "info", msg = msg })
+        end,
+        warn = function(msg)
+          table.insert(reports, { kind = "warn", msg = msg })
+        end,
+        error = function(msg)
+          table.insert(reports, { kind = "error", msg = msg })
+        end,
+      }
+      local ok, err = pcall(health.check, { detect_opts = detect_opts })
+      vim.health = orig
+      assert(ok, tostring(err))
+      return reports
+    end
+
+    local on_reports = run_health({
+      check_static = false,
+      commands = {
+        { name = "subagents", source = "extension", sourceInfo = { source = "npm:pi-subagents" } },
+      },
+    })
+    local found_detected, found_coexist = false, false
+    for _, item in ipairs(on_reports) do
+      if
+        item.kind == "ok"
+        and item.msg:find("pi-subagents", 1, true)
+        and item.msg:find("commands", 1, true)
+      then
+        found_detected = true
+      elseif item.kind == "info" and item.msg:find("coexistence", 1, true) then
+        found_coexist = true
+      end
+    end
+    assert(found_detected and found_coexist)
+
+    local off_reports = run_health({
+      settings_paths = {},
+      run_pi_list = false,
+    })
+    local found_absent = false
+    for _, item in ipairs(off_reports) do
+      if
+        item.kind == "info"
+        and item.msg:find("pi-subagents", 1, true)
+        and item.msg:find("not detected", 1, true)
+      then
+        found_absent = true
+      end
+    end
+    assert(found_absent)
+  end
+)
 
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)

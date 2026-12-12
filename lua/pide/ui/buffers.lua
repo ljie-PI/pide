@@ -172,6 +172,7 @@ local function update_live_tool_end(entry, ev)
   table.insert(entry.live_tools, {
     id = ev.tool_call_id,
     name = ev.tool_name or "tool",
+    external_delegation = ev.external_delegation == true,
     running = false,
     is_error = ev.is_error == true,
     summary = summary,
@@ -199,6 +200,7 @@ local function wire_thread_events()
         id = ev.tool_call_id,
         name = ev.tool_name or "tool",
         args = ev.args,
+        external_delegation = ev.external_delegation == true,
         running = true,
       })
       schedule_stream_flush(entry)

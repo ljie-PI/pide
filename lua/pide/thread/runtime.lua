@@ -2,6 +2,7 @@
 local agent = require("pide.transport_pi")
 local config = require("pide.config")
 local thread_attachments = require("pide.thread.attachments")
+local thread_pi_subagents = require("pide.thread.pi_subagents")
 local thread_plan = require("pide.thread.plan")
 local thread_queue = require("pide.thread.queue")
 local thread_store = require("pide.thread.store")
@@ -172,6 +173,7 @@ function Runtime:reconcile_async(on_done)
     self.reconciling = false
     if ok and type(data) == "table" then
       transcript.apply_entries(th, self.seen_entries, data.entries, data.leafId)
+      thread_pi_subagents.observe_entries(th.id, data.entries, self.hooks.on_event)
       self.hooks.on_persist(th.ws_id)
     end
     local waiters = self.reconcile_waiters
@@ -304,12 +306,14 @@ function Runtime:handle_event(ev)
     self:finish_turn()
     self.hooks.on_event({ type = "turn_end", thread_id = th.id })
   elseif ev_type == "tool_execution_start" then
+    local is_ext = thread_pi_subagents.observe_tool_event(th.id, ev, self.hooks.on_event)
     self.hooks.on_event({
       type = "tool_execution_start",
       thread_id = th.id,
       tool_call_id = ev.toolCallId,
       tool_name = ev.toolName,
       args = ev.args,
+      external_delegation = is_ext or nil,
     })
   elseif ev_type == "tool_execution_end" then
     local path = type(ev.result) == "table" and ev.result.path or nil
@@ -321,6 +325,7 @@ function Runtime:handle_event(ev)
       tool_name = ev.toolName,
       result = ev.result,
       is_error = ev.isError == true,
+      external_delegation = thread_pi_subagents.is_external_delegation_tool(ev.toolName) or nil,
     })
   elseif ev_type == "extension_ui_request" and INTERACTIVE_UI_METHODS[ev.method] then
     th.pending_ui_request = ev
@@ -436,6 +441,9 @@ function Runtime:ensure_client(opts)
     return nil, st_err
   end
   self:sync_state_fields(state)
+  thread_pi_subagents.probe_client(th, ws.root, client, function()
+    return self.client == client
+  end, self.hooks.on_event)
   self.hooks.on_persist(th.ws_id)
   return client, nil
 end

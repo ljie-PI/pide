@@ -31,6 +31,9 @@ vim.health = {
   ok = function(msg)
     table.insert(reports, { kind = "ok", msg = msg })
   end,
+  info = function(msg)
+    table.insert(reports, { kind = "info", msg = msg })
+  end,
   warn = function(msg)
     table.insert(reports, { kind = "warn", msg = msg })
   end,
