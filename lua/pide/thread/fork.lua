@@ -1,5 +1,5 @@
 --- Current-node explicit Thread Fork over dedicated Pi sessions.
-local agent = require("pide.thread.transport_pi")
+local agent = require("pide.transport_pi")
 local config = require("pide.config")
 local thread_store = require("pide.thread.store")
 local transcript = require("pide.thread.transcript")

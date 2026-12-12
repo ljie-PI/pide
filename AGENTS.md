@@ -2,7 +2,7 @@
 
 `lua/pide/` is an acyclic DAG enforced by `tests/smoke.lua` (`tests/arch_guard.lua`):
 
-- **Layers (higher depends only on lower)**: `L0` (`config`, `lifecycle`, `process`, `util`) < `L1` (`workspace/` < `thread/`) < `L2` (`ui/` < `comments/`) < `L3` (`review/` ∥ `merge/`, no mutual dependency) < `L4` (`plugin/pide.lua`, `init`, `keys`, `menus`, `health`).
+- **Layers (higher depends only on lower)**: `L0` (`config`, `lifecycle`, `process`, `transport_pi`, `util`) < `L1` (`workspace/` < `thread/`) < `L2` (`ui/` < `comments/`) < `L3` (`review/` ∥ `merge/`, no mutual dependency) < `L4` (`plugin/pide.lua`, `init`, `keys`, `menus`, `health`).
 - **Closed domains**: `workspace/`, `thread/`, `ui/`, `comments/`, `review/`, `merge/` expose public APIs only via `<domain>/init.lua`; submodules never `require` their own `<domain>/init.lua` and contain no intra-domain cycles.
 - **Composition root**: `lua/pide/init.lua` registers lifecycle hooks and injects cross-domain callbacks.
 - **Shared primitives**: L0 `util` hosts the emitter, disposables, cross-platform path and small UI-neutral helpers; L2 `ui` hosts `panel` (dock lifecycle, scratch buffers, buffer keymaps) and `list` (sparse-row navigation, index selection, range highlight) primitives consumed by `ui/`, `comments/`, `review/` and `merge/`.
@@ -31,7 +31,7 @@ Do not add comments casually; write all comments in **English**. Aside from publ
 
 ### Tests
 
-Keep tests concise and focused; never add redundant cases to chase coverage, and assert key outcomes only. Update existing test cases when modifying existing behavior, and add a separate test case for a new feature, distinct branch, or logically separate module—do not merge unrelated behaviors into a single test. Tests call `<domain>/init.lua` only, except the white-box allowlist (`tests/test_workspace.lua`, `tests/test_agent.lua`) for low-level storage and protocol internals.
+Keep tests concise and focused; never add redundant cases to chase coverage, and assert key outcomes only. Update existing test cases when modifying existing behavior, and add a separate test case for a new feature, distinct branch, or logically separate module—do not merge unrelated behaviors into a single test. Tests call `<domain>/init.lua` only, except the white-box allowlist (`tests/test_workspace.lua`) for low-level storage internals.
 
 ### Documentation
 

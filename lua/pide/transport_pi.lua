@@ -1,12 +1,25 @@
 --- Pi JSONL RPC transport over `pide.process` spawn plans.
 local config = require("pide.config")
 local process = require("pide.process")
+local util = require("pide.util")
 
 local M = {}
 
 local active_clients = {}
 local client_seq = 0
 local leave_autocmd_id = nil
+
+local function stop_on_leave()
+  local list = {}
+  for _, client in pairs(active_clients) do
+    if client.leave_policy ~= "detach" then
+      table.insert(list, client)
+    end
+  end
+  for _, client in ipairs(list) do
+    pcall(client.stop, client)
+  end
+end
 
 local function ensure_leave_autocmd()
   if leave_autocmd_id then
@@ -17,7 +30,7 @@ local function ensure_leave_autocmd()
     group = group,
     callback = function()
       -- One unhandled throw in VimLeavePre cancels later handlers and VimLeave.
-      pcall(M.stop_all)
+      pcall(stop_on_leave)
     end,
   })
 end
@@ -88,9 +101,7 @@ local function handle_json_line(client, line)
   end
   local ok, obj = pcall(vim.json.decode, trimmed)
   if not ok or type(obj) ~= "table" then
-    if client.on_error then
-      pcall(client.on_error, "malformed jsonl line: " .. trimmed)
-    end
+    client._error_emitter.emit("malformed jsonl line: " .. trimmed)
     return
   end
 
@@ -107,9 +118,7 @@ local function handle_json_line(client, line)
     return
   end
 
-  if client.on_event then
-    pcall(client.on_event, obj)
-  end
+  client._event_emitter.emit(obj)
 end
 
 local function feed_stdout_chunk(client, chunk)
@@ -126,6 +135,31 @@ local function feed_stdout_chunk(client, chunk)
     client._stdout_buf = client._stdout_buf:sub(nl + 1)
     handle_json_line(client, line)
   end
+end
+
+---@class PideClientHandlers
+---@field on_event? fun(ev: table)
+---@field on_error? fun(msg: string)
+---@field on_exit? fun(res: table)
+
+---@param handler fun(ev: table)|PideClientHandlers
+---@return fun() unsubscribe
+function Client:subscribe(handler)
+  if type(handler) == "function" then
+    return self._event_emitter.on(handler)
+  end
+  assert(type(handler) == "table", "subscribe expects a function or handler table")
+  local disposables = util.new_disposables()
+  if type(handler.on_event) == "function" then
+    disposables.add(self._event_emitter.on(handler.on_event))
+  end
+  if type(handler.on_error) == "function" then
+    disposables.add(self._error_emitter.on(handler.on_error))
+  end
+  if type(handler.on_exit) == "function" then
+    disposables.add(self._exit_emitter.on(handler.on_exit))
+  end
+  return disposables.dispose
 end
 
 ---@return boolean
@@ -324,6 +358,11 @@ end
 ---@return table|nil, string|nil
 function M.spawn(opts)
   opts = opts or {}
+  local leave_policy = opts.leave_policy or "stop"
+  if leave_policy ~= "stop" and leave_policy ~= "detach" then
+    return nil, "invalid leave_policy: " .. tostring(leave_policy)
+  end
+
   local cmd = build_command(opts)
   local plan, resolve_err = process.resolve_command(cmd)
   if not plan then
@@ -340,9 +379,12 @@ function M.spawn(opts)
     session_dir = opts.session_dir,
     session_id = nil,
     session_file = opts.session_file,
-    on_event = opts.on_event,
-    on_error = opts.on_error,
-    on_exit = opts.on_exit,
+    leave_policy = leave_policy,
+    pid = nil,
+    pgid = nil,
+    _event_emitter = util.new_emitter(),
+    _error_emitter = util.new_emitter(),
+    _exit_emitter = util.new_emitter(),
     _proc = nil,
     _req_seq = 0,
     _pending = {},
@@ -350,15 +392,21 @@ function M.spawn(opts)
     _stopped = false,
   }, Client)
 
+  if opts.on_event or opts.on_error or opts.on_exit then
+    client:subscribe({
+      on_event = opts.on_event,
+      on_error = opts.on_error,
+      on_exit = opts.on_exit,
+    })
+  end
+
   local proc, spawn_err = process.spawn(plan, {
     cwd = client.cwd,
     stdin = true,
     stdout = function(err, data)
       if err then
         vim.schedule(function()
-          if client.on_error then
-            pcall(client.on_error, tostring(err))
-          end
+          client._error_emitter.emit(tostring(err))
         end)
         return
       end
@@ -371,9 +419,7 @@ function M.spawn(opts)
     stderr = function(_, data)
       if data and vim.trim(data) ~= "" then
         vim.schedule(function()
-          if client.on_error then
-            pcall(client.on_error, vim.trim(data))
-          end
+          client._error_emitter.emit(vim.trim(data))
         end)
       end
     end,
@@ -384,9 +430,7 @@ function M.spawn(opts)
         client._stdout_buf = ""
       end
       fail_all_pending(client, string.format("agent exited (code=%s)", tostring(res.code)))
-      if client.on_exit then
-        pcall(client.on_exit, res)
-      end
+      client._exit_emitter.emit(res)
     end,
   })
   if not proc then
@@ -394,6 +438,8 @@ function M.spawn(opts)
   end
 
   client._proc = proc
+  client.pid = proc.pid
+  client.pgid = proc.pgid
   active_clients[client.id] = client
   ensure_leave_autocmd()
   return client, nil

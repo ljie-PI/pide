@@ -1,5 +1,5 @@
 --- Per-thread Pi RPC runtime, ephemeral runner, event state machine, and abort fencing.
-local agent = require("pide.thread.transport_pi")
+local agent = require("pide.transport_pi")
 local config = require("pide.config")
 local thread_queue = require("pide.thread.queue")
 local thread_store = require("pide.thread.store")
@@ -43,6 +43,7 @@ function M.for_thread(th, hooks)
       thread = th,
       hooks = hooks,
       client = nil,
+      client_unsub = nil,
       seen_entries = {},
       stream_text = "",
       stream_thinking = "",
@@ -347,27 +348,51 @@ function Runtime:handle_event(ev)
   end
 end
 
+function Runtime:detach_client()
+  if self.client_unsub then
+    local unsub = self.client_unsub
+    self.client_unsub = nil
+    pcall(unsub)
+  end
+  self.client = nil
+end
+
 ---@param client table
 function Runtime:attach_client(client)
+  if self.client == client and self.client_unsub then
+    return
+  end
+  self:detach_client()
   local th = self.thread
   self.client = client
-  client.on_event = function(ev)
-    self:handle_event(ev)
-  end
-  client.on_error = function(msg)
-    self.hooks.on_event({ type = "transport_error", thread_id = th.id, message = msg })
-  end
-  client.on_exit = function(res)
-    if self.client == client then
-      self.client = nil
-    end
-    self.pi_streaming = false
-    self.abort_settled = true
-    th.pending_ui_request = nil
-    if th.status == "running" or th.status == "needs_input" then
-      self:set_status(res.code == 0 and "interrupted" or "failed")
-    end
-  end
+  local unsub
+  unsub = client:subscribe({
+    on_event = function(ev)
+      self:handle_event(ev)
+    end,
+    on_error = function(msg)
+      self.hooks.on_event({ type = "transport_error", thread_id = th.id, message = msg })
+    end,
+    on_exit = function(res)
+      if self.client == client then
+        self.client = nil
+        self.client_unsub = nil
+        if unsub then
+          pcall(unsub)
+        end
+      end
+      self.pi_streaming = false
+      self.abort_settled = true
+      th.pending_ui_request = nil
+      if th.status == "running" or th.status == "needs_input" then
+        self:set_status(res.code == 0 and "interrupted" or "failed")
+      end
+      if self.hooks.on_client_exit then
+        self.hooks.on_client_exit(th, client, res)
+      end
+    end,
+  })
+  self.client_unsub = unsub
 end
 
 ---@param opts? table
@@ -403,8 +428,8 @@ function Runtime:ensure_client(opts)
   self:attach_client(client)
   local state, st_err = client:call_sync("get_state", opts.timeout_ms or 5000)
   if not state then
+    self:detach_client()
     client:stop()
-    self.client = nil
     return nil, st_err
   end
   self:sync_state_fields(state)
@@ -747,8 +772,10 @@ end
 
 function M.reset()
   for _, rt in pairs(runtimes) do
-    if rt.client then
-      pcall(rt.client.stop, rt.client, { grace_ms = 50, term_ms = 100 })
+    local client = rt.client
+    rt:detach_client()
+    if client then
+      pcall(client.stop, client, { grace_ms = 50, term_ms = 100 })
     end
   end
   if running_count > 0 then

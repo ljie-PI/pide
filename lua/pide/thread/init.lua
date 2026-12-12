@@ -1,8 +1,9 @@
 --- Thread lifecycle, run control, unified queue rollback, and workspace recovery.
-local agent = require("pide.thread.transport_pi")
+local agent = require("pide.transport_pi")
 local config = require("pide.config")
 local thread_fork = require("pide.thread.fork")
 local thread_queue = require("pide.thread.queue")
+local thread_run_binding = require("pide.thread.run_binding")
 local thread_runtime = require("pide.thread.runtime")
 local thread_store = require("pide.thread.store")
 local transcript = require("pide.thread.transcript")
@@ -50,6 +51,9 @@ local runtime_hooks = {
   on_event = event_emitter.emit,
   on_turn_complete = turn_complete_emitter.emit,
   on_persist = persist_workspace,
+  on_client_exit = function(_, client)
+    thread_run_binding.unbind_client(client)
+  end,
 }
 
 local function runtime_for(th)
@@ -201,10 +205,67 @@ function M.fork(thread_id, opts)
   })
 end
 
+---@param run_id string
+---@param thread_id string
+---@param opts? { client?: table, controller?: PideRunController|function }
+---@return PideRunBindingInfo|nil, string|nil
+function M.bind_run(run_id, thread_id, opts)
+  opts = opts or {}
+  local th, rt, err = require_writable_thread(thread_id)
+  if not th then
+    return nil, err
+  end
+  local client = opts.client
+  if client == nil and rt.client and rt.client:is_alive() then
+    client = rt.client
+  end
+  local bound, bind_err = thread_run_binding.bind(run_id, thread_id, {
+    client = client,
+    controller = opts.controller,
+  })
+  if not bound then
+    return nil, bind_err
+  end
+  if opts.client ~= nil and rt.client ~= opts.client then
+    rt:attach_client(opts.client)
+    if opts.client.session_id and not th.backend_session_id then
+      th.backend_session_id = opts.client.session_id
+    end
+    if opts.client.session_file and not th.session_file then
+      th.session_file = opts.client.session_file
+    end
+  end
+  return bound, nil
+end
+
+---@param run_id string
+---@return boolean
+function M.unbind_run(run_id)
+  return thread_run_binding.unbind(run_id)
+end
+
+---@param run_id string
+---@return string|nil thread_id, PideRunBindingInfo|nil binding
+function M.run_binding(run_id)
+  return thread_run_binding.by_run(run_id)
+end
+
+---@param thread_id string
+---@return string|nil run_id, PideRunBindingInfo|nil binding
+function M.binding_for_thread(thread_id)
+  return thread_run_binding.by_thread(thread_id)
+end
+
+---@param client table|string|nil
+---@return string|nil run_id, PideRunBindingInfo|nil binding
+function M.binding_for_client(client)
+  return thread_run_binding.by_client(client)
+end
+
 ---@param thread_id string
 ---@param input string|table
----@param opts? { steer?: boolean, mode?: "follow_up"|"steer" }
----@return table|nil, string|nil
+---@param opts? { steer?: boolean, mode?: "prompt"|"follow_up"|"steer" }
+---@return table|nil, PideRunGateError|string|nil
 function M.send(thread_id, input, opts)
   opts = opts or {}
   local th, rt, err = require_writable_thread(thread_id)
@@ -216,6 +277,24 @@ function M.send(thread_id, input, opts)
   if vim.trim(payload.text) == "" then
     return nil, "empty prompt"
   end
+
+  if thread_run_binding.is_bound(thread_id) then
+    local cmd
+    if opts.steer or opts.mode == "steer" then
+      cmd = "steer"
+    elseif opts.mode == "follow_up" then
+      cmd = "follow_up"
+    elseif opts.mode == "prompt" then
+      cmd = "prompt"
+    elseif th.status == "running" or rt.pi_streaming then
+      cmd = "follow_up"
+    else
+      cmd = "prompt"
+    end
+    local _, res, gate_err = thread_run_binding.gate(thread_id, cmd, payload, opts)
+    return res, gate_err
+  end
+
   if thread_queue.has_dedupe_key(th, payload.dedupe_key) then
     return nil, "duplicate_queue_item"
   end
@@ -260,11 +339,18 @@ end
 ---@param thread_id string
 ---@param lane "steering"|"follow_up"
 ---@param index_or_id integer|string
----@return table|nil, string|nil
+---@return table|nil, PideRunGateError|string|nil
 function M.withdraw_queue_item(thread_id, lane, index_or_id)
   local th, rt, err = require_writable_thread(thread_id)
   if not th then
     return nil, err
+  end
+  local gated, gate_res, gate_err = thread_run_binding.gate(thread_id, "withdraw_queue_item", {
+    lane = lane,
+    index_or_id = index_or_id,
+  })
+  if gated then
+    return gate_res, gate_err
   end
   local removed, rem_err = thread_queue.remove_item(th, lane, index_or_id)
   if not removed then
@@ -279,22 +365,51 @@ function M.withdraw_queue_item(thread_id, lane, index_or_id)
 end
 
 ---@param thread_id string
----@return table|nil, string|nil
+---@return table|nil, PideRunGateError|string|nil
+function M.abort(thread_id)
+  local th, rt, err = require_writable_thread(thread_id)
+  if not th then
+    return nil, err
+  end
+  local gated, gate_res, gate_err = thread_run_binding.gate(thread_id, "abort")
+  if gated then
+    return gate_res, gate_err
+  end
+  th.pending_ui_request = nil
+  rt:abort(false)
+  if th.status == "running" or th.status == "needs_input" then
+    rt:set_status("idle")
+  end
+  event_emitter.emit({ type = "aborted", thread_id = th.id })
+  return { aborted = true }, nil
+end
+
+---@param thread_id string
+---@return table|nil, PideRunGateError|string|nil
 function M.stop(thread_id)
   local th, rt, err = require_writable_thread(thread_id)
   if not th then
     return nil, err
+  end
+  local gated, gate_res, gate_err = thread_run_binding.gate(thread_id, "stop")
+  if gated then
+    return gate_res, gate_err
   end
   return stop_and_drain(th, rt), nil
 end
 
 ---@param thread_id string
 ---@param new_input string|table
----@return table|nil, string|nil
+---@return table|nil, PideRunGateError|string|nil
 function M.interrupt(thread_id, new_input)
   local th, rt, err = require_writable_thread(thread_id)
   if not th then
     return nil, err
+  end
+  local gated, gate_res, gate_err =
+    thread_run_binding.gate(thread_id, "interrupt", thread_queue.normalize_input(new_input))
+  if gated then
+    return gate_res, gate_err
   end
   -- Pi has no native interrupt; drain queues, abort active run, then re-prompt.
   local rolled = stop_and_drain(th, rt)
@@ -306,11 +421,15 @@ function M.interrupt(thread_id, new_input)
 end
 
 ---@param thread_id string
----@return table|nil, string|nil
+---@return table|nil, PideRunGateError|string|nil
 function M.compact(thread_id)
   local th, rt, err = require_writable_thread(thread_id)
   if not th then
     return nil, err
+  end
+  local gated, gate_res, gate_err = thread_run_binding.gate(thread_id, "compact")
+  if gated then
+    return gate_res, gate_err
   end
 
   th.pending_ui_request = nil
@@ -341,6 +460,10 @@ local function update_config_field(thread_id, rpc_method, rpc_args, offline_appl
   local th, rt, err = require_writable_thread(thread_id)
   if not th then
     return false, err
+  end
+  local gated, gate_res, gate_err = thread_run_binding.gate(thread_id, rpc_method, rpc_args)
+  if gated then
+    return gate_res ~= nil and gate_res ~= false, gate_err
   end
   if rt.client and rt.client:is_alive() then
     local state, rpc_err = rt.client:call_sync(rpc_method, 3000, unpack(rpc_args))
@@ -623,6 +746,7 @@ function M.on_comment_rollback(fn)
 end
 
 function M.reset()
+  thread_run_binding.reset()
   thread_runtime.reset()
   agent.stop_all({ grace_ms = 50, term_ms = 100 })
   thread_store.reset()

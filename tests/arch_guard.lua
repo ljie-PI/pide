@@ -9,16 +9,13 @@ local ALLOWED_VLUA_FACADES = {
   ["pide.comments"] = true,
 }
 
--- Bounded white-box allowlist for low-level protocol & storage tests.
+-- Bounded white-box allowlist for low-level storage tests.
 local WHITEBOX_TEST_ALLOWLIST = {
   ["tests/test_workspace.lua"] = {
     ["pide.workspace.storage"] = true,
     ["pide.workspace.lock"] = true,
     ["pide.workspace.fs"] = true,
     ["pide.workspace.buffer_guard"] = true,
-  },
-  ["tests/test_agent.lua"] = {
-    ["pide.thread.transport_pi"] = true,
   },
 }
 
@@ -44,6 +41,7 @@ local KNOWN_MODULES = {
   ["pide.config"] = entry("L0", "config"),
   ["pide.lifecycle"] = entry("L0", "lifecycle"),
   ["pide.process"] = entry("L0", "process"),
+  ["pide.transport_pi"] = entry("L0", "transport"),
   ["pide.util"] = entry("L0", "util"),
   ["pide"] = entry("L4", "init"),
   ["pide.keys"] = entry("L4", "keys"),
@@ -598,17 +596,25 @@ function M.run_self_tests()
     ["lua/pide/workspace/init.lua"] = 'local s = require("pide.workspace.source")\n',
     ["lua/pide/workspace/source.lua"] = 'local fs = require("pide.workspace.fs")\n',
     ["lua/pide/workspace/fs.lua"] = "return {}\n",
-    ["lua/pide/thread/init.lua"] = 'local t = require("pide.thread.transport_pi")\n',
-    ["lua/pide/thread/transport_pi.lua"] = "return {}\n",
+    ["lua/pide/transport_pi.lua"] = 'local u = require("pide.util")\nreturn {}\n',
+    ["lua/pide/thread/init.lua"] = 'local t = require("pide.transport_pi")\n',
     ["lua/pide/review/init.lua"] = 'local fs = require("pide.workspace.fs")\n'
       .. "local bad_cb = \"%0@v:lua.require'pide.workspace'.x@x%X\"\n",
     ["tests/test_workspace.lua"] = 'local m = require("pide.workspace.lock")\n',
-    ["tests/test_agent.lua"] = 'local t = require("pide.thread.transport_pi")\n',
+    ["tests/test_agent.lua"] = 'local t = require("pide.transport_pi")\n',
     ["tests/test_merge.lua"] = 'local fs = require("pide.workspace.fs")\n',
   }, partial)
   assert(
     #r2_errs == 3,
     "rule2 must block closed penetration, non-facade vlua, and non-whitebox test"
+  )
+
+  local r2_agent_internal = check_snapshot({
+    ["tests/test_agent.lua"] = 'local r = require("pide.thread.runtime")\n',
+  }, partial)
+  assert(
+    #r2_agent_internal == 1 and vim.startswith(r2_agent_internal[1], "[rule2-test]"),
+    "test_agent.lua must no longer have white-box access to thread internals"
   )
 
   local r3_errs = check_snapshot({
