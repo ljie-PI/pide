@@ -457,6 +457,15 @@ local function register_default_items()
       end,
     },
     {
+      id = "review_scope",
+      label = "Review scope",
+      group = "review",
+      order = 10,
+      handler = function()
+        require("pide.review").open_scope_picker()
+      end,
+    },
+    {
       id = "workspace_attach",
       label = "Attach External Workspace",
       group = "workspace",
