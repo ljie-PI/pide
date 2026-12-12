@@ -25,12 +25,15 @@ local WHITEBOX_TEST_ALLOWLIST = {
 local DOMAIN_RANK = {
   L0 = 0,
   workspace = 10,
-  thread = 11,
-  ui = 20,
-  comments = 21,
-  review = 30,
-  merge = 30,
-  L4 = 40,
+  background = 12,
+  subagents = 15,
+  thread = 20,
+  ui = 30,
+  comments = 31,
+  review = 40,
+  merge = 40,
+  pr = 50,
+  L4 = 50,
 }
 
 local function entry(domain, role)
@@ -641,6 +644,27 @@ function M.run_self_tests()
     ["lua/pide/ui/views.lua"] = "local s = \"%0@v:lua.require'pide.ui'._click_more@x%X\"\n",
   }, partial)
   assert(#r4a_vlua_ok == 0, "own-domain vlua_callback to public facade must not count as cycle")
+
+  assert(
+    DOMAIN_RANK.L0 < DOMAIN_RANK.workspace
+      and DOMAIN_RANK.workspace < DOMAIN_RANK.background
+      and DOMAIN_RANK.background < DOMAIN_RANK.subagents
+      and DOMAIN_RANK.subagents < DOMAIN_RANK.thread
+      and DOMAIN_RANK.thread < DOMAIN_RANK.ui
+      and DOMAIN_RANK.ui < DOMAIN_RANK.comments
+      and DOMAIN_RANK.comments < DOMAIN_RANK.review
+      and DOMAIN_RANK.review == DOMAIN_RANK.merge
+      and DOMAIN_RANK.merge < DOMAIN_RANK.pr
+      and DOMAIN_RANK.pr == DOMAIN_RANK.L4,
+    "DOMAIN_RANK must preserve the Phase 2 layer ordering"
+  )
+  for _, domain in ipairs({ "background", "subagents", "pr" }) do
+    assert(not DOMAIN_SET[domain], domain .. " must not be registered in DOMAINS yet")
+    assert(
+      classify_module("pide." .. domain .. ".sub") == nil,
+      "unregistered domain " .. domain .. " must not classify internal modules"
+    )
+  end
 
   local closed_errs = check_snapshot({})
   assert(#closed_errs == #DOMAINS, "default check must require all closed domains")
