@@ -54,7 +54,7 @@
   - **正常退出（`VimLeavePre`）**：不终止 POSIX detached 的文件重定向后台命令；对 Pi RPC client，因 `transport_pi.lua:12-24` 注册的 `PideAgentLeave` 目前在 `VimLeavePre` 无条件调用 `M.stop_all()`，仍需在 B0-1 给 `agent.spawn` 增加 `leave_policy = "stop" | "detach"`，防止 `VimLeavePre` 静默发出显式 `stop()`；退出前先落盘最新状态，再**明确告知仍在运行的任务**（id、角色/命令、workspace、session 或日志路径，以及后台命令继续运行 / RPC 子代理将随宿主退出中止并按只读恢复的预期）。
   - **Windows 差异**：`process.lua:161` 在 Windows 下 `detach = false`（子进程进 libuv Job Object 防孤儿树），正常退出后后台命令与子代理均终止，重启只读恢复，并在 windows-latest CI 上验证。
   - **重启对账（同项目 / 同 workspace root）**：从 `.pide/` 恢复 thread、run 与 background 记录并对账，以 `.pide/` 记录加 Pi session JSONL 为事实来源（旧 stdio 管道已断开，恢复的是记录、状态与 transcript，不是可继续对话的连接）。对仍存活的遗留进程（POSIX 文件重定向后台命令或异常残留进程）：标「失联运行中」，可继续观察其日志/session 文件或精确终止；进程已死则恢复为只读历史并标「未完成」，不自动重跑。**必须补真实崩溃恢复测试**（真实起进程、杀掉宿主、重启对账），不能只测 Lua 模块 reset。
-- **D32 run 记录位置与双记录一致性**（阻塞 B2-4）：跨 worktree fan-out 存在三个 workspace 语义（评论所属 source、子代理执行 execution、父 thread 所在）。**唯一事实来源**：run 完整记录写在**执行 workspace** 的 `.pide/runs.json`（与 session 文件、子 thread 记录同处，保证进程/session/记录同生共死），字段含 `source_workspace_id`、`execution_workspace_id`、`parent_thread_id`、`run_id`、provider、预算、状态、去重键、结果摘要与证据路径。**父 workspace 只写索引条目**（`run_id`、`execution_workspace_id`、`parent_thread_id`、状态、结果摘要、去重键、最后更新时间），索引可从执行 workspace 重建；恢复时先读索引再跳到执行 workspace 读完整记录，**不一致时以完整记录为准并修正索引**。**创建与持久化顺序**：先写 run 记录（`queued`）→ spawn → 写 pid/启动标识 → adopt 创建子 thread 记录并写 `run_id` → 置 `running`；任一步失败按 D9 回收。**对账规则**：spawn 与 adopt 之间崩溃 → 有 run 无 thread，记 `failed`（无孤儿进程则直接标未完成）；adopt 与置 `running` 之间崩溃 → 以 thread 记录的 `run_id` 与 run 记录互指为准，缺一侧则补记为未完成。**绑定关系的事实来源**：thread 记录是谱系事实来源，run 记录是执行事实来源，二者用 `run_id` 互指。
+- **D32 run 记录位置与双记录一致性**（阻塞 B2-4）：跨 worktree fan-out 存在三个 workspace 语义（评论所属 source、子代理执行 execution、父 thread 所在）。**唯一事实来源**：run 完整记录写在**执行 workspace** 的 `.pide/runs.json`（与 session 文件、子 thread 记录同处，保证进程/session/记录同生共死），字段含 `source_workspace_id`、`source_workspace_root`（跨 workspace 归一化路径，用于跨重启匹配）、`execution_workspace_id`、`parent_thread_id`、`run_id`、provider、预算、状态、去重键、结果摘要与证据路径。**父 workspace 只写索引条目**（`run_id`、`execution_workspace_id`、`execution_workspace_root`、`parent_thread_id`、状态、结果摘要、去重键、最后更新时间），索引可从执行 workspace 重建；恢复时对已打开执行 workspace 按归一化 root 匹配并读完整 `runs.json`，对索引中尚未打开的 `execution_workspace_root` 直接只读读取 `<execution_workspace_root>/.pide/runs.json` 对账状态/摘要/run 记录并清理其中已不存在的陈旧/幽灵索引项，**不一致或索引缺失/损坏时以完整记录为准并修正索引**。**跨 rank-15/20 创建与持久化顺序**：rank-15（`subagents` 域）先持久化 `queued`（排队超并发时落盘失败即回滚队列/registry/spawn 计数）→ spawn → 持久化 `pid`/`pgid`/`host`/`start_token`/`session_file` → 持久化 `running` 并发出 `prompt`；随后 rank-20（`thread.adopt_run`）创建子 thread 记录（`origin = "subagent"`、`run_id`）并调用 `subagents.set_child_thread_id(run_id, th.id)` 持久化 `child_thread_id`（落盘失败回滚 `child_thread_id` 并触发 D9 回收）；任一步失败按 D9 回收。**对账规则**：`thread.restore_workspace` 先确保 `subagents.restore_workspace` 完成，再对所有 `th.run_id ~= nil` 或 `th.origin == "subagent"` 的子 thread **仅离线同步 `session_file`（绝不调 `reconcile`/`ensure_client` 复活进程）**并标 `read_only = true`：spawn 与 adopt 之间崩溃（有 run 无 thread）按死/活进程分别标 `failed/incomplete` 或 `detached_running`；单侧崩溃（`run` 缺失或 `run.child_thread_id ~= th.id`）将子 thread 标 `failed/incomplete`，若 `run` 存在且缺 `child_thread_id` 且 workspace 可写则一并标 `run` 为 `failed/incomplete`；匹配成功的 `thread ↔ run` 同步状态（`detached_running → running`、`completed → idle`、`cancelled → interrupted`、`failed`/`budget_exhausted`/`incomplete → failed`），永不自动重启。**绑定关系的事实来源**：thread 记录是谱系事实来源，run 记录是执行事实来源，二者用 `run_id` 互指。
 - **D33 MergeSourceRef 与多谱系组**（阻塞 B1-4）：现有实现按 `thread_id` 选择与去重（`merge/core.lua:98`、`wizard.lua:38`、`:131`），无法表示「同一 thread 的多个 Branch」或「指定历史节点之前的上下文」。引入来源身份：
 
   ```
@@ -298,6 +298,10 @@ subagents.capabilities()                         -- → table（provider 能力�
 subagents.detect_pi_subagents(opts)              -- → PidePiSubagentsDetection（{ enabled, sources, details }；三层检测：静态配置/扩展、`pi list`、`get_commands`/session `toolsAdded`/运行期工具事件）
 subagents.is_external_delegation_tool(tool_name) -- → boolean（匹配 `pi-subagents` 外部委派工具名）
 subagents.RESERVED_EXTERNAL_TOOL_PATTERNS        -- string[]（保留外部工具命名模式：`subagent*`、`contact_supervisor`、`structured_output`、`bg_wait`，避让 D10 工具名冲突）
+subagents.restore_workspace(ws)                  -- → run[], err；重启恢复与双记录对账（自动挂接 workspace.on_open）
+subagents.mark_incomplete(run_id, reason?)       -- → ok, err；D32 单侧崩溃对账时将缺少 `child_thread_id` 的非活跃 run 标为 `failed`/`incomplete` 并落盘
+subagents.flush(ws_id?)                          -- 同步落盘待写的 `runs-index.json`（退出/测试用）
+subagents.probe_run_process(record)              -- → PideRunProcessProbe（校验 host + PID 存活 + 平台 start_token 防 PID 重用）
 subagents.on_event(fn)                           -- → unsubscribe；fn(ev)
 subagents.on_flush(fn)                           -- → unsubscribe；注册退出前落盘回调（在 `VimLeavePre` 发出退出告知前执行）
 subagents.format_leave_notice(runs?)             -- → string|nil；格式化正常退出时仍在运行的 run 告知（含 `run_id`/`role`/`status`/`execution_workspace_id`/`session_file` 及 D31/B0-4 恢复说明）
@@ -353,11 +357,15 @@ subagents.format_leave_notice(runs?)             -- → string|nil；格式化�
 ---@field status "queued"|"running"|"budget_summarizing"|"completed"|"failed"|"cancelled"|"budget_exhausted"
 ---@field partial boolean|nil
 ---@field orphaned boolean|nil            -- D9：父 thread 缺失未投递时置 true
----@field reason string|nil               -- budget_exhausted（partial=true）枚举："max_turns"|"max_wall_ms"|"max_tokens"|"max_cost_usd"|"summarize_timeout"|"summarize_steer_unconsumed"|"summarize_tool_call"；cancelled 为 "stopped"|"interrupted" 等；failed 为错误消息
+---@field reason string|nil               -- budget_exhausted（partial=true）枚举："max_turns"|"max_wall_ms"|"max_tokens"|"max_cost_usd"|"summarize_timeout"|"summarize_steer_unconsumed"|"summarize_tool_call"；cancelled 为 "stopped"|"interrupted" 等；failed 为错误消息或重启对账 "incomplete_after_restart"
+---@field recovered_state "incomplete"|"detached_running"|nil -- 重启对账标记："incomplete"（死进程只读历史）|"detached_running"（失联运行中，可查看 session_file 与精确停止）
+---@field read_only boolean|nil           -- 重启恢复的历史/失联记录标记
 ---@field parent_thread_id string|nil
 ---@field child_thread_id string|nil      -- adopt 成功后写
----@field source_workspace_id string
----@field execution_workspace_id string
+---@field source_workspace_id string|nil
+---@field source_workspace_root string|nil  -- 跨 workspace run 写入归一化 source root，避免重启后 session workspace.id 变化导致失配
+---@field execution_workspace_id string|nil
+---@field execution_workspace_root string|nil  -- 归一化执行 workspace root，与内存 run 对象 1:1 对应
 ---@field workspace_resolution PideWorkspaceResolution
 ---@field depth integer
 ---@field parent_run_id string|nil
@@ -365,7 +373,7 @@ subagents.format_leave_notice(runs?)             -- → string|nil；格式化�
 ---@field pid integer|nil
 ---@field pgid integer|nil
 ---@field host string|nil
----@field start_token string|nil          -- 启动标识，取值来源定稿：B2-4
+---@field start_token string|nil          -- 进程启动签名（B2-4 定稿）：Linux 为 "linux-proc-stat:<field22_starttime>"（/proc/<pid>/stat）；macOS/BSD 为 "posix-lstart:<LC_ALL=C ps -o lstart=>"；Windows 为 "win:<filetime>"（kernel32 GetProcessTimes / PowerShell StartTime.ToFileTimeUtc）；未取到 OS 时间戳时回退为 "spawn:<pid>:<uv.hrtime()>"（终止前 fail-closed，仅放行 OS token_match == true）
 ---@field budget { max_turns?: integer, max_wall_ms?: integer, max_tokens?: integer, max_cost_usd?: number, summary_timeout_ms?: integer, baseline?: { tokens_total: integer, cost: number, assistant_messages: integer } }
 ---@field dedupe_key string|nil
 ---@field autonomous_decisions PideAutonomousDecision[]|nil -- 非交互子代理对非高危阻塞对话框的 fail-closed 自动应答记录（默认 { cancelled = true }）
@@ -376,9 +384,9 @@ subagents.format_leave_notice(runs?)             -- → string|nil；格式化�
 ---@field ended_at integer|nil
 ```
 
-父 workspace 的 `<ws>/.pide/runs-index.json`：`{ version = 1, runs = { [run_id] = { run_id, execution_workspace_id, parent_thread_id, status, dedupe_key, summary, updated_at } } }`。source 与 execution 是同一 workspace 时两个文件都写（索引可从完整记录重建）。
+父 workspace 的 `<ws>/.pide/runs-index.json`：`{ version = 1, runs = { [run_id] = { run_id, execution_workspace_id, execution_workspace_root, parent_thread_id, status, dedupe_key, summary, updated_at } } }`。source 与 execution 是同一 workspace 时两个文件都写（索引可从完整记录重建）。
 
-写入约定：完整记录走执行 workspace store 的 `write_json("runs.json", …)`（同步、默认 fsync）；索引用 `write_json_debounced("runs-index.json", …)`；读改写在同一 store 上串行完成；只读 workspace 由 `Store` 的可写检查拒绝（返回 `read_only`）。
+写入约定：完整记录走执行 workspace store 的 `write_json("runs.json", …)`（同步、默认 fsync）；索引用 `write_json_debounced("runs-index.json", …)`（并由 `subagents.flush()` 与 `Store:close()` 同步刷盘）；读改写在同一 store 上串行完成；只读 workspace 由 `Store` 的可写检查拒绝（返回 `read_only`）。恢复时先对本 workspace 及引用本 source（按归一化 `source_workspace_root` 或 `execution_workspace_root` 匹配）的已打开执行 workspace 读 `runs.json` 并按 `probe_run_process` 对账（终态恢复为只读历史；非终态且进程已死记 `status = "failed"`、`partial = true`、`reason = "incomplete_after_restart"`、`recovered_state = "incomplete"`；非终态且进程存活记 `recovered_state = "detached_running"`）；再按 `runs-index.json` 的 `execution_workspace_root` 对尚未打开的执行 worktree 直接只读读取 `<execution_workspace_root>/.pide/runs.json` 对账状态/摘要/run 记录并清理其中已不存在的陈旧/幽灵索引项；索引缺失、损坏或与完整记录分歧时以完整记录为准并修正索引。停止失联进程前先校验 `exec_ws` 与 `source_ws` 均非只读，且 `probe.token_match == true`（对 `missing_start_token` / `host_mismatch` / `pid_reused` / 未验证 token 一律 fail-closed 拒绝发信号），POSIX 组信号前校验实时 PGID，并将 `persist_run` 错误原样上抛。
 
 预算默认值与 `partial` 原因枚举（B2-2 定稿）：`subagents.max_turns = nil`、`max_wall_ms = nil`、`max_tokens = nil`、`max_cost_usd = nil`（未配置即禁用该项），`budget_summary_timeout_ms = 30000`；`opts.budget` 覆写合并在 `config.get().subagents` 之上（传 `false` 可显式禁用配置项）。触顶总结完成或中止进入 `budget_exhausted`（`partial = true`）时，`reason` 固定取 `"max_turns"` / `"max_wall_ms"` / `"max_tokens"` / `"max_cost_usd"` / `"summarize_timeout"` / `"summarize_steer_unconsumed"` / `"summarize_tool_call"`。
 
@@ -673,7 +681,7 @@ merge.request_side_workspace(opts, cb)           -- fail-closed 授权弹窗（�
 
 ### 本节未覆盖（由对应任务定稿并回写）
 
-`start_token` 取值来源（B2-4）、日志上限与轮转（B3-6）、用户编辑与外部变化的检测手段（B3-3）。
+日志上限与轮转（B3-6）、用户编辑与外部变化的检测手段（B3-3）。
 
 ## 状态、所有权、并发、失败与恢复语义
 

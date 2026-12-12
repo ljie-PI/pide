@@ -170,6 +170,80 @@ function M.map_run_status(run_status)
   return RUN_STATUS_TO_THREAD_STATUS[run_status]
 end
 
+local RESTORED_RUN_STATUS_TO_THREAD_STATUS = {
+  completed = "idle",
+  cancelled = "interrupted",
+  failed = "failed",
+  budget_exhausted = "failed",
+}
+
+---@param th table|nil
+---@return boolean
+function M.is_subagent_thread(th)
+  return type(th) == "table" and (th.run_id ~= nil or th.origin == "subagent")
+end
+
+---@param th table
+---@param hooks? table
+---@param opts? { raw_messages?: table[], raw_leaf_entry_id?: string|nil, read_only?: boolean }
+function M.reconcile_restored_thread(th, hooks, opts)
+  opts = opts or {}
+  local synced = M.sync_transcript(th, hooks, {
+    session_file = th.session_file,
+    persist = false,
+    emit = false,
+  })
+  if not synced and opts.raw_messages ~= nil then
+    local rt = hooks and type(hooks.runtime_for) == "function" and hooks.runtime_for(th) or nil
+    if rt then
+      transcript.load_fallback_messages(th, rt.seen_entries, opts.raw_messages)
+    end
+    th.leaf_entry_id = opts.raw_leaf_entry_id
+  end
+
+  local ws_read_only = opts.read_only == true or thread_store.is_workspace_read_only(th.ws_id)
+  local run_id = util.non_empty(th.run_id)
+  local run = run_id and subagents.get(run_id) or nil
+  local run_child_id = run and util.non_empty(run.child_thread_id) or nil
+
+  th.read_only = true
+  th.recovery_notice = nil
+
+  if not run or run_child_id ~= th.id then
+    th.status = "failed"
+    th.recovered_state = "incomplete"
+    if run and not run_child_id and not ws_read_only then
+      subagents.mark_incomplete(run.run_id, "incomplete_after_restart")
+    end
+    return
+  end
+
+  if run.recovered_state == "detached_running" then
+    th.status = "running"
+    th.recovered_state = "detached_running"
+    th.recovery_notice = string.format(
+      "Detached subagent run %s is still running (read-only transcript; press X to stop).",
+      run.run_id
+    )
+    return
+  end
+
+  if run.recovered_state == "incomplete" then
+    th.status = "failed"
+    th.recovered_state = "incomplete"
+    return
+  end
+
+  local mapped = RESTORED_RUN_STATUS_TO_THREAD_STATUS[run.status]
+  if mapped then
+    th.status = mapped
+    th.recovered_state = run.recovered_state
+  else
+    th.status = "failed"
+    th.recovered_state = "incomplete"
+  end
+end
+
 ---@class PideAdoptRunOpts
 ---@field parent_thread_id? string
 ---@field fork_entry_id? string

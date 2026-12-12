@@ -5,6 +5,7 @@ local menus = require("pide.menus")
 local process = require("pide.process")
 local subagents = require("pide.subagents")
 local thread = require("pide.thread")
+local transport_pi = require("pide.transport_pi")
 local ui = require("pide.ui")
 local util = require("pide.util")
 local workspace = require("pide.workspace")
@@ -4430,6 +4431,1292 @@ test(
         seen_ws[entry.run.execution_workspace_id] = true
         wait_status(entry.run.run_id, "completed")
       end
+    end)
+  end
+)
+
+local DETACHED_HELPER_PY = table.concat({
+  "import os, subprocess, sys",
+  "kw = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)",
+  "if os.name == 'nt':",
+  "    kw['creationflags'] = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS",
+  "    kw['close_fds'] = True",
+  "else:",
+  "    kw['start_new_session'] = True",
+  "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], **kw)",
+  "print(p.pid)",
+}, "\n")
+
+local function spawn_detached_sleeper(on_cleanup)
+  local res = vim.system({ helpers.PYTHON, "-c", DETACHED_HELPER_PY }, { text = true }):wait(5000)
+  assert(
+    res and res.code == 0,
+    "failed to spawn detached sleeper: " .. tostring(res and res.stderr)
+  )
+  local pid = tonumber(vim.trim(res.stdout or ""))
+  assert(process.is_positive_int(pid), "invalid detached sleeper pid: " .. tostring(res.stdout))
+  if on_cleanup then
+    on_cleanup("terminate detached sleeper " .. tostring(pid), function()
+      process.terminate_pid(pid, pid, { term_ms = 150, kill_ms = 250 })
+    end)
+  end
+  assert(process.probe_pid(pid), "detached sleeper must be alive")
+  return pid
+end
+
+local function read_json_file(path)
+  assert(vim.fn.filereadable(path) == 1, "expected json file: " .. path)
+  return vim.json.decode(helpers.read_file(path))
+end
+
+test(
+  "dual-file persistence writes full record to exec workspace and reconciles stale/corrupt index",
+  function()
+    helpers.with_workspace({ prefix = "subagent-dual-persist", external_temp = true }, function(ctx)
+      local source_ws = ctx.ws
+      local wt_dir = ctx.track_path(ctx.run_dir .. "/wt-exec")
+      local exec_ws, wt_err = workspace.create_managed({
+        source_root = source_ws.root,
+        name = "exec-wt",
+        branch = "pide/exec-wt",
+        path = wt_dir,
+        silent = true,
+      })
+      assert(exec_ws ~= nil, "create_managed failed: " .. tostring(wt_err))
+      ctx.on_cleanup("remove managed worktree", function()
+        pcall(util.run_git, source_ws.root, { "worktree", "remove", "--force", exec_ws.root })
+      end)
+
+      local run, err = subagents.spawn({
+        goal = "dual-file persistence check",
+        dedupe_key = "dedupe-dual-1",
+      }, {
+        source_workspace_id = source_ws.id,
+        execution_workspace_id = exec_ws.id,
+        parent_thread_id = "th-parent-dual",
+      })
+      assert(run ~= nil, tostring(err))
+      wait_status(run.run_id, "completed")
+      subagents.flush()
+
+      local exec_runs_path = exec_ws.root .. "/.pide/runs.json"
+      local exec_index_path = exec_ws.root .. "/.pide/runs-index.json"
+      local source_runs_path = source_ws.root .. "/.pide/runs.json"
+      local source_index_path = source_ws.root .. "/.pide/runs-index.json"
+
+      assert(vim.fn.filereadable(exec_runs_path) == 1, "exec workspace must persist runs.json")
+      assert(
+        vim.fn.filereadable(source_runs_path) == 0,
+        "source workspace must not store full record for cross-workspace run"
+      )
+      assert(
+        vim.fn.filereadable(exec_index_path) == 0,
+        "exec workspace must not store index for cross-workspace run"
+      )
+      assert(
+        vim.fn.filereadable(source_index_path) == 1,
+        "source workspace must persist runs-index.json"
+      )
+
+      local full_data = read_json_file(exec_runs_path)
+      assert(full_data.version == 1)
+      local full_rec = full_data.runs[run.run_id]
+      assert(full_rec ~= nil and full_rec.status == "completed")
+      assert(full_rec.source_workspace_id == source_ws.id)
+      assert(full_rec.source_workspace_root == util.normalize_path(source_ws.root))
+      assert(full_rec.execution_workspace_id == exec_ws.id)
+      assert(full_rec.execution_workspace_root == util.normalize_path(exec_ws.root))
+      assert(full_rec.parent_thread_id == "th-parent-dual")
+      assert(type(full_rec.pid) == "number" and full_rec.pid > 0)
+      assert(type(full_rec.host) == "string" and full_rec.host ~= "")
+      assert(type(full_rec.start_token) == "string" and full_rec.start_token ~= "")
+      local expected_summary = full_rec.result.summary
+      assert(
+        type(expected_summary) == "string"
+          and expected_summary:find(
+              "echo:Role: worker\nGoal: dual-file persistence check",
+              1,
+              true
+            )
+            ~= nil
+      )
+
+      local idx_data = read_json_file(source_index_path)
+      assert(idx_data.version == 1)
+      local idx_entry = idx_data.runs[run.run_id]
+      assert(idx_entry ~= nil)
+      assert(idx_entry.run_id == run.run_id)
+      assert(idx_entry.execution_workspace_id == exec_ws.id)
+      assert(idx_entry.execution_workspace_root == util.normalize_path(exec_ws.root))
+      assert(idx_entry.parent_thread_id == "th-parent-dual")
+      assert(idx_entry.status == "completed")
+      assert(idx_entry.dedupe_key == "dedupe-dual-1")
+      assert(idx_entry.summary == expected_summary)
+
+      -- Corrupt source index and verify rebuild from execution workspace full record.
+      vim.fn.writefile({ "{corrupt json" }, source_index_path)
+      subagents.reset()
+      subagents.setup()
+      local _, restore_err = subagents.restore_workspace(source_ws)
+      assert(restore_err == nil, tostring(restore_err))
+
+      local rebuilt = read_json_file(source_index_path)
+      assert(rebuilt.runs[run.run_id] ~= nil)
+      assert(rebuilt.runs[run.run_id].status == "completed")
+      assert(rebuilt.runs[run.run_id].summary == expected_summary)
+
+      local restored = subagents.get(run.run_id)
+      assert(restored ~= nil and restored.status == "completed" and restored.read_only == true)
+
+      vim.fn.writefile({
+        vim.json.encode({
+          version = 1,
+          runs = {
+            [run.run_id] = {
+              run_id = run.run_id,
+              execution_workspace_id = exec_ws.id,
+              parent_thread_id = "th-parent-dual",
+              status = "queued",
+              dedupe_key = "stale-key",
+              summary = "stale summary",
+              updated_at = 1,
+            },
+            ["run-ghost"] = {
+              run_id = "run-ghost",
+              execution_workspace_id = exec_ws.id,
+              status = "running",
+              updated_at = 1,
+            },
+          },
+        }),
+      }, source_index_path)
+
+      subagents.reset()
+      subagents.setup()
+      assert(select(2, subagents.restore_workspace(source_ws)) == nil)
+
+      local reconciled = read_json_file(source_index_path)
+      assert(reconciled.runs["run-ghost"] == nil, "stale ghost entry must be pruned")
+      assert(reconciled.runs[run.run_id].status == "completed")
+      assert(reconciled.runs[run.run_id].summary == expected_summary)
+      assert(reconciled.runs[run.run_id].dedupe_key == "dedupe-dual-1")
+      assert(
+        reconciled.runs[run.run_id].execution_workspace_root == util.normalize_path(exec_ws.root)
+      )
+    end)
+  end
+)
+
+test(
+  "restore_workspace reconciles and prunes index against unopened worktree after session id change",
+  function()
+    helpers.with_workspace({ prefix = "subagent-unopened-wt", external_temp = true }, function(ctx)
+      local source_ws = ctx.ws
+      local old_source_id = source_ws.id
+      local source_root = source_ws.root
+      local wt_dir = ctx.track_path(ctx.run_dir .. "/wt-unopened")
+      local exec_ws, wt_err = workspace.create_managed({
+        source_root = source_root,
+        name = "unopened-wt",
+        branch = "pide/unopened-wt",
+        path = wt_dir,
+        silent = true,
+      })
+      assert(exec_ws ~= nil, "create_managed failed: " .. tostring(wt_err))
+      local exec_root = exec_ws.root
+      ctx.on_cleanup("remove managed worktree", function()
+        pcall(util.run_git, source_root, { "worktree", "remove", "--force", exec_root })
+      end)
+
+      local run, err = subagents.spawn({
+        goal = "unopened worktree check",
+        dedupe_key = "dedupe-unopened-1",
+      }, {
+        source_workspace_id = source_ws.id,
+        execution_workspace_id = exec_ws.id,
+        parent_thread_id = "th-unopened",
+      })
+      assert(run ~= nil, tostring(err))
+      wait_status(run.run_id, "completed")
+      subagents.flush()
+
+      -- Add a non-terminal dead run and an unflushed run (absent from runs-index.json)
+      -- into the execution worktree's runs.json.
+      local exec_runs_path = exec_root .. "/.pide/runs.json"
+      local exec_data = read_json_file(exec_runs_path)
+      exec_data.runs["run-unopened-dead"] = {
+        run_id = "run-unopened-dead",
+        provider = "pide",
+        role = "worker",
+        status = "running",
+        source_workspace_id = old_source_id,
+        source_workspace_root = util.normalize_path(source_root),
+        execution_workspace_id = exec_ws.id,
+        execution_workspace_root = util.normalize_path(exec_root),
+        depth = 1,
+        pid = 99999999,
+        host = process.hostname(),
+        start_token = "linux-proc-stat:1",
+        created_at = 200,
+        updated_at = 200,
+      }
+      exec_data.runs["run-unopened-unflushed"] = {
+        run_id = "run-unopened-unflushed",
+        provider = "pide",
+        role = "worker",
+        status = "completed",
+        source_workspace_id = old_source_id,
+        source_workspace_root = util.normalize_path(source_root),
+        execution_workspace_id = exec_ws.id,
+        execution_workspace_root = util.normalize_path(exec_root),
+        depth = 1,
+        dedupe_key = "dedupe-unflushed-1",
+        result = { summary = "unflushed index rebuild", evidence = {} },
+        created_at = 210,
+        updated_at = 211,
+        ended_at = 211,
+      }
+      local exec_runs_json = vim.json.encode(exec_data)
+      vim.fn.writefile({ exec_runs_json }, exec_runs_path)
+
+      -- Write drifted/ghost entries into source runs-index.json.
+      local source_index_path = source_root .. "/.pide/runs-index.json"
+      vim.fn.writefile({
+        vim.json.encode({
+          version = 1,
+          runs = {
+            [run.run_id] = {
+              run_id = run.run_id,
+              execution_workspace_id = exec_ws.id,
+              execution_workspace_root = util.normalize_path(exec_root),
+              parent_thread_id = "th-unopened",
+              status = "running",
+              dedupe_key = "stale-key",
+              summary = "stale summary",
+              updated_at = 1,
+            },
+            ["run-unopened-dead"] = {
+              run_id = "run-unopened-dead",
+              execution_workspace_id = exec_ws.id,
+              execution_workspace_root = util.normalize_path(exec_root),
+              status = "running",
+              updated_at = 200,
+            },
+            ["run-ghost-unopened"] = {
+              run_id = "run-ghost-unopened",
+              execution_workspace_id = exec_ws.id,
+              execution_workspace_root = util.normalize_path(exec_root),
+              status = "running",
+              updated_at = 1,
+            },
+            ["run-ghost-missing-wt"] = {
+              run_id = "run-ghost-missing-wt",
+              execution_workspace_id = "ws999",
+              execution_workspace_root = util.normalize_path(ctx.run_dir .. "/nonexistent-wt"),
+              status = "running",
+              updated_at = 1,
+            },
+          },
+        }),
+      }, source_index_path)
+
+      -- Simulate Neovim restart where workspace.id changes and exec_ws is NOT opened.
+      local dummy_repo = ctx.track_path(helpers.make_git_repo(ctx.run_dir, "dummy-ws-first"))
+      subagents.reset()
+      workspace.reset()
+      subagents.setup()
+
+      local dummy_ws = assert(workspace.open_default(dummy_repo, { silent = true }))
+      local reopened_source = assert(workspace.open_default(source_root, { silent = true }))
+      assert(dummy_ws.id ~= reopened_source.id)
+      assert(
+        reopened_source.id ~= old_source_id,
+        "reopened source workspace must have a different session workspace.id"
+      )
+
+      local restored_done = subagents.get(run.run_id)
+      assert(restored_done ~= nil, "run from unopened worktree must be restored")
+      assert(restored_done.status == "completed")
+      local expected_unopened_summary = restored_done.result.summary
+      assert(
+        type(expected_unopened_summary) == "string"
+          and expected_unopened_summary:find(
+              "echo:Role: worker\nGoal: unopened worktree check",
+              1,
+              true
+            )
+            ~= nil
+      )
+      assert(restored_done.source_workspace_id == reopened_source.id)
+      assert(restored_done.read_only == true)
+
+      local restored_dead = subagents.get("run-unopened-dead")
+      assert(restored_dead ~= nil, "dead run from unopened worktree must be reconciled")
+      assert(restored_dead.status == "failed")
+      assert(restored_dead.partial == true)
+      assert(restored_dead.reason == "incomplete_after_restart")
+      assert(restored_dead.recovered_state == "incomplete")
+      assert(restored_dead.read_only == true)
+
+      local restored_unflushed = subagents.get("run-unopened-unflushed")
+      assert(
+        restored_unflushed ~= nil,
+        "run synced to unopened runs.json before runs-index.json flushed must be rebuilt"
+      )
+      assert(restored_unflushed.status == "completed")
+      assert(restored_unflushed.source_workspace_id == reopened_source.id)
+
+      local reconciled = read_json_file(source_index_path)
+      assert(
+        reconciled.runs["run-ghost-unopened"] == nil,
+        "ghost entry absent from unopened runs.json must be pruned"
+      )
+      assert(
+        reconciled.runs["run-ghost-missing-wt"] == nil,
+        "ghost entry for nonexistent worktree must be pruned"
+      )
+      assert(reconciled.runs[run.run_id].status == "completed")
+      assert(reconciled.runs[run.run_id].summary == expected_unopened_summary)
+      assert(reconciled.runs[run.run_id].dedupe_key == "dedupe-unopened-1")
+      assert(reconciled.runs[run.run_id].execution_workspace_root == util.normalize_path(exec_root))
+      assert(reconciled.runs["run-unopened-dead"].status == "failed")
+      assert(reconciled.runs["run-unopened-unflushed"] ~= nil)
+      assert(reconciled.runs["run-unopened-unflushed"].status == "completed")
+      assert(reconciled.runs["run-unopened-unflushed"].summary == "unflushed index rebuild")
+      assert(reconciled.runs["run-unopened-unflushed"].dedupe_key == "dedupe-unflushed-1")
+
+      -- Read-only peek must not modify unopened worktree's runs.json.
+      assert(vim.trim(helpers.read_file(exec_runs_path)) == exec_runs_json)
+    end)
+  end
+)
+
+test("opening exec worktree before source avoids stale source_workspace_id collision", function()
+  helpers.with_workspace({ prefix = "subagent-exec-first", external_temp = true }, function(ctx)
+    local source_ws = ctx.ws
+    local source_root = source_ws.root
+    local wt_dir = ctx.track_path(ctx.run_dir .. "/wt-exec-first")
+    local exec_ws, wt_err = workspace.create_managed({
+      source_root = source_root,
+      name = "exec-first-wt",
+      branch = "pide/exec-first-wt",
+      path = wt_dir,
+      silent = true,
+    })
+    assert(exec_ws ~= nil, "create_managed failed: " .. tostring(wt_err))
+    local exec_root = exec_ws.root
+    ctx.on_cleanup("remove managed worktree", function()
+      pcall(util.run_git, source_root, { "worktree", "remove", "--force", exec_root })
+    end)
+
+    local run, err = subagents.spawn({
+      goal = "exec-first reopen check",
+    }, {
+      source_workspace_id = source_ws.id,
+      execution_workspace_id = exec_ws.id,
+    })
+    assert(run ~= nil, tostring(err))
+    wait_status(run.run_id, "completed")
+    subagents.flush()
+
+    local exec_runs_path = exec_root .. "/.pide/runs.json"
+    local collide_data = read_json_file(exec_runs_path)
+    collide_data.runs[run.run_id].source_workspace_id = "ws-managed-exec-first-wt-1"
+    vim.fn.writefile({ vim.json.encode(collide_data) }, exec_runs_path)
+
+    subagents.reset()
+    workspace.reset()
+    subagents.setup()
+
+    local reopened_exec = assert(workspace.open_managed(exec_root, { silent = true }))
+    assert(reopened_exec.id == "ws-managed-exec-first-wt-1")
+    local exec_first_run = subagents.get(run.run_id)
+    assert(exec_first_run ~= nil)
+    assert(exec_first_run.execution_workspace_id == reopened_exec.id)
+    assert(
+      exec_first_run.source_workspace_id == nil,
+      "stale raw_source_id colliding with reopened exec_ws.id must resolve to nil"
+    )
+    assert(vim.fn.filereadable(exec_root .. "/.pide/runs-index.json") == 0)
+
+    local reopened_source = assert(workspace.open_default(source_root, { silent = true }))
+    assert(reopened_source.id ~= reopened_exec.id)
+    assert(subagents.get(run.run_id).source_workspace_id == reopened_source.id)
+  end)
+end)
+
+test("D32 startup failure persists failed record and cleans up cleanly", function()
+  helpers.with_workspace("subagent-startup-fail", function(ctx)
+    local ws = ctx.ws
+    local run, err = subagents.spawn({
+      goal = "startup failure check",
+      workspace = { mode = "current" },
+    }, {
+      run_id = "run-bad-cmd",
+      source_workspace_id = ws.id,
+      command = { "/nonexistent-pide-subagent-bin-xyz" },
+    })
+    assert(run == nil and type(err) == "string")
+    subagents.flush()
+
+    local full = read_json_file(ws.root .. "/.pide/runs.json")
+    assert(full.runs["run-bad-cmd"] ~= nil)
+    assert(full.runs["run-bad-cmd"].status == "failed")
+    assert(type(full.runs["run-bad-cmd"].reason) == "string")
+
+    local idx = read_json_file(ws.root .. "/.pide/runs-index.json")
+    assert(idx.runs["run-bad-cmd"] ~= nil and idx.runs["run-bad-cmd"].status == "failed")
+    assert(#subagents.active_runs(ws.id) == 0)
+  end)
+end)
+
+test(
+  "read-only workspace rejects run creation and restores persisted runs without writing",
+  function()
+    helpers.with_workspace({ prefix = "subagent-readonly", open_default = false }, function(ctx)
+      local pide_dir = ctx.repo .. "/.pide"
+      vim.fn.mkdir(pide_dir, "p")
+
+      local runs_path = pide_dir .. "/runs.json"
+      local initial_json = vim.json.encode({
+        version = 1,
+        runs = {
+          ["run-hist-1"] = {
+            run_id = "run-hist-1",
+            provider = "pide",
+            role = "worker",
+            status = "completed",
+            source_workspace_id = "ws-old",
+            execution_workspace_id = "ws-old",
+            depth = 1,
+            created_at = 100,
+            updated_at = 101,
+            ended_at = 101,
+            result = { summary = "historical ok", evidence = {} },
+          },
+        },
+      })
+      vim.fn.writefile({ initial_json }, runs_path)
+
+      -- Hold lock with current live PID so open_default opens the workspace read-only.
+      vim.fn.writefile({
+        vim.json.encode({
+          pid = vim.fn.getpid(),
+          host = process.hostname(),
+          nonce = "foreign-owner-nonce",
+        }),
+      }, pide_dir .. "/lock")
+
+      local ro_ws = assert(workspace.open_default(ctx.repo, { silent = true }))
+      assert(workspace.is_read_only(ro_ws) == true)
+
+      local run, spawn_err = subagents.spawn({
+        goal = "should fail on read-only workspace",
+      }, { source_workspace_id = ro_ws.id })
+      assert(run == nil and spawn_err == "read_only")
+
+      local restored, restore_err = subagents.restore_workspace(ro_ws)
+      assert(restore_err == nil and #restored == 1)
+      assert(subagents.get("run-hist-1").status == "completed")
+      assert(subagents.get("run-hist-1").read_only == true)
+      assert(vim.fn.filereadable(pide_dir .. "/runs-index.json") == 0)
+      assert(vim.trim(helpers.read_file(runs_path)) == initial_json)
+    end)
+  end
+)
+
+test("probe_run_process validates host, PID liveness, and OS start_token", function()
+  helpers.with_workspace("subagent-probe-identity", function(ctx)
+    local unrelated_pid = spawn_detached_sleeper(ctx.on_cleanup)
+    local real_token = process.capture_start_token(unrelated_pid)
+
+    local ok_probe = subagents.probe_run_process({
+      pid = unrelated_pid,
+      host = process.hostname(),
+      start_token = real_token,
+    })
+    assert(ok_probe.alive == true and ok_probe.token_match == true)
+
+    local missing_tok_probe = subagents.probe_run_process({
+      pid = unrelated_pid,
+      host = process.hostname(),
+      start_token = nil,
+    })
+    assert(
+      missing_tok_probe.alive == false
+        and missing_tok_probe.reason == "missing_start_token"
+        and missing_tok_probe.token_match == false
+    )
+
+    local unverified_probe = subagents.probe_run_process({
+      pid = unrelated_pid,
+      host = process.hostname(),
+      start_token = "spawn:123:456",
+    })
+    assert(unverified_probe.token_match == nil)
+
+    if vim.fn.has("win32") == 0 then
+      assert(process.read_pgid(unrelated_pid) == unrelated_pid)
+    end
+
+    local foreign_probe = subagents.probe_run_process({
+      pid = unrelated_pid,
+      host = "other-host.invalid",
+      start_token = real_token,
+    })
+    assert(foreign_probe.alive == false and foreign_probe.reason == "host_mismatch")
+
+    local _, os_token_supported = process.read_os_start_token(unrelated_pid)
+    assert(os_token_supported == true, "OS start token must be supported on all CI platforms")
+    local reused_probe = subagents.probe_run_process({
+      pid = unrelated_pid,
+      host = process.hostname(),
+      start_token = "linux-proc-stat:0",
+    })
+    assert(reused_probe.alive == false and reused_probe.pid_reused == true)
+  end)
+end)
+
+test("detached stop fails closed on identity mismatch or read-only source workspace", function()
+  helpers.with_workspace("subagent-detached-stop-guard", function(ctx)
+    local ws = ctx.ws
+    local unrelated_pid = spawn_detached_sleeper(ctx.on_cleanup)
+    local real_token = process.capture_start_token(unrelated_pid)
+
+    local runs_path = ws.root .. "/.pide/runs.json"
+    vim.fn.writefile({
+      vim.json.encode({
+        version = 1,
+        runs = {
+          ["run-detached-guard"] = {
+            run_id = "run-detached-guard",
+            provider = "pide",
+            role = "worker",
+            status = "running",
+            source_workspace_id = ws.id,
+            execution_workspace_id = ws.id,
+            depth = 1,
+            pid = unrelated_pid,
+            pgid = unrelated_pid,
+            host = process.hostname(),
+            start_token = real_token,
+            created_at = os.time(),
+            updated_at = os.time(),
+          },
+          ["run-foreign"] = {
+            run_id = "run-foreign",
+            provider = "pide",
+            role = "worker",
+            status = "running",
+            source_workspace_id = ws.id,
+            execution_workspace_id = ws.id,
+            depth = 1,
+            pid = unrelated_pid,
+            pgid = unrelated_pid,
+            host = "foreign-host.invalid",
+            start_token = real_token,
+            created_at = os.time(),
+            updated_at = os.time(),
+          },
+        },
+      }),
+    }, runs_path)
+
+    subagents.restore_workspace(ws)
+    assert(subagents.get("run-foreign").status == "failed")
+    assert(subagents.get("run-foreign").reason == "incomplete_after_restart")
+
+    local detached = subagents.get("run-detached-guard")
+    assert(detached ~= nil and detached.recovered_state == "detached_running")
+
+    -- Simulate host mismatch, PID reuse, and unverified/missing token right before stop();
+    -- unrelated process must survive every fail-closed rejection.
+    detached.host = "foreign-host.invalid"
+    local stop_foreign_ok, stop_foreign_err = subagents.stop("run-detached-guard")
+    assert(stop_foreign_ok == false and stop_foreign_err:find("host_mismatch", 1, true) ~= nil)
+    assert(process.probe_pid(unrelated_pid) == true)
+
+    detached.host = process.hostname()
+    detached.start_token = "linux-proc-stat:0"
+    local stop_reuse_ok, stop_reuse_err = subagents.stop("run-detached-guard")
+    assert(stop_reuse_ok == false and stop_reuse_err:find("pid_reused", 1, true) ~= nil)
+    assert(process.probe_pid(unrelated_pid) == true)
+
+    detached.start_token = "spawn:123:456"
+    local stop_unver_ok, stop_unver_err = subagents.stop("run-detached-guard")
+    assert(stop_unver_ok == false and stop_unver_err:find("unverified_start_token", 1, true) ~= nil)
+    assert(process.probe_pid(unrelated_pid) == true)
+
+    detached.start_token = nil
+    local stop_missing_ok, stop_missing_err = subagents.stop("run-detached-guard")
+    assert(
+      stop_missing_ok == false and stop_missing_err:find("missing_start_token", 1, true) ~= nil
+    )
+    assert(process.probe_pid(unrelated_pid) == true)
+
+    -- Verify read-only source workspace rejects detached stop BEFORE signaling the process.
+    local ro_repo = ctx.track_path(helpers.make_git_repo(ctx.run_dir, "ro-source-ws"))
+    vim.fn.mkdir(ro_repo .. "/.pide", "p")
+    vim.fn.writefile({
+      vim.json.encode({
+        pid = vim.fn.getpid(),
+        host = process.hostname(),
+        nonce = "foreign-ro-source-lock",
+      }),
+    }, ro_repo .. "/.pide/lock")
+    local ro_source = assert(workspace.open_default(ro_repo, { silent = true }))
+    assert(workspace.is_read_only(ro_source) == true)
+
+    detached.start_token = real_token
+    detached.source_workspace_id = ro_source.id
+    detached.source_workspace_root = util.normalize_path(ro_source.root)
+    local stop_ro_ok, stop_ro_err = subagents.stop("run-detached-guard")
+    assert(stop_ro_ok == false and stop_ro_err == "read_only")
+    assert(process.probe_pid(unrelated_pid) == true)
+  end)
+end)
+
+test(
+  "real crash recovery marks dead Pi RPC run incomplete and stops surviving detached process",
+  function()
+    helpers.with_workspace(
+      { prefix = "subagent-crash-recovery", open_default = false },
+      function(ctx)
+        local ready_path = ctx.run_dir .. "/child-ready.json"
+        local script_path = ctx.run_dir .. "/crash_host.lua"
+        local lingering_session = ctx.repo .. "/.pide/sessions/lingering.jsonl"
+
+        local script = string.format(
+          [[
+local pide = require("pide")
+local process = require("pide.process")
+local subagents = require("pide.subagents")
+local workspace = require("pide.workspace")
+
+local repo = %q
+local ready_path = %q
+local lingering_session = %q
+local python = %q
+local mock_pi = %q
+local helper_py = %q
+
+pide.setup({
+  agent = {
+    command = { python, "-u", mock_pi },
+  },
+})
+
+local ws = assert(workspace.open_default(repo, { silent = true }))
+
+local rpc_run, err = subagents.spawn({
+  goal = "HOLD:crash-host-rpc",
+  dedupe_key = "crash-rpc-1",
+}, {
+  source_workspace_id = ws.id,
+  execution_workspace_id = ws.id,
+  parent_thread_id = "th-crash-parent",
+})
+assert(rpc_run ~= nil, "child spawn failed: " .. tostring(err))
+
+local res = vim.system({ python, "-c", helper_py }, { text = true }):wait(5000)
+assert(res and res.code == 0, "helper spawn failed: " .. tostring(res and res.stderr))
+local lingering_pid = tonumber(vim.trim(res.stdout or ""))
+assert(lingering_pid and lingering_pid > 0)
+local lingering_token = process.capture_start_token(lingering_pid)
+
+vim.fn.mkdir(vim.fn.fnamemodify(lingering_session, ":h"), "p")
+vim.fn.writefile({ vim.json.encode({ type = "session", id = "lingering" }) }, lingering_session)
+
+subagents.flush()
+
+local runs_data = ws.store:read_json("runs.json", { version = 1, runs = {} })
+local now = os.time()
+runs_data.runs["run-lingering-1"] = {
+  run_id = "run-lingering-1",
+  provider = "pide",
+  role = "worker",
+  status = "running",
+  parent_thread_id = "th-crash-parent",
+  source_workspace_id = ws.id,
+  execution_workspace_id = ws.id,
+  depth = 1,
+  session_file = lingering_session,
+  pid = lingering_pid,
+  pgid = lingering_pid,
+  host = process.hostname(),
+  start_token = lingering_token,
+  budget = {},
+  dedupe_key = "crash-lingering-1",
+  created_at = now,
+  updated_at = now,
+}
+assert(ws.store:write_json("runs.json", runs_data))
+
+local idx_data = ws.store:read_json("runs-index.json", { version = 1, runs = {} })
+idx_data.runs["run-lingering-1"] = {
+  run_id = "run-lingering-1",
+  execution_workspace_id = ws.id,
+  parent_thread_id = "th-crash-parent",
+  status = "running",
+  dedupe_key = "crash-lingering-1",
+  updated_at = now,
+}
+assert(ws.store:write_json("runs-index.json", idx_data))
+
+local ready_tmp = ready_path .. ".tmp"
+vim.fn.writefile({
+  vim.json.encode({
+    child_pid = vim.fn.getpid(),
+    rpc_run_id = rpc_run.run_id,
+    rpc_pid = rpc_run.pid,
+    lingering_run_id = "run-lingering-1",
+    lingering_pid = lingering_pid,
+    lingering_session = lingering_session,
+  }),
+}, ready_tmp)
+assert(vim.uv.fs_rename(ready_tmp, ready_path))
+
+vim.wait(30000, function()
+  return false
+end, 50)
+]],
+          ctx.repo,
+          ready_path,
+          lingering_session,
+          helpers.PYTHON,
+          helpers.MOCK_PI,
+          DETACHED_HELPER_PY
+        )
+        vim.fn.writefile(vim.split(script, "\n", { plain = true }), script_path)
+
+        local child_exited = false
+        local child_sys = vim.system({
+          vim.v.progpath,
+          "--headless",
+          "-u",
+          helpers.REPO_ROOT .. "/tests/minimal_init.lua",
+          "-l",
+          script_path,
+        }, { cwd = helpers.REPO_ROOT, text = true }, function()
+          child_exited = true
+        end)
+
+        local ready = nil
+        ctx.on_cleanup("kill crash recovery processes", function()
+          if not child_exited then
+            pcall(child_sys.kill, child_sys, "sigkill")
+            pcall(child_sys.wait, child_sys, 2000)
+          end
+          if ready and ready.rpc_pid then
+            process.terminate_pid(ready.rpc_pid, ready.rpc_pid, { term_ms = 100, kill_ms = 200 })
+          end
+          if ready and ready.lingering_pid then
+            process.terminate_pid(
+              ready.lingering_pid,
+              ready.lingering_pid,
+              { term_ms = 100, kill_ms = 200 }
+            )
+          end
+        end)
+
+        helpers.wait_for(function()
+          return vim.fn.filereadable(ready_path) == 1 or child_exited
+        end, 10000, "child nvim failed to reach ready state")
+        assert(vim.fn.filereadable(ready_path) == 1, "child nvim exited before ready")
+        ready = read_json_file(ready_path)
+
+        assert(process.probe_pid(ready.child_pid), "child nvim host must be alive before crash")
+        assert(
+          process.probe_pid(ready.lingering_pid),
+          "lingering helper must be alive before crash"
+        )
+
+        -- Simulate abrupt host crash (SIGKILL).
+        pcall(vim.uv.kill, ready.child_pid, "sigkill")
+        pcall(child_sys.kill, child_sys, "sigkill")
+        helpers.wait_for(function()
+          return child_exited and not process.probe_pid(ready.child_pid)
+        end, 5000, "child nvim host did not exit after SIGKILL")
+        helpers.wait_for(function()
+          return not process.probe_pid(ready.rpc_pid)
+        end, 5000, "Pi RPC child must exit after host stdin EOF")
+        assert(
+          process.probe_pid(ready.lingering_pid) == true,
+          "detached lingering helper must survive host crash"
+        )
+
+        local ws = assert(workspace.open_default(ctx.repo, { silent = true }))
+        assert(workspace.is_read_only(ws) == false, "stale lock from killed host must be recovered")
+
+        local rpc_rec = subagents.get(ready.rpc_run_id)
+        assert(rpc_rec ~= nil, "dead RPC run must be restored")
+        assert(rpc_rec.status == "failed")
+        assert(rpc_rec.partial == true)
+        assert(rpc_rec.reason == "incomplete_after_restart")
+        assert(rpc_rec.recovered_state == "incomplete")
+        assert(rpc_rec.read_only == true)
+
+        local lingering_rec = subagents.get(ready.lingering_run_id)
+        assert(lingering_rec ~= nil, "lingering run must be restored")
+        assert(lingering_rec.status == "running")
+        assert(lingering_rec.recovered_state == "detached_running")
+        assert(lingering_rec.session_file == ready.lingering_session)
+        assert(#subagents.active_runs(ws.id) == 1)
+
+        local steer_ok, steer_err = subagents.steer(ready.lingering_run_id, "unreachable")
+        assert(steer_ok == false and type(steer_err) == "string")
+
+        local ok_stop, stop_err = subagents.stop(ready.lingering_run_id)
+        assert(ok_stop == true and stop_err == nil, "stop detached failed: " .. tostring(stop_err))
+        assert(subagents.status(ready.lingering_run_id) == "cancelled")
+        assert(not process.probe_pid(ready.lingering_pid), "lingering process must be terminated")
+        assert(#subagents.active_runs(ws.id) == 0)
+
+        subagents.flush()
+        local disk_runs = read_json_file(ctx.repo .. "/.pide/runs.json")
+        assert(disk_runs.runs[ready.rpc_run_id].status == "failed")
+        assert(disk_runs.runs[ready.rpc_run_id].reason == "incomplete_after_restart")
+        assert(disk_runs.runs[ready.lingering_run_id].status == "cancelled")
+
+        local disk_idx = read_json_file(ctx.repo .. "/.pide/runs-index.json")
+        assert(disk_idx.runs[ready.rpc_run_id].status == "failed")
+        assert(disk_idx.runs[ready.lingering_run_id].status == "cancelled")
+      end
+    )
+  end
+)
+
+local function write_session_jsonl(path, session_id, user_text, assistant_text)
+  vim.fn.mkdir(vim.fn.fnamemodify(path, ":h"), "p")
+  local lines = {
+    vim.json.encode({ type = "session", id = session_id, timestamp = "2026-01-01T00:00:00Z" }),
+    vim.json.encode({
+      type = "message",
+      id = session_id .. "-u1",
+      parentId = vim.NIL,
+      message = {
+        role = "user",
+        content = { { type = "text", text = user_text } },
+      },
+    }),
+    vim.json.encode({
+      type = "message",
+      id = session_id .. "-a1",
+      parentId = session_id .. "-u1",
+      message = {
+        role = "assistant",
+        content = { { type = "text", text = assistant_text } },
+      },
+    }),
+  }
+  vim.fn.writefile(lines, path)
+end
+
+test(
+  "thread.restore_workspace loads subagent transcripts offline without spawning Pi clients",
+  function()
+    helpers.with_workspace("subagent-thread-restore-d31-d32", function(ctx)
+      local ws = ctx.ws
+      local sessions_dir = ws.root .. "/.pide/sessions"
+      local done_session = sessions_dir .. "/sub-done.jsonl"
+      local cancel_session = sessions_dir .. "/sub-cancel.jsonl"
+      local dead_session = sessions_dir .. "/sub-dead.jsonl"
+      local detached_session = sessions_dir .. "/sub-detached.jsonl"
+      local missing_session = sessions_dir .. "/sub-missing.jsonl"
+
+      write_session_jsonl(done_session, "sub-done", "do completed task", "completed reply")
+      write_session_jsonl(cancel_session, "sub-cancel", "do cancelled task", "partial cancel")
+      write_session_jsonl(dead_session, "sub-dead", "do dead task", "before crash")
+      write_session_jsonl(detached_session, "sub-detached", "do detached task", "still running")
+      write_session_jsonl(missing_session, "sub-missing", "do missing run task", "orphaned msg")
+
+      local detached_pid = spawn_detached_sleeper(ctx.on_cleanup)
+      local detached_token = process.capture_start_token(detached_pid)
+      local now = os.time()
+
+      vim.fn.writefile({
+        vim.json.encode({
+          version = 1,
+          runs = {
+            ["run-done"] = {
+              run_id = "run-done",
+              provider = "pide",
+              role = "worker",
+              status = "completed",
+              child_thread_id = "th-done",
+              source_workspace_id = ws.id,
+              execution_workspace_id = ws.id,
+              depth = 1,
+              session_file = done_session,
+              created_at = now,
+              updated_at = now,
+              ended_at = now,
+            },
+            ["run-cancel"] = {
+              run_id = "run-cancel",
+              provider = "pide",
+              role = "worker",
+              status = "cancelled",
+              child_thread_id = "th-cancel",
+              source_workspace_id = ws.id,
+              execution_workspace_id = ws.id,
+              depth = 1,
+              session_file = cancel_session,
+              created_at = now,
+              updated_at = now,
+              ended_at = now,
+            },
+            ["run-budget"] = {
+              run_id = "run-budget",
+              provider = "pide",
+              role = "worker",
+              status = "budget_exhausted",
+              partial = true,
+              reason = "max_turns",
+              child_thread_id = "th-budget",
+              source_workspace_id = ws.id,
+              execution_workspace_id = ws.id,
+              depth = 1,
+              created_at = now,
+              updated_at = now,
+              ended_at = now,
+            },
+            ["run-dead"] = {
+              run_id = "run-dead",
+              provider = "pide",
+              role = "worker",
+              status = "running",
+              child_thread_id = "th-dead",
+              source_workspace_id = ws.id,
+              execution_workspace_id = ws.id,
+              depth = 1,
+              session_file = dead_session,
+              pid = 99999999,
+              host = process.hostname(),
+              start_token = "linux-proc-stat:1",
+              created_at = now,
+              updated_at = now,
+            },
+            ["run-detached"] = {
+              run_id = "run-detached",
+              provider = "pide",
+              role = "worker",
+              status = "running",
+              child_thread_id = "th-detached",
+              source_workspace_id = ws.id,
+              execution_workspace_id = ws.id,
+              depth = 1,
+              session_file = detached_session,
+              pid = detached_pid,
+              pgid = detached_pid,
+              host = process.hostname(),
+              start_token = detached_token,
+              created_at = now,
+              updated_at = now,
+            },
+            ["run-no-child"] = {
+              run_id = "run-no-child",
+              provider = "pide",
+              role = "worker",
+              status = "completed",
+              source_workspace_id = ws.id,
+              execution_workspace_id = ws.id,
+              depth = 1,
+              created_at = now,
+              updated_at = now,
+              ended_at = now,
+            },
+            ["run-other-child"] = {
+              run_id = "run-other-child",
+              provider = "pide",
+              role = "worker",
+              status = "completed",
+              child_thread_id = "th-owner",
+              source_workspace_id = ws.id,
+              execution_workspace_id = ws.id,
+              depth = 1,
+              created_at = now,
+              updated_at = now,
+              ended_at = now,
+            },
+          },
+        }),
+      }, ws.root .. "/.pide/runs.json")
+
+      vim.fn.writefile({
+        vim.json.encode({
+          threads = {
+            {
+              id = "th-done",
+              ws_id = ws.id,
+              title = "Sub Done",
+              status = "running",
+              origin = "subagent",
+              run_id = "run-done",
+              session_file = done_session,
+              messages = {},
+            },
+            {
+              id = "th-cancel",
+              ws_id = ws.id,
+              title = "Sub Cancel",
+              status = "running",
+              origin = "subagent",
+              run_id = "run-cancel",
+              session_file = cancel_session,
+              messages = {},
+            },
+            {
+              id = "th-budget",
+              ws_id = ws.id,
+              title = "Sub Budget",
+              status = "unread",
+              origin = "subagent",
+              run_id = "run-budget",
+              messages = {},
+            },
+            {
+              id = "th-dead",
+              ws_id = ws.id,
+              title = "Sub Dead",
+              status = "running",
+              origin = "subagent",
+              run_id = "run-dead",
+              session_file = dead_session,
+              messages = {},
+            },
+            {
+              id = "th-detached",
+              ws_id = ws.id,
+              title = "Sub Detached",
+              status = "running",
+              origin = "subagent",
+              run_id = "run-detached",
+              session_file = detached_session,
+              messages = {},
+            },
+            {
+              id = "th-missing-run",
+              ws_id = ws.id,
+              title = "Sub Missing Run",
+              status = "running",
+              origin = "subagent",
+              run_id = "run-does-not-exist",
+              session_file = missing_session,
+              messages = {},
+            },
+            {
+              id = "th-one-sided",
+              ws_id = ws.id,
+              title = "Sub One-Sided",
+              status = "running",
+              origin = "subagent",
+              run_id = "run-no-child",
+              messages = {},
+            },
+            {
+              id = "th-stray",
+              ws_id = ws.id,
+              title = "Sub Stray",
+              status = "running",
+              origin = "subagent",
+              run_id = "run-other-child",
+              messages = {},
+            },
+            {
+              id = "th-owner",
+              ws_id = ws.id,
+              title = "Sub Owner",
+              status = "unread",
+              origin = "subagent",
+              run_id = "run-other-child",
+              messages = {},
+            },
+          },
+        }),
+      }, ws.root .. "/.pide/threads.json")
+
+      -- Reset both domains without manually calling subagents.restore_workspace first.
+      thread.reset()
+      subagents.reset()
+
+      local spawn_count = 0
+      local orig_spawn = transport_pi.spawn
+      transport_pi.spawn = function(...)
+        spawn_count = spawn_count + 1
+        return orig_spawn(...)
+      end
+      ctx.on_cleanup("restore transport_pi.spawn", function()
+        transport_pi.spawn = orig_spawn
+      end)
+
+      local restored, restore_err = thread.restore_workspace(ws)
+      assert(restore_err == nil, tostring(restore_err))
+      assert(#restored == 9)
+      assert(spawn_count == 0, "restore_workspace must spawn ZERO Pi clients for subagent threads")
+
+      local th_done = assert(thread.get("th-done"))
+      assert(th_done.status == "idle" and th_done.read_only == true)
+      assert(#th_done.messages == 2 and th_done.messages[2].text == "completed reply")
+
+      local th_cancel = assert(thread.get("th-cancel"))
+      assert(th_cancel.status == "interrupted" and th_cancel.read_only == true)
+      assert(#th_cancel.messages == 2 and th_cancel.messages[2].text == "partial cancel")
+
+      local th_budget = assert(thread.get("th-budget"))
+      assert(th_budget.status == "failed" and th_budget.read_only == true)
+
+      local th_dead = assert(thread.get("th-dead"))
+      assert(th_dead.status == "failed" and th_dead.recovered_state == "incomplete")
+      assert(th_dead.read_only == true and #th_dead.messages == 2)
+      assert(th_dead.messages[2].text == "before crash")
+
+      local th_detached = assert(thread.get("th-detached"))
+      assert(th_detached.status == "running" and th_detached.recovered_state == "detached_running")
+      assert(th_detached.read_only == true and type(th_detached.recovery_notice) == "string")
+      assert(#th_detached.messages == 2 and th_detached.messages[2].text == "still running")
+      local rendered = thread.transcript_format.render_thread_lines(th_detached)
+      assert(rendered[1]:find("Detached subagent run run-detached", 1, true) ~= nil)
+
+      -- mark_incomplete must preserve live detached_running runs in active_runs().
+      local ok_inc, inc_err = subagents.mark_incomplete("run-detached", "incomplete_after_restart")
+      assert(ok_inc == false and inc_err == "run is detached_running")
+      local detached_run = assert(subagents.get("run-detached"))
+      assert(
+        detached_run.status == "running" and detached_run.recovered_state == "detached_running"
+      )
+      local active_ids = vim.tbl_map(function(item)
+        return item.run_id
+      end, subagents.active_runs(ws.id))
+      assert(vim.tbl_contains(active_ids, "run-detached"))
+
+      local th_missing = assert(thread.get("th-missing-run"))
+      assert(th_missing.status == "failed" and th_missing.recovered_state == "incomplete")
+      assert(th_missing.read_only == true and #th_missing.messages == 2)
+      assert(th_missing.messages[2].text == "orphaned msg")
+
+      local th_one_sided = assert(thread.get("th-one-sided"))
+      assert(th_one_sided.status == "failed" and th_one_sided.recovered_state == "incomplete")
+      assert(th_one_sided.read_only == true)
+      local run_no_child = assert(subagents.get("run-no-child"))
+      assert(run_no_child.status == "failed" and run_no_child.recovered_state == "incomplete")
+      local disk_runs = read_json_file(ws.root .. "/.pide/runs.json")
+      assert(disk_runs.runs["run-no-child"].status == "failed")
+      assert(disk_runs.runs["run-no-child"].recovered_state == "incomplete")
+
+      local th_stray = assert(thread.get("th-stray"))
+      assert(th_stray.status == "failed" and th_stray.read_only == true)
+      assert(subagents.get("run-other-child").status == "completed")
+      assert(thread.get("th-owner").status == "idle")
+
+      -- Restored subagent threads must never revive a Pi client on send or reconcile.
+      local send_res, send_err = thread.send("th-done", "do not revive")
+      assert(send_res == nil and send_err == "read_only")
+      local rec_ok, rec_err = thread.reconcile("th-detached")
+      assert(rec_ok == false and rec_err == "read_only")
+      assert(spawn_count == 0, "subagent thread operations must not spawn Pi clients")
+    end)
+  end
+)
+
+test(
+  "persist_run failure rolls back queued spawn and triggers D9 rollback in set_child_thread_id",
+  function()
+    helpers.with_workspace("subagent-persist-rollback", function(ctx)
+      local ws = ctx.ws
+      local cur_ws = { mode = "current" }
+      subagents.setup({ max_concurrency = 1, max_spawns_per_thread = 2 })
+
+      local r1 = assert(
+        subagents.spawn(
+          { goal = "HOLD:persist-slot-1", workspace = cur_ws },
+          { source_workspace_id = ws.id, parent_thread_id = "th-q-rollback" }
+        )
+      )
+      assert(subagents.status(r1.run_id) == "running")
+
+      local orig_write = ws.store.write_json
+      ctx.on_cleanup("restore ws.store.write_json", function()
+        ws.store.write_json = orig_write
+      end)
+
+      ws.store.write_json = function(self, name, ...)
+        if name == "runs.json" then
+          return false, "disk_full"
+        end
+        return orig_write(self, name, ...)
+      end
+
+      local failed_q, q_err = subagents.spawn(
+        { goal = "queued persist fail", workspace = cur_ws },
+        {
+          run_id = "run-q-persist-fail",
+          source_workspace_id = ws.id,
+          parent_thread_id = "th-q-rollback",
+        }
+      )
+      assert(failed_q == nil and q_err == "disk_full")
+      assert(subagents.get("run-q-persist-fail") == nil, "failed queued run must be removed")
+
+      -- Restore write_json and verify spawn count was rolled back (max_spawns_per_thread = 2).
+      ws.store.write_json = orig_write
+      local r2, r2_err = subagents.spawn(
+        { goal = "HOLD:persist-slot-2", workspace = cur_ws },
+        { source_workspace_id = ws.id, parent_thread_id = "th-q-rollback" }
+      )
+      assert(r2 ~= nil, "spawn count must have rolled back: " .. tostring(r2_err))
+      assert(subagents.status(r2.run_id) == "queued")
+      subagents.stop_all({ ws_id = ws.id })
+
+      -- Direct set_child_thread_id rollback on persist_run failure.
+      local r3 = assert(
+        subagents.spawn(
+          { goal = "HOLD:persist-child-fail", workspace = cur_ws },
+          { source_workspace_id = ws.id }
+        )
+      )
+      ws.store.write_json = function(self, name, ...)
+        if name == "runs.json" then
+          return false, "runs_write_failed"
+        end
+        return orig_write(self, name, ...)
+      end
+      local ok_set, set_err = subagents.set_child_thread_id(r3.run_id, "th-bad-child")
+      assert(ok_set == false and set_err == "runs_write_failed")
+      assert(
+        subagents.get(r3.run_id).child_thread_id == nil,
+        "child_thread_id must roll back on persist failure"
+      )
+
+      -- Direct mark_orphaned rollback on persist_run failure.
+      local ok_orph_fail, orph_fail_err = subagents.mark_orphaned(r3.run_id)
+      assert(ok_orph_fail == false and orph_fail_err == "runs_write_failed")
+      assert(subagents.get(r3.run_id).orphaned == nil, "orphaned must roll back on persist failure")
+
+      -- End-to-end D9 rollback when set_child_thread_id fails persistence inside adopt_run.
+      local fail_once = true
+      ws.store.write_json = function(self, name, ...)
+        if name == "runs.json" and fail_once then
+          fail_once = false
+          return false, "adopt_persist_failed"
+        end
+        return orig_write(self, name, ...)
+      end
+      local child, adopt_err = thread.adopt_run(r3.run_id, { execution_workspace_id = ws.id })
+      assert(child == nil and adopt_err == "adopt_persist_failed")
+      assert(subagents.status(r3.run_id) == "failed")
+      assert(subagents.get(r3.run_id).child_thread_id == nil)
+      assert(#thread.list(ws.id) == 0, "D9 rollback must remove orphan child thread")
+
+      -- mark_orphaned persists to runs.json and survives restore_workspace.
+      ws.store.write_json = orig_write
+      local ok_orph, orph_err = subagents.mark_orphaned(r1.run_id)
+      assert(ok_orph == true and orph_err == nil, tostring(orph_err))
+      local disk_after_orph = read_json_file(ws.root .. "/.pide/runs.json")
+      assert(disk_after_orph.runs[r1.run_id].orphaned == true)
+      subagents.reset()
+      subagents.restore_workspace(ws)
+      assert(subagents.get(r1.run_id).orphaned == true)
     end)
   end
 )

@@ -5,6 +5,7 @@ local budget = require("pide.subagents.budget")
 local config = require("pide.config")
 local process = require("pide.process")
 local registry = require("pide.subagents.registry")
+local runs = require("pide.subagents.runs")
 local util = require("pide.util")
 local workspace = require("pide.workspace")
 local workspace_select = require("pide.subagents.workspace_select")
@@ -371,6 +372,8 @@ local function finalize_run(run, handle, status, reason, opts, before_emit)
     evidence = vim.deepcopy(handle.evidence),
   }
 
+  runs.persist_run(run)
+
   if before_emit then
     before_emit()
   end
@@ -586,9 +589,19 @@ local function resolve_active_handle(run_id)
   end
   local handle = handles[run.run_id]
   if not handle or not handle.client or not handle.client:is_alive() then
+    if run.recovered_state == "detached_running" then
+      return nil, nil, "run is detached; stdio RPC unavailable"
+    end
     return nil, nil, "run process is not alive"
   end
   return run, handle, nil
+end
+
+---@param run_id string|nil
+---@return boolean
+function M.has_live_handle(run_id)
+  local handle = handles[run_id]
+  return handle ~= nil and handle.terminal ~= true
 end
 
 ---@return table
@@ -628,28 +641,46 @@ local function start_prepared(prepared, is_queued)
     return nil, "run is no longer queued"
   end
 
-  local function abort_start(err, client)
-    if client then
-      pcall(client.stop, client, DEFAULT_STOP_OPTS)
+  local function fail_startup(client_to_stop, err_msg)
+    if client_to_stop then
+      pcall(client_to_stop.stop, client_to_stop, DEFAULT_STOP_OPTS)
     end
-    if is_queued and run.status == "queued" then
-      registry.finalize_terminal(run, "failed", { reason = tostring(err) })
+    local reason = tostring(err_msg)
+    if run.status == "queued" then
+      registry.finalize_terminal(run, "failed", { reason = reason })
+      runs.persist_run(run)
     end
-    return nil, err
+    return nil, reason
   end
 
   local exec_ws = workspace.get(run.execution_workspace_id)
   if not exec_ws then
-    return abort_start("unknown execution workspace: " .. tostring(run.execution_workspace_id))
+    return fail_startup(
+      nil,
+      "unknown execution workspace: " .. tostring(run.execution_workspace_id)
+    )
   end
   if workspace.is_read_only(exec_ws) then
-    return abort_start("read_only")
+    return fail_startup(nil, "read_only")
+  end
+
+  -- D32 step 1: persist queued record to runs.json + source index before spawning.
+  local ok_queued, queued_err = runs.persist_run(run)
+  if not ok_queued then
+    if is_queued and run.status == "queued" then
+      registry.finalize_terminal(run, "failed", { reason = tostring(queued_err) })
+    end
+    return nil, queued_err
+  end
+  if not is_queued then
+    registry.put(run)
   end
 
   local timeout_ms = prepared.timeout_ms
   -- Flat peer layout with thread sessions under `<ws>/.pide/sessions`.
   local session_dir = exec_ws.root .. "/.pide/sessions"
 
+  -- D32 step 2: spawn client and persist process identity immediately.
   local client, spawn_err = agent.spawn({
     command = prepared.command,
     cwd = exec_ws.root,
@@ -666,12 +697,23 @@ local function start_prepared(prepared, is_queued)
     tools = prepared.isolation.tools,
   })
   if not client then
-    return abort_start(spawn_err)
+    return fail_startup(nil, spawn_err)
+  end
+
+  run.pid = client.pid
+  run.pgid = client.pgid
+  run.host = client.host or process.hostname()
+  run.start_token = process.capture_start_token(client.pid)
+  run.session_file = client.session_file or run.session_file
+  run.updated_at = os.time()
+  local ok_ident, ident_err = runs.persist_run(run)
+  if not ok_ident then
+    return fail_startup(client, ident_err)
   end
 
   local state, state_err = client:call_sync("get_state", timeout_ms)
   if not state then
-    return abort_start(state_err, client)
+    return fail_startup(client, state_err)
   end
 
   if is_queued and run.status ~= "queued" then
@@ -682,7 +724,7 @@ local function start_prepared(prepared, is_queued)
   -- Capture usage baseline immediately after client readiness, before the initial prompt runs.
   local stats, stats_err = client:call_sync("get_session_stats", timeout_ms)
   if not stats then
-    return abort_start("failed to capture baseline session stats: " .. tostring(stats_err), client)
+    return fail_startup(client, "failed to capture baseline session stats: " .. tostring(stats_err))
   end
 
   if is_queued and run.status ~= "queued" then
@@ -691,9 +733,10 @@ local function start_prepared(prepared, is_queued)
   end
 
   run.budget.baseline = budget.capture_baseline(stats)
-  run.session_file = state.sessionFile or client.session_file or stats.sessionFile
-  run.pid = client.pid
-  run.pgid = client.pgid
+  run.session_file = state.sessionFile
+    or client.session_file
+    or stats.sessionFile
+    or run.session_file
   run.updated_at = os.time()
 
   local handle = {
@@ -735,6 +778,7 @@ local function start_prepared(prepared, is_queued)
       end
       local ok_tr = registry.transition(run, "budget_summarizing", { reason = limit_name })
       if ok_tr then
+        runs.persist_run(run)
         registry.emit_status(run, limit_name)
       end
     end,
@@ -753,13 +797,15 @@ local function start_prepared(prepared, is_queued)
     end,
   })
   handles[run.run_id] = handle
-  if not is_queued then
-    registry.put(run)
-  end
   attach_client_events(run, handle, exec_ws.root)
 
-  -- Transition to running before prompt RPC so fast completions emit running -> completed in order.
+  -- D32 step 3: persist running before prompt RPC so fast completions emit in order.
   registry.transition(run, "running")
+  local ok_running, running_err = runs.persist_run(run)
+  if not ok_running then
+    finalize_and_stop(run, handle, "failed", tostring(running_err))
+    return nil, running_err
+  end
   handle.budget_monitor:start()
   registry.emit_status(run)
 
@@ -798,11 +844,23 @@ function M.prepare(task_package, opts, ctx)
     return nil, nil, budget_err
   end
 
+  local source_ws_check, src_err = workspace_select.resolve_source_workspace(opts)
+  if not source_ws_check then
+    return nil, nil, src_err
+  end
+  if workspace.is_read_only(source_ws_check) then
+    return nil, nil, "read_only"
+  end
+
   local exec_ws, resolution, ws_err = workspace_select.resolve(task_package, opts)
   if not exec_ws then
     return nil, nil, ws_err
   end
+  if workspace.is_read_only(exec_ws) then
+    return nil, nil, "read_only"
+  end
 
+  local source_ws = workspace.get(resolution.source_workspace_id) or source_ws_check
   local isolation = build_isolation_opts(task_package, opts, settings)
   local prompt_text, prompt_err = build_initial_prompt(task_package, isolation, resolution)
   if not prompt_text then
@@ -822,10 +880,15 @@ function M.prepare(task_package, opts, ctx)
     status = "queued",
     partial = nil,
     reason = nil,
+    recovered_state = nil,
+    read_only = nil,
     parent_thread_id = opts.parent_thread_id,
     child_thread_id = nil,
     source_workspace_id = resolution.source_workspace_id,
+    source_workspace_root = source_ws.id ~= exec_ws.id and util.normalize_path(source_ws.root)
+      or nil,
     execution_workspace_id = exec_ws.id,
+    execution_workspace_root = util.normalize_path(exec_ws.root),
     workspace_resolution = workspace_select.snapshot(resolution),
     depth = tonumber(ctx.depth) or tonumber(opts.depth) or 1,
     parent_run_id = opts.parent_run_id,
@@ -833,7 +896,7 @@ function M.prepare(task_package, opts, ctx)
     pid = nil,
     pgid = nil,
     host = process.hostname(),
-    start_token = util.unique_token(),
+    start_token = nil,
     budget = budget_cfg,
     dedupe_key = task_package.dedupe_key or opts.dedupe_key,
     autonomous_decisions = {},
@@ -966,8 +1029,7 @@ function M.stop(run_id, opts)
   end
   local handle = handles[run.run_id]
   if not handle then
-    registry.finalize_terminal(run, target_status, { reason = opts.reason or "stopped" })
-    return true, nil
+    return runs.stop_detached(run, vim.tbl_extend("force", {}, opts, { status = target_status }))
   end
   handle.stop_requested = true
   handle.stop_status = target_status
