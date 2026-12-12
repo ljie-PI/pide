@@ -25,12 +25,15 @@ local WHITEBOX_TEST_ALLOWLIST = {
 local DOMAIN_RANK = {
   L0 = 0,
   workspace = 10,
-  thread = 11,
-  ui = 20,
-  comments = 21,
-  review = 30,
-  merge = 30,
-  L4 = 40,
+  background = 12,
+  subagents = 15,
+  thread = 20,
+  ui = 30,
+  comments = 31,
+  review = 40,
+  merge = 40,
+  pr = 50,
+  L4 = 50,
 }
 
 local function entry(domain, role)
@@ -641,6 +644,40 @@ function M.run_self_tests()
     ["lua/pide/ui/views.lua"] = "local s = \"%0@v:lua.require'pide.ui'._click_more@x%X\"\n",
   }, partial)
   assert(#r4a_vlua_ok == 0, "own-domain vlua_callback to public facade must not count as cycle")
+
+  local expected_ranks = {
+    L0 = 0,
+    workspace = 10,
+    background = 12,
+    subagents = 15,
+    thread = 20,
+    ui = 30,
+    comments = 31,
+    review = 40,
+    merge = 40,
+    pr = 50,
+    L4 = 50,
+  }
+  for domain, expected in pairs(expected_ranks) do
+    assert(
+      DOMAIN_RANK[domain] == expected,
+      string.format(
+        "DOMAIN_RANK[%s] must be %d, got %s",
+        domain,
+        expected,
+        tostring(DOMAIN_RANK[domain])
+      )
+    )
+  end
+  for domain in pairs(DOMAIN_RANK) do
+    assert(expected_ranks[domain] ~= nil, "unexpected DOMAIN_RANK entry: " .. domain)
+    if domain ~= "L0" and domain ~= "L4" and not DOMAIN_SET[domain] then
+      assert(
+        classify_module("pide." .. domain .. ".sub") == nil,
+        "unregistered domain " .. domain .. " must not classify internal modules"
+      )
+    end
+  end
 
   local closed_errs = check_snapshot({})
   assert(#closed_errs == #DOMAINS, "default check must require all closed domains")
