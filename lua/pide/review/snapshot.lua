@@ -89,4 +89,42 @@ function M.compute_head_snapshot(root)
   return snap_sha, snap_err
 end
 
+M.capture_uncommitted = M.compute_head_snapshot
+
+---@param root string
+---@return boolean, string|nil
+function M.has_uncommitted_changes(root)
+  if type(root) ~= "string" or root == "" then
+    return false, "invalid workspace root"
+  end
+
+  local out, err = util.run_git(root, { "status", "--porcelain=v1", "-z", "-uall" })
+  if out == nil then
+    return false, err or "git status failed"
+  end
+  if out == "" then
+    return false, nil
+  end
+
+  local tokens = vim.split(out, "\0", { plain = true })
+  local i = 1
+  while i <= #tokens do
+    local entry = tokens[i]
+    if entry ~= "" then
+      local status = entry:sub(1, 2)
+      local path = entry:sub(4):gsub("\\", "/")
+      if path ~= ".pide" and not vim.startswith(path, ".pide/") then
+        return true, nil
+      end
+      local x, y = status:sub(1, 1), status:sub(2, 2)
+      if x == "R" or x == "C" or y == "R" or y == "C" then
+        i = i + 1
+      end
+    end
+    i = i + 1
+  end
+
+  return false, nil
+end
+
 return M

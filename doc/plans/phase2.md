@@ -202,7 +202,7 @@
 | background | `init.lua` / `supervisor.lua` / `store.lua` / `logs.lua` | 门面、进程监管/精确启停/退出策略/重启对账与 `detached_running` 监控、`background.json` 原子持久化与关闭钩子、有界日志文件管理与读取 |
 | thread | `attachments.lua` / `run_binding.lua` / `pi_subagents.lua` / `adopt.lua` / `ui_requests.lua` / `system_delivery.lua` / `usage.lua` / `plan.lua` / `plan_doc.lua` / `plan_steps.lua` / `plan_patch.lua` / `commit.lua` | 图片附件 MIME 校验、base64 编码、Pi `images[]` 载荷构造与模型能力校验；`run_id ↔ thread_id ↔ client` 双向绑定表与单写入方命令门控、`pi-subagents` 线程侧观测/client 探测与离线状态汇总、run ⇄ 子 thread adopt、`extension_ui_request` 线程侧通知/对话分发与 `respond_ui` 应答处理（`runtime.lua` 仅保留单行调用钩子）、`queue.system` 信封构造/折叠/消费确认与崩溃对账（`queue.lua` 负责 lane 读写、去重、队列隔离与 `resync_client`；`runtime.lua` 仅保留薄生命周期钩子）、`get_session_stats` 用量归一化与按需刷新、plan 模型与校验、plan doc Markdown 生成/原子写入与修订历史追踪、步骤执行记录与 Nudge 状态分流、结构化 patch 应用与 CAS、分步提交归属证明 |
 | comments | `fanout.lua` / `subagent.lua` | 跨 workspace fan-out 三方映射、路径归一化、未提交隔离策略与审查闭环纯语义模块（经 `require("pide.comments").fanout` 暴露）；评论批次合并/逐条 fan-out 子代理派发、`run_result` 回复回写与跨 workspace 跳转（B2-7b） |
-| review | `refs.lua` / `snapshot.lua` / `run_store.lua` / `run.lua` / `scope_ui.lua` / `subagent.lua` / `reviewer.lua` | ref↔ref diff 与 blob 只读 buffer、临时 `GIT_INDEX_FILE` 快照提交、`reviews.json` 持久化与 schema 校验、ReviewRun / Finding 生命周期与派发追溯、范围参数解析与选择浮窗、review finding 子代理任务包与派发入口、单 run Standards+Spec reviewer 编排 / 结构化输出解析 / finding 落评论与 blast radius（B2-8/B2-9，避免 `review/init.lua` 与 `run.lua` 过重） |
+| review | `refs.lua` / `snapshot.lua` / `run_store.lua` / `run.lua` / `scope_ui.lua` / `subagent.lua` / `reviewer.lua` / `fix_loop.lua` | ref↔ref diff 与 blob 只读 buffer、临时 `GIT_INDEX_FILE` 快照提交、`reviews.json` 持久化与 schema 校验、ReviewRun / Finding 生命周期与派发追溯、范围参数解析与选择浮窗、review finding 子代理任务包与派发入口、单 run Standards+Spec reviewer 编排 / 结构化输出解析 / finding 落评论、B2-9 修复循环（Follow-up 或子代理返工路由、增量范围计算、D16 blast radius 与增量复审编排） |
 | merge | `lineage.lua` / `sources.lua` / `execute.lua` / `wizard_sources.lua` / `wizard_compare.lua` / `handoff.lua` | session JSONL 谱系解析、`MergeSourceRef` 与谱系分组、Common-prefix 物理 fork 落地与结构化 `merge_record` 构建、向导第 1 步来源/分支/截断/附件选择、第 2/3 步 Comparison First 与冲突提取、Managed worktree 上下文交接与 side workspace 请求解析/fail-closed 授权 |
 | pr | `init.lua` / `preflight.lua` / `body.lua` / `preview.lua` / `gh.lua` | PR 编排；rank 50 封闭域，门面 `pide.pr`（见 D28） |
 | ui | `attachments.lua` / `subagent_create.lua` / `subagent_source.lua` / `shelf.lua` / `plan_view.lua` / `plan_dispatch.lua` | prompt 图片附件选择浮窗（B1-7）；统一「创建子代理任务」浮窗与来源上下文提取（供 comments / review / menus / tree / thread / plan 复用）；Queue ⇄ Background 双页 Shelf（从 `ui/nav.lua` 拆出，B3-6）；plan 可编辑视图（B3-0）与 Plan Review 文档加载入口（B3-1）；plan item 子代理任务包适配器与无阻塞步骤并行派发（B3-0d） |
@@ -510,15 +510,32 @@ background.format_leave_notice(tasks?) -- → string|nil
 `<ws>/.pide/reviews.json`：`{ version = 1, review_runs = { [review_run_id] = PideReviewRun }, findings = { [finding_id] = PideFinding } }`
 
 ```lua
+---@class PideBlastRadius
+---@field changed_files string[]
+---@field grep_hits { term: string, path: string, line: integer, text: string }[]
+---@field finding_evidence { finding_id: string|nil, path: string, line_start: integer, line_end: integer, evidence: PideFindingEvidence|string|nil }[]
+
 ---@class PideReviewRun
 ---@field review_run_id string
 ---@field ws_id string
 ---@field thread_id string                 -- 发起审查的 thread
+---@field target_thread_id string|nil      -- 可选返工目标 implementer thread
 ---@field run_id string|nil                -- reviewer subagent run
 ---@field requirement { kind: "issue"|"plan"|"task_spec"|"dispatch", ref: string, path?: string, revision?: string }|nil
 ---@field scope { kind: "uncommitted"|"branch"|"commit"|"merge_base"|"refs", base_ref: string, head_ref: string|nil, head_snapshot?: string }
+---@field base_ref string|nil
+---@field head_ref string|nil
+---@field head_sha string|nil
+---@field snapshot_sha string|nil
 ---@field axes { standards: boolean, spec: boolean }
 ---@field baseline { kind: "commit"|"snapshot", ref: string, recorded_at: integer }|nil
+---@field parent_review_run_id string|nil  -- 增量复审指向的前置 ReviewRun
+---@field incremental boolean|nil
+---@field blast_radius PideBlastRadius|nil -- D16 blast radius（changed_files + 文本 grep_hits + finding_evidence）
+---@field rework_route "follow_up"|"subagent"|nil
+---@field rework_thread_id string|nil
+---@field rework_run_id string|nil
+---@field rework_finding_ids string[]|nil
 ---@field status "running"|"completed"|"failed"|"cancelled"
 ---@field created_at integer
 ---@field updated_at integer
@@ -562,6 +579,11 @@ background.format_leave_notice(tasks?) -- → string|nil
   - **证据门槛**：每条正式 finding 必须附具体可核验证据（拒绝空白、占位符如 `N/A`/`TBD`/`none`、无行号的 `file_line` 或无具体内容的 `command_output`）；不满足证据或 schema 校验的条目与 `observations[]` 一律归入 `dropped_observations`（计入 `unverified_count`），**绝不**写入 `reviews.json` 正式 finding 列表，也**绝不**创建评论。
   - **解析失败处理**：缺失围栏块、存在多个 `pide-review-findings` 块、围栏未闭合、JSON 语法错误、版本不支持或 `findings` 非数组时，整批拒绝解析并将 `ReviewRun.status` 置为 `"failed"`（不落 finding、不创建评论、不静默退化为空审查）；合法块内 `"findings": []` 视为通过审查并置 `"completed"`。
   - 门面 API：`review.start_reviewer_run(opts)`、`review.parse_reviewer_output(text, opts)`、`review.land_findings(review_run_id, input, opts)`、`review.get_reviewer_result(review_run_id)`、`comments.create_reviewer_finding(ws_id, opts)`。
+- **修复循环与增量复审（定稿：B2-9）**：
+  - 返工路由经 `review.decide_rework_route(ws_id, review_run, opts)` 与 `review.route_rework(ws_id, review_run_id, opts)` 显式执行：**`opts.steer == true` / `opts.mode == "steer"` 一律 fail-closed 拒绝**；目标 thread 同 workspace、未被活跃 run 绑定且未处于 `needs_input` 状态时走 `"follow_up"`（`thread.send(..., { steer = false })`），否则或显式 `mode = "subagent"` 时创建并 adopt 新子代理 Thread 并记录双向 finding 派发追溯；返工路由记录（`rework_route` / `rework_thread_id` / `rework_run_id` / `rework_finding_ids`）持久化到 `reviews.json`。
+  - 增量范围经 `review.compute_incremental_scope(ws_id, prior_review_run_id, opts)` 从前置 `ReviewRun` 的 `snapshot_sha or head_sha` 计算 `base_ref..head_ref`：存在未提交修改（含暂存、未暂存与未跟踪文件）时经临时 `GIT_INDEX_FILE` 捕获新快照提交（不改 `.git/index` 与 `HEAD`），工作区干净时取当前 `HEAD`。
+  - `review.compute_blast_radius(ws_id, base_ref, head_ref, prior_findings, opts)` 严格按 D16 只产出 `{ changed_files, grep_hits, finding_evidence }`（有界字面文本 `git grep -F`，零 AST/调用图分析）。
+  - `review.start_incremental_rereview(ws_id, prior_review_run_id, opts)` 串联增量范围、D16 blast radius 与前置 findings 注入单 run Standards+Spec reviewer，创建关联 `parent_review_run_id`、`incremental = true` 的新 `ReviewRun` 并落库剩余/新增 finding。
 
 ### 8. plan 模型与 patch ops（B3-0 / B3-2；D18）
 

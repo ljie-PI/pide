@@ -75,6 +75,27 @@ function M.create_review_run(opts)
     end
   end
 
+  local target_thread_id = nil_if_json_null(opts.target_thread_id)
+  if target_thread_id ~= nil then
+    target_thread_id = trim_non_empty(target_thread_id)
+    if not target_thread_id then
+      return nil, "target_thread_id must be a non-empty string when provided"
+    end
+  end
+
+  local parent_review_run_id = nil_if_json_null(opts.parent_review_run_id)
+  if parent_review_run_id ~= nil then
+    parent_review_run_id = trim_non_empty(parent_review_run_id)
+    if not parent_review_run_id then
+      return nil, "parent_review_run_id must be a non-empty string when provided"
+    end
+  end
+
+  local blast_radius, br_err = run_store.validate_blast_radius(opts.blast_radius)
+  if br_err then
+    return nil, br_err
+  end
+
   local resolved_scope, scope_err =
     review_refs.resolve_scope(ws.root, opts.scope or { kind = "uncommitted" })
   if not resolved_scope then
@@ -89,8 +110,11 @@ function M.create_review_run(opts)
   }
 
   local baseline
+  local snapshot_sha = nil
+  local head_sha = nil
   if resolved_scope.kind == "uncommitted" then
     local explicit_snap = type(opts.scope) == "table" and trim_non_empty(opts.scope.head_snapshot)
+      or trim_non_empty(opts.snapshot_sha)
       or nil
     local head_snapshot
     if explicit_snap then
@@ -106,9 +130,21 @@ function M.create_review_run(opts)
       head_snapshot = snap
     end
     run_scope.head_snapshot = head_snapshot
+    snapshot_sha = head_snapshot
     baseline = { kind = "snapshot", ref = head_snapshot, recorded_at = now }
   else
-    baseline = { kind = "commit", ref = resolved_scope.head_ref, recorded_at = now }
+    head_sha = resolved_scope.head_ref
+    local explicit_snap = trim_non_empty(opts.snapshot_sha)
+    if explicit_snap then
+      snapshot_sha = workspace.resolve_base_ref(ws.root, explicit_snap)
+      if not snapshot_sha then
+        return nil, "invalid snapshot_sha commit ref: " .. explicit_snap
+      end
+      run_scope.head_snapshot = snapshot_sha
+      baseline = { kind = "snapshot", ref = snapshot_sha, recorded_at = now }
+    else
+      baseline = { kind = "commit", ref = resolved_scope.head_ref, recorded_at = now }
+    end
   end
 
   local st = run_store.ensure_ws_store(ws.id)
@@ -123,11 +159,19 @@ function M.create_review_run(opts)
     review_run_id = review_run_id,
     ws_id = ws.id,
     thread_id = thread_id,
+    target_thread_id = target_thread_id,
     run_id = run_id,
     requirement = requirement,
     scope = run_scope,
+    base_ref = run_scope.base_ref,
+    head_ref = run_scope.head_ref,
+    head_sha = head_sha,
+    snapshot_sha = snapshot_sha,
     axes = axes,
     baseline = baseline,
+    parent_review_run_id = parent_review_run_id,
+    incremental = opts.incremental == true or nil,
+    blast_radius = blast_radius,
     status = status,
     created_at = now,
     updated_at = now,
@@ -262,8 +306,10 @@ function M.update_review_run(review_run_id, patch, ws_id)
         return nil, snap_err
       end
       next_run.scope.head_snapshot = snap
+      next_run.snapshot_sha = snap
       next_run.baseline = { kind = "snapshot", ref = snap, recorded_at = now }
     else
+      next_run.head_sha = next_run.scope.head_ref
       next_run.baseline = { kind = "commit", ref = next_run.scope.head_ref, recorded_at = now }
     end
   elseif patch.baseline ~= nil then
@@ -272,6 +318,76 @@ function M.update_review_run(review_run_id, patch, ws_id)
       return nil, bl_err
     end
     next_run.baseline = bl
+  end
+
+  if patch.target_thread_id ~= nil then
+    if patch.target_thread_id == false then
+      next_run.target_thread_id = nil
+    else
+      local tid = trim_non_empty(patch.target_thread_id)
+      if not tid then
+        return nil, "target_thread_id must be a non-empty string"
+      end
+      next_run.target_thread_id = tid
+    end
+  end
+
+  if patch.rework_route ~= nil then
+    if patch.rework_route == false then
+      next_run.rework_route = nil
+    elseif not run_store.VALID_REWORK_ROUTES[patch.rework_route] then
+      return nil, "invalid rework_route: " .. tostring(patch.rework_route)
+    else
+      next_run.rework_route = patch.rework_route
+    end
+  end
+
+  if patch.rework_thread_id ~= nil then
+    if patch.rework_thread_id == false then
+      next_run.rework_thread_id = nil
+    else
+      local rtid = trim_non_empty(patch.rework_thread_id)
+      if not rtid then
+        return nil, "rework_thread_id must be a non-empty string"
+      end
+      next_run.rework_thread_id = rtid
+    end
+  end
+
+  if patch.rework_run_id ~= nil then
+    if patch.rework_run_id == false then
+      next_run.rework_run_id = nil
+    else
+      local rrid = trim_non_empty(patch.rework_run_id)
+      if not rrid then
+        return nil, "rework_run_id must be a non-empty string"
+      end
+      next_run.rework_run_id = rrid
+    end
+  end
+
+  if patch.rework_finding_ids ~= nil then
+    if patch.rework_finding_ids == false then
+      next_run.rework_finding_ids = nil
+    else
+      local fids, fid_err = run_store.validate_string_list(patch.rework_finding_ids)
+      if fid_err then
+        return nil, "rework_finding_ids: " .. fid_err
+      end
+      next_run.rework_finding_ids = (fids and #fids > 0) and fids or nil
+    end
+  end
+
+  if patch.blast_radius ~= nil then
+    if patch.blast_radius == false then
+      next_run.blast_radius = nil
+    else
+      local br, br_err = run_store.validate_blast_radius(patch.blast_radius)
+      if br_err then
+        return nil, br_err
+      end
+      next_run.blast_radius = br
+    end
   end
 
   next_run.updated_at = now
