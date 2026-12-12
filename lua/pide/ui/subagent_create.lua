@@ -403,7 +403,23 @@ local function format_workspace_value(ws_spec, form_ctx)
   local base_ref = type(ws_spec) == "table" and util.non_empty(ws_spec.base_ref) or nil
   local source_ws = form_ctx and form_ctx.source_ws or nil
   local worktree_ok = form_ctx and form_ctx.worktree_ok == true
+  local is_fanout = form_ctx and form_ctx.is_fanout == true
   local default_exec_ws_id = form_ctx and util.non_empty(form_ctx.default_exec_ws_id) or nil
+
+  if is_fanout and mode == "worktree" then
+    if not worktree_ok then
+      local label = source_ws and ("current (" .. source_ws.name .. "; worktree unavailable)")
+        or "current (worktree unavailable)"
+      if base_ref then
+        return string.format("%s [base=%s]", label, base_ref)
+      end
+      return label
+    end
+    if base_ref then
+      return string.format("worktree (isolated per task, base=%s)", base_ref)
+    end
+    return "worktree (isolated per task)"
+  end
 
   local candidate_ws_id = ws_id or (mode == "worktree" and default_exec_ws_id or nil)
   local distinct_ws_id = (candidate_ws_id and (not source_ws or candidate_ws_id ~= source_ws.id))
@@ -434,10 +450,47 @@ local function format_workspace_value(ws_spec, form_ctx)
   return mode
 end
 
-local function build_initial_state(opts, parent_thread_id, parent_th)
+local function normalize_fanout_entries(task_packages)
+  if type(task_packages) ~= "table" or not vim.islist(task_packages) or #task_packages == 0 then
+    return nil, "task_packages must be a non-empty list"
+  end
+  local entries = {}
+  for idx, raw in ipairs(task_packages) do
+    if type(raw) ~= "table" then
+      return nil, string.format("task_packages[%d] must be a table", idx)
+    end
+    local is_wrapper = type(raw.task) == "table"
+    local task = is_wrapper and vim.deepcopy(raw.task) or vim.deepcopy(raw)
+    local goal = util.non_empty(task.goal)
+    if not goal then
+      return nil, string.format("task_packages[%d].goal is required", idx)
+    end
+    local title = is_wrapper and util.non_empty(raw.title) or nil
+    local label = (is_wrapper and util.non_empty(raw.label)) or title or goal
+    table.insert(entries, {
+      task = task,
+      title = title,
+      label = label,
+      entry_lineage = is_wrapper and type(raw.entry_lineage) == "table" and vim.deepcopy(
+        raw.entry_lineage
+      ) or nil,
+      meta = is_wrapper and raw.meta ~= nil and vim.deepcopy(raw.meta) or nil,
+    })
+  end
+  return entries, nil
+end
+
+local function build_initial_state(opts, parent_thread_id, parent_th, fanout_entries)
   local prefill = type(opts.task) == "table" and opts.task or {}
-  local ws_spec = normalize_workspace_spec(prefill.workspace) or { mode = "worktree" }
-  local context_mode = VALID_CONTEXT_MODES[prefill.context_mode] and prefill.context_mode or "fresh"
+  local first_task = fanout_entries and fanout_entries[1] and fanout_entries[1].task or {}
+  local raw_ws = prefill.workspace ~= nil and prefill.workspace or first_task.workspace
+  local ws_spec = normalize_workspace_spec(raw_ws) or { mode = "worktree" }
+  local raw_ctx = prefill.context_mode ~= nil and prefill.context_mode or first_task.context_mode
+  local context_mode = VALID_CONTEXT_MODES[raw_ctx] and raw_ctx or "fresh"
+  local raw_role = prefill.role ~= nil and prefill.role or first_task.role
+  local role = VALID_ROLES[raw_role] and raw_role or "worker"
+  local raw_fork = prefill.fork_entry_id ~= nil and prefill.fork_entry_id
+    or first_task.fork_entry_id
   local source_thread_id = util.non_empty(prefill.source_thread_id)
     or util.non_empty(opts.source_thread_id)
     or parent_thread_id
@@ -445,6 +498,22 @@ local function build_initial_state(opts, parent_thread_id, parent_th)
     or util.non_empty(opts.source_branch_leaf_id)
   local source_entry_id = util.non_empty(prefill.source_entry_id)
     or util.non_empty(opts.source_entry_id)
+
+  if fanout_entries then
+    return {
+      role = role,
+      context_mode = context_mode,
+      fork_entry_id = context_mode == "fork" and util.non_empty(raw_fork) or nil,
+      source_thread_id = source_thread_id,
+      workspace = ws_spec,
+      tools = type(prefill.tools) == "table" and vim.deepcopy(prefill.tools) or nil,
+      skills = type(prefill.skills) == "table" and vim.deepcopy(prefill.skills) or nil,
+      model = util.non_empty(prefill.model),
+      thinking = util.non_empty(prefill.thinking),
+      instructions = util.non_empty(prefill.instructions),
+      foreground = false,
+    }
+  end
 
   local goal = type(prefill.goal) == "string" and prefill.goal or ""
   if opts.split_skill == true then
@@ -459,10 +528,10 @@ local function build_initial_state(opts, parent_thread_id, parent_th)
   return {
     goal = goal,
     completion = util.non_empty(prefill.completion),
-    role = VALID_ROLES[prefill.role] and prefill.role or "worker",
+    role = role,
     instructions = util.non_empty(prefill.instructions),
     context_mode = context_mode,
-    fork_entry_id = context_mode == "fork" and util.non_empty(prefill.fork_entry_id) or nil,
+    fork_entry_id = context_mode == "fork" and util.non_empty(raw_fork) or nil,
     source_thread_id = source_thread_id,
     source_branch_leaf_id = source_branch_leaf_id,
     source_entry_id = source_entry_id,
@@ -591,13 +660,34 @@ local FORM_FIELDS = {
   },
 }
 
+local FANOUT_FIELD_KEYS = {
+  role = true,
+  context_mode = true,
+  fork_entry_id = true,
+  model = true,
+  thinking = true,
+  workspace = true,
+  tools = true,
+  skills = true,
+  instructions = true,
+}
+
+local FANOUT_FORM_FIELDS = {}
+for _, field in ipairs(FORM_FIELDS) do
+  if FANOUT_FIELD_KEYS[field.key] then
+    table.insert(FANOUT_FORM_FIELDS, field)
+  end
+end
+
 local function build_form_lines(state, form_ctx)
   local lines = {}
   local row_to_key = {}
   local key_to_row = {}
   local selectable = {}
+  local is_fanout = form_ctx and form_ctx.is_fanout == true
+  local fields = is_fanout and FANOUT_FORM_FIELDS or FORM_FIELDS
 
-  for _, field in ipairs(FORM_FIELDS) do
+  for _, field in ipairs(fields) do
     local visible = not field.conditional
     if field.key == "fork_entry_id" then
       visible = state.context_mode == "fork" or state.fork_entry_id ~= nil
@@ -617,44 +707,62 @@ local function build_form_lines(state, form_ctx)
     end
   end
 
-  local context_notes = {}
-  if #(state.comment_ids or {}) > 0 then
-    table.insert(context_notes, string.format("comments=%d", #state.comment_ids))
-  end
-  if #(state.attachments or {}) > 0 then
-    table.insert(context_notes, string.format("attachments=%d", #state.attachments))
-  end
-  if util.non_empty(state.source_thread_id) then
-    local src_ref = subagent_source.extract_source_ref(state.source_thread_id, {
-      branch_leaf_id = state.source_branch_leaf_id,
-      entry_id = state.source_entry_id,
-    })
-    if src_ref and src_ref.is_merged then
-      table.insert(
-        context_notes,
-        string.format(
-          "merged(%d sources, %d conflicts)",
-          #(src_ref.parent_ids or {}),
-          #(src_ref.unresolved_conflicts or {})
-        )
-      )
-    else
-      local src_label = "source=" .. state.source_thread_id
-      if util.non_empty(state.source_entry_id) then
-        src_label = src_label .. "@" .. state.source_entry_id
-      elseif util.non_empty(state.source_branch_leaf_id) then
-        src_label = src_label .. "#" .. state.source_branch_leaf_id
-      end
-      table.insert(context_notes, src_label)
-    end
-  end
-  if #context_notes > 0 then
+  if is_fanout then
+    local entries = form_ctx.fanout_entries or {}
     table.insert(lines, "")
-    table.insert(lines, "  Context: " .. table.concat(context_notes, " · "))
+    table.insert(lines, string.format("  Tasks (%d):", #entries))
+    for idx, entry in ipairs(entries) do
+      table.insert(
+        lines,
+        string.format("    %d. %s", idx, util.truncate_display_width(entry.label, 58))
+      )
+    end
+    table.insert(lines, "")
+    table.insert(
+      lines,
+      string.format("  [ Spawn %d Subagent%s ]", #entries, #entries == 1 and "" or "s")
+    )
+  else
+    local context_notes = {}
+    if #(state.comment_ids or {}) > 0 then
+      table.insert(context_notes, string.format("comments=%d", #state.comment_ids))
+    end
+    if #(state.attachments or {}) > 0 then
+      table.insert(context_notes, string.format("attachments=%d", #state.attachments))
+    end
+    if util.non_empty(state.source_thread_id) then
+      local src_ref = subagent_source.extract_source_ref(state.source_thread_id, {
+        branch_leaf_id = state.source_branch_leaf_id,
+        entry_id = state.source_entry_id,
+      })
+      if src_ref and src_ref.is_merged then
+        table.insert(
+          context_notes,
+          string.format(
+            "merged(%d sources, %d conflicts)",
+            #(src_ref.parent_ids or {}),
+            #(src_ref.unresolved_conflicts or {})
+          )
+        )
+      else
+        local src_label = "source=" .. state.source_thread_id
+        if util.non_empty(state.source_entry_id) then
+          src_label = src_label .. "@" .. state.source_entry_id
+        elseif util.non_empty(state.source_branch_leaf_id) then
+          src_label = src_label .. "#" .. state.source_branch_leaf_id
+        end
+        table.insert(context_notes, src_label)
+      end
+    end
+    if #context_notes > 0 then
+      table.insert(lines, "")
+      table.insert(lines, "  Context: " .. table.concat(context_notes, " · "))
+    end
+
+    table.insert(lines, "")
+    table.insert(lines, "  [ Spawn Subagent ]")
   end
 
-  table.insert(lines, "")
-  table.insert(lines, "  [ Spawn Subagent ]")
   local submit_row = #lines
   row_to_key[submit_row] = "__submit"
   key_to_row.__submit = submit_row
@@ -663,8 +771,37 @@ local function build_form_lines(state, form_ctx)
   return lines, row_to_key, key_to_row, selectable
 end
 
+local function build_fanout_task_input(entry_task, state, dirty_fields, parent_thread_id)
+  local merged = vim.deepcopy(entry_task)
+  merged.role = state.role
+  merged.context_mode = state.context_mode
+  merged.fork_entry_id = state.context_mode == "fork" and state.fork_entry_id or nil
+  merged.workspace = vim.deepcopy(state.workspace)
+  merged.foreground = false
+  merged.source_thread_id = util.non_empty(merged.source_thread_id) or parent_thread_id
+
+  for _, key in ipairs({ "model", "thinking" }) do
+    if dirty_fields[key] or state[key] ~= nil then
+      merged[key] = state[key]
+    end
+  end
+  for _, key in ipairs({ "tools", "skills" }) do
+    if dirty_fields[key] or state[key] ~= nil then
+      merged[key] = state[key] and vim.deepcopy(state[key]) or nil
+    end
+  end
+
+  local extra = util.non_empty(state.instructions)
+  if extra then
+    local base = util.non_empty(merged.instructions)
+    merged.instructions = base and (base .. "\n\n" .. extra) or extra
+  end
+  return merged
+end
+
 ---@class PideSubagentCreateOpts
 ---@field task? table
+---@field task_packages? table[]
 ---@field parent_thread_id? string
 ---@field source_workspace_id? string
 ---@field execution_workspace_id? string
@@ -674,14 +811,15 @@ end
 ---@field split_skill? boolean
 ---@field entry_lineage? table[]|string[]
 ---@field title? string
+---@field float_title? string
+---@field source? table
 ---@field spawn_opts? table
----@field on_spawn? fun(res: table)
+---@field silent_notify? boolean
+---@field on_spawn? fun(res: table): table|nil
 ---@field on_cancel? fun()
 
----@param opts? PideSubagentCreateOpts
----@return table|nil, string|nil
-function M.open(opts)
-  opts = opts or {}
+local function open_form(opts, fanout_entries)
+  local is_fanout = fanout_entries ~= nil
 
   local parent_thread_id = util.non_empty(opts.parent_thread_id)
   if not parent_thread_id then
@@ -709,12 +847,14 @@ function M.open(opts)
       parent_thread_id = parent_thread_id,
       default_exec_ws_id = util.non_empty(opts.execution_workspace_id),
       worktree_ok = supports_worktree(provider_name),
+      is_fanout = is_fanout,
+      fanout_entries = fanout_entries,
     }
   end
 
-  local state = build_initial_state(opts, parent_thread_id, parent_th)
+  local state = build_initial_state(opts, parent_thread_id, parent_th, fanout_entries)
   local initial_source_thread_id = state.source_thread_id
-  local initial_src_ref = initial_source_thread_id
+  local initial_src_ref = (not is_fanout and initial_source_thread_id)
       and subagent_source.extract_source_ref(initial_source_thread_id, {
         branch_leaf_id = state.source_branch_leaf_id,
         entry_id = state.source_entry_id,
@@ -724,21 +864,41 @@ function M.open(opts)
     or state.source_entry_id
     or state.source_branch_leaf_id
     or (initial_src_ref and initial_src_ref.branch_leaf_id or nil)
+  local dirty_fields = {}
+  if is_fanout and type(opts.task) == "table" then
+    for _, key in ipairs({ "model", "thinking", "tools", "skills" }) do
+      if opts.task[key] ~= nil then
+        dirty_fields[key] = true
+      end
+    end
+  end
+
   local lines, row_to_key, key_to_row, selectable = build_form_lines(state, build_form_ctx())
 
-  local float_title = opts.split_skill == true and "Split Skill · Create Subagent Task"
-    or "Create Subagent Task"
+  local float_title = util.non_empty(opts.float_title)
+    or (
+      is_fanout and string.format("Create Subagent Fan-Out (%d tasks)", #fanout_entries)
+      or (
+        opts.split_skill == true and "Split Skill · Create Subagent Task" or "Create Subagent Task"
+      )
+    )
+  local footer = is_fanout
+      and "j/k move · Enter edit/spawn · Space toggle · <C-CR>/<C-x><CR> spawn · Esc cancel"
+    or "j/k move · Enter/e edit · Space toggle · <C-CR>/<C-x><CR> spawn · Esc cancel"
+
   local handle = floats.open({
     relative = "editor",
     lines = lines,
     width = 76,
-    height = math.min(24, math.max(14, #lines + 1)),
+    height = math.min(is_fanout and 26 or 24, math.max(14, #lines + 1)),
     title = float_title,
-    footer = "j/k move · Enter/e edit · Space toggle · <C-CR>/<C-x><CR> spawn · Esc cancel",
+    footer = footer,
     focus = true,
     modifiable = false,
   })
+  handle.mode = is_fanout and "fanout" or "single"
   handle.field_rows = key_to_row
+  handle.source = type(opts.source) == "table" and vim.deepcopy(opts.source) or nil
 
   local function render(focus_key)
     if not handle.is_open() then
@@ -753,8 +913,9 @@ function M.open(opts)
     pcall(vim.api.nvim_win_set_cursor, handle.win, { target_row, 0 })
   end
 
-  if selectable[1] then
-    pcall(vim.api.nvim_win_set_cursor, handle.win, { selectable[1], 0 })
+  local initial_row = is_fanout and key_to_row.__submit or selectable[1]
+  if initial_row then
+    pcall(vim.api.nvim_win_set_cursor, handle.win, { initial_row, 0 })
   end
 
   local function edit_text_field(key, title, initial, on_value, allow_empty)
@@ -766,6 +927,7 @@ function M.open(opts)
       height = 3,
       allow_empty = allow_empty ~= false,
       on_submit = function(text)
+        dirty_fields[key] = true
         on_value(text)
         render(key)
       end,
@@ -791,6 +953,7 @@ function M.open(opts)
       items = items,
       on_select = function(item)
         if item.kind == "default" then
+          dirty_fields.model = true
           state.model = nil
           render("model")
         elseif item.kind == "custom" then
@@ -798,6 +961,7 @@ function M.open(opts)
             state.model = util.non_empty(val)
           end)
         else
+          dirty_fields.model = true
           state.model = item.value
           render("model")
         end
@@ -821,6 +985,7 @@ function M.open(opts)
       title = "Subagent Thinking Level",
       items = items,
       on_select = function(item)
+        dirty_fields.thinking = true
         state.thinking = item.kind == "thinking" and item.value or nil
         render("thinking")
       end,
@@ -837,6 +1002,7 @@ function M.open(opts)
       title = "Subagent Context Mode",
       items = items,
       on_select = function(item)
+        dirty_fields.context_mode = true
         state.context_mode = item.value
         if state.context_mode ~= "fork" then
           state.fork_entry_id = nil
@@ -984,43 +1150,61 @@ function M.open(opts)
 
   local function open_workspace_picker()
     local worktree_ok = supports_worktree(provider_name)
-    local default_distinct_ws_id = util.non_empty(opts.execution_workspace_id)
-    if default_distinct_ws_id == source_ws.id then
-      default_distinct_ws_id = nil
-    end
-    local effective_ws_id = util.non_empty(state.workspace.ws_id)
-      or (state.workspace.mode == "worktree" and default_distinct_ws_id or nil)
-
     local items = {}
-    if worktree_ok then
-      table.insert(items, {
-        mode = "worktree",
-        ws_id = nil,
-        label = "worktree (isolated)"
-          .. (state.workspace.mode == "worktree" and not effective_ws_id and " *" or ""),
-      })
-    end
-    local current_active = state.workspace.mode == "current"
-      or (not worktree_ok and not effective_ws_id)
-    table.insert(items, {
-      mode = "current",
-      ws_id = source_ws.id,
-      label = "current (" .. source_ws.name .. ")" .. (current_active and " *" or ""),
-    })
-    for _, ws in ipairs(workspace.list()) do
-      if ws.id ~= source_ws.id and ws.project_id == source_ws.project_id then
-        local active = effective_ws_id == ws.id and " *" or ""
+    if is_fanout then
+      if worktree_ok then
         table.insert(items, {
           mode = "worktree",
-          ws_id = ws.id,
-          label = string.format("worktree: %s (%s)%s", ws.name, ws.branch or "HEAD", active),
+          ws_id = nil,
+          label = "worktree (isolated per task)"
+            .. (state.workspace.mode == "worktree" and " *" or ""),
         })
+      end
+      local current_active = state.workspace.mode == "current" or not worktree_ok
+      table.insert(items, {
+        mode = "current",
+        ws_id = source_ws.id,
+        label = "current (" .. source_ws.name .. ")" .. (current_active and " *" or ""),
+      })
+    else
+      local default_distinct_ws_id = util.non_empty(opts.execution_workspace_id)
+      if default_distinct_ws_id == source_ws.id then
+        default_distinct_ws_id = nil
+      end
+      local effective_ws_id = util.non_empty(state.workspace.ws_id)
+        or (state.workspace.mode == "worktree" and default_distinct_ws_id or nil)
+
+      if worktree_ok then
+        table.insert(items, {
+          mode = "worktree",
+          ws_id = nil,
+          label = "worktree (isolated)"
+            .. (state.workspace.mode == "worktree" and not effective_ws_id and " *" or ""),
+        })
+      end
+      local current_active = state.workspace.mode == "current"
+        or (not worktree_ok and not effective_ws_id)
+      table.insert(items, {
+        mode = "current",
+        ws_id = source_ws.id,
+        label = "current (" .. source_ws.name .. ")" .. (current_active and " *" or ""),
+      })
+      for _, ws in ipairs(workspace.list()) do
+        if ws.id ~= source_ws.id and ws.project_id == source_ws.project_id then
+          local active = effective_ws_id == ws.id and " *" or ""
+          table.insert(items, {
+            mode = "worktree",
+            ws_id = ws.id,
+            label = string.format("worktree: %s (%s)%s", ws.name, ws.branch or "HEAD", active),
+          })
+        end
       end
     end
     floats.open_picker({
       title = "Subagent Workspace",
       items = items,
       on_select = function(item)
+        dirty_fields.workspace = true
         state.workspace = {
           mode = item.mode,
           ws_id = item.ws_id,
@@ -1031,7 +1215,7 @@ function M.open(opts)
     })
   end
 
-  local function submit()
+  local function submit_single()
     local pkg, pkg_err = M.build_task_package(state)
     if not pkg then
       util.notify("Invalid subagent task: " .. tostring(pkg_err), vim.log.levels.WARN)
@@ -1113,6 +1297,154 @@ function M.open(opts)
     return result, nil
   end
 
+  local function submit_fanout()
+    local worktree_ok = supports_worktree(provider_name)
+    local packages = {}
+    for _, entry in ipairs(fanout_entries) do
+      local merged = build_fanout_task_input(entry.task, state, dirty_fields, parent_thread_id)
+      local pkg, pkg_err = M.build_task_package(merged)
+      if not pkg then
+        util.notify("Invalid subagent task: " .. tostring(pkg_err), vim.log.levels.WARN)
+        return nil, pkg_err
+      end
+      table.insert(packages, pkg)
+    end
+
+    if state.workspace.mode == "worktree" and not worktree_ok then
+      util.notify(
+        string.format(
+          "Worktree isolation unavailable; running in current workspace %s",
+          source_ws.name
+        ),
+        vim.log.levels.WARN
+      )
+      for _, pkg in ipairs(packages) do
+        pkg.workspace = {
+          mode = "current",
+          ws_id = source_ws.id,
+          base_ref = pkg.workspace and pkg.workspace.base_ref or nil,
+        }
+      end
+    elseif state.workspace.mode == "current" then
+      for _, pkg in ipairs(packages) do
+        pkg.workspace.ws_id = util.non_empty(pkg.workspace.ws_id) or source_ws.id
+      end
+    end
+
+    local batch_spawn_opts = vim.tbl_extend("force", {}, opts.spawn_opts or {}, {
+      parent_thread_id = parent_thread_id,
+      source_workspace_id = source_ws.id,
+    })
+
+    local runs, spawn_errs = subagents.spawn_fanout(packages, batch_spawn_opts)
+    if not runs then
+      util.notify("Spawn subagents failed: " .. tostring(spawn_errs), vim.log.levels.WARN)
+      return nil, tostring(spawn_errs)
+    end
+
+    local failed_by_idx = {}
+    if type(spawn_errs) == "table" then
+      for _, e in ipairs(spawn_errs) do
+        if type(e) == "table" and type(e.index) == "number" then
+          failed_by_idx[e.index] = e.error
+        end
+      end
+    end
+
+    local spawned = {}
+    local errors = {}
+    local run_cursor = 1
+
+    for idx, entry in ipairs(fanout_entries) do
+      local pkg = packages[idx]
+      if failed_by_idx[idx] ~= nil then
+        table.insert(errors, {
+          index = idx,
+          meta = entry.meta,
+          error = failed_by_idx[idx],
+        })
+      else
+        local run = runs[run_cursor]
+        run_cursor = run_cursor + 1
+        if not run then
+          table.insert(errors, {
+            index = idx,
+            meta = entry.meta,
+            error = "missing spawned run",
+          })
+        else
+          local model_provider, model_id = split_model_spec(pkg.model)
+          local child, adopt_err = thread.adopt_run(run.run_id, {
+            parent_thread_id = parent_thread_id,
+            fork_entry_id = pkg.fork_entry_id,
+            entry_lineage = entry.entry_lineage or opts.entry_lineage,
+            title = util.non_empty(entry.title) or derive_title(pkg),
+            execution_workspace_id = run.execution_workspace_id,
+            provider = model_provider,
+            model = model_id,
+            thinking = pkg.thinking,
+          })
+          if not child then
+            table.insert(errors, {
+              index = idx,
+              run_id = run.run_id,
+              meta = entry.meta,
+              error = adopt_err,
+            })
+          else
+            table.insert(spawned, {
+              index = idx,
+              run = run,
+              thread = child,
+              task_package = pkg,
+              meta = entry.meta,
+            })
+          end
+        end
+      end
+    end
+
+    handle.close({ restore_focus = true })
+
+    local result = {
+      spawned = spawned,
+      errors = errors,
+      count = #spawned,
+    }
+    if type(opts.on_spawn) == "function" then
+      local hook_res = opts.on_spawn(result)
+      if type(hook_res) == "table" then
+        result = hook_res
+      end
+    elseif opts.silent_notify ~= true then
+      if #spawned > 0 and #errors == 0 then
+        util.notify(
+          string.format("Started %d subagent(s) in parallel", #spawned),
+          vim.log.levels.INFO
+        )
+      elseif #spawned > 0 then
+        util.notify(
+          string.format("Started %d subagent(s) (%d failed)", #spawned, #errors),
+          vim.log.levels.WARN
+        )
+      elseif #errors > 0 then
+        util.notify(
+          string.format("Subagent fan-out failed (%d error(s))", #errors),
+          vim.log.levels.WARN
+        )
+      end
+    end
+
+    local final_count = type(result.count) == "number" and result.count or #spawned
+    local final_errors = type(result.errors) == "table" and result.errors or errors
+    if final_count == 0 and #final_errors > 0 then
+      return result, tostring(final_errors[1].error)
+    end
+    return result, nil
+  end
+
+  local submit = is_fanout and submit_fanout or submit_single
+
   local function cancel()
     handle.close({ restore_focus = true })
     if type(opts.on_cancel) == "function" then
@@ -1141,11 +1473,13 @@ function M.open(opts)
     model = open_model_picker,
     thinking = open_thinking_picker,
     role = function()
+      dirty_fields.role = true
       state.role = state.role == "worker" and "reviewer" or "worker"
       render("role")
     end,
     context_mode = function(toggle_only)
       if toggle_only then
+        dirty_fields.context_mode = true
         state.context_mode = next_in_cycle(CONTEXT_MODE_ORDER, state.context_mode)
         if state.context_mode ~= "fork" then
           state.fork_entry_id = nil
@@ -1164,6 +1498,7 @@ function M.open(opts)
     source_branch = open_source_branch_picker,
     workspace = function(toggle_only)
       if toggle_only then
+        dirty_fields.workspace = true
         local next_mode = state.workspace.mode == "worktree" and "current" or "worktree"
         state.workspace = {
           mode = next_mode,
@@ -1241,7 +1576,14 @@ function M.open(opts)
     return vim.deepcopy(state)
   end
 
+  if is_fanout then
+    function handle.get_tasks()
+      return vim.deepcopy(fanout_entries)
+    end
+  end
+
   function handle.set_field(key, value)
+    dirty_fields[key] = true
     if key == "workspace" then
       local ws_spec, err = normalize_workspace_spec(value)
       if not ws_spec then
@@ -1279,6 +1621,28 @@ function M.open(opts)
   handle.submit = submit
   handle.cancel = cancel
   return handle, nil
+end
+
+---@param opts? PideSubagentCreateOpts
+---@return table|nil, string|nil
+function M.open_fanout(opts)
+  opts = opts or {}
+  local entries, entries_err = normalize_fanout_entries(opts.task_packages)
+  if not entries then
+    util.notify("Invalid subagent fan-out tasks: " .. tostring(entries_err), vim.log.levels.WARN)
+    return nil, entries_err
+  end
+  return open_form(opts, entries)
+end
+
+---@param opts? PideSubagentCreateOpts
+---@return table|nil, string|nil
+function M.open(opts)
+  opts = opts or {}
+  if opts.task_packages ~= nil then
+    return M.open_fanout(opts)
+  end
+  return open_form(opts, nil)
 end
 
 return M

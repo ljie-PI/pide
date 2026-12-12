@@ -5,6 +5,7 @@ local panel = require("pide.ui.panel")
 local citations = require("pide.ui.citations")
 local floats = require("pide.ui.floats")
 local nav = require("pide.ui.nav")
+local plan_dispatch = require("pide.ui.plan_dispatch")
 local plan_view = require("pide.ui.plan_view")
 local selection_ask = require("pide.ui.selection_ask")
 local send_keys = require("pide.ui.send_keys")
@@ -161,12 +162,17 @@ M.open_selection_ask = selection_ask.open
 M.capture_selection_ref = selection_ask.capture_ref
 M.build_task_package = subagent_create.build_task_package
 M.open_subagent_create = subagent_create.open
+M.open_subagent_fanout = subagent_create.open_fanout
 M.open_split_skill = thread_actions.open_split_skill
 M.open_thread_tree = thread_tree.open
 M.toggle_thread_tree = thread_tree.toggle
 M.open_plan_view = plan_view.open
 M.toggle_plan_view = plan_view.toggle
 M.open_plan_review = plan_view.open_review
+M.build_plan_item_create_opts = plan_dispatch.build_create_opts
+M.build_plan_fanout_opts = plan_dispatch.build_fanout_opts
+M.open_plan_item_dispatch = plan_dispatch.open_item
+M.dispatch_unblocked_plan_steps = plan_dispatch.dispatch_unblocked
 
 ---@param tab? integer
 ---@return table|nil

@@ -1085,6 +1085,39 @@ end
 
 ---@param thread_id string
 ---@param item_id string
+---@param run_id string
+---@param child_thread_id string
+---@param opts? PidePlanDelegateOpts
+---@return PidePlanItem|nil, string|nil
+function M.delegate_plan_item(thread_id, item_id, run_id, child_thread_id, opts)
+  opts = opts or {}
+  local th, _, err = require_writable_thread(thread_id)
+  if not th then
+    return nil, err
+  end
+
+  local stored, item, del_err =
+    thread_plan_steps.prepare_delegate(th.plan, item_id, run_id, child_thread_id, opts)
+  if not stored then
+    return nil, del_err
+  end
+
+  commit_plan(th, stored)
+  local should_sync = opts.sync_doc == true
+  if not should_sync and opts.sync_doc ~= false then
+    local ws = workspace.get(th.ws_id)
+    local abs_path = ws and thread_plan_doc.abs_path(ws, th.id) or nil
+    should_sync = th.plan_doc_revision ~= nil
+      or (abs_path ~= nil and vim.fn.filereadable(abs_path) == 1)
+  end
+  if should_sync then
+    thread_plan_doc.sync(th, persist_workspace, event_emitter.emit)
+  end
+  return item, nil
+end
+
+---@param thread_id string
+---@param item_id string
 ---@return PidePlanStepRecord[]|nil, string|nil
 function M.get_plan_steps(thread_id, item_id)
   local th = threads[thread_id]

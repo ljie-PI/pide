@@ -22,6 +22,12 @@ local M = {}
 ---@field updated_at? integer
 ---@field now? integer
 
+---@class PidePlanDelegateOpts
+---@field expected_revision? integer
+---@field updated_at? integer
+---@field now? integer
+---@field sync_doc? boolean
+
 ---@class PidePlanNudgeOpts
 ---@field item_id? string
 ---@field message? string
@@ -287,6 +293,43 @@ function M.prepare_reopen(prev_raw, item_id, opts)
   end
 
   return commit_step_update(prev_raw, candidate, item_id, opts, now)
+end
+
+---@param prev_raw any
+---@param item_id string
+---@param run_id string
+---@param child_thread_id string
+---@param opts? PidePlanDelegateOpts
+---@return PidePlan|nil, PidePlanItem|nil, string|nil
+function M.prepare_delegate(prev_raw, item_id, run_id, child_thread_id, opts)
+  opts = opts or {}
+  if not is_non_empty_string(run_id) then
+    return nil, nil, "delegated plan item requires non-empty run_id"
+  end
+  if not is_non_empty_string(child_thread_id) then
+    return nil, nil, "delegated plan item requires non-empty thread_id"
+  end
+
+  local candidate, item, target_err = clone_item_target(prev_raw, item_id)
+  if not candidate then
+    return nil, nil, target_err
+  end
+
+  item.status = "delegated"
+  item.run_id = vim.trim(run_id)
+  item.thread_id = vim.trim(child_thread_id)
+
+  local now = opts.now ~= nil and opts.now or os.time()
+  local stored, prep_err = thread_plan.prepare_update(prev_raw, candidate, {
+    expected_revision = opts.expected_revision,
+    updated_at = opts.updated_at ~= nil and opts.updated_at or now,
+  })
+  if not stored then
+    return nil, nil, prep_err
+  end
+
+  local saved_item = thread_plan.find_item(stored, item_id)
+  return stored, saved_item and vim.deepcopy(saved_item) or nil, nil
 end
 
 ---@param plan_raw any

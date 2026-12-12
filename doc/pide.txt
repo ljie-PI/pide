@@ -226,6 +226,8 @@ Plan view (`pide://plan/<id>`):
     b               Edit selected item `blocked_by` dependencies
     m               Move selected item between items and loose
     d               Remove selected plan item
+    s               Dispatch selected plan item via subagent creation float
+    S               Dispatch all unblocked plan items in parallel via subagent creation float
     q / <Esc>       Pop view stack back to previous view
 
 Thread Tree (`pide://tree/<id>`):
