@@ -200,7 +200,7 @@
 | L0 | `lua/pide/transport_pi.lua` | 从 `thread/` 下沉的 Pi RPC 传输与 client（含多播订阅） |
 | subagents | `init.lua` / `autonomy.lua` / `detect.lua` / `provider.lua` / `native.lua` / `workspace_select.lua` / `budget.lua` / `limits.lua` / `runs.lua` / `registry.lua` | 门面、非交互子代理自治策略与 `extension_ui_request` 分类/风险评估/自动应答、`pi-subagents` 三层检测与外部委派工具识别、provider 契约、native 实现、workspace 选择与 worktree 隔离、预算监管、D8 硬限制与并发 FIFO 排队、run 持久化与对账、活跃 run 注册表 |
 | background | `init.lua` / `supervisor.lua` / `store.lua` / `logs.lua` | 门面、进程监管/精确启停/退出策略/重启对账与 `detached_running` 监控、`background.json` 原子持久化与关闭钩子、有界日志文件管理与读取 |
-| thread | `attachments.lua` / `run_binding.lua` / `pi_subagents.lua` / `adopt.lua` / `ui_requests.lua` / `system_delivery.lua` / `usage.lua` / `plan.lua` / `plan_doc.lua` / `plan_steps.lua` / `plan_patch.lua` / `commit.lua` | 图片附件 MIME 校验、base64 编码、Pi `images[]` 载荷构造与模型能力校验；`run_id ↔ thread_id ↔ client` 双向绑定表与单写入方命令门控、`pi-subagents` 线程侧观测/client 探测与离线状态汇总、run ⇄ 子 thread adopt、`extension_ui_request` 线程侧通知/对话分发与 `respond_ui` 应答处理（`runtime.lua` 仅保留单行调用钩子）、`queue.system` 信封构造/折叠/消费确认与崩溃对账（`queue.lua` 负责 lane 读写、去重、队列隔离与 `resync_client`；`runtime.lua` 仅保留薄生命周期钩子）、`get_session_stats` 用量归一化与按需刷新、plan 模型与校验、plan doc Markdown 生成/原子写入与修订历史追踪、步骤执行记录与 Nudge 状态分流、结构化 patch 应用与 CAS、分步提交归属证明 |
+| thread | `attachments.lua` / `run_binding.lua` / `pi_subagents.lua` / `adopt.lua` / `ui_requests.lua` / `system_delivery.lua` / `usage.lua` / `plan.lua` / `plan_doc.lua` / `plan_steps.lua` / `plan_patch.lua` / `step_commit.lua` / `plan_pr_report.lua` | 图片附件 MIME 校验、base64 编码、Pi `images[]` 载荷构造与模型能力校验；`run_id ↔ thread_id ↔ client` 双向绑定表与单写入方命令门控、`pi-subagents` 线程侧观测/client 探测与离线状态汇总、run ⇄ 子 thread adopt、`extension_ui_request` 线程侧通知/对话分发与 `respond_ui` 应答处理（`runtime.lua` 仅保留单行调用钩子）、`queue.system` 信封构造/折叠/消费确认与崩溃对账（`queue.lua` 负责 lane 读写、去重、队列隔离与 `resync_client`；`runtime.lua` 仅保留薄生命周期钩子）、`get_session_stats` 用量归一化与按需刷新、plan 模型与校验、plan doc Markdown 生成/原子写入与修订历史追踪、步骤执行记录与 Nudge 状态分流、结构化 patch 应用与 CAS、分步提交基线快照/五源独占检查/归属证明、PR 计划报告聚合与 Markdown 格式化 |
 | comments | `fanout.lua` / `subagent.lua` | 跨 workspace fan-out 三方映射、路径归一化、未提交隔离策略与审查闭环纯语义模块（经 `require("pide.comments").fanout` 暴露）；评论批次合并/逐条 fan-out 子代理派发、`run_result` 回复回写与跨 workspace 跳转（B2-7b） |
 | review | `refs.lua` / `snapshot.lua` / `run_store.lua` / `run.lua` / `scope_ui.lua` / `subagent.lua` / `reviewer.lua` | ref↔ref diff 与 blob 只读 buffer、临时 `GIT_INDEX_FILE` 快照提交、`reviews.json` 持久化与 schema 校验、ReviewRun / Finding 生命周期与派发追溯、范围参数解析与选择浮窗、review finding 子代理任务包与派发入口、单 run Standards+Spec reviewer 编排 / 结构化输出解析 / finding 落评论与 blast radius（B2-8/B2-9，避免 `review/init.lua` 与 `run.lua` 过重） |
 | merge | `lineage.lua` / `sources.lua` / `execute.lua` / `wizard_sources.lua` / `wizard_compare.lua` / `handoff.lua` | session JSONL 谱系解析、`MergeSourceRef` 与谱系分组、Common-prefix 物理 fork 落地与结构化 `merge_record` 构建、向导第 1 步来源/分支/截断/附件选择、第 2/3 步 Comparison First 与冲突提取、Managed worktree 上下文交接与 side workspace 请求解析/fail-closed 授权 |
@@ -432,12 +432,26 @@ thread.workspace_pi_subagents_status(ws_id, opts) -- → PidePiSubagentsDetectio
 thread.pi_subagents_status(thread_id, opts)       -- → PidePiSubagentsDetection；查询指定 thread 所属 workspace 的 `pi-subagents` 检测状态
 thread.parse_plan_patch(text)                     -- → PidePlanPatch|nil, PidePlanPatchError|nil；从助手回复提取单个 `pide-plan-patch` / `json pide-plan-patch` 围栏 JSON 块（0 块返回 nil, nil；>1 块或非法 JSON 返回错误）
 thread.apply_plan_patch(thread_id, patch, opts)   -- → PidePlanPatchResult, err|nil；按 `expected_revision` CAS + schema/DAG/`in_progress` 校验原子应用结构化计划 patch（已同步 plan doc 时同步更新；冲突记 `queue.system` 并提示，不触发模型调用）
-thread.workspace_busy(ws_id)             -- → boolean, reason|nil；reason ∈ background_task | subagent_run | active_thread | user_edit | external_change | unknown_write_set
+thread.begin_step_commit(thread_id, step_id, opts) -- → PideStepBaseline|nil, err；记录步骤起始 HEAD、`git status --porcelain=v1 -z -uall` 条目与文件 SHA-256 指纹及工作区 buffer 快照
+thread.record_step_write(thread_id, step_id, rel_path) -- → string|nil, err；登记并归一化步骤内已证明归属的 workspace 相对写入路径
+thread.record_step_unknown_write(thread_id, step_id, reason?) -- → boolean, err；显式标记步骤出现未知写集合（fail-closed）
+thread.commit_step(thread_id, step_id, opts)      -- → PideStepCommitResult；校验 `plans.auto_commit`、只读、干净基线（D19）与五源独占检查并提交前复检，仅对已证明路径执行 `git add -- <paths...>` 与 `git commit --only -- <paths...>`，持久化 `step_commits` 与 plan 步骤记录
+thread.build_plan_pr_report(thread_id, opts)      -- → PidePlanPrReport|nil, err；聚合计划目标、步骤提交 SHA、变更文件与验证记录，生成并保存 PR 用的 Summary / Changes / Testing 结构与 Markdown
+thread.get_plan_pr_report(thread_id)              -- → PidePlanPrReport|nil, err；读取已生成并保存的计划 PR 报告
+thread.workspace_busy(ws_id, opts?)               -- → boolean, reason|nil, details|nil；reason ∈ background_task | subagent_run | active_thread | user_edit | dirty_baseline | external_change | external_modification_after_tool | unknown_write_set
 ```
 
 - 绑定表位于 `lua/pide/thread/run_binding.lua`，维护 `by_run` / `by_thread` / `by_client` 三张互斥内存索引表（以 `client.id` 或 client 引用为键），对外返回 `PideRunBindingInfo = { run_id, thread_id, client }` 快照；绑定时订阅 `client` 的 `on_exit` 事件，在 `unbind_run`、client 退出、`thread.reset()` 与重启对账时清理。
 - run 活跃期间由 `run_binding.gate` 门控用户写入入口：`send` 按模式路由到 `controller.prompt` / `steer` / `follow_up`，`extension_ui_response` / `withdraw_queue_item` / `abort` / `stop` / `interrupt` / `compact` / `respond_ui` / `set_model` / `set_thinking` 路由到 `controller` 同名处理器；未提供对应处理器时返回 `PideRunGateError = { code = "run_active", run_id, thread_id, command, message }`。
-- `workspace_busy` 只固定返回形状；用户编辑、外部进程变化与未知写集合的检测手段定稿：B3-3。
+- **用户编辑、外部进程变化与未知写集合的检测手段（B3-3 定稿）**：
+  - **基线快照与全步骤独占追踪（`begin_step_commit`）**：记录 `HEAD` SHA、`git status --porcelain=v1 -z -uall` 全部条目（排除 `.pide/`）、对应文件的 `uv.fs_lstat` 元数据（`type`/`size`/`mtime`/`mode`）与原始字节 `sha256` 指纹、workspace 内所有已加载普通文件 buffer 的 `{ bufnr, rel_path, changedtick, modified }`，以及步骤起始时即存在的并发执行者；步骤运行期间通过 `subagents.on_event`、`background.on_event` 与 thread 启动/状态流转调用 `note_workspace_actor`，一旦同 workspace 出现其他并发 thread / 子代理 run / 后台任务（即使在 `commit_step` 前已结束），永久污染 `baseline.concurrent_actor_seen`；计划项进入 `in_progress` 且 `plans.auto_commit = true` 时自动捕获基线，步骤完成（`done`）时自动尝试 `commit_step`（拒绝时不阻断 plan 更新），全部计划项完成后自动生成并保存 `th.plan_pr_report`。
+  - **五源独占检查与干净基线（`check_exclusivity` / `workspace_busy`）**：
+    1. 后台任务：`background.active_tasks(ws_id)` 非空或步骤期间曾观测到同 workspace 后台任务 → `background_task`；
+    2. 子代理 run：`subagents.active_runs(ws_id)` 中存在或步骤期间曾观测到除步骤自身绑定 `run_id` 外的活跃 run → `subagent_run`；
+    3. 同 workspace 活跃 thread：除当前 `thread_id` 外存在或步骤期间曾观测到 `running` / `needs_input` 态 thread → `active_thread`；
+    4. 用户编辑：workspace 内任意已加载普通文件 buffer 处于 `modified == true`，或基线已存在 buffer 的 `changedtick` 推进且路径不在已证明写集合内，或基线时 `modified == true` 的 buffer 在步骤期间被保存 → `user_edit`；
+    5. 干净基线、外部变化、工具后篡改与未知写集合：严格遵守 D19（`baseline 干净`），若基线已存在任何未提交、已暂存或未跟踪改动（`next(baseline.entries) ~= nil`）→ `dirty_baseline`；`HEAD` 变化或步骤期间外部写入 git index → `external_change`；`observe_tool_event` 仅在 `tool_execution_start` 按 `tool_call_id` 缓存 `write`/`edit` 路径，仅当 `tool_execution_end` 且 `not ev.is_error` 时才写入 `attributed_writes` 并捕获工具后文件内容 `sha256`（`attributed_hashes`）与 Neovim buffer `changedtick` 快照（`attributed_buffers`），`commit_step` 校验每个已归属文件的实时内容哈希与 buffer `changedtick`，若工具调用后被外部进程或用户再次修改 → `external_modification_after_tool`；步骤中出现未在已证明写集合内的变更路径，或执行了 `bash` 等不可证明精确写集合的工具（只读工具 `read`/`grep`/`find`/`ls` 放行，其余工具 fail-closed）→ `unknown_write_set`。
+  - **提交前复检与回滚**：先精确暂存 `git add -- <delta_paths...>`（绝不使用 `git add -A` / `git add .`），紧接着再次校验五源独占、索引仅含精确 `delta_paths` 且工作区无二次漂移（`y == " "` 且指纹一致，并对已暂存的 `R` 重命名条目的 `orig_path` 予以放行），再执行 `git commit --only -m <msg> -- <delta_paths...>`；任一环节失败或漂移立即 `git reset -q HEAD -- <delta_paths...>`（unborn 分支用 `git rm --cached -q --`）还原暂存区。
 
 ### 6. background 门面（rank 12）与 `background.json`（B3-6）
 
@@ -710,7 +724,7 @@ merge.request_side_workspace(opts, cb)           -- fail-closed 授权弹窗（�
 
 ### 本节未覆盖（由对应任务定稿并回写）
 
-用户编辑与外部变化的检测手段（B3-3）。
+无（全部已由对应任务定稿并回写）。
 
 ## 状态、所有权、并发、失败与恢复语义
 

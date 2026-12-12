@@ -331,7 +331,7 @@ function Runtime:handle_event(ev)
     self.hooks.on_event({
       type = "tool_execution_start",
       thread_id = th.id,
-      tool_call_id = ev.toolCallId,
+      tool_call_id = ev.toolCallId or ev.tool_call_id,
       tool_name = ev.toolName,
       args = ev.args,
       external_delegation = is_ext or nil,
@@ -342,7 +342,7 @@ function Runtime:handle_event(ev)
     self.hooks.on_event({
       type = "tool_execution_end",
       thread_id = th.id,
-      tool_call_id = ev.toolCallId,
+      tool_call_id = ev.toolCallId or ev.tool_call_id,
       tool_name = ev.toolName,
       result = ev.result,
       is_error = ev.isError == true,

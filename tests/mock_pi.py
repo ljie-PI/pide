@@ -1023,6 +1023,61 @@ class MockPi:
                 }
             )
             reply_text = f"edited {rel}"
+        elif directive.startswith("EDIT_RPC:"):
+            _, rel, content = directive.split(":", 2)
+            tc_id = f"tc-edit-{uuid.uuid4().hex[:8]}"
+            self.emit(
+                {
+                    "type": "tool_execution_start",
+                    "toolCallId": tc_id,
+                    "toolName": "write",
+                    "args": {"path": rel},
+                }
+            )
+            full = os.path.join(os.getcwd(), rel)
+            os.makedirs(os.path.dirname(full), exist_ok=True)
+            with open(full, "w", encoding="utf-8", newline="\n") as f:
+                f.write(content + "\n")
+            self.emit(
+                {
+                    "type": "tool_execution_end",
+                    "toolCallId": tc_id,
+                    "toolName": "write",
+                    "result": {
+                        "content": [{"type": "text", "text": f"Successfully wrote {rel}"}]
+                    },
+                    "isError": False,
+                }
+            )
+            reply_text = f"edited {rel}"
+        elif directive.startswith("EDIT_FAIL:"):
+            _, rel, content = directive.split(":", 2)
+            tc_id = f"tc-edit-fail-{uuid.uuid4().hex[:8]}"
+            self.emit(
+                {
+                    "type": "tool_execution_start",
+                    "toolCallId": tc_id,
+                    "toolName": "write",
+                    "args": {"path": rel},
+                }
+            )
+            if content:
+                full = os.path.join(os.getcwd(), rel)
+                os.makedirs(os.path.dirname(full), exist_ok=True)
+                with open(full, "w", encoding="utf-8", newline="\n") as f:
+                    f.write(content + "\n")
+            self.emit(
+                {
+                    "type": "tool_execution_end",
+                    "toolCallId": tc_id,
+                    "toolName": "write",
+                    "result": {
+                        "content": [{"type": "text", "text": f"Failed to write {rel}"}]
+                    },
+                    "isError": True,
+                }
+            )
+            reply_text = f"failed edit {rel}"
         elif directive.startswith("SUBAGENT:"):
             task = directive.split(":", 1)[1] or "delegate"
             self.emit(

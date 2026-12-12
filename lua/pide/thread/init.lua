@@ -11,10 +11,12 @@ local thread_pi_subagents = require("pide.thread.pi_subagents")
 local thread_plan = require("pide.thread.plan")
 local thread_plan_doc = require("pide.thread.plan_doc")
 local thread_plan_patch = require("pide.thread.plan_patch")
+local thread_plan_pr_report = require("pide.thread.plan_pr_report")
 local thread_plan_steps = require("pide.thread.plan_steps")
 local thread_queue = require("pide.thread.queue")
 local thread_run_binding = require("pide.thread.run_binding")
 local thread_runtime = require("pide.thread.runtime")
+local thread_step_commit = require("pide.thread.step_commit")
 local thread_store = require("pide.thread.store")
 local thread_ui_requests = require("pide.thread.ui_requests")
 local transcript = require("pide.thread.transcript")
@@ -242,8 +244,25 @@ local function resync_unmounted_on_resume(th)
   })
 end
 
+local function handle_runtime_event(ev)
+  thread_step_commit.observe_tool_event(ev)
+  if
+    type(ev) == "table"
+    and (
+      ev.type == "agent_start"
+      or (ev.type == "status_changed" and (ev.status == "running" or ev.status == "needs_input"))
+    )
+  then
+    local th = threads[ev.thread_id]
+    if th then
+      thread_step_commit.note_workspace_actor(th.ws_id, "active_thread", th.id)
+    end
+  end
+  event_emitter.emit(ev)
+end
+
 local runtime_hooks = {
-  on_event = event_emitter.emit,
+  on_event = handle_runtime_event,
   on_turn_complete = handle_turn_complete,
   on_persist = persist_workspace,
   on_needs_input_resumed = resync_unmounted_on_resume,
@@ -1133,6 +1152,97 @@ function M.get_plan(thread_id)
   return thread_plan.normalize(th.plan), nil
 end
 
+local function is_auto_commit_enabled()
+  local cfg_plans = config.get().plans
+  return type(cfg_plans) ~= "table" or cfg_plans.auto_commit ~= false
+end
+
+local function collect_plan_item_statuses(plan_raw)
+  local statuses = {}
+  local plan = plan_raw ~= nil and thread_plan.normalize(plan_raw) or nil
+  if not plan then
+    return statuses
+  end
+  for _, list in ipairs({ plan.items or {}, plan.loose or {} }) do
+    for _, item in ipairs(list) do
+      statuses[item.id] = item.status
+    end
+  end
+  return statuses
+end
+
+local function run_plan_lifecycle_hooks(th, prev_plan, stored, opts)
+  opts = opts or {}
+  local ws = workspace.get(th.ws_id)
+  local writable = ws ~= nil
+    and not workspace.is_read_only(ws)
+    and not thread_store.is_workspace_read_only(th.ws_id)
+  local prev_statuses = collect_plan_item_statuses(prev_plan)
+  local next_statuses = collect_plan_item_statuses(stored)
+
+  if writable and is_auto_commit_enabled() then
+    for item_id, status in pairs(next_statuses) do
+      if
+        status == "in_progress"
+        and prev_statuses[item_id] ~= "in_progress"
+        and not thread_step_commit.get_baseline(th.id, item_id)
+      then
+        M.begin_step_commit(th.id, item_id)
+      end
+    end
+
+    local completed_ids, seen = {}, {}
+    local function mark_completed(id)
+      if id and not seen[id] then
+        seen[id] = true
+        table.insert(completed_ids, id)
+      end
+    end
+    for item_id, status in pairs(next_statuses) do
+      if status == "done" and prev_statuses[item_id] ~= "done" then
+        mark_completed(item_id)
+      end
+    end
+    if opts.completed_step_id then
+      mark_completed(opts.completed_step_id)
+    end
+    table.sort(completed_ids)
+
+    for _, step_id in ipairs(completed_ids) do
+      if thread_step_commit.get_baseline(th.id, step_id) then
+        local res = M.commit_step(th.id, step_id)
+        th.last_step_commit = vim.deepcopy(res)
+        if not res.committed and res.reason ~= "no_changes" then
+          event_emitter.emit({
+            type = "step_commit_refused",
+            thread_id = th.id,
+            step_id = step_id,
+            reason = res.reason,
+            message = res.message,
+            blockers = res.blockers and vim.deepcopy(res.blockers) or nil,
+            unknown_paths = res.unknown_paths and vim.deepcopy(res.unknown_paths) or nil,
+          })
+        end
+      end
+    end
+  end
+
+  if thread_plan_pr_report.is_plan_complete(th.plan) then
+    local report = thread_plan_pr_report.build(th)
+    if report then
+      if writable then
+        th.plan_pr_report = vim.deepcopy(report)
+        persist_workspace(th.ws_id)
+      end
+      event_emitter.emit({
+        type = "plan_pr_report_ready",
+        thread_id = th.id,
+        revision = report.plan_revision,
+      })
+    end
+  end
+end
+
 local function commit_plan(th, stored)
   th.plan = stored
   local failed = maybe_resync_running_client(th, { require_user_items = true })
@@ -1182,13 +1292,15 @@ function M.set_plan(thread_id, input_plan, opts)
     return nil, err
   end
 
-  local stored, prep_err = thread_plan.prepare_update(th.plan, input_plan, opts)
+  local prev_plan = th.plan
+  local stored, prep_err = thread_plan.prepare_update(prev_plan, input_plan, opts)
   if not stored then
     return nil, prep_err
   end
 
   commit_plan(th, stored)
-  return thread_plan.clone(stored), nil
+  run_plan_lifecycle_hooks(th, prev_plan, stored)
+  return thread_plan.clone(th.plan), nil
 end
 
 ---@param thread_id string
@@ -1240,13 +1352,19 @@ function M.record_plan_step(thread_id, item_id, record, opts)
     return nil, err
   end
 
-  local stored, step, step_err = thread_plan_steps.prepare_record(th.plan, item_id, record, opts)
+  local prev_plan = th.plan
+  local stored, step, step_err = thread_plan_steps.prepare_record(prev_plan, item_id, record, opts)
   if not stored then
     return nil, step_err
   end
 
   commit_plan(th, stored)
-  return step, nil
+  run_plan_lifecycle_hooks(th, prev_plan, stored, {
+    completed_step_id = (step and step.status == "done") and item_id or nil,
+  })
+  local updated_item = thread_plan.find_item(th.plan, item_id)
+  local latest = updated_item and updated_item.steps and updated_item.steps[#updated_item.steps]
+  return latest and vim.deepcopy(latest) or step, nil
 end
 
 ---@param thread_id string
@@ -1259,12 +1377,14 @@ function M.reopen_plan_step(thread_id, item_id, opts)
     return nil, err
   end
 
-  local stored, step, step_err = thread_plan_steps.prepare_reopen(th.plan, item_id, opts)
+  local prev_plan = th.plan
+  local stored, step, step_err = thread_plan_steps.prepare_reopen(prev_plan, item_id, opts)
   if not stored then
     return nil, step_err
   end
 
   commit_plan(th, stored)
+  run_plan_lifecycle_hooks(th, prev_plan, stored)
   return step, nil
 end
 
@@ -1310,6 +1430,120 @@ function M.get_plan_steps(thread_id, item_id)
     return nil, "unknown thread: " .. tostring(thread_id)
   end
   return thread_plan_steps.get_steps(th.plan, item_id)
+end
+
+---@param thread_id string
+---@param step_id string
+---@param opts? { run_id?: string, now?: integer }
+---@return PideStepBaseline|nil, string|nil
+function M.begin_step_commit(thread_id, step_id, opts)
+  local th = threads[thread_id]
+  if not th then
+    return nil, "unknown thread: " .. tostring(thread_id)
+  end
+  opts = opts or {}
+  local bound_run_id = thread_run_binding.by_thread(thread_id)
+  return thread_step_commit.begin_step_baseline(
+    th.ws_id,
+    th.id,
+    step_id,
+    vim.tbl_extend("force", {}, opts, {
+      threads = threads_in_workspace(th.ws_id),
+      run_id = util.non_empty(opts.run_id) or bound_run_id or util.non_empty(th.run_id),
+    })
+  )
+end
+
+---@param thread_id string
+---@param step_id string
+---@param rel_path string
+---@return string|nil, string|nil
+function M.record_step_write(thread_id, step_id, rel_path)
+  return thread_step_commit.record_step_write(thread_id, step_id, rel_path)
+end
+
+---@param thread_id string
+---@param step_id string
+---@param reason? string
+---@return boolean, string|nil
+function M.record_step_unknown_write(thread_id, step_id, reason)
+  return thread_step_commit.record_step_unknown_write(thread_id, step_id, reason)
+end
+
+---@param ws_id string
+---@param opts? { thread_id?: string, step_id?: string, run_id?: string }
+---@return boolean, string|nil, PideExclusivityResult
+function M.workspace_busy(ws_id, opts)
+  opts = opts or {}
+  return thread_step_commit.workspace_busy(
+    ws_id,
+    vim.tbl_extend("force", {}, opts, {
+      threads = threads_in_workspace(ws_id),
+    })
+  )
+end
+
+---@param thread_id string
+---@param step_id string
+---@param opts? { auto_commit?: boolean, message?: string, run_id?: string, now?: integer }
+---@return PideStepCommitResult
+function M.commit_step(thread_id, step_id, opts)
+  local th = threads[thread_id]
+  if not th then
+    return {
+      committed = false,
+      reason = "unknown_thread",
+      message = "Unknown thread: " .. tostring(thread_id),
+    }
+  end
+  opts = opts or {}
+  local bound_run_id = thread_run_binding.by_thread(thread_id)
+  return thread_step_commit.commit_step(
+    th.ws_id,
+    th.id,
+    step_id,
+    vim.tbl_extend("force", {}, opts, {
+      thread = th,
+      threads = threads_in_workspace(th.ws_id),
+      run_id = util.non_empty(opts.run_id) or bound_run_id or util.non_empty(th.run_id),
+      hooks = {
+        on_persist = persist_workspace,
+        on_event = event_emitter.emit,
+      },
+    })
+  )
+end
+
+---@param thread_id string
+---@param opts? { require_complete?: boolean, extra_tests?: string[] }
+---@return table|nil, string|nil
+function M.build_plan_pr_report(thread_id, opts)
+  local th = threads[thread_id]
+  if not th then
+    return nil, "unknown thread: " .. tostring(thread_id)
+  end
+  local report, err = thread_plan_pr_report.build(th, opts)
+  if not report then
+    return nil, err
+  end
+  if not workspace.is_read_only(th.ws_id) and not thread_store.is_workspace_read_only(th.ws_id) then
+    th.plan_pr_report = vim.deepcopy(report)
+    persist_workspace(th.ws_id)
+  end
+  return report, nil
+end
+
+---@param thread_id string
+---@return table|nil, string|nil
+function M.get_plan_pr_report(thread_id)
+  local th = threads[thread_id]
+  if not th then
+    return nil, "unknown thread: " .. tostring(thread_id)
+  end
+  if type(th.plan_pr_report) ~= "table" then
+    return nil, nil
+  end
+  return vim.deepcopy(th.plan_pr_report), nil
 end
 
 ---@param thread_id string
@@ -1584,11 +1818,20 @@ function M.on_comment_rollback(fn)
 end
 
 local function handle_subagent_event(ev)
-  if type(ev) ~= "table" or ev.type ~= "run_result" then
+  if type(ev) ~= "table" then
     return
   end
   local run_id = util.non_empty(ev.run_id)
-  if not run_id then
+  if run_id and (ev.type == "run_status" or ev.type == "run_result") then
+    local run = subagents.get(run_id)
+    local exec_ws_id = util.non_empty(ev.execution_workspace_id)
+      or util.non_empty(ev.ws_id)
+      or (run and util.non_empty(run.execution_workspace_id))
+    if exec_ws_id then
+      thread_step_commit.note_workspace_actor(exec_ws_id, "subagent_run", run_id)
+    end
+  end
+  if ev.type ~= "run_result" or not run_id then
     return
   end
   local parent_thread_id = util.non_empty(ev.parent_thread_id)
@@ -1620,11 +1863,21 @@ local function handle_subagent_event(ev)
 end
 
 local function handle_background_event(ev)
-  if type(ev) ~= "table" or ev.type ~= "background_result" then
+  if type(ev) ~= "table" then
     return
   end
+  local task_id = util.non_empty(ev.task_id) or util.non_empty(ev.id)
   local parent_thread_id = util.non_empty(ev.thread_id)
-  local task_id = util.non_empty(ev.task_id)
+  local task = task_id and background.get(task_id) or nil
+  local ws_id = util.non_empty(ev.ws_id)
+    or (task and util.non_empty(task.ws_id))
+    or (parent_thread_id and threads[parent_thread_id] and threads[parent_thread_id].ws_id)
+  if ws_id and task_id then
+    thread_step_commit.note_workspace_actor(ws_id, "background_task", task_id)
+  end
+  if ev.type ~= "background_result" then
+    return
+  end
   if not parent_thread_id or not task_id or not threads[parent_thread_id] then
     return
   end
@@ -1663,6 +1916,7 @@ function M.reset()
   thread_pi_subagents.reset()
   thread_run_binding.reset()
   thread_runtime.reset()
+  thread_step_commit.reset()
   agent.stop_all({ grace_ms = 50, term_ms = 100 })
   thread_store.reset()
   thread_queue.reset()
