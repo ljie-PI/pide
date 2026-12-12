@@ -297,15 +297,23 @@ function Client:compact(cb)
   self:request({ type = "compact" }, cb)
 end
 
-local function request_and_sync_state(client, payload, cb)
-  client:request(payload, function(ok, _, err)
+local function request_and_sync_state(client, payload, result_key, cb)
+  client:request(payload, function(ok, res_data, err)
     if not ok then
       if cb then
         cb(false, nil, err)
       end
       return
     end
-    client:get_state(cb)
+    if not result_key then
+      client:get_state(cb)
+      return
+    end
+    client:get_state(function(st_ok, state, st_err)
+      if cb then
+        cb(st_ok, st_ok and { [result_key] = res_data, state = state } or nil, st_err)
+      end
+    end)
   end)
 end
 
@@ -313,38 +321,130 @@ end
 ---@param model_id string
 ---@param cb? fun(ok: boolean, state: table|nil, err: string|nil)
 function Client:set_model(provider, model_id, cb)
-  request_and_sync_state(self, { type = "set_model", provider = provider, modelId = model_id }, cb)
+  request_and_sync_state(
+    self,
+    { type = "set_model", provider = provider, modelId = model_id },
+    nil,
+    cb
+  )
 end
 
 ---@param level string
 ---@param cb? fun(ok: boolean, state: table|nil, err: string|nil)
 function Client:set_thinking_level(level, cb)
   -- Pi silently rewrites invalid thinking levels; always resync from get_state.
-  request_and_sync_state(self, { type = "set_thinking_level", level = level }, cb)
+  request_and_sync_state(self, { type = "set_thinking_level", level = level }, nil, cb)
 end
 
----@param cb fun(ok: boolean, data: table|nil, err: string|nil)
+---@param cb? fun(ok: boolean, data: table|nil, err: string|nil)
 function Client:get_available_models(cb)
   self:request({ type = "get_available_models" }, cb)
+end
+
+---@param cb? fun(ok: boolean, data: table|nil, err: string|nil)
+function Client:get_available_thinking_levels(cb)
+  self:request({ type = "get_available_thinking_levels" }, cb)
+end
+
+---@param cb? fun(ok: boolean, data: table|nil, err: string|nil)
+function Client:get_tree(cb)
+  self:request({ type = "get_tree" }, cb)
+end
+
+---@param cb? fun(ok: boolean, data: table|nil, err: string|nil)
+function Client:get_session_stats(cb)
+  self:request({ type = "get_session_stats" }, cb)
+end
+
+---@param cb? fun(ok: boolean, data: table|nil, err: string|nil)
+function Client:get_commands(cb)
+  self:request({ type = "get_commands" }, cb)
 end
 
 ---@param entry_id string
 ---@param cb fun(ok: boolean, data: table|nil, err: string|nil)
 function Client:fork(entry_id, cb)
-  self:request({ type = "fork", entryId = entry_id }, function(ok, fork_data, err)
-    if not ok then
-      if cb then
-        cb(false, nil, err)
+  -- Fork response omits the new session id/file; immediately fetch get_state.
+  request_and_sync_state(self, { type = "fork", entryId = entry_id }, "fork", cb)
+end
+
+---@param cb? fun(ok: boolean, data: { clone: table|nil, state: table }|nil, err: string|nil)
+function Client:clone(cb)
+  -- Clone switches the process session without returning session id/file; resync via get_state.
+  request_and_sync_state(self, { type = "clone" }, "clone", cb)
+end
+
+--- Write a one-way JSONL frame to stdin without expecting an RPC response.
+---@param payload table
+---@return boolean, string|nil
+function Client:notify(payload)
+  if type(payload) ~= "table" then
+    return false, "notify payload must be a table"
+  end
+  if type(payload.type) ~= "string" or payload.type == "" then
+    return false, "notify payload.type must be a non-empty string"
+  end
+  if not self:is_alive() then
+    return false, "agent process is not running"
+  end
+
+  local ok_enc, encoded = pcall(vim.json.encode, payload)
+  if not ok_enc then
+    return false, tostring(encoded)
+  end
+
+  local ok_write, write_err = pcall(self._proc.sys.write, self._proc.sys, encoded .. "\n")
+  if not ok_write then
+    return false, tostring(write_err)
+  end
+  return true, nil
+end
+
+---@param id string
+---@param reply { value?: string, confirmed?: boolean, cancelled?: boolean }
+---@return boolean, string|nil
+function Client:extension_ui_response(id, reply)
+  if type(id) ~= "string" or id == "" then
+    return false, "extension_ui_response id must be a non-empty string"
+  end
+  if type(reply) ~= "table" then
+    return false, "extension_ui_response reply must be a table"
+  end
+
+  local payload = {
+    type = "extension_ui_response",
+    id = id,
+  }
+  local field_count = 0
+  for key, val in pairs(reply) do
+    if key == "value" then
+      if type(val) ~= "string" then
+        return false, "extension_ui_response reply.value must be a string"
       end
-      return
+      payload.value = val
+      field_count = field_count + 1
+    elseif key == "confirmed" then
+      if type(val) ~= "boolean" then
+        return false, "extension_ui_response reply.confirmed must be a boolean"
+      end
+      payload.confirmed = val
+      field_count = field_count + 1
+    elseif key == "cancelled" then
+      if val ~= true then
+        return false, "extension_ui_response reply.cancelled must be true"
+      end
+      payload.cancelled = true
+      field_count = field_count + 1
+    else
+      return false, "unknown extension_ui_response reply field: " .. tostring(key)
     end
-    -- Fork response omits the new session id/file; immediately fetch get_state.
-    self:get_state(function(st_ok, state, st_err)
-      if cb then
-        cb(st_ok, st_ok and { fork = fork_data, state = state } or nil, st_err)
-      end
-    end)
-  end)
+  end
+  if field_count ~= 1 then
+    return false,
+      "extension_ui_response reply must specify exactly one of value, confirmed, or cancelled"
+  end
+
+  return self:notify(payload)
 end
 
 ---@param opts? { grace_ms?: integer, term_ms?: integer, wait_ms?: integer }
