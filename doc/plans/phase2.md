@@ -198,7 +198,7 @@
 | 域 | 新增子模块 | 职责 |
 | --- | --- | --- |
 | L0 | `lua/pide/transport_pi.lua` | 从 `thread/` 下沉的 Pi RPC 传输与 client（含多播订阅） |
-| subagents | `init.lua` / `detect.lua` / `provider.lua` / `native.lua` / `budget.lua` / `runs.lua` / `registry.lua` | 门面、`pi-subagents` 三层检测与外部委派工具识别、provider 契约、native 实现、预算监管、run 持久化与对账、活跃 run 注册表 |
+| subagents | `init.lua` / `detect.lua` / `provider.lua` / `native.lua` / `workspace_select.lua` / `budget.lua` / `runs.lua` / `registry.lua` | 门面、`pi-subagents` 三层检测与外部委派工具识别、provider 契约、native 实现、workspace 选择与 worktree 隔离、预算监管、run 持久化与对账、活跃 run 注册表 |
 | background | `init.lua` / `runner.lua` / `registry.lua` / `log.lua` | 门面、进程启停、任务注册与只读查询、有界日志 |
 | thread | `attachments.lua` / `run_binding.lua` / `pi_subagents.lua` / `adopt.lua` / `system_delivery.lua` / `usage.lua` / `plan.lua` / `plan_doc.lua` / `plan_steps.lua` / `plan_patch.lua` / `commit.lua` | 图片附件 MIME 校验、base64 编码、Pi `images[]` 载荷构造与模型能力校验；`run_id ↔ thread_id ↔ client` 双向绑定表与单写入方命令门控、`pi-subagents` 线程侧观测/client 探测与离线状态汇总、run ⇄ 子 thread adopt、`queue.system` 信封构造/折叠/消费确认与崩溃对账（`queue.lua` 负责 lane 读写、去重、队列隔离与 `resync_client`；`runtime.lua` 仅保留薄生命周期钩子）、`get_session_stats` 用量归一化与按需刷新、plan 模型与校验、plan doc Markdown 生成/原子写入与修订历史追踪、步骤执行记录与 Nudge 状态分流、结构化 patch 应用与 CAS、分步提交归属证明 |
 | comments | `fanout.lua` | 跨 workspace fan-out 三方映射、路径归一化、未提交隔离策略与审查闭环纯语义模块（经 `require("pide.comments").fanout` 暴露） |
@@ -221,6 +221,14 @@
 ---@field revision string|nil -- plan revision 或内容 hash
 ---@field note string|nil
 
+---@class PideIsolationPolicy
+---@field decision "use_worktree"|"use_current"|"disable_isolation"|nil
+---@field isolation_allowed boolean|nil
+---@field effective_mode "current"|"worktree"|nil
+---@field reason_code string|nil
+---@field reason string|nil
+---@field blockers table[]|nil
+
 ---@class PideTaskPackage
 ---@field goal string
 ---@field completion string|nil
@@ -232,7 +240,8 @@
 ---@field comment_ids string[]
 ---@field comment_block string|nil
 ---@field attachments PideContextAttachment[]
----@field workspace { mode: "current"|"worktree", ws_id?: string, base_ref?: string }
+---@field workspace { mode?: "current"|"worktree", ws_id?: string, base_ref?: string }
+---@field isolation_policy PideIsolationPolicy|nil
 ---@field tools string[]|nil
 ---@field skills string[]|nil
 ---@field model string|nil
@@ -243,12 +252,14 @@
 
 - `MergeSourceRef.attachments[]`（D33）与 `PideTaskPackage.attachments[]` 共用 `PideContextAttachment`。
 - `comment_block` 由现有 `comments/protocol.lua:100` 的 `format_batch_prompt` 产出，任务包不重新定义评论块格式。
+- `workspace.mode` 默认 `"worktree"`；`task_package.isolation_policy` 与 `task_package.workspace.ws_id` 优先于 `opts.isolation_policy` / `opts.execution_workspace_id`。
 - `context_mode == "fork"` 必须带 `fork_entry_id`；`foreground` 的语义（是否阻塞 UI、是否 detached）定稿：B2-7。
 
 ### 2. subagents 门面（rank 15；不 require `pide.thread`）
 
 ```lua
-subagents.spawn(task_package, opts)   -- opts: { parent_thread_id, source_workspace_id, execution_workspace_id?, provider? } → run|nil, err
+subagents.spawn(task_package, opts)          -- opts: { parent_thread_id?, source_workspace_id?, execution_workspace_id?, provider?, isolation_policy?, dirty_files?, untracked_files?, uncommitted_files?, worktree_base?, silent? } → run|nil, err
+subagents.spawn_fanout(task_packages, opts)  -- 逐条独立 spawn；mode == "worktree" 时剥离 execution_workspace_id / workspace.ws_id，每 run 分配独立 Managed worktree → run[]|nil, err|table[]|nil
 subagents.get(run_id)                 -- → run|nil
 subagents.list(ws_id)                 -- → run[]
 subagents.active_runs(ws_id)          -- → run[]（B3-3 独占检查）
@@ -266,6 +277,7 @@ subagents.RESERVED_EXTERNAL_TOOL_PATTERNS        -- string[]（保留外部工�
 subagents.on_event(fn)                -- → unsubscribe；fn(ev)
 ```
 
+- 未提供 `isolation_policy` 与显式阻塞列表（`dirty_files` / `untracked_files` / `uncommitted_files`）时，`worktree` 模式（含跨 workspace 指定 `execution_workspace_id` / `ws_id`）直接检查 `source_workspace` 的未保存 modified buffer、`git status --porcelain=v1 -uall`（忽略 `.pide/` 运行时元数据，但检查 `task_package.attachments` 引用的 `.pide/plans/*`、`.pide/artifacts/*` 及其他 workspace 本地文件），命中时 fail-closed 降级为 `current` 并附加共享文件风险约束；冲突的 `workspace.mode` 与执行 workspace 指定直接拒绝。
 - 事件：`ev.type == "run_result"`，payload `{ run_id, parent_thread_id, status, summary, evidence = string[], dedupe_key, partial }`（D6）；状态迁移另发 `ev.type == "run_status"`，payload `{ run_id, status, reason? }`。
 - `run` 内存对象字段与 `runs.json` 记录同名（见 3）；门面不暴露 provider 内部句柄。
 - 订阅约定与 `thread.on_event` 一致：`on_event(fn)` 返回幂等 unsubscribe（`util.lua:192-198`）。
@@ -278,6 +290,20 @@ subagents.on_event(fn)                -- → unsubscribe；fn(ev)
 ---@class PideRunsFile
 ---@field version integer
 ---@field runs table<string, PideRunRecord>
+
+---@class PideWorkspaceResolution
+---@field requested_mode "current"|"worktree"
+---@field effective_mode "current"|"worktree"
+---@field decision "use_worktree"|"use_current"|"disable_isolation"
+---@field source_workspace_id string
+---@field execution_workspace_id string
+---@field created_worktree boolean
+---@field base_ref string|nil
+---@field downgraded boolean
+---@field shared_file_warning boolean
+---@field reason_code string|nil
+---@field reason string|nil
+---@field blockers table[]
 
 ---@class PideRunRecord
 ---@field run_id string
@@ -292,6 +318,7 @@ subagents.on_event(fn)                -- → unsubscribe；fn(ev)
 ---@field child_thread_id string|nil      -- adopt 成功后写
 ---@field source_workspace_id string
 ---@field execution_workspace_id string
+---@field workspace_resolution PideWorkspaceResolution
 ---@field depth integer
 ---@field parent_run_id string|nil
 ---@field session_file string|nil
