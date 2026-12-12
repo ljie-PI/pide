@@ -20,7 +20,6 @@ M.resolve_fork_entry_id = thread_fork.resolve_fork_entry_id
 M.run_ephemeral = thread_runtime.run_ephemeral
 M.new_plan = thread_plan.new_plan
 M.validate_plan = thread_plan.validate
-M.clone_plan = thread_plan.clone
 M.find_plan_item = thread_plan.find_item
 M.ready_plan_items = thread_plan.ready_items
 M.normalize_plan = thread_plan.normalize
@@ -655,47 +654,16 @@ end
 ---@param opts? { expected_revision?: integer, updated_at?: integer }
 ---@return PidePlan|nil, string|nil
 function M.set_plan(thread_id, input_plan, opts)
-  opts = opts or {}
   local th, _, err = require_writable_thread(thread_id)
   if not th then
     return nil, err
   end
-  if type(input_plan) ~= "table" then
-    return nil, "plan must be a table"
+
+  local stored, prep_err = thread_plan.prepare_update(th.plan, input_plan, opts)
+  if not stored then
+    return nil, prep_err
   end
 
-  local prev = thread_plan.is_structured(th.plan) and th.plan or nil
-  local cur_rev = prev and prev.revision or 0
-  if opts.expected_revision ~= nil and opts.expected_revision ~= cur_rev then
-    return nil,
-      string.format(
-        "plan revision conflict: expected %s, current is %d",
-        tostring(opts.expected_revision),
-        cur_rev
-      )
-  end
-
-  local next_rev, rev_err = thread_plan.resolve_next_revision(prev, input_plan.revision)
-  if not next_rev then
-    return nil, rev_err
-  end
-
-  local candidate = thread_plan.clone(input_plan)
-  candidate.revision = next_rev
-  if opts.updated_at ~= nil then
-    candidate.updated_at = opts.updated_at
-  elseif
-    candidate.updated_at == nil or (prev ~= nil and candidate.updated_at == prev.updated_at)
-  then
-    candidate.updated_at = os.time()
-  end
-
-  local ok, val_err = thread_plan.validate_update(prev, candidate)
-  if not ok then
-    return nil, val_err
-  end
-
-  local stored = thread_plan.normalize(candidate)
   th.plan = stored
   persist_workspace(th.ws_id)
   event_emitter.emit({

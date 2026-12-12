@@ -46,8 +46,7 @@ local M = {}
 ---@field loose PidePlanItem[]
 ---@field updated_at integer
 
-M.STATUSES = { "pending", "in_progress", "delegated", "done", "dropped" }
-M.VALID_STATUSES = {
+local VALID_STATUSES = {
   pending = true,
   in_progress = true,
   delegated = true,
@@ -55,13 +54,15 @@ M.VALID_STATUSES = {
   dropped = true,
 }
 
-M.STEP_STATUSES = { "pending", "running", "done", "failed" }
-M.VALID_STEP_STATUSES = {
+local VALID_STEP_STATUSES = {
   pending = true,
   running = true,
   done = true,
   failed = true,
 }
+
+local VISITING = 1
+local VISITED = 2
 
 local function nil_if_json_null(v)
   if v == vim.NIL then
@@ -88,7 +89,7 @@ local function is_list(v)
   end
   local count = 0
   for k in pairs(v) do
-    if type(k) ~= "number" or k < 1 or k >= math.huge or math.floor(k) ~= k then
+    if not is_positive_int(k) then
       return false
     end
     count = count + 1
@@ -216,7 +217,7 @@ local function validate_step(item_id, idx, step)
   if not is_positive_int(step.revision) then
     return false, loc .. ".revision must be a positive integer"
   end
-  if type(step.status) ~= "string" or not M.VALID_STEP_STATUSES[step.status] then
+  if type(step.status) ~= "string" or not VALID_STEP_STATUSES[step.status] then
     return false, string.format("%s has invalid status: %s", loc, tostring(step.status))
   end
   for _, field in ipairs({ "owner", "brief", "summary", "commit_subject" }) do
@@ -436,7 +437,7 @@ function M.validate(plan)
       if item.completion ~= nil and type(item.completion) ~= "string" then
         return false, string.format("item %q completion must be a string or nil", item.id)
       end
-      if type(item.status) ~= "string" or not M.VALID_STATUSES[item.status] then
+      if type(item.status) ~= "string" or not VALID_STATUSES[item.status] then
         return false,
           string.format("item %q has invalid status: %s", item.id, tostring(item.status))
       end
@@ -508,12 +509,12 @@ function M.validate(plan)
   local stack_pos = {}
 
   local function dfs(id)
-    state[id] = 1
+    state[id] = VISITING
     table.insert(stack, id)
     stack_pos[id] = #stack
 
     for _, dep_id in ipairs(by_id[id].blocked_by or {}) do
-      if state[dep_id] == 1 then
+      if state[dep_id] == VISITING then
         local cycle = {}
         for i = stack_pos[dep_id], #stack do
           table.insert(cycle, stack[i])
@@ -530,7 +531,7 @@ function M.validate(plan)
 
     stack_pos[id] = nil
     table.remove(stack)
-    state[id] = 2
+    state[id] = VISITED
     return true, nil
   end
 
@@ -546,39 +547,23 @@ function M.validate(plan)
   return true, nil
 end
 
----@param prev_plan PidePlan|nil
----@param next_plan PidePlan
----@return boolean, string|nil
-function M.validate_update(prev_plan, next_plan)
+local function validate_update(cur_rev, next_plan)
   local ok, err = M.validate(next_plan)
   if not ok then
     return false, err
   end
-  if prev_plan ~= nil and M.is_structured(prev_plan) and is_positive_int(prev_plan.revision) then
-    if next_plan.revision <= prev_plan.revision then
-      return false,
-        string.format(
-          "plan revision must strictly increase (got %d, current is %d)",
-          next_plan.revision,
-          prev_plan.revision
-        )
-    end
+  if cur_rev > 0 and next_plan.revision <= cur_rev then
+    return false,
+      string.format(
+        "plan revision must strictly increase (got %d, current is %d)",
+        next_plan.revision,
+        cur_rev
+      )
   end
   return true, nil
 end
 
----@param prev_plan PidePlan|nil
----@param candidate_rev any
----@return integer|nil, string|nil
-function M.resolve_next_revision(prev_plan, candidate_rev)
-  local cur_rev = (
-    prev_plan ~= nil
-    and M.is_structured(prev_plan)
-    and is_positive_int(prev_plan.revision)
-  )
-      and prev_plan.revision
-    or 0
-
+local function resolve_next_revision(cur_rev, candidate_rev)
   if candidate_rev == nil then
     return cur_rev + 1, nil
   end
@@ -596,6 +581,50 @@ function M.resolve_next_revision(prev_plan, candidate_rev)
     return cur_rev + 1, nil
   end
   return candidate_rev, nil
+end
+
+---@param prev_raw any
+---@param input any
+---@param opts? { expected_revision?: integer, updated_at?: integer }
+---@return PidePlan|nil, string|nil
+function M.prepare_update(prev_raw, input, opts)
+  opts = opts or {}
+  if type(input) ~= "table" then
+    return nil, "plan must be a table"
+  end
+
+  local prev = prev_raw ~= nil and M.normalize(prev_raw) or nil
+  local cur_rev = (prev ~= nil and is_positive_int(prev.revision)) and prev.revision or 0
+  if opts.expected_revision ~= nil and opts.expected_revision ~= cur_rev then
+    return nil,
+      string.format(
+        "plan revision conflict: expected %s, current is %d",
+        tostring(opts.expected_revision),
+        cur_rev
+      )
+  end
+
+  local next_rev, rev_err = resolve_next_revision(cur_rev, input.revision)
+  if not next_rev then
+    return nil, rev_err
+  end
+
+  local candidate = M.clone(input)
+  candidate.revision = next_rev
+  if opts.updated_at ~= nil then
+    candidate.updated_at = opts.updated_at
+  elseif
+    candidate.updated_at == nil or (prev ~= nil and candidate.updated_at == prev.updated_at)
+  then
+    candidate.updated_at = os.time()
+  end
+
+  local ok, val_err = validate_update(cur_rev, candidate)
+  if not ok then
+    return nil, val_err
+  end
+
+  return M.normalize(candidate), nil
 end
 
 ---@param plan PidePlan|nil

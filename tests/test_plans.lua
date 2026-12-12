@@ -319,12 +319,10 @@ test("set_plan persists structured plan through threads.json round-trip and emit
     assert(saved.revision == 1)
     assert(#events == 1 and events[1].thread_id == th.id and events[1].revision == 1)
 
-    -- Returned plan is a defensive clone: mutating it must not alter stored state.
     saved.goal = "mutated caller copy"
     local fetched = assert(thread.get_plan(th.id))
     assert(fetched.goal == "Deliver shared plans")
 
-    -- Simulate full restart and verify lossless JSON round-trip from threads.json.
     local saved_id = th.id
     ws.store:close()
     local raw_disk = assert(vim.json.decode(helpers.read_file(repo .. "/.pide/threads.json")))
@@ -360,20 +358,51 @@ test("set_plan enforces monotonic revision increment and rejects stale revisions
     local p2 = assert(thread.set_plan(th.id, cur))
     assert(p2.revision == 2)
 
-    -- Stale revision (1 < current 2) must be rejected without mutating stored plan.
     local stale_res, stale_err = thread.set_plan(th.id, p1)
     assert(stale_res == nil and stale_err:find("non-monotonic", 1, true) ~= nil)
     assert(assert(thread.get_plan(th.id)).revision == 2)
 
-    -- Mismatched expected_revision CAS check must be rejected.
     local cas_res, cas_err = thread.set_plan(th.id, p2, { expected_revision = 1 })
     assert(cas_res == nil and cas_err:find("conflict", 1, true) ~= nil)
     assert(assert(thread.get_plan(th.id)).revision == 2)
 
-    -- Matching expected_revision succeeds and increments to 3.
     p2.goal = "v3"
     local p3 = assert(thread.set_plan(th.id, p2, { expected_revision = 2 }))
     assert(p3.revision == 3 and assert(thread.get_plan(th.id)).goal == "v3")
+  end)
+end)
+
+test("set_plan upgrades legacy plans with matching CAS revision", function()
+  with_workspace("plan-legacy-cas", function(ws)
+    local obj_th = assert(thread.create({
+      ws_id = ws.id,
+      title = "LegacyObjPlan",
+      plan = { title = "Legacy Goal", steps = { "first step", "second step" } },
+    }))
+    local from_obj = assert(thread.get_plan(obj_th.id))
+    assert(from_obj.revision == 1 and from_obj.goal == "Legacy Goal" and #from_obj.items == 2)
+
+    local conflict, conflict_err = thread.set_plan(obj_th.id, from_obj, { expected_revision = 0 })
+    assert(conflict == nil and conflict_err:find("conflict", 1, true) ~= nil)
+
+    from_obj.items[1].status = "done"
+    local upgraded_obj = assert(thread.set_plan(obj_th.id, from_obj, { expected_revision = 1 }))
+    assert(upgraded_obj.revision == 2 and upgraded_obj.items[1].status == "done")
+    local fetched_obj = assert(thread.get_plan(obj_th.id))
+    assert(fetched_obj.revision == 2 and fetched_obj.items[1].status == "done")
+
+    local list_th = assert(thread.create({
+      ws_id = ws.id,
+      title = "LegacyListPlan",
+      plan = { "alpha", { title = "beta", done = true } },
+    }))
+    local from_list = assert(thread.get_plan(list_th.id))
+    assert(from_list.revision == 1 and #from_list.items == 2)
+    assert(from_list.items[2].status == "done")
+
+    from_list.goal = "Upgraded list"
+    local upgraded_list = assert(thread.set_plan(list_th.id, from_list, { expected_revision = 1 }))
+    assert(upgraded_list.revision == 2 and upgraded_list.goal == "Upgraded list")
   end)
 end)
 
@@ -403,53 +432,64 @@ test("set_plan rejects writes on read-only workspace", function()
   end)
 end)
 
-test(
-  "normalize_plan handles legacy shapes and transcript_format renders structured plans",
-  function()
-    local from_strings = assert(thread.normalize_plan({ "first step", "second step" }))
-    assert(assert(thread.validate_plan(from_strings)) == true)
-    assert(#from_strings.items == 2 and from_strings.items[1].title == "first step")
+test("normalize_plan converts legacy plan shapes into valid structured plans", function()
+  local from_strings = assert(thread.normalize_plan({ "first step", "second step" }))
+  assert(assert(thread.validate_plan(from_strings)) == true)
+  assert(#from_strings.items == 2 and from_strings.items[1].title == "first step")
 
-    local from_legacy_obj = assert(thread.normalize_plan({
-      title = "Plan A",
-      steps = { "step 1", "step 2" },
-    }))
-    assert(assert(thread.validate_plan(from_legacy_obj)) == true)
-    assert(from_legacy_obj.goal == "Plan A" and #from_legacy_obj.items == 2)
+  local from_legacy_obj = assert(thread.normalize_plan({
+    title = "Plan A",
+    steps = { "step 1", "step 2" },
+  }))
+  assert(assert(thread.validate_plan(from_legacy_obj)) == true)
+  assert(from_legacy_obj.goal == "Plan A" and #from_legacy_obj.items == 2)
+end)
 
-    local structured = thread.new_plan({
-      goal = "Render cleanly",
-      items = {
-        { id = "a", title = "Done item", status = "done" },
-        { id = "b", title = "Active item", status = "in_progress" },
-      },
-      loose = {
-        { id = "l1", title = "Loose item", status = "pending" },
-      },
-    })
-    local lines = thread.transcript_format.render_thread_lines({
-      id = "t-render",
-      title = "Render",
-      plan = structured,
-      messages = {},
-    })
-    local rendered = table.concat(lines, "\n")
-    assert(rendered:find("## Plan", 1, true) ~= nil)
-    assert(rendered:find("Goal: Render cleanly", 1, true) ~= nil)
-    assert(rendered:find("- [x] Done item", 1, true) ~= nil)
-    assert(rendered:find("- [~] Active item", 1, true) ~= nil)
-    assert(rendered:find("### Loose", 1, true) ~= nil)
-    assert(rendered:find("- [ ] Loose item", 1, true) ~= nil)
+test("transcript_format renders structured and legacy plans", function()
+  local structured = thread.new_plan({
+    goal = "Render cleanly",
+    items = {
+      { id = "a", title = "Done item", status = "done" },
+      { id = "b", title = "Active item", status = "in_progress" },
+    },
+    loose = {
+      { id = "l1", title = "Loose item", status = "pending" },
+    },
+  })
+  local lines = thread.transcript_format.render_thread_lines({
+    id = "t-render",
+    title = "Render",
+    plan = structured,
+    messages = {},
+  })
+  local rendered = table.concat(lines, "\n")
+  assert(rendered:find("## Plan", 1, true) ~= nil)
+  assert(rendered:find("Goal: Render cleanly", 1, true) ~= nil)
+  assert(rendered:find("- [x] Done item", 1, true) ~= nil)
+  assert(rendered:find("- [~] Active item", 1, true) ~= nil)
+  assert(rendered:find("### Loose", 1, true) ~= nil)
+  assert(rendered:find("- [ ] Loose item", 1, true) ~= nil)
 
-    local legacy_lines = thread.transcript_format.render_thread_lines({
-      id = "t-legacy",
-      title = "Legacy",
-      plan = { "plain string item" },
-      messages = {},
-    })
-    assert(table.concat(legacy_lines, "\n"):find("- [ ] plain string item", 1, true) ~= nil)
-  end
-)
+  local legacy_list_lines = thread.transcript_format.render_thread_lines({
+    id = "t-legacy-list",
+    title = "LegacyList",
+    plan = { "plain string item", { title = "finished item", done = true } },
+    messages = {},
+  })
+  local rendered_list = table.concat(legacy_list_lines, "\n")
+  assert(rendered_list:find("- [ ] plain string item", 1, true) ~= nil)
+  assert(rendered_list:find("- [x] finished item", 1, true) ~= nil)
+
+  local legacy_obj_lines = thread.transcript_format.render_thread_lines({
+    id = "t-legacy-obj",
+    title = "LegacyObj",
+    plan = { title = "Legacy Plan", steps = { "legacy step" } },
+    messages = {},
+  })
+  local rendered_obj = table.concat(legacy_obj_lines, "\n")
+  assert(rendered_obj:find("Goal: Legacy Plan", 1, true) ~= nil)
+  assert(rendered_obj:find("- [ ] legacy step", 1, true) ~= nil)
+end)
 
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)

@@ -139,43 +139,26 @@ local function append_plan_items(lines, items)
 end
 
 local function append_plan_lines(lines, raw_plan)
-  if type(raw_plan) ~= "table" then
+  local plan = thread_plan.normalize(raw_plan)
+  if not plan then
     return
   end
-  if thread_plan.is_structured(raw_plan) then
-    local goal = type(raw_plan.goal) == "string" and vim.trim(raw_plan.goal) or ""
-    local items = type(raw_plan.items) == "table" and raw_plan.items or {}
-    local loose = type(raw_plan.loose) == "table" and raw_plan.loose or {}
-    if goal == "" and #items == 0 and #loose == 0 then
-      return
-    end
-    table.insert(lines, "## Plan")
-    if goal ~= "" then
-      table.insert(lines, "Goal: " .. goal)
-    end
-    append_plan_items(lines, items)
-    if #loose > 0 then
-      table.insert(lines, "### Loose")
-      append_plan_items(lines, loose)
-    end
-    table.insert(lines, "")
+  local goal = type(plan.goal) == "string" and vim.trim(plan.goal) or ""
+  local items = type(plan.items) == "table" and plan.items or {}
+  local loose = type(plan.loose) == "table" and plan.loose or {}
+  if goal == "" and #items == 0 and #loose == 0 then
     return
   end
-  if #raw_plan > 0 then
-    table.insert(lines, "## Plan")
-    for _, item in ipairs(raw_plan) do
-      if type(item) == "table" then
-        local mark = item.done and "x" or " "
-        table.insert(
-          lines,
-          string.format("- [%s] %s", mark, tostring(item.title or item.text or ""))
-        )
-      else
-        table.insert(lines, string.format("- [ ] %s", tostring(item)))
-      end
-    end
-    table.insert(lines, "")
+  table.insert(lines, "## Plan")
+  if goal ~= "" then
+    table.insert(lines, "Goal: " .. goal)
   end
+  append_plan_items(lines, items)
+  if #loose > 0 then
+    table.insert(lines, "### Loose")
+    append_plan_items(lines, loose)
+  end
+  table.insert(lines, "")
 end
 
 ---@param th table
