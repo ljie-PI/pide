@@ -11,6 +11,7 @@ local M = {}
 ---@field stop? fun(): any, any
 ---@field interrupt? fun(payload: table): any, any
 ---@field compact? fun(): any, any
+---@field respond_ui? fun(reply: table): boolean, string|nil
 ---@field set_model? fun(args: string[]): any, any
 ---@field set_thinking? fun(args: string[]): any, any
 

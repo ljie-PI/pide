@@ -158,6 +158,9 @@ local function build_controller(run_id)
     stop = function()
       return subagents.stop(run_id)
     end,
+    respond_ui = function(reply)
+      return subagents.respond_ui(run_id, reply)
+    end,
   }
 end
 
@@ -223,6 +226,10 @@ function M.adopt_run(run_id, opts, hooks)
     or string.format("Subagent (%s)", util.non_empty(run.role) or "worker")
   local initial_status = M.map_run_status(run.status) or "idle"
   local is_active = ACTIVE_RUN_STATUSES[run.status] == true
+  local has_pending_ui = is_active and type(run.pending_ui_request) == "table"
+  if has_pending_ui then
+    initial_status = "needs_input"
+  end
 
   local bind_err = nil
   local created_id = nil
@@ -249,15 +256,64 @@ function M.adopt_run(run_id, opts, hooks)
       end
 
       adopted_unsubs[run_id] = subagents.on_event(function(ev)
-        if type(ev) ~= "table" or ev.type ~= "run_status" or ev.run_id ~= run_id then
+        if type(ev) ~= "table" or ev.run_id ~= run_id then
           return
         end
-        local mapped = M.map_run_status(ev.status)
         local cur_th = hooks.get_thread(th.id)
+        if ev.type == "run_needs_confirmation" then
+          if cur_th then
+            cur_th.pending_ui_request = vim.deepcopy(ev.request)
+            hooks.runtime_for(cur_th):set_status("needs_input")
+            if type(hooks.emit_event) == "function" then
+              hooks.emit_event({
+                type = "needs_input",
+                thread_id = cur_th.id,
+                request = vim.deepcopy(ev.request),
+                run_id = run_id,
+                reason = ev.reason,
+              })
+            end
+          end
+          return
+        elseif ev.type == "run_confirmation_resolved" then
+          if cur_th then
+            cur_th.pending_ui_request = nil
+            if cur_th.status == "needs_input" then
+              hooks.runtime_for(cur_th):set_status("running")
+            end
+          end
+          return
+        elseif ev.type == "run_notification" then
+          if cur_th and type(hooks.emit_event) == "function" then
+            hooks.emit_event({
+              type = "extension_ui_notification",
+              thread_id = cur_th.id,
+              method = ev.method,
+              request = vim.deepcopy(ev.request),
+              run_id = run_id,
+            })
+          end
+          return
+        elseif ev.type == "run_autonomous_decision" then
+          if cur_th and type(hooks.emit_event) == "function" then
+            hooks.emit_event({
+              type = "autonomous_decision",
+              thread_id = cur_th.id,
+              decision = vim.deepcopy(ev.decision),
+              run_id = run_id,
+            })
+          end
+          return
+        elseif ev.type ~= "run_status" then
+          return
+        end
+
+        local mapped = M.map_run_status(ev.status)
         local is_terminal = TERMINAL_RUN_STATUSES[ev.status] == true
         if cur_th then
           local synced = false
           if is_terminal then
+            cur_th.pending_ui_request = nil
             synced = M.sync_transcript(cur_th, hooks, { persist = false, emit = false })
           end
           if mapped then
@@ -282,6 +338,9 @@ function M.adopt_run(run_id, opts, hooks)
     if not ok_child then
       bind_err = child_err or "set_child_thread_id_failed"
       error(bind_err, 0)
+    end
+    if has_pending_ui then
+      th.pending_ui_request = vim.deepcopy(run.pending_ui_request)
     end
     M.sync_transcript(th, hooks, {
       session_file = run.session_file,

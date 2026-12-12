@@ -177,6 +177,11 @@ function M.active_runs(ws_id)
   return out
 end
 
+---@param ev table
+function M.emit_event(ev)
+  events.emit(ev)
+end
+
 ---@param run table
 ---@param reason? string
 function M.emit_status(run, reason)

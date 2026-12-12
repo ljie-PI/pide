@@ -34,6 +34,7 @@ M.OPTIONAL_METHODS = {
   "interrupt",
   "resume",
   "prepare",
+  "respond_ui",
 }
 
 local providers = {

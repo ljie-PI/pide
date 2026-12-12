@@ -3900,6 +3900,260 @@ test(
   end
 )
 
+test("extension_ui_request classifies notifications vs dialogs with fail-closed default", function()
+  local methods = { "notify", "setStatus", "setWidget", "setTitle", "set_editor_text" }
+  for _, method in ipairs(methods) do
+    local info = subagents.classify_ui_request({ id = "n-1", method = method, message = "ok" })
+    assert(info.category == "notification" and info.blocking == false)
+    assert(info.expects_response == false)
+
+    local eval = subagents.evaluate_ui_request({
+      id = "n-1",
+      method = method,
+      message = "git push status notice",
+    })
+    assert(eval.category == "notification" and eval.action == "notification")
+    assert(eval.high_risk == false and eval.reply == nil)
+  end
+
+  local flagged_info = subagents.classify_ui_request({
+    id = "n-flag",
+    method = "notify",
+    message = "one-way notification",
+    expectsResponse = true,
+  })
+  assert(flagged_info.category == "notification" and flagged_info.expects_response == false)
+
+  local flagged_eval = subagents.evaluate_ui_request({
+    id = "n-flag",
+    method = "notify",
+    message = "one-way notification",
+    expectsResponse = true,
+  })
+  assert(flagged_eval.action == "notification" and flagged_eval.reply == nil)
+
+  for _, method in ipairs({ "confirm", "select", "input", "editor" }) do
+    local info = subagents.classify_ui_request({ id = "d-1", method = method })
+    assert(info.category == "dialog" and info.blocking == true and info.expects_response == true)
+  end
+
+  local confirm_eval = subagents.evaluate_ui_request({
+    id = "d-confirm",
+    method = "confirm",
+    title = "Apply standard formatting?",
+  })
+  assert(confirm_eval.action == "auto_respond" and confirm_eval.high_risk == false)
+  assert(vim.deep_equal(confirm_eval.reply, { cancelled = true }))
+
+  local select_eval = subagents.evaluate_ui_request({
+    id = "d-select",
+    method = "select",
+    title = "Pick output layout",
+    options = { "Force push branch", "compact", "verbose" },
+  })
+  assert(select_eval.action == "auto_respond" and select_eval.high_risk == false)
+  assert(vim.deep_equal(select_eval.reply, { cancelled = true }))
+
+  local all_bad_select = subagents.evaluate_ui_request({
+    id = "d-select-risk",
+    method = "select",
+    title = "Pick action",
+    options = { "git push --force", "rm -rf build" },
+  })
+  assert(all_bad_select.action == "confirm_required" and all_bad_select.high_risk == true)
+  assert(all_bad_select.reply == nil)
+
+  local input_eval = subagents.evaluate_ui_request({
+    id = "d-input",
+    method = "input",
+    title = "Module name",
+    placeholder = "utils",
+  })
+  assert(input_eval.action == "auto_respond" and input_eval.high_risk == false)
+  assert(vim.deep_equal(input_eval.reply, { cancelled = true }))
+
+  local editor_eval = subagents.evaluate_ui_request({
+    id = "d-editor",
+    method = "editor",
+    title = "Draft summary",
+    default = "draft body",
+  })
+  assert(editor_eval.action == "auto_respond" and editor_eval.high_risk == false)
+  assert(vim.deep_equal(editor_eval.reply, { cancelled = true }))
+
+  local unknown_eval = subagents.evaluate_ui_request({ id = "u-1", method = "custom_noop" })
+  assert(unknown_eval.category == "unknown" and unknown_eval.action == "ignore")
+end)
+
+test(
+  "is_high_risk_ui_request detects English, Chinese, and flag-marked irreversible operations",
+  function()
+    local high_risk_samples = {
+      { method = "confirm", title = "Continue?", irreversible = true },
+      { method = "confirm", title = "Continue?", risk = "high" },
+      { method = "confirm", title = "Continue?", destructive = true },
+      { method = "confirm", title = "Continue?", requires_confirmation = true },
+      { method = "confirm", title = "Run git push to origin/main?" },
+      { method = "confirm", title = "Force push branch?" },
+      { method = "confirm", title = "Push changes to remote?" },
+      { method = "confirm", title = "Execute git reset --hard HEAD~1?" },
+      { method = "confirm", title = "Run git clean -fd?" },
+      { method = "confirm", title = "Run rm -rf dist/?" },
+      { method = "confirm", title = "Run kubectl delete pod api-0?" },
+      { method = "confirm", title = "Run terraform destroy on prod?" },
+      { method = "confirm", title = "Delete branch feat/old?" },
+      { method = "confirm", title = "Delete remote tag v1.0?" },
+      { method = "confirm", title = "Delete files in dist/?" },
+      { method = "confirm", message = "DROP TABLE sessions;" },
+      { method = "confirm", message = "DROP SCHEMA public;" },
+      { method = "confirm", message = "DROP INDEX idx_users;" },
+      { method = "confirm", title = "Publish package v2.0?" },
+      { method = "confirm", title = "Deploy to production?" },
+      { method = "confirm", title = "Create PR for branch?" },
+      { method = "confirm", title = "Authorize side workspace?" },
+      { method = "confirm", title = "Overwrite existing config?" },
+      { method = "input", title = "Enter API credentials" },
+      { method = "input", title = "Enter deploy secret" },
+      { method = "input", title = "Provide GitHub token" },
+      { method = "input", title = "Provide api_token" },
+      { method = "confirm", title = "确认推送到远端分支？" },
+      { method = "confirm", title = "确认强推 main 分支？" },
+      { method = "confirm", title = "确认删除旧构建目录？" },
+      { method = "confirm", title = "确认删分支 feat/legacy？" },
+      { method = "confirm", title = "确认清空缓存数据？" },
+      { method = "confirm", title = "确认覆盖已有配置文件？" },
+      { method = "confirm", title = "确认发布新版本包？" },
+      { method = "confirm", title = "确认部署到生产环境？" },
+      { method = "confirm", title = "此操作不可逆，是否继续？" },
+      { method = "confirm", title = "高危操作确认" },
+      { method = "confirm", title = "确认创建PR？" },
+      { method = "confirm", title = "确认提交PR？" },
+      { method = "confirm", title = "确认合并PR？" },
+      { method = "input", title = "请输入访问凭据" },
+      { method = "input", title = "请输入部署密钥" },
+    }
+    for _, sample in ipairs(high_risk_samples) do
+      local risky, reason = subagents.is_high_risk_ui_request(sample)
+      assert(
+        risky == true and type(reason) == "string",
+        "expected high risk for " .. tostring(sample.title or sample.message)
+      )
+    end
+
+    local benign_samples = {
+      { method = "confirm", title = "Apply standard formatting?" },
+      { method = "select", title = "Choose output layout", options = { "compact", "verbose" } },
+      { method = "input", title = "Max tokens?" },
+      { method = "confirm", title = "Drop unused imports?" },
+      { method = "confirm", title = "Push helper down?" },
+      { method = "input", title = "输入辅助模块名称" },
+      { method = "confirm", title = "是否应用代码格式化？" },
+    }
+    for _, sample in ipairs(benign_samples) do
+      local risky = subagents.is_high_risk_ui_request(sample)
+      assert(risky == false, "expected benign for " .. tostring(sample.title))
+    end
+  end
+)
+
+test(
+  "subagent prompt encodes autonomy policy and cancels non-high-risk dialogs fail-closed",
+  function()
+    helpers.with_workspace("subagent-autonomy-reversible", function(ctx)
+      local ws = ctx.ws
+      local parent = assert(thread.create({ ws_id = ws.id, title = "AutonomyParent" }))
+
+      local run_events = {}
+      local thread_events = {}
+      local unsub_run = subagents.on_event(function(ev)
+        table.insert(run_events, ev)
+      end)
+      local unsub_th = thread.on_event(function(ev)
+        table.insert(thread_events, ev)
+      end)
+
+      local run, err = subagents.spawn({
+        goal = "UI_DIALOG:mixed",
+        workspace = { mode = "current" },
+      }, {
+        source_workspace_id = ws.id,
+        execution_workspace_id = ws.id,
+        parent_thread_id = parent.id,
+      })
+      assert(run ~= nil, tostring(err))
+      local child = assert(thread.adopt_run(run.run_id, {
+        parent_thread_id = parent.id,
+        execution_workspace_id = ws.id,
+      }))
+
+      wait_status(run.run_id, "completed")
+      unsub_run()
+      unsub_th()
+
+      local prompt = assert(read_first_user_prompt(run.session_file))
+      assert(prompt:find("Autonomy Policy:", 1, true), "prompt must include Autonomy Policy")
+      assert(
+        prompt:find("reversible", 1, true) and prompt:find("rationale", 1, true),
+        "prompt must instruct reversible autonomy with rationale"
+      )
+      assert(
+        prompt:find("explicit user confirmation", 1, true),
+        "prompt must instruct stopping only for irreversible/high-risk confirmation"
+      )
+
+      local res = assert(subagents.result(run.run_id))
+      assert(res.summary == "mixed:select:cancelled,confirm:cancelled")
+      assert(run.pending_ui_request == nil)
+      assert(type(run.autonomous_decisions) == "table" and #run.autonomous_decisions == 2)
+
+      local d1, d2 = run.autonomous_decisions[1], run.autonomous_decisions[2]
+      assert(
+        d1.id == "ui-dlg-1"
+          and d1.method == "select"
+          and d1.title == "Choose output layout"
+          and vim.deep_equal(d1.response, { cancelled = true })
+          and type(d1.reason) == "string"
+          and d1.reason ~= ""
+          and type(d1.timestamp) == "number"
+      )
+      assert(
+        d2.id == "ui-dlg-2"
+          and d2.method == "confirm"
+          and d2.title == "Apply standard code formatting?"
+          and vim.deep_equal(d2.response, { cancelled = true })
+          and type(d2.reason) == "string"
+          and d2.reason ~= ""
+          and type(d2.timestamp) == "number"
+      )
+
+      local saw_notif, saw_decision, saw_confirm = 0, 0, 0
+      for _, ev in ipairs(run_events) do
+        if ev.run_id == run.run_id then
+          if ev.type == "run_notification" then
+            saw_notif = saw_notif + 1
+          elseif ev.type == "run_autonomous_decision" then
+            saw_decision = saw_decision + 1
+          elseif ev.type == "run_needs_confirmation" then
+            saw_confirm = saw_confirm + 1
+          end
+        end
+      end
+      assert(saw_notif == 2 and saw_decision == 2 and saw_confirm == 0)
+
+      for _, ev in ipairs(thread_events) do
+        if ev.thread_id == child.id then
+          assert(ev.type ~= "needs_input", "non-high-risk dialogs must never set child needs_input")
+          assert(
+            not (ev.type == "status_changed" and ev.status == "needs_input"),
+            "child thread status must never become needs_input on non-high-risk dialogs"
+          )
+        end
+      end
+      assert(child.pending_ui_request == nil)
+    end)
+  end
+)
+
 test(
   "switching Source Thread/Branch updates entry_lineage without cross-thread fork_entry_id",
   function()
@@ -4037,6 +4291,100 @@ test("open_subagent_create displays and sends merged thread context to subagent"
     assert(prompt:find("kind=thread_branch", 1, true) ~= nil)
   end)
 end)
+
+test("subagent non-high-risk input and editor dialogs default fail-closed to cancelled", function()
+  helpers.with_workspace("subagent-autonomy-input-editor", function(ctx)
+    local ws = ctx.ws
+
+    local input_run, ierr = subagents.spawn({
+      goal = "UI_DIALOG:input",
+      workspace = { mode = "current" },
+    }, { source_workspace_id = ws.id })
+    assert(input_run ~= nil, tostring(ierr))
+    wait_status(input_run.run_id, "completed")
+    assert(subagents.result(input_run.run_id).summary == "input:cancelled")
+    assert(#input_run.autonomous_decisions == 1)
+    assert(vim.deep_equal(input_run.autonomous_decisions[1].response, { cancelled = true }))
+
+    local editor_run, eerr = subagents.spawn({
+      goal = "UI_DIALOG:editor",
+      workspace = { mode = "current" },
+    }, { source_workspace_id = ws.id })
+    assert(editor_run ~= nil, tostring(eerr))
+    wait_status(editor_run.run_id, "completed")
+    assert(subagents.result(editor_run.run_id).summary == "editor:cancelled")
+    assert(#editor_run.autonomous_decisions == 1)
+    assert(vim.deep_equal(editor_run.autonomous_decisions[1].response, { cancelled = true }))
+  end)
+end)
+
+test(
+  "high-risk English and flag-marked subagent confirmations pause in needs_input until answered",
+  function()
+    helpers.with_workspace("subagent-autonomy-high-risk", function(ctx)
+      local ws = ctx.ws
+      local parent = assert(thread.create({ ws_id = ws.id, title = "RiskParent" }))
+
+      local confirm_events = {}
+      local unsub = subagents.on_event(function(ev)
+        if ev.type == "run_needs_confirmation" then
+          table.insert(confirm_events, ev)
+        end
+      end)
+
+      local run, err = subagents.spawn({
+        goal = "UI_HIGH_RISK:git_push",
+        workspace = { mode = "current" },
+      }, {
+        source_workspace_id = ws.id,
+        execution_workspace_id = ws.id,
+        parent_thread_id = parent.id,
+      })
+      assert(run ~= nil, tostring(err))
+      local child = assert(thread.adopt_run(run.run_id, {
+        parent_thread_id = parent.id,
+        execution_workspace_id = ws.id,
+      }))
+
+      assert(vim.wait(3000, function()
+        return run.pending_ui_request ~= nil and child.status == "needs_input"
+      end, 10))
+
+      vim.wait(150, function()
+        return subagents.status(run.run_id) ~= "running"
+      end, 20)
+      assert(subagents.status(run.run_id) == "running")
+      assert(run.pending_ui_request ~= nil and run.pending_ui_request.id == "ui-risk-1")
+      assert(child.status == "needs_input" and child.pending_ui_request ~= nil)
+      assert(#run.autonomous_decisions == 0)
+      assert(#confirm_events >= 1 and confirm_events[1].run_id == run.run_id)
+
+      local ok_deny, deny_err = thread.respond_ui(child.id, { confirmed = false })
+      assert(ok_deny == true and deny_err == nil, tostring(deny_err))
+      wait_status(run.run_id, "completed")
+      assert(run.pending_ui_request == nil and child.pending_ui_request == nil)
+      assert(subagents.result(run.run_id).summary == "risk:confirmed:false")
+      assert(thread.get(child.id).status == "unread")
+
+      local flag_run, ferr = subagents.spawn({
+        goal = "UI_HIGH_RISK:flag",
+        workspace = { mode = "current" },
+      }, { source_workspace_id = ws.id })
+      assert(flag_run ~= nil, tostring(ferr))
+      assert(vim.wait(3000, function()
+        return flag_run.pending_ui_request ~= nil
+      end, 10))
+      assert(#flag_run.autonomous_decisions == 0)
+
+      local ok_approve, approve_err = subagents.respond_ui(flag_run.run_id, { confirmed = true })
+      assert(ok_approve == true and approve_err == nil, tostring(approve_err))
+      wait_status(flag_run.run_id, "completed")
+      assert(subagents.result(flag_run.run_id).summary == "risk:confirmed:true")
+
+      unsub()
+    end)
+  end
+)
 
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)
