@@ -2,6 +2,7 @@
 local comment_anchors = require("pide.comments.anchors")
 local comment_dispatch = require("pide.comments.dispatch")
 local comment_dock = require("pide.comments.dock")
+local comment_fanout = require("pide.comments.fanout")
 local comment_float = require("pide.comments.float")
 local comment_relocate = require("pide.comments.relocate")
 local comment_state = require("pide.comments.state")
@@ -13,6 +14,16 @@ M.protocol = {
   build_dedupe_key = protocol.build_dedupe_key,
   format_batch_prompt = protocol.format_batch_prompt,
   parse_comment_replies = protocol.parse_comment_replies,
+}
+
+M.fanout = {
+  WORKSPACE_MODES = comment_fanout.WORKSPACE_MODES,
+  ISOLATION_REASONS = comment_fanout.ISOLATION_REASONS,
+  normalize_relative_path = comment_fanout.normalize_relative_path,
+  resolve_workspaces = comment_fanout.resolve_workspaces,
+  map_comment = comment_fanout.map_comment,
+  evaluate_isolation_policy = comment_fanout.evaluate_isolation_policy,
+  build_review_closure = comment_fanout.build_review_closure,
 }
 
 M.configure = comment_state.configure
