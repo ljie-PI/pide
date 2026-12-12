@@ -4386,6 +4386,54 @@ test(
   end
 )
 
+test(
+  "ui.open_subagent_fanout applies shared config to all task packages and adopts child threads",
+  function()
+    helpers.with_workspace({
+      prefix = "subagent-create-fanout",
+      files = { ["app.lua"] = { "return 1" } },
+    }, function(ctx)
+      local ws = ctx.ws
+      local parent = assert(thread.create({ ws_id = ws.id, title = "FanoutParent" }))
+
+      local bad_handle, bad_err = ui.open_subagent_fanout({ task_packages = {} })
+      assert(bad_handle == nil and bad_err:find("non-empty", 1, true) ~= nil)
+
+      local form = assert(ui.open_subagent_create({
+        parent_thread_id = parent.id,
+        source_workspace_id = ws.id,
+        task_packages = {
+          { goal = "Task alpha", instructions = "Base alpha" },
+          { goal = "Task beta", instructions = "Base beta" },
+        },
+      }))
+      assert(form.mode == "fanout")
+      assert(form.set_field("thinking", "medium"))
+      assert(form.set_field("tools", "read, bash"))
+      assert(form.set_field("skills", "review"))
+      assert(form.set_field("instructions", "Shared constraint"))
+
+      local res, err = form.submit()
+      assert(res ~= nil and err == nil, tostring(err))
+      assert(res.count == 2 and #res.spawned == 2 and #res.errors == 0)
+
+      local seen_ws = {}
+      for _, entry in ipairs(res.spawned) do
+        assert(entry.task_package.thinking == "medium")
+        assert(vim.deep_equal(entry.task_package.tools, { "read", "bash" }))
+        assert(vim.deep_equal(entry.task_package.skills, { "review" }))
+        assert(entry.task_package.instructions:find("Shared constraint", 1, true) ~= nil)
+        assert(entry.thread.origin == "subagent" and entry.thread.parent_id == parent.id)
+        assert(entry.thread.thinking == "medium")
+        assert(entry.run.execution_workspace_id ~= ws.id)
+        assert(not seen_ws[entry.run.execution_workspace_id])
+        seen_ws[entry.run.execution_workspace_id] = true
+        wait_status(entry.run.run_id, "completed")
+      end
+    end)
+  end
+)
+
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)
   if not ok then

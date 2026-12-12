@@ -4,6 +4,7 @@ local helpers = dofile(tests_dir .. "/helpers.lua")
 local comments = require("pide.comments")
 local keys = require("pide.keys")
 local menus = require("pide.menus")
+local subagents = require("pide.subagents")
 local thread = require("pide.thread")
 local ui = require("pide.ui")
 local workspace = require("pide.workspace")
@@ -1841,6 +1842,388 @@ test("Plan comment batch prompt includes .pide/plans path and full doc_hash", fu
     assert(file_prompt:find("DocHash:", 1, true) == nil)
   end)
 end)
+
+local function wait_run_terminal(run_id)
+  helpers.wait_for(function()
+    local st = subagents.status(run_id)
+    return st == "completed" or st == "failed" or st == "cancelled" or st == "budget_exhausted"
+  end, 5000, "waiting for subagent run " .. tostring(run_id) .. " to finish")
+end
+
+test("plan item opens unified subagent creation float with inline step metadata", function()
+  with_workspace("plan-item-create-opts", function(ws)
+    local th = assert(thread.create({ ws_id = ws.id, title = "DispatchPlan" }))
+    assert(thread.set_plan(
+      th.id,
+      thread.new_plan({
+        goal = "Deliver B3-0d",
+        items = {
+          { id = "p1", title = "Foundation", status = "done" },
+          {
+            id = "p2",
+            title = "Wire plan dispatch",
+            completion = "unit tests green",
+            status = "pending",
+            blocked_by = { "p1" },
+            steps = {
+              {
+                revision = 1,
+                status = "pending",
+                brief = "Reuse unified subagent float",
+                refs = { files = { "app.lua" }, specs = { "#172" } },
+              },
+            },
+          },
+        },
+      })
+    ))
+    assert(thread.sync_plan_doc(th.id))
+
+    local create_opts = assert(ui.build_plan_item_create_opts(th.id, "p2"))
+    assert(create_opts.parent_thread_id == th.id)
+    assert(create_opts.source_workspace_id == ws.id)
+    assert(create_opts.source.kind == "plan_item")
+    assert(create_opts.source.thread_id == th.id and create_opts.source.item_id == "p2")
+    assert(create_opts.spawn_opts.isolation_policy == nil)
+
+    local pkg, pkg_err = ui.build_task_package(create_opts.task)
+    assert(pkg ~= nil and pkg_err == nil, tostring(pkg_err))
+    assert(pkg.role == "worker")
+    assert(pkg.goal:find("Wire plan dispatch", 1, true) ~= nil)
+    assert(pkg.completion == "unit tests green")
+    assert(pkg.source_thread_id == th.id)
+    assert(pkg.instructions:find("[Plan rev=1]", 1, true) ~= nil)
+    assert(pkg.instructions:find("Deliver B3-0d", 1, true) ~= nil)
+    assert(pkg.instructions:find("Reuse unified subagent float", 1, true) ~= nil)
+    assert(pkg.instructions:find("app.lua", 1, true) ~= nil)
+    assert(pkg.instructions:find("#172", 1, true) ~= nil)
+    assert(#create_opts.task.attachments == 1)
+    assert(#pkg.attachments == 2)
+    assert(pkg.attachments[1].kind == "plan" and pkg.attachments[1].id == "p2")
+    assert(pkg.attachments[1].path == nil and pkg.attachments[1].revision == "1")
+    assert(pkg.attachments[2].kind == "thread_branch" and pkg.attachments[2].id == th.id)
+
+    assert(ui.open_plan_view({ thread_id = th.id }))
+    local pv = assert(ui.current_plan_view())
+    vim.api.nvim_win_set_cursor(pv.frame.win, { pv.row_by_id["p2"], 0 })
+    vim.api.nvim_feedkeys("s", "x", false)
+
+    local float = assert(ui.floats.active_floats()[1], "expected subagent creation float")
+    local state = float.get_state()
+    assert(float.mode == "single")
+    assert(float.source.kind == "plan_item" and float.source.item_id == "p2")
+    assert(state.role == "worker")
+    assert(state.goal:find("Wire plan dispatch", 1, true) ~= nil)
+    assert(state.completion == "unit tests green")
+    assert(#state.attachments == 1 and state.attachments[1].path == nil)
+    float.cancel()
+    assert(#ui.floats.active_floats() == 0)
+    assert(assert(thread.find_plan_item(thread.get_plan(th.id), "p2")).status == "pending")
+  end)
+end)
+
+test(
+  "plan item dispatch marks item delegated with persisted run_id and thread_id across reload",
+  function()
+    with_workspace("plan-item-delegate", function(ws, repo)
+      local th = assert(thread.create({ ws_id = ws.id, title = "DelegatePlan" }))
+      assert(thread.set_plan(
+        th.id,
+        thread.new_plan({
+          goal = "Delegate single step",
+          items = {
+            {
+              id = "p1",
+              title = "Implement feature",
+              completion = "tests pass",
+              status = "pending",
+            },
+          },
+        })
+      ))
+      local synced1 = assert(thread.sync_plan_doc(th.id))
+
+      assert(ui.open_plan_view({ thread_id = th.id }))
+      local pv = assert(ui.current_plan_view())
+      vim.api.nvim_win_set_cursor(pv.frame.win, { pv.row_by_id["p1"], 0 })
+      vim.api.nvim_feedkeys("s", "x", false)
+
+      local float = assert(ui.floats.active_floats()[1], "expected subagent creation float")
+      local res, submit_err = float.submit()
+      assert(res ~= nil and submit_err == nil, tostring(submit_err))
+      assert(res.plan_item ~= nil and res.plan_item.status == "delegated")
+      assert(res.plan_item.run_id == res.run.run_id)
+      assert(res.plan_item.thread_id == res.thread.id)
+      assert(res.thread.origin == "subagent" and res.thread.parent_id == th.id)
+      assert(res.run.execution_workspace_id ~= ws.id)
+      assert(res.run.workspace_resolution.decision == "use_worktree")
+
+      wait_run_terminal(res.run.run_id)
+
+      local pv_text = helpers.buf_text(pv.frame.buf)
+      assert(
+        pv_text:find(string.format("[run:%s · thread:%s]", res.run.run_id, res.thread.id), 1, true)
+          ~= nil
+      )
+
+      local doc_text = helpers.read_file(synced1.path)
+      assert(doc_text:find("- [@] [p1] Implement feature", 1, true) ~= nil)
+      assert(
+        doc_text:find(
+          string.format("[run:%s · thread:%s]", res.run.run_id, res.thread.id),
+          1,
+          true
+        ) ~= nil
+      )
+
+      local saved_tid = th.id
+      local saved_run_id = res.run.run_id
+      local saved_child_tid = res.thread.id
+      ws.store:close()
+      helpers.reset_all_modules()
+
+      local ws2 = assert(workspace.open_default(repo, { silent = true }))
+      assert(thread.restore_workspace(ws2))
+      local reloaded_plan = assert(thread.get_plan(saved_tid))
+      local reloaded_item = assert(thread.find_plan_item(reloaded_plan, "p1"))
+      assert(reloaded_item.status == "delegated")
+      assert(reloaded_item.run_id == saved_run_id)
+      assert(reloaded_item.thread_id == saved_child_tid)
+    end)
+  end
+)
+
+test("plan item dispatch rejects done and dropped items", function()
+  with_workspace("plan-dispatch-done-dropped", function(ws)
+    local th = assert(thread.create({ ws_id = ws.id, title = "NonDispatchablePlan" }))
+    assert(thread.set_plan(
+      th.id,
+      thread.new_plan({
+        goal = "Reject terminal items",
+        items = {
+          { id = "p1", title = "Completed item", status = "done" },
+          { id = "p2", title = "Dropped item", status = "dropped" },
+        },
+      })
+    ))
+
+    local done_res, done_err = ui.open_plan_item_dispatch(th.id, "p1")
+    assert(done_res == nil and done_err == "item_not_dispatchable")
+
+    local drop_res, drop_err = ui.open_plan_item_dispatch(th.id, "p2")
+    assert(drop_res == nil and drop_err == "item_not_dispatchable")
+    assert(#ui.floats.active_floats() == 0)
+  end)
+end)
+
+test("plan item dispatch rejects already delegated items", function()
+  with_workspace("plan-dispatch-delegated", function(ws)
+    local th = assert(thread.create({ ws_id = ws.id, title = "AlreadyDelegatedPlan" }))
+    assert(thread.set_plan(
+      th.id,
+      thread.new_plan({
+        goal = "Reject duplicate delegation",
+        items = {
+          {
+            id = "p1",
+            title = "Active worker step",
+            status = "delegated",
+            run_id = "run-existing",
+            thread_id = "t-existing",
+          },
+        },
+      })
+    ))
+
+    local dup_res, dup_err = ui.open_plan_item_dispatch(th.id, "p1")
+    assert(dup_res == nil and dup_err == "already_delegated")
+    assert(#ui.floats.active_floats() == 0)
+  end)
+end)
+
+test("plan dispatch and delegation reject read-only workspaces", function()
+  with_workspace("plan-dispatch-readonly", function(ws)
+    local th = assert(thread.create({ ws_id = ws.id, title = "ReadOnlyDispatchPlan" }))
+    assert(thread.set_plan(
+      th.id,
+      thread.new_plan({
+        goal = "Guard read-only workspace",
+        items = {
+          { id = "p1", title = "Pending step", status = "pending" },
+        },
+      })
+    ))
+
+    ws.store.read_only = true
+    local item_res, item_err = ui.open_plan_item_dispatch(th.id, "p1")
+    local fan_res, fan_err = ui.dispatch_unblocked_plan_steps(th.id, { confirm = true })
+    local del_res, del_err = thread.delegate_plan_item(th.id, "p1", "run-ro", "t-ro")
+    ws.store.read_only = false
+
+    assert(item_res == nil and item_err == "read_only")
+    assert(fan_res == nil and fan_err == "read_only")
+    assert(del_res == nil and del_err == "read_only")
+    assert(#ui.floats.active_floats() == 0)
+  end)
+end)
+
+test("parallel unblocked dispatch rejects when no unblocked items are ready", function()
+  with_workspace("plan-dispatch-empty-ready", function(ws)
+    local th = assert(thread.create({ ws_id = ws.id, title = "EmptyReadyPlan" }))
+    assert(thread.set_plan(
+      th.id,
+      thread.new_plan({
+        goal = "Nothing ready",
+        items = {
+          { id = "p1", title = "Main step", status = "in_progress" },
+          { id = "p2", title = "Blocked step", status = "pending", blocked_by = { "p1" } },
+        },
+      })
+    ))
+
+    local res, err = ui.dispatch_unblocked_plan_steps(th.id)
+    assert(res == nil and err == "no_ready_items")
+    assert(#ui.floats.active_floats() == 0)
+  end)
+end)
+
+test(
+  "parallel unblocked dispatch routes through unified creation float and isolates worktrees",
+  function()
+    with_workspace("plan-parallel-dispatch", function(ws)
+      local th = assert(thread.create({ ws_id = ws.id, title = "ParallelPlan" }))
+      assert(thread.set_plan(
+        th.id,
+        thread.new_plan({
+          goal = "Execute unblocked steps in parallel",
+          items = {
+            { id = "p0", title = "Completed prerequisite", status = "done" },
+            { id = "p1", title = "Ready step A", status = "pending", blocked_by = { "p0" } },
+            { id = "p2", title = "Ready step B", status = "pending" },
+            { id = "p3", title = "Blocked step C", status = "pending", blocked_by = { "p1" } },
+            { id = "p4", title = "Main thread active step", status = "in_progress" },
+          },
+          loose = {
+            { id = "l1", title = "Ready loose step", status = "pending", blocked_by = { "p0" } },
+          },
+        })
+      ))
+      local synced = assert(thread.sync_plan_doc(th.id))
+
+      assert(ui.open_plan_view({ thread_id = th.id }))
+      local pv = assert(ui.current_plan_view())
+      vim.api.nvim_feedkeys("S", "x", false)
+
+      local float = assert(ui.floats.active_floats()[1], "expected unified fan-out creation float")
+      assert(float.mode == "fanout")
+      assert(float.source.kind == "plan_fanout" and float.source.thread_id == th.id)
+      local float_text = helpers.buf_text(float.buf)
+      assert(float_text:find("Tasks (3):", 1, true) ~= nil)
+      assert(float_text:find("[p1] Ready step A", 1, true) ~= nil)
+      assert(float_text:find("[p2] Ready step B", 1, true) ~= nil)
+      assert(float_text:find("[l1] Ready loose step", 1, true) ~= nil)
+      assert(float_text:find("[ Spawn 3 Subagents ]", 1, true) ~= nil)
+
+      -- Pressing <CR> on the default-focused submit row launches all ready steps.
+      vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<CR>", true, false, true), "x", false)
+      assert(#ui.floats.active_floats() == 0)
+
+      local after = assert(thread.get_plan(th.id))
+      local p0 = assert(thread.find_plan_item(after, "p0"))
+      local p1 = assert(thread.find_plan_item(after, "p1"))
+      local p2 = assert(thread.find_plan_item(after, "p2"))
+      local p3 = assert(thread.find_plan_item(after, "p3"))
+      local p4 = assert(thread.find_plan_item(after, "p4"))
+      local l1 = assert(thread.find_plan_item(after, "l1"))
+
+      assert(p0.status == "done")
+      assert(p3.status == "pending" and p3.run_id == nil and p3.thread_id == nil)
+      assert(p4.status == "in_progress" and p4.run_id == nil and p4.thread_id == nil)
+
+      local seen_runs, seen_threads, seen_exec_ws = {}, {}, {}
+      for _, item in ipairs({ p1, p2, l1 }) do
+        assert(item.status == "delegated")
+        assert(type(item.run_id) == "string" and item.run_id ~= "")
+        assert(type(item.thread_id) == "string" and item.thread_id ~= "")
+        assert(not seen_runs[item.run_id], "each parallel step must have a distinct run_id")
+        assert(
+          not seen_threads[item.thread_id],
+          "each parallel step must have a distinct thread_id"
+        )
+        seen_runs[item.run_id] = true
+        seen_threads[item.thread_id] = true
+
+        local run = assert(subagents.get(item.run_id))
+        assert(run.execution_workspace_id ~= ws.id, "parallel worker should isolate in worktree")
+        assert(run.workspace_resolution.decision == "use_worktree")
+        assert(
+          not seen_exec_ws[run.execution_workspace_id],
+          "parallel workers must not share the same worktree"
+        )
+        seen_exec_ws[run.execution_workspace_id] = true
+
+        local child = assert(thread.get(item.thread_id))
+        assert(child.origin == "subagent" and child.parent_id == th.id)
+        wait_run_terminal(item.run_id)
+      end
+
+      local pv_text = helpers.buf_text(pv.frame.buf)
+      assert(pv_text:find("- [@] [p1]", 1, true) ~= nil)
+      assert(pv_text:find("- [@] [p2]", 1, true) ~= nil)
+      assert(pv_text:find("- [@] [l1]", 1, true) ~= nil)
+      assert(pv_text:find("- [ ] [p3]", 1, true) ~= nil)
+
+      local doc_text = helpers.read_file(synced.path)
+      assert(doc_text:find("- [@] [p1]", 1, true) ~= nil)
+      assert(doc_text:find("- [@] [p2]", 1, true) ~= nil)
+      assert(doc_text:find("- [@] [l1]", 1, true) ~= nil)
+    end)
+  end
+)
+
+test(
+  "plan dispatch respects B0-3 fail-closed downgrade on dirty files and untracked plan attachments",
+  function()
+    with_workspace("plan-dispatch-b03", function(ws, repo)
+      local th = assert(thread.create({ ws_id = ws.id, title = "IsolationPlan" }))
+      assert(thread.set_plan(
+        th.id,
+        thread.new_plan({
+          goal = "Verify real B0-3 isolation rules",
+          items = {
+            { id = "p1", title = "With untracked plan attachment", status = "pending" },
+            { id = "p2", title = "With dirty tracked file", status = "pending" },
+          },
+        })
+      ))
+      local synced = assert(thread.sync_plan_doc(th.id))
+
+      -- Explicit untracked .pide/plans/* attachment must trigger B0-3 fail-closed downgrade.
+      local att_float = assert(ui.open_plan_item_dispatch(th.id, "p1", {
+        attachments = { { kind = "plan", path = synced.rel_path } },
+      }))
+      local att_res, att_err = att_float.submit()
+      assert(att_res ~= nil and att_err == nil, tostring(att_err))
+      assert(att_res.run.execution_workspace_id == ws.id)
+      assert(att_res.run.workspace_resolution.decision == "disable_isolation")
+      assert(att_res.run.workspace_resolution.reason_code == "untracked_file")
+      assert(att_res.run.workspace_resolution.shared_file_warning == true)
+      wait_run_terminal(att_res.run.run_id)
+
+      -- Uncommitted change in tracked file must also trigger B0-3 fail-closed downgrade.
+      vim.fn.writefile({ "modified" }, repo .. "/app.lua")
+      local dirty_res, dirty_err = ui.dispatch_unblocked_plan_steps(th.id, { confirm = true })
+      assert(dirty_res ~= nil and dirty_err == nil, tostring(dirty_err))
+      assert(dirty_res.count == 1 and dirty_res.dispatched[1].item_id == "p2")
+      local dirty_run = dirty_res.dispatched[1].run
+      assert(dirty_run.execution_workspace_id == ws.id)
+      assert(dirty_run.workspace_resolution.decision == "disable_isolation")
+      assert(dirty_run.workspace_resolution.reason_code == "uncommitted_changes")
+      assert(dirty_run.workspace_resolution.shared_file_warning == true)
+      wait_run_terminal(dirty_run.run_id)
+    end)
+  end
+)
 
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)

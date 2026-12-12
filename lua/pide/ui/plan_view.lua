@@ -2,6 +2,7 @@
 local floats = require("pide.ui.floats")
 local list = require("pide.ui.list")
 local panel = require("pide.ui.panel")
+local plan_dispatch = require("pide.ui.plan_dispatch")
 local tabline = require("pide.ui.tabline")
 local thread = require("pide.thread")
 local util = require("pide.util")
@@ -33,8 +34,8 @@ local function build_winbar(th, plan)
   local tid = th and th.id or ""
   local title = th and (th.title or th.id) or ""
   local rev = plan and plan.revision or 0
-  local keys_hint =
-    "g goal · a/A add · e edit · c done · x status · b deps · m move · d del · q back"
+  local keys_hint = "g goal · a/A add · e edit · c done · x status · b deps"
+    .. " · m move · d del · s/S subagent · q back"
   return string.format(
     " pide://plan/%s · %s · rev=%d · %s ",
     util.escape_statusline(tid),
@@ -441,6 +442,21 @@ local function remove_item(st)
   end)
 end
 
+local function dispatch_selected_item(st)
+  local entry = require_selected_item(st)
+  if not entry then
+    return
+  end
+  plan_dispatch.open_item(st.thread_id, entry.id)
+end
+
+local function dispatch_unblocked_items(st)
+  if not check_writable(st) then
+    return
+  end
+  plan_dispatch.dispatch_unblocked(st.thread_id)
+end
+
 local function bind_plan_keys(st, tab)
   local function back()
     view_stack.pop_view(tab)
@@ -536,6 +552,20 @@ local function bind_plan_keys(st, tab)
         remove_item(st)
       end,
       desc = "Remove selected plan item",
+    },
+    {
+      "s",
+      function()
+        dispatch_selected_item(st)
+      end,
+      desc = "Dispatch selected plan item to subagent",
+    },
+    {
+      "S",
+      function()
+        dispatch_unblocked_items(st)
+      end,
+      desc = "Dispatch all unblocked plan items in parallel",
     },
     { "q", back, desc = "Back to previous view" },
     { "<Esc>", back, desc = "Back to previous view" },

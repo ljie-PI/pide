@@ -205,7 +205,7 @@
 | review | `refs.lua` / `snapshot.lua` / `run_store.lua` / `run.lua` / `scope_ui.lua` / `subagent.lua` / `reviewer.lua` | ref↔ref diff 与 blob 只读 buffer、临时 `GIT_INDEX_FILE` 快照提交、`reviews.json` 持久化与 schema 校验、ReviewRun / Finding 生命周期与派发追溯、范围参数解析与选择浮窗、review finding 子代理任务包与派发入口、审查编排与 blast radius（B2-8/B2-9，避免 `review/init.lua` 与 `run.lua` 过重） |
 | merge | `lineage.lua` / `sources.lua` / `execute.lua` / `wizard_sources.lua` / `wizard_compare.lua` | session JSONL 谱系解析、`MergeSourceRef` 与谱系分组、Common-prefix 物理 fork 落地与结构化 `merge_record` 构建、向导第 1 步来源/分支/截断/附件选择、第 2/3 步 Comparison First 与冲突提取 |
 | pr | `init.lua` / `preflight.lua` / `body.lua` / `preview.lua` / `gh.lua` | PR 编排；rank 50 封闭域，门面 `pide.pr`（见 D28） |
-| ui | `attachments.lua` / `subagent_create.lua` / `subagent_source.lua` / `shelf.lua` / `plan_view.lua` | prompt 图片附件选择浮窗（B1-7）；统一「创建子代理任务」浮窗与来源上下文提取（供 comments / review / menus / tree / thread 复用）；Queue ⇄ Background 双页 Shelf（从 `ui/nav.lua` 拆出，B3-6）；plan 可编辑视图（B3-0）与 Plan Review 文档加载入口（B3-1） |
+| ui | `attachments.lua` / `subagent_create.lua` / `subagent_source.lua` / `shelf.lua` / `plan_view.lua` / `plan_dispatch.lua` | prompt 图片附件选择浮窗（B1-7）；统一「创建子代理任务」浮窗与来源上下文提取（供 comments / review / menus / tree / thread / plan 复用）；Queue ⇄ Background 双页 Shelf（从 `ui/nav.lua` 拆出，B3-6）；plan 可编辑视图（B3-0）与 Plan Review 文档加载入口（B3-1）；plan item 子代理任务包适配器与无阻塞步骤并行派发（B3-0d） |
 
 ## 跨域接口契约（schema 与 API）
 
@@ -566,6 +566,7 @@ plan 随 `thread.plan` 持久化在 `threads.json`（`thread/store.lua` 的 `bui
 ```lua
 thread.record_plan_step(thread_id, item_id, record, opts) -- 记录/更新当前步骤修订（不可改写旧历史，支持 expected_revision CAS 与单调 revision 递增）→ PidePlanStepRecord|nil, err
 thread.reopen_plan_step(thread_id, item_id, opts)         -- 追加 revision = prev + 1 新记录，不改写旧记录；item 为 done/dropped 时默认置回 pending → PidePlanStepRecord|nil, err
+thread.delegate_plan_item(thread_id, item_id, run_id, child_thread_id, opts) -- 将条目置为 delegated 并持久化 run_id 与 thread_id（同步已生成的 plan doc）→ PidePlanItem|nil, err
 thread.get_plan_steps(thread_id, item_id)                 -- 返回按 revision 升序的步骤执行记录副本 → PidePlanStepRecord[]|nil, err
 thread.nudge_plan(thread_id, opts)                        -- 按 thread 状态分流推进计划步骤（opts: { item_id?, message?, reason?, dedupe_key? }）→ PidePlanNudgeResult|nil, err
 ```
@@ -635,7 +636,7 @@ buffer-local 键（现有键位已核实，新增键均未占用）：
 | Queue Shelf | `r` | `<Tab>` Queue ⇄ Background 切页 | B3-6 |
 | Comment Dock | `<Space>` `e` `T` `s` `S` `<CR>` `t` `r` `R` `d` | `a` 用选中评论 / review finding 打开统一子代理创建浮窗 | B2-7 / B2-8 |
 | `:PideReview` 只读 diff 窗格 | `q` `<Tab>` `]f` `[f` | `a` 为当前光标或选中的 review finding 打开修复子代理创建浮窗 | B2-8 |
-| plan 视图（主区域） | — | `j` `k` `<Down>` `<Up>` 移动；`g` 编辑目标；`a` 新增结构化条目；`A` 新增 loose 条目；`e` 编辑选中条目；`c` 编辑完成条件；`x` 选择状态；`b` 编辑 `blocked_by`；`m` 在 `items`/`loose` 间移动；`d` 删除条目；`q` `<Esc>` 返回 | B3-0 |
+| plan 视图（主区域） | — | `j` `k` `<Down>` `<Up>` 移动；`g` 编辑目标；`a` 新增结构化条目；`A` 新增 loose 条目；`e` 编辑选中条目；`c` 编辑完成条件；`x` 选择状态；`b` 编辑 `blocked_by`；`m` 在 `items`/`loose` 间移动；`d` 删除条目；`s` 经统一创建浮窗派发选中条目为子代理；`S` 经统一创建浮窗并行派发所有无阻塞条目；`q` `<Esc>` 返回 | B3-0 |
 | PR 预览浮窗 | — | `<C-x>d` 切换 `--draft`/`--ready`；`<C-x>m` 选择 workspace 图片媒体；`<C-CR>`/`<C-x><CR>`/`:PideSend` 打开显式授权确认；`<Esc>` 关闭 | B3-4 |
 
 除 `<leader>ap` 外不新增 leader 键；Comment Dock 仍只承载评论列表，子代理入口只打开浮窗。
