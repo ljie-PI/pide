@@ -129,6 +129,24 @@ test("unviewed background thread marks unread on completion and set_viewed retur
   end)
 end)
 
+test("abort stops an unbound running thread while keeping user queues intact", function()
+  with_workspace("th-abort", function(ws)
+    local thread = require("pide.thread")
+    local th = assert(thread.create({ ws_id = ws.id, title = "Abort" }))
+
+    assert(thread.send(th.id, "HOLD:abort"))
+    assert(th.status == "running")
+    assert(thread.send(th.id, { text = "queued follow-up" }))
+    assert(#th.queue.follow_up == 1)
+
+    local res, err = thread.abort(th.id)
+    assert(err == nil and type(res) == "table" and res.aborted == true)
+    assert(th.status == "idle")
+    assert(#th.queue.follow_up == 1 and th.queue.follow_up[1].text == "queued follow-up")
+    assert(#th.queue.steering == 0 and th.composer_draft == "")
+  end)
+end)
+
 test(
   "withdraw and stop roll back user queues and comments without touching queue.system",
   function()

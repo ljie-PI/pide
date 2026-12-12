@@ -365,8 +365,7 @@ function Runtime:attach_client(client)
   self:detach_client()
   local th = self.thread
   self.client = client
-  local unsub
-  unsub = client:subscribe({
+  self.client_unsub = client:subscribe({
     on_event = function(ev)
       self:handle_event(ev)
     end,
@@ -375,11 +374,7 @@ function Runtime:attach_client(client)
     end,
     on_exit = function(res)
       if self.client == client then
-        self.client = nil
-        self.client_unsub = nil
-        if unsub then
-          pcall(unsub)
-        end
+        self:detach_client()
       end
       self.pi_streaming = false
       self.abort_settled = true
@@ -389,7 +384,6 @@ function Runtime:attach_client(client)
       end
     end,
   })
-  self.client_unsub = unsub
 end
 
 ---@param opts? table

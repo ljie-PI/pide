@@ -84,6 +84,18 @@ local function require_writable_thread(thread_id)
   return th, runtime_for(th), nil
 end
 
+local function gate_writable_thread(thread_id, cmd, ...)
+  local th, rt, err = require_writable_thread(thread_id)
+  if not th then
+    return nil, nil, nil, err
+  end
+  local gated, gate_res, gate_err = thread_run_binding.gate(thread_id, cmd, ...)
+  if gated then
+    return nil, nil, gate_res, gate_err
+  end
+  return th, rt, nil, nil
+end
+
 local function rollback_queued_items(th, items)
   local result = thread_queue.rollback_items(th, items, comment_rollback_emitter.emit)
   if result.count > 0 then
@@ -261,7 +273,7 @@ end
 
 ---@param thread_id string
 ---@param input string|table
----@param opts? { steer?: boolean, mode?: "prompt"|"follow_up"|"steer" }
+---@param opts? { steer?: boolean, mode?: "follow_up"|"steer" }
 ---@return table|nil, PideRunGateError|string|nil
 function M.send(thread_id, input, opts)
   opts = opts or {}
@@ -279,11 +291,7 @@ function M.send(thread_id, input, opts)
     local cmd
     if opts.steer or opts.mode == "steer" then
       cmd = "steer"
-    elseif opts.mode == "follow_up" then
-      cmd = "follow_up"
-    elseif opts.mode == "prompt" then
-      cmd = "prompt"
-    elseif th.status == "running" or rt.pi_streaming then
+    elseif opts.mode == "follow_up" or th.status == "running" or rt.pi_streaming then
       cmd = "follow_up"
     else
       cmd = "prompt"
@@ -338,16 +346,12 @@ end
 ---@param index_or_id integer|string
 ---@return table|nil, PideRunGateError|string|nil
 function M.withdraw_queue_item(thread_id, lane, index_or_id)
-  local th, rt, err = require_writable_thread(thread_id)
-  if not th then
-    return nil, err
-  end
-  local gated, gate_res, gate_err = thread_run_binding.gate(thread_id, "withdraw_queue_item", {
+  local th, rt, gate_res, err = gate_writable_thread(thread_id, "withdraw_queue_item", {
     lane = lane,
     index_or_id = index_or_id,
   })
-  if gated then
-    return gate_res, gate_err
+  if not th then
+    return gate_res, err
   end
   local removed, rem_err = thread_queue.remove_item(th, lane, index_or_id)
   if not removed then
@@ -364,13 +368,9 @@ end
 ---@param thread_id string
 ---@return table|nil, PideRunGateError|string|nil
 function M.abort(thread_id)
-  local th, rt, err = require_writable_thread(thread_id)
+  local th, rt, gate_res, err = gate_writable_thread(thread_id, "abort")
   if not th then
-    return nil, err
-  end
-  local gated, gate_res, gate_err = thread_run_binding.gate(thread_id, "abort")
-  if gated then
-    return gate_res, gate_err
+    return gate_res, err
   end
   th.pending_ui_request = nil
   rt:abort(false)
@@ -384,13 +384,9 @@ end
 ---@param thread_id string
 ---@return table|nil, PideRunGateError|string|nil
 function M.stop(thread_id)
-  local th, rt, err = require_writable_thread(thread_id)
+  local th, rt, gate_res, err = gate_writable_thread(thread_id, "stop")
   if not th then
-    return nil, err
-  end
-  local gated, gate_res, gate_err = thread_run_binding.gate(thread_id, "stop")
-  if gated then
-    return gate_res, gate_err
+    return gate_res, err
   end
   return stop_and_drain(th, rt), nil
 end
@@ -399,14 +395,10 @@ end
 ---@param new_input string|table
 ---@return table|nil, PideRunGateError|string|nil
 function M.interrupt(thread_id, new_input)
-  local th, rt, err = require_writable_thread(thread_id)
+  local th, rt, gate_res, err =
+    gate_writable_thread(thread_id, "interrupt", thread_queue.normalize_input(new_input))
   if not th then
-    return nil, err
-  end
-  local gated, gate_res, gate_err =
-    thread_run_binding.gate(thread_id, "interrupt", thread_queue.normalize_input(new_input))
-  if gated then
-    return gate_res, gate_err
+    return gate_res, err
   end
   -- Pi has no native interrupt; drain queues, abort active run, then re-prompt.
   local rolled = stop_and_drain(th, rt)
@@ -420,13 +412,9 @@ end
 ---@param thread_id string
 ---@return table|nil, PideRunGateError|string|nil
 function M.compact(thread_id)
-  local th, rt, err = require_writable_thread(thread_id)
+  local th, rt, gate_res, err = gate_writable_thread(thread_id, "compact")
   if not th then
-    return nil, err
-  end
-  local gated, gate_res, gate_err = thread_run_binding.gate(thread_id, "compact")
-  if gated then
-    return gate_res, gate_err
+    return gate_res, err
   end
 
   th.pending_ui_request = nil
@@ -454,13 +442,9 @@ function M.compact(thread_id)
 end
 
 local function update_config_field(thread_id, gate_cmd, rpc_method, rpc_args, offline_apply)
-  local th, rt, err = require_writable_thread(thread_id)
+  local th, rt, gate_res, err = gate_writable_thread(thread_id, gate_cmd, rpc_args)
   if not th then
-    return false, err
-  end
-  local gated, gate_res, gate_err = thread_run_binding.gate(thread_id, gate_cmd, rpc_args)
-  if gated then
-    return gate_res ~= nil and gate_res ~= false, gate_err
+    return gate_res ~= nil and gate_res ~= false, err
   end
   if rt.client and rt.client:is_alive() then
     local state, rpc_err = rt.client:call_sync(rpc_method, 3000, unpack(rpc_args))
