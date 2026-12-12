@@ -533,6 +533,12 @@ function M.build_instructions(rev_run, opts)
     table.insert(out, '- Label every finding from this axis with `"axis": "spec"`.')
   end
 
+  local extra_sections = trim_non_empty(opts.extra_sections)
+  if extra_sections then
+    table.insert(out, "")
+    table.insert(out, extra_sections)
+  end
+
   table.insert(out, "")
   table.insert(out, "## Evidence Gate (Mandatory)")
   table.insert(
@@ -895,11 +901,16 @@ function M.start_reviewer_run(opts)
   local rev_run, rev_err = review_run.create_review_run({
     ws_id = ws.id,
     thread_id = thread_id,
+    target_thread_id = opts.target_thread_id,
     run_id = pre_run_id,
     requirement = opts.requirement,
     scope = opts.scope,
     axes = opts.axes,
     status = "running",
+    parent_review_run_id = opts.parent_review_run_id,
+    incremental = opts.incremental,
+    blast_radius = opts.blast_radius,
+    snapshot_sha = opts.snapshot_sha,
   })
   if not rev_run then
     return nil, rev_err
@@ -911,6 +922,7 @@ function M.start_reviewer_run(opts)
     completion = opts.completion,
     changed_files = opts.changed_files,
     requirement_text = opts.requirement_text,
+    extra_sections = opts.extra_sections,
     attachments = opts.attachments,
     workspace = opts.workspace,
     execution_workspace_id = opts.execution_workspace_id,

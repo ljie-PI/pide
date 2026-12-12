@@ -1901,6 +1901,439 @@ test(
   end
 )
 
+test(
+  "rework routing rejects steer, uses follow_up when available, and spawns subagent otherwise",
+  function()
+    with_workspace("rev-rework-route", {
+      rules = {
+        { contains = "Rework requested for ReviewRun", reply = "Applied rework fix." },
+        { contains = "Fix review finding", reply = "Subagent applied fix." },
+      },
+    }, function(ws, repo, ctx)
+      local review = require("pide.review")
+      local subagents = require("pide.subagents")
+      local thread = require("pide.thread")
+      local workspace = require("pide.workspace")
+
+      local impl_th = assert(thread.create({ ws_id = ws.id, title = "ImplThread" }))
+      local rev_run = assert(review.create_review_run({
+        ws_id = ws.id,
+        thread_id = impl_th.id,
+        requirement = { kind = "issue", ref = "#167" },
+      }))
+      local landed = assert(review.land_findings(rev_run.review_run_id, {
+        {
+          axis = "spec",
+          severity = "must_fix",
+          file = "app.lua",
+          range = { start_line = 2, end_line = 2 },
+          summary = "Missing bounds guard on b",
+          evidence = { kind = "file_line", ref = "app.lua:2", text = "local b = 2" },
+        },
+      }, { ws_id = ws.id }))
+      local finding = assert(landed.findings[1])
+
+      local dec_steer, dec_steer_err = review.decide_rework_route(ws.id, rev_run, { steer = true })
+      assert(dec_steer == nil and dec_steer_err == review.STEER_FORBIDDEN_ERROR)
+
+      local route_steer, route_steer_err =
+        review.route_rework(ws.id, rev_run.review_run_id, { steer = true })
+      assert(route_steer == nil and route_steer_err == review.STEER_FORBIDDEN_ERROR)
+
+      local mode_steer, mode_steer_err =
+        review.route_rework(ws.id, rev_run.review_run_id, { mode = "steer" })
+      assert(mode_steer == nil and mode_steer_err == review.STEER_FORBIDDEN_ERROR)
+
+      ws.read_only = true
+      local ro_res, ro_err = review.route_rework(ws.id, rev_run.review_run_id)
+      ws.read_only = false
+      assert(ro_res == nil and ro_err == "workspace is read-only")
+
+      assert(thread.send(impl_th.id, "HOLD:busy"))
+      wait_for(function()
+        return impl_th.status == "running"
+      end, 3000)
+
+      local fu_res, fu_err = review.route_rework(ws.id, rev_run.review_run_id, {
+        thread_id = impl_th.id,
+      })
+      assert(fu_res ~= nil, tostring(fu_err))
+      assert(fu_res.route == "follow_up" and fu_res.thread_id == impl_th.id)
+      assert(fu_res.send_result.queued == true and fu_res.send_result.lane == "follow_up")
+      assert(#impl_th.queue.steering == 0 and #impl_th.queue.follow_up == 1)
+      assert(fu_res.prompt:find("Missing bounds guard on b", 1, true))
+      assert(fu_res.prompt:find("app.lua:2", 1, true))
+      assert(fu_res.review_run.rework_route == "follow_up")
+      assert(fu_res.review_run.rework_thread_id == impl_th.id)
+      assert(vim.deep_equal(fu_res.review_run.rework_finding_ids, { finding.finding_id }))
+
+      assert(thread.stop(impl_th.id))
+
+      impl_th.status = "needs_input"
+      local needs_input_dec = assert(review.decide_rework_route(ws.id, rev_run, {
+        mode = "auto",
+        thread_id = impl_th.id,
+      }))
+      assert(
+        needs_input_dec.route == "subagent"
+          and needs_input_dec.reason == "target_thread_needs_input"
+      )
+      local needs_input_fu, needs_input_fu_err = review.route_rework(ws.id, rev_run.review_run_id, {
+        mode = "follow_up",
+        thread_id = impl_th.id,
+      })
+      assert(
+        needs_input_fu == nil
+          and needs_input_fu_err
+          and needs_input_fu_err:find("target_thread_needs_input", 1, true)
+      )
+      impl_th.status = "idle"
+
+      local fallback_dec = assert(review.decide_rework_route(ws.id, rev_run, {
+        thread_id = false,
+      }))
+      assert(fallback_dec.route == "subagent")
+
+      local sub_res, sub_err = review.route_rework(ws.id, rev_run.review_run_id, {
+        mode = "subagent",
+        workspace = { mode = "current", ws_id = ws.id },
+        silent = true,
+      })
+      assert(sub_res ~= nil, tostring(sub_err))
+      assert(sub_res.route == "subagent")
+      assert(sub_res.run_id ~= nil and sub_res.thread_id ~= nil and sub_res.thread_id ~= impl_th.id)
+      assert(
+        sub_res.child_thread.origin == "subagent" and sub_res.child_thread.run_id == sub_res.run_id
+      )
+      assert(sub_res.review_run.rework_route == "subagent")
+      assert(sub_res.review_run.rework_run_id == sub_res.run_id)
+      assert(sub_res.review_run.rework_thread_id == sub_res.thread_id)
+
+      local dispatches =
+        review.get_finding_dispatches(ws.id, rev_run.review_run_id, finding.finding_id)
+      assert(#dispatches == 1 and dispatches[1].run_id == sub_res.run_id)
+      local back = assert(review.find_by_run_id(ws.id, sub_res.run_id))
+      assert(back.kind == "finding_dispatch" and back.finding_id == finding.finding_id)
+
+      wait_for(function()
+        local st = subagents.status(sub_res.run_id)
+        return st == "completed" or st == "failed" or st == "cancelled"
+      end, 5000)
+
+      ctx.restart()
+      local ws2 = assert(workspace.open_default(repo, { silent = true }))
+      local restored_run = assert(review.get_review_run(rev_run.review_run_id, ws2.id))
+      assert(restored_run.rework_route == "subagent")
+      assert(restored_run.rework_run_id == sub_res.run_id)
+      assert(restored_run.rework_thread_id == sub_res.thread_id)
+      assert(vim.deep_equal(restored_run.rework_finding_ids, { finding.finding_id }))
+    end)
+  end
+)
+
+test(
+  "compute_incremental_scope handles committed and uncommitted fixes without mutating git state",
+  function()
+    with_workspace("rev-inc-scope", function(ws, repo)
+      local review = require("pide.review")
+
+      local sha_a = git(repo, "rev-parse", "HEAD")
+      vim.fn.writefile({ "local a = 1", "local b = 10", "return a + b" }, repo .. "/app.lua")
+      git(repo, "add", "app.lua")
+      git(repo, "commit", "-m", "commit B")
+      local sha_b = git(repo, "rev-parse", "HEAD")
+
+      local committed_run = assert(review.create_review_run({
+        ws_id = ws.id,
+        thread_id = "th-1",
+        axes = { standards = true, spec = false },
+        scope = { kind = "refs", base_ref = sha_a, head_ref = sha_b },
+      }))
+      assert(committed_run.head_sha == sha_b and committed_run.snapshot_sha == nil)
+
+      vim.fn.writefile({ "local fixed = true", "return fixed" }, repo .. "/fix_only.lua")
+      git(repo, "add", "fix_only.lua")
+      git(repo, "commit", "-m", "commit C fix")
+      local sha_c = git(repo, "rev-parse", "HEAD")
+
+      local inc_committed, inc_c_err =
+        review.compute_incremental_scope(ws.id, committed_run.review_run_id)
+      assert(inc_committed ~= nil, tostring(inc_c_err))
+      assert(inc_committed.base_ref == sha_b and inc_committed.head_ref == sha_c)
+      assert(inc_committed.has_uncommitted == false and inc_committed.snapshot_sha == nil)
+      assert(vim.deep_equal(inc_committed.changed_files, { "fix_only.lua" }))
+
+      vim.fn.writefile({ "local a = 1", "local b = 99 -- wip", "return a + b" }, repo .. "/app.lua")
+      vim.fn.writefile({ "local staged = 1" }, repo .. "/staged_file.lua")
+      git(repo, "add", "staged_file.lua")
+
+      local wip_run = assert(review.create_review_run({
+        ws_id = ws.id,
+        thread_id = "th-1",
+        axes = { standards = true, spec = false },
+        scope = { kind = "uncommitted" },
+      }))
+      local snap_1 = assert(wip_run.snapshot_sha)
+
+      local index_path = repo .. "/.git/index"
+      local index_before = vim.fn.sha256(table.concat(vim.fn.readfile(index_path, "b"), "\n"))
+      local head_before = git(repo, "rev-parse", "HEAD")
+
+      vim.fn.writefile(
+        { "local function ok() return true end", "return ok" },
+        repo .. "/helper.lua"
+      )
+      vim.fn.writefile({ "-- untracked follow-up note" }, repo .. "/untracked_fix.lua")
+
+      local inc_wip, inc_w_err = review.compute_incremental_scope(ws.id, wip_run.review_run_id)
+      assert(inc_wip ~= nil, tostring(inc_w_err))
+      assert(inc_wip.base_ref == snap_1)
+      assert(inc_wip.has_uncommitted == true)
+      assert(type(inc_wip.snapshot_sha) == "string" and inc_wip.snapshot_sha ~= snap_1)
+      assert(inc_wip.head_ref == inc_wip.snapshot_sha)
+      assert(vim.deep_equal(inc_wip.changed_files, { "helper.lua", "untracked_fix.lua" }))
+
+      local index_after = vim.fn.sha256(table.concat(vim.fn.readfile(index_path, "b"), "\n"))
+      assert(index_after == index_before, ".git/index must not be mutated")
+      assert(git(repo, "rev-parse", "HEAD") == head_before, "HEAD must not be mutated")
+
+      local missing, missing_err = review.compute_incremental_scope(ws.id, "revrun-999")
+      assert(missing == nil and missing_err:find("unknown prior review run", 1, true))
+    end)
+  end
+)
+
+test(
+  "compute_blast_radius collects strictly changed_files, literal grep_hits, and finding_evidence",
+  function()
+    with_workspace("rev-blast-radius", function(ws, repo)
+      local review = require("pide.review")
+
+      vim.fn.writefile({
+        "local M = {}",
+        "function M.compute_invoice_total(items)",
+        "  return #items",
+        "end",
+        "return M",
+      }, repo .. "/billing.lua")
+      vim.fn.writefile({
+        'local billing = require("billing")',
+        "return billing.compute_invoice_total({ 1, 2 })",
+      }, repo .. "/caller.lua")
+      git(repo, "add", "billing.lua", "caller.lua")
+      git(repo, "commit", "-m", "add billing and caller")
+      local sha_base = git(repo, "rev-parse", "HEAD")
+
+      vim.fn.writefile({
+        "local M = {}",
+        "function M.compute_invoice_total(items)",
+        "  return items and #items or 0",
+        "end",
+        "return M",
+      }, repo .. "/billing.lua")
+      git(repo, "add", "billing.lua")
+      git(repo, "commit", "-m", "guard nil items")
+      local sha_head = git(repo, "rev-parse", "HEAD")
+
+      local prior_findings = {
+        {
+          finding_id = "finding-1",
+          file = "billing.lua",
+          range = { start_line = 2, end_line = 4 },
+          summary = "Handle nil input in `compute_invoice_total`",
+          evidence = {
+            kind = "file_line",
+            ref = "billing.lua:3",
+            text = "return #items",
+          },
+        },
+      }
+
+      local br, br_err = review.compute_blast_radius(ws.id, sha_base, sha_head, prior_findings)
+      assert(br ~= nil, tostring(br_err))
+
+      local key_count = 0
+      for k in pairs(br) do
+        key_count = key_count + 1
+        assert(k == "changed_files" or k == "grep_hits" or k == "finding_evidence")
+      end
+      assert(key_count == 3)
+      assert(vim.deep_equal(br.changed_files, { "billing.lua" }))
+
+      local found_caller_hit = false
+      for _, hit in ipairs(br.grep_hits) do
+        assert(not hit.path:find("\\", 1, true))
+        assert(type(hit.line) == "number" and hit.line >= 1)
+        if hit.path == "caller.lua" and hit.term == "compute_invoice_total" then
+          found_caller_hit = true
+          assert(hit.line == 2 and hit.text:find("compute_invoice_total", 1, true))
+        end
+      end
+      assert(found_caller_hit, "expected literal grep hit in caller.lua")
+
+      assert(#br.finding_evidence == 1)
+      assert(br.finding_evidence[1].finding_id == "finding-1")
+      assert(br.finding_evidence[1].path == "billing.lua")
+      assert(br.finding_evidence[1].line_start == 2 and br.finding_evidence[1].line_end == 4)
+      assert(br.finding_evidence[1].evidence.ref == "billing.lua:3")
+
+      local bounded =
+        assert(review.compute_blast_radius(ws.id, sha_base, sha_head, prior_findings, {
+          max_hits = 1,
+        }))
+      assert(#bounded.grep_hits <= 1)
+    end)
+  end
+)
+
+test(
+  "fix loop end-to-end: review -> finding -> rework -> uncommitted fix -> incremental re-review",
+  function()
+    local initial_finding_output = table.concat({
+      "```pide-review-findings",
+      vim.json.encode({
+        version = 1,
+        findings = {
+          {
+            axis = "spec",
+            severity = "must_fix",
+            file = "app.lua",
+            side = "modified",
+            range = { start_line = 2, end_line = 2 },
+            title = "Zero limit violates spec",
+            summary = "validate_retry_limit must not allow zero",
+            evidence = {
+              kind = "file_line",
+              ref = "app.lua:2",
+              text = "local validate_retry_limit = 0",
+            },
+          },
+        },
+        observations = {},
+      }),
+      "```",
+    }, "\n")
+    local clean_rereview_output = '```pide-review-findings\n{"version":1,"findings":[]}\n```'
+
+    with_workspace("rev-e2e-fix-loop", {
+      rules = {
+        { contains = "Incremental Re-Review Context", reply = clean_rereview_output },
+        { contains = "Rework requested for ReviewRun", reply = "Fixed validate_retry_limit." },
+        { contains = "Axis 2: Spec", reply = initial_finding_output },
+      },
+    }, function(ws, repo, ctx)
+      local comments = require("pide.comments")
+      local review = require("pide.review")
+      local thread = require("pide.thread")
+      local workspace = require("pide.workspace")
+
+      local impl_th = assert(thread.create({ ws_id = ws.id, title = "ImplLoopThread" }))
+
+      vim.fn.writefile({
+        "local a = 1",
+        "local validate_retry_limit = 0",
+        "return a + validate_retry_limit",
+      }, repo .. "/app.lua")
+
+      local initial = assert(review.start_reviewer_run({
+        ws_id = ws.id,
+        thread_id = impl_th.id,
+        requirement = { kind = "issue", ref = "#167" },
+        scope = { kind = "uncommitted" },
+        silent = true,
+      }))
+      local initial_rev_id = initial.review_run.review_run_id
+      local initial_snap = assert(initial.review_run.snapshot_sha)
+
+      wait_for(function()
+        return review.get_reviewer_result(initial_rev_id) ~= nil
+      end, 5000)
+
+      local init_res = assert(review.get_reviewer_result(initial_rev_id))
+      assert(init_res.status == "completed" and #init_res.findings == 1 and #init_res.comments == 1)
+      local finding_comment = assert(comments.get(init_res.comments[1].id, ws.id))
+      assert(finding_comment.origin == "reviewer" and finding_comment.confirmation == "pending")
+
+      local dock = assert(comments.open_dock())
+      local dock_text = helpers.buf_text(dock.buf)
+      assert(dock_text:find("[Pending] Mod:L2 app.lua", 1, true))
+      assert(dock_text:find("Agent: [must_fix", 1, true))
+      comments.close_dock()
+      assert(not comments.is_dock_open())
+
+      local rework = assert(review.route_rework(ws.id, initial_rev_id, {
+        thread_id = impl_th.id,
+      }))
+      assert(rework.route == "follow_up" and rework.thread_id == impl_th.id)
+      wait_for(function()
+        return impl_th.status ~= "running"
+      end, 5000)
+
+      vim.fn.writefile({
+        "local a = 1",
+        "local validate_retry_limit = 3",
+        "return a + validate_retry_limit",
+      }, repo .. "/app.lua")
+      vim.fn.writefile({
+        "-- references validate_retry_limit from uncommitted consumer",
+        "local ref = 'validate_retry_limit'",
+        "return ref",
+      }, repo .. "/consumer.lua")
+
+      ws.read_only = true
+      local ro_rereview, ro_err = review.start_incremental_rereview(ws.id, initial_rev_id, {
+        silent = true,
+      })
+      ws.read_only = false
+      assert(ro_rereview == nil and ro_err == "workspace is read-only")
+
+      local rereview, rr_err = review.start_incremental_rereview(ws.id, initial_rev_id, {
+        silent = true,
+      })
+      assert(rereview ~= nil, tostring(rr_err))
+
+      local rr_run = rereview.review_run
+      assert(rr_run.parent_review_run_id == initial_rev_id)
+      assert(rr_run.incremental == true)
+      assert(rr_run.base_ref == initial_snap)
+      assert(rr_run.snapshot_sha ~= nil and rr_run.snapshot_sha ~= initial_snap)
+      assert(rr_run.head_ref == rr_run.snapshot_sha)
+      assert(vim.deep_equal(rr_run.blast_radius.changed_files, { "app.lua", "consumer.lua" }))
+      assert(#rr_run.blast_radius.finding_evidence == 1)
+
+      local has_consumer_grep = false
+      for _, hit in ipairs(rr_run.blast_radius.grep_hits) do
+        if hit.path == "consumer.lua" and hit.term == "validate_retry_limit" then
+          has_consumer_grep = true
+        end
+      end
+      assert(has_consumer_grep, "expected blast radius grep hit in uncommitted consumer.lua")
+
+      local instructions = rereview.task_package.instructions
+      assert(instructions:find("Incremental Re-Review Context", 1, true))
+      assert(instructions:find(initial_rev_id, 1, true))
+      assert(instructions:find("Blast Radius (D16)", 1, true))
+      assert(instructions:find("validate_retry_limit must not allow zero", 1, true))
+
+      wait_for(function()
+        return review.get_reviewer_result(rr_run.review_run_id) ~= nil
+      end, 5000)
+
+      local rr_res = assert(review.get_reviewer_result(rr_run.review_run_id))
+      assert(rr_res.status == "completed" and #rr_res.findings == 0)
+
+      ctx.restart()
+      local ws2 = assert(workspace.open_default(repo, { silent = true }))
+      local restored_rr = assert(review.get_review_run(rr_run.review_run_id, ws2.id))
+      assert(restored_rr.parent_review_run_id == initial_rev_id)
+      assert(restored_rr.incremental == true)
+      assert(restored_rr.status == "completed")
+      assert(restored_rr.snapshot_sha == rr_run.snapshot_sha)
+      assert(vim.deep_equal(restored_rr.blast_radius.changed_files, { "app.lua", "consumer.lua" }))
+    end)
+  end
+)
+
 local ok_all = true
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)

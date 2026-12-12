@@ -13,6 +13,7 @@ M.VALID_AXES = { standards = true, spec = true }
 M.VALID_EVIDENCE_KINDS = { file_line = true, command_output = true, spec_clause = true }
 M.VALID_SIDES = { base = true, modified = true }
 M.VALID_BASELINE_KINDS = { commit = true, snapshot = true }
+M.VALID_REWORK_ROUTES = { follow_up = true, subagent = true }
 M.VALID_SCOPE_KINDS = {
   uncommitted = true,
   branch = true,
@@ -44,15 +45,45 @@ M.SEVERITIES = { "must_fix", "should_fix", "nit" }
 ---@field ref string
 ---@field recorded_at integer
 
+---@class PideBlastRadiusGrepHit
+---@field term string
+---@field path string
+---@field line integer
+---@field text string
+
+---@class PideBlastRadiusFindingEvidence
+---@field finding_id string|nil
+---@field path string
+---@field line_start integer
+---@field line_end integer
+---@field evidence PideFindingEvidence|string|nil
+
+---@class PideBlastRadius
+---@field changed_files string[]
+---@field grep_hits PideBlastRadiusGrepHit[]
+---@field finding_evidence PideBlastRadiusFindingEvidence[]
+
 ---@class PideReviewRun
 ---@field review_run_id string
 ---@field ws_id string
 ---@field thread_id string
+---@field target_thread_id string|nil
 ---@field run_id string|nil
 ---@field requirement PideReviewRequirement|nil
 ---@field scope PideReviewRunScope
+---@field base_ref string|nil
+---@field head_ref string|nil
+---@field head_sha string|nil
+---@field snapshot_sha string|nil
 ---@field axes PideReviewAxes
 ---@field baseline PideReviewBaseline|nil
+---@field parent_review_run_id string|nil
+---@field incremental boolean|nil
+---@field blast_radius PideBlastRadius|nil
+---@field rework_route "follow_up"|"subagent"|nil
+---@field rework_thread_id string|nil
+---@field rework_run_id string|nil
+---@field rework_finding_ids string[]|nil
 ---@field status "running"|"completed"|"failed"|"cancelled"
 ---@field created_at integer
 ---@field updated_at integer
@@ -299,6 +330,112 @@ function M.validate_dispatch(dispatch, fallback_ts)
     nil
 end
 
+---@param value any
+---@return string[]|nil, string|nil
+function M.validate_string_list(value)
+  value = M.nil_if_json_null(value)
+  if value == nil then
+    return nil, nil
+  end
+  if type(value) ~= "table" or not vim.islist(value) then
+    return nil, "expected a list of strings"
+  end
+  local out = {}
+  local seen = {}
+  for _, item in ipairs(value) do
+    local s = M.trim_non_empty(item)
+    if not s then
+      return nil, "list entries must be non-empty strings"
+    end
+    if not seen[s] then
+      seen[s] = true
+      table.insert(out, s)
+    end
+  end
+  return out, nil
+end
+
+---@param br any
+---@return PideBlastRadius|nil, string|nil
+function M.validate_blast_radius(br)
+  br = M.nil_if_json_null(br)
+  if br == nil then
+    return nil, nil
+  end
+  if type(br) ~= "table" then
+    return nil, "blast_radius must be a table"
+  end
+
+  local changed_files = {}
+  local raw_files = M.nil_if_json_null(br.changed_files)
+  if raw_files ~= nil then
+    if type(raw_files) ~= "table" or not vim.islist(raw_files) then
+      return nil, "blast_radius.changed_files must be a list"
+    end
+    for _, f in ipairs(raw_files) do
+      local path = M.trim_non_empty(f)
+      if path then
+        table.insert(changed_files, (path:gsub("\\", "/")))
+      end
+    end
+  end
+
+  local grep_hits = {}
+  local raw_hits = M.nil_if_json_null(br.grep_hits)
+  if raw_hits ~= nil then
+    if type(raw_hits) ~= "table" or not vim.islist(raw_hits) then
+      return nil, "blast_radius.grep_hits must be a list"
+    end
+    for _, hit in ipairs(raw_hits) do
+      if type(hit) == "table" then
+        local term = M.trim_non_empty(hit.term)
+        local path = M.trim_non_empty(hit.path)
+        local line = tonumber(M.nil_if_json_null(hit.line))
+        if term and path and line and line >= 1 then
+          table.insert(grep_hits, {
+            term = term,
+            path = path:gsub("\\", "/"),
+            line = math.floor(line),
+            text = type(M.nil_if_json_null(hit.text)) == "string" and hit.text or "",
+          })
+        end
+      end
+    end
+  end
+
+  local finding_evidence = {}
+  local raw_ev = M.nil_if_json_null(br.finding_evidence)
+  if raw_ev ~= nil then
+    if type(raw_ev) ~= "table" or not vim.islist(raw_ev) then
+      return nil, "blast_radius.finding_evidence must be a list"
+    end
+    for _, item in ipairs(raw_ev) do
+      if type(item) == "table" then
+        local path = M.trim_non_empty(item.path)
+        local ls = math.max(1, math.floor(tonumber(M.nil_if_json_null(item.line_start)) or 1))
+        local le = math.max(ls, math.floor(tonumber(M.nil_if_json_null(item.line_end)) or ls))
+        local ev = M.nil_if_json_null(item.evidence)
+        if path then
+          table.insert(finding_evidence, {
+            finding_id = M.trim_non_empty(item.finding_id),
+            path = path:gsub("\\", "/"),
+            line_start = ls,
+            line_end = le,
+            evidence = type(ev) == "table" and vim.deepcopy(ev) or ev,
+          })
+        end
+      end
+    end
+  end
+
+  return {
+    changed_files = changed_files,
+    grep_hits = grep_hits,
+    finding_evidence = finding_evidence,
+  },
+    nil
+end
+
 ---@param ws_id string
 ---@return PideReviewRunStore
 function M.ensure_ws_store(ws_id)
@@ -448,20 +585,40 @@ local function normalize_restored_run(ws, id, raw)
     end
   end
   local created_at = math.floor(tonumber(raw.created_at) or 0)
+  local scope = {
+    kind = M.VALID_SCOPE_KINDS[scope_raw.kind] and scope_raw.kind or "uncommitted",
+    base_ref = M.trim_non_empty(scope_raw.base_ref) or "",
+    head_ref = M.trim_non_empty(scope_raw.head_ref),
+    head_snapshot = M.trim_non_empty(scope_raw.head_snapshot),
+  }
+  local blast_radius = M.validate_blast_radius(raw.blast_radius)
+  local rework_finding_ids = M.validate_string_list(raw.rework_finding_ids)
+  if rework_finding_ids and #rework_finding_ids == 0 then
+    rework_finding_ids = nil
+  end
+  local snapshot_sha = M.trim_non_empty(raw.snapshot_sha) or scope.head_snapshot
+  local head_sha = M.trim_non_empty(raw.head_sha) or scope.head_ref
   return {
     review_run_id = id,
     ws_id = ws.id,
     thread_id = M.trim_non_empty(raw.thread_id) or "",
+    target_thread_id = M.trim_non_empty(raw.target_thread_id),
     run_id = M.trim_non_empty(raw.run_id),
     requirement = requirement,
-    scope = {
-      kind = M.VALID_SCOPE_KINDS[scope_raw.kind] and scope_raw.kind or "uncommitted",
-      base_ref = M.trim_non_empty(scope_raw.base_ref) or "",
-      head_ref = M.trim_non_empty(scope_raw.head_ref),
-      head_snapshot = M.trim_non_empty(scope_raw.head_snapshot),
-    },
+    scope = scope,
+    base_ref = M.trim_non_empty(raw.base_ref) or (scope.base_ref ~= "" and scope.base_ref or nil),
+    head_ref = M.trim_non_empty(raw.head_ref) or scope.head_ref,
+    head_sha = head_sha,
+    snapshot_sha = snapshot_sha,
     axes = { standards = axes_raw.standards ~= false, spec = axes_raw.spec ~= false },
     baseline = baseline,
+    parent_review_run_id = M.trim_non_empty(raw.parent_review_run_id),
+    incremental = raw.incremental == true or nil,
+    blast_radius = blast_radius,
+    rework_route = M.VALID_REWORK_ROUTES[raw.rework_route] and raw.rework_route or nil,
+    rework_thread_id = M.trim_non_empty(raw.rework_thread_id),
+    rework_run_id = M.trim_non_empty(raw.rework_run_id),
+    rework_finding_ids = rework_finding_ids,
     status = M.VALID_RUN_STATUSES[raw.status] and raw.status or "failed",
     created_at = created_at,
     updated_at = math.floor(tonumber(raw.updated_at) or created_at),

@@ -1,6 +1,7 @@
 --- `:PideReview` Diff controller, ReviewRun/Finding facade, and Comment Dock integration.
 local comments = require("pide.comments")
 local review_diff = require("pide.review.diff")
+local review_fix_loop = require("pide.review.fix_loop")
 local review_refs = require("pide.review.refs")
 local review_reviewer = require("pide.review.reviewer")
 local review_run = require("pide.review.run")
@@ -62,6 +63,14 @@ M.parse_reviewer_output = review_reviewer.parse_output
 M.land_findings = review_reviewer.land_findings
 M.start_reviewer_run = review_reviewer.start_reviewer_run
 M.get_reviewer_result = review_reviewer.get_result
+
+M.STEER_FORBIDDEN_ERROR = review_fix_loop.STEER_FORBIDDEN_ERROR
+M.decide_rework_route = review_fix_loop.decide_rework_route
+M.route_rework = review_fix_loop.route_rework
+M.compute_incremental_scope = review_fix_loop.compute_incremental_scope
+M.compute_blast_radius = review_fix_loop.compute_blast_radius
+M.format_incremental_context = review_fix_loop.format_incremental_context
+M.start_incremental_rereview = review_fix_loop.start_incremental_rereview
 
 local function has_visible_review()
   for _, session in pairs(active_reviews) do

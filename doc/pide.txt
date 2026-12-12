@@ -78,7 +78,11 @@ COMMANDS                                                      *pide-commands*
     single-column `Base ⇄ Modified` layout below 78 columns. Reviewer runs
     (`require("pide.review").start_reviewer_run(...)`) evaluate both Standards
     and Spec axes in one pass and land evidence-backed findings as pending
-    `[C-<id>]` comments ready for follow-up or resolution.
+    `[C-<id>]` comments ready for follow-up or resolution. Open findings can
+    be routed back as Follow-up messages or a new subagent Thread
+    (`require("pide.review").route_rework(...)`) and verified via incremental
+    re-review (`require("pide.review").start_incremental_rereview(...)`) over
+    committed or uncommitted fixes.
 
 :PideReviewScope                                           *:PideReviewScope*
     Open the floating review scope picker for the active Workspace (also

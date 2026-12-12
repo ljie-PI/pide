@@ -9,7 +9,7 @@ A native agentic IDE inside Neovim 0.12+, powered by `pi --mode rpc`.
 - **Workspaces**: Open a Git repository as a Workspace or spin up isolated Managed Workspaces (`git worktree`), each in its own `:tcd`-isolated Tabpage (`gt` / `gT`).
 - **Dual-Buffer Threads**: Read-only Markdown transcript stacked above an editable composer, sharing a flat per-workspace tabline with your code buffers.
 - **Anchored Code, Diff & Plan Comments**: Attach multi-turn `[C-<id>]` comments to files, diff hunks, or generated `.pide/plans/` Markdown docs, batch-send them to a Thread, and track replies, resolution, and shifted lines as content changes.
-- **Diff Review (`:PideReview`, `:PideReviewScope`)**: Side-by-side or single-column diff review (adapts automatically to window width) for uncommitted changes, branches, commits, merge-bases, or explicit ref ranges, with integrated comment anchoring and single-run Standards + Spec reviewer findings landed directly as `[C-<id>]` comments.
+- **Diff Review (`:PideReview`, `:PideReviewScope`)**: Side-by-side or single-column diff review (adapts automatically to window width) for uncommitted changes, branches, commits, merge-bases, or explicit ref ranges, with integrated comment anchoring, single-run Standards + Spec reviewer findings landed directly as `[C-<id>]` comments, Follow-up/subagent rework routing, and incremental re-review across committed or uncommitted fixes.
 - **Fork & Merge**: Fork a Thread from its current or any historical node into an independent session, inspect lineage in the Thread Tree (`<leader>at`), or merge multiple Threads, branches, or cutoff points into a new Thread (`<leader>am`).
 
 ## Requirements
