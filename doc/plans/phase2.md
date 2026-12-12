@@ -201,7 +201,7 @@
 | subagents | `init.lua` / `autonomy.lua` / `detect.lua` / `provider.lua` / `native.lua` / `workspace_select.lua` / `budget.lua` / `limits.lua` / `runs.lua` / `registry.lua` | 门面、非交互子代理自治策略与 `extension_ui_request` 分类/风险评估/自动应答、`pi-subagents` 三层检测与外部委派工具识别、provider 契约、native 实现、workspace 选择与 worktree 隔离、预算监管、D8 硬限制与并发 FIFO 排队、run 持久化与对账、活跃 run 注册表 |
 | background | `init.lua` / `runner.lua` / `registry.lua` / `log.lua` | 门面、进程启停、任务注册与只读查询、有界日志 |
 | thread | `attachments.lua` / `run_binding.lua` / `pi_subagents.lua` / `adopt.lua` / `ui_requests.lua` / `system_delivery.lua` / `usage.lua` / `plan.lua` / `plan_doc.lua` / `plan_steps.lua` / `plan_patch.lua` / `commit.lua` | 图片附件 MIME 校验、base64 编码、Pi `images[]` 载荷构造与模型能力校验；`run_id ↔ thread_id ↔ client` 双向绑定表与单写入方命令门控、`pi-subagents` 线程侧观测/client 探测与离线状态汇总、run ⇄ 子 thread adopt、`extension_ui_request` 线程侧通知/对话分发与 `respond_ui` 应答处理（`runtime.lua` 仅保留单行调用钩子）、`queue.system` 信封构造/折叠/消费确认与崩溃对账（`queue.lua` 负责 lane 读写、去重、队列隔离与 `resync_client`；`runtime.lua` 仅保留薄生命周期钩子）、`get_session_stats` 用量归一化与按需刷新、plan 模型与校验、plan doc Markdown 生成/原子写入与修订历史追踪、步骤执行记录与 Nudge 状态分流、结构化 patch 应用与 CAS、分步提交归属证明 |
-| comments | `fanout.lua` | 跨 workspace fan-out 三方映射、路径归一化、未提交隔离策略与审查闭环纯语义模块（经 `require("pide.comments").fanout` 暴露） |
+| comments | `fanout.lua` / `subagent.lua` | 跨 workspace fan-out 三方映射、路径归一化、未提交隔离策略与审查闭环纯语义模块（经 `require("pide.comments").fanout` 暴露）；评论批次合并/逐条 fan-out 子代理派发、`run_result` 回复回写与跨 workspace 跳转（B2-7b） |
 | review | `refs.lua` / `snapshot.lua` / `run_store.lua` / `run.lua` / `scope_ui.lua` / `subagent.lua` / `reviewer.lua` | ref↔ref diff 与 blob 只读 buffer、临时 `GIT_INDEX_FILE` 快照提交、`reviews.json` 持久化与 schema 校验、ReviewRun / Finding 生命周期与派发追溯、范围参数解析与选择浮窗、review finding 子代理任务包与派发入口、单 run Standards+Spec reviewer 编排 / 结构化输出解析 / finding 落评论与 blast radius（B2-8/B2-9，避免 `review/init.lua` 与 `run.lua` 过重） |
 | merge | `lineage.lua` / `sources.lua` / `execute.lua` / `wizard_sources.lua` / `wizard_compare.lua` / `handoff.lua` | session JSONL 谱系解析、`MergeSourceRef` 与谱系分组、Common-prefix 物理 fork 落地与结构化 `merge_record` 构建、向导第 1 步来源/分支/截断/附件选择、第 2/3 步 Comparison First 与冲突提取、Managed worktree 上下文交接与 side workspace 请求解析/fail-closed 授权 |
 | pr | `init.lua` / `preflight.lua` / `body.lua` / `preview.lua` / `gh.lua` | PR 编排；rank 50 封闭域，门面 `pide.pr`（见 D28） |
@@ -777,7 +777,7 @@ merge.request_side_workspace(opts, cb)           -- fail-closed 授权弹窗（�
 
 ### B0-3 跨 Workspace fan-out 语义
 
-纯语义模块位于 `lua/pide/comments/fanout.lua`，经 `require("pide.comments").fanout` 暴露。**交付边界**：B0-3 交付跨 workspace 语义契约与纯映射/隔离策略/审查闭环 API（不改写 `comments/state.lua`、`comments/dispatch.lua` 或 `comments/dock.lua`）；B2-7b（`#160`）负责将该 API 接到实时 `comments/dispatch.lua`（跨 workspace 目标解析、隔离策略判定、闭环元数据落盘）与 `comments/dock.lua`（状态错位提示、`<CR>` 执行 worktree 跳转与回退、`t` 子 thread 跳转）。
+纯语义模块位于 `lua/pide/comments/fanout.lua`，经 `require("pide.comments").fanout` 暴露。**交付边界**：B0-3 交付跨 workspace 语义契约与纯映射/隔离策略/审查闭环 API（不改写 `comments/state.lua`、`comments/dispatch.lua` 或 `comments/dock.lua`）；B2-7b（`#160`）负责将该 API 接到实时 `comments/subagent.lua`（跨 workspace 目标解析、隔离策略判定、闭环元数据落盘）与 `comments/dock.lua`（状态错位提示、`<CR>` 执行 worktree 跳转与回退、`t` 子 thread 跳转）。
 
 #### 1. 三方 Workspace 关系语义表
 

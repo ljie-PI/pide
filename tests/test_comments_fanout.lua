@@ -1,4 +1,13 @@
+local tests_dir = vim.fn.fnamemodify(debug.getinfo(1, "S").source:gsub("^@", ""), ":p:h")
+local helpers = dofile(tests_dir .. "/helpers.lua")
 local comments = require("pide.comments")
+local subagents = require("pide.subagents")
+local thread = require("pide.thread")
+local ui = require("pide.ui")
+local util = require("pide.util")
+local workspace = require("pide.workspace")
+
+local wait_for = helpers.wait_for
 
 local SHA_A = "1111111111111111111111111111111111111111"
 local SHA_B = "2222222222222222222222222222222222222222"
@@ -527,6 +536,631 @@ test("build_review_closure omits child thread hint when child_thread_id is nil",
   assert(unavail.notice ~= nil and unavail.notice.code == "execution_workspace_unavailable")
   assert(unavail.notice.hint:find("press `t`", 1, true) == nil)
 end)
+
+test(
+  "dispatch_subagent combined mode uses ui.open_subagent_create and writes back all comments",
+  function()
+    helpers.with_workspace({
+      prefix = "fanout-combined",
+      reply_rules = {
+        rules = {
+          {
+            contains = "[C-1]",
+            reply = "[C-1] Combined fix for app.lua.\n[C-2] Combined fix for helper.lua.",
+          },
+        },
+      },
+    }, function(ctx)
+      local ws = ctx.ws
+      local wt_base = ctx.run_dir .. "/worktrees"
+      vim.fn.mkdir(wt_base, "p")
+
+      local parent = assert(thread.create({ ws_id = ws.id, title = "CombinedParent" }))
+      local c1 = assert(comments.create_comment({
+        ws_id = ws.id,
+        file = "app.lua",
+        start_line = 2,
+        end_line = 2,
+        text = "Rename b in app.lua",
+      }))
+      local c2 = assert(comments.create_comment({
+        ws_id = ws.id,
+        file = "helper.lua",
+        start_line = 3,
+        end_line = 3,
+        text = "Guard nil x in helper.lua",
+      }))
+
+      local form, form_err = comments.dispatch_subagent(ws.id, { c1.id, c2.id }, {
+        mode = "combined",
+        interactive = true,
+        parent_thread_id = parent.id,
+        worktree_base = wt_base,
+        silent = true,
+      })
+      assert(form ~= nil and form_err == nil, tostring(form_err))
+      assert(form.is_open(), "combined dispatch must open unified subagent_create float")
+      assert(form.get_state().dispatch_mode == "combined")
+      assert(#form.get_state().comment_ids == 2)
+
+      local res, submit_err = form.submit()
+      assert(res ~= nil and submit_err == nil, tostring(submit_err))
+      assert(not form.is_open())
+      assert(res.mode == "combined")
+      assert(#res.runs == 1 and #res.threads == 1)
+      assert(res.thread.origin == "subagent")
+      assert(res.thread.run_id == res.run.run_id)
+      assert(res.thread.parent_id == parent.id)
+      assert(res.run.execution_workspace_id ~= ws.id)
+
+      wait_for(function()
+        return c1.confirmation == "pending" and c2.confirmation == "pending"
+      end, 8000, "waiting for combined subagent write-back")
+
+      assert(#c1.messages == 2 and c1.messages[2].role == "agent")
+      assert(c1.messages[2].text == "Combined fix for app.lua.")
+      assert(c1.messages[2].run_id == res.run.run_id)
+      assert(c1.messages[2].child_thread_id == res.thread.id)
+      assert(c1.messages[2].execution_workspace_id == res.run.execution_workspace_id)
+      assert(type(c1.messages[2].execution_workspace_root) == "string")
+
+      assert(#c2.messages == 2 and c2.messages[2].role == "agent")
+      assert(c2.messages[2].text == "Combined fix for helper.lua.")
+      assert(c2.messages[2].run_id == res.run.run_id)
+      assert(c2.messages[2].child_thread_id == res.thread.id)
+
+      assert(type(c1.review_closure) == "table" and c1.review_closure.cross_workspace == true)
+      assert(c1.review_closure.execution_workspace_id == res.run.execution_workspace_id)
+      assert(c1.review_closure.child_thread_id == res.thread.id)
+      assert(c1.review_closure.run_id == res.run.run_id)
+      assert(c2.review_closure.execution_workspace_id == res.run.execution_workspace_id)
+
+      local saved = assert(ws.store:read_json("comments.json", {}))
+      assert(#(saved.comments or {}) == 2)
+      assert(saved.comments[1].review_closure.run_id == res.run.run_id)
+      assert(saved.comments[2].review_closure.child_thread_id == res.thread.id)
+
+      comments.reset()
+      local restored, rest_err = comments.restore_workspace(ws)
+      assert(#restored == 2 and rest_err == nil, tostring(rest_err))
+      local rc1 = assert(comments.get(c1.id, ws.id))
+      assert(type(rc1.review_closure) == "table" and rc1.review_closure.cross_workspace == true)
+      assert(rc1.review_closure.execution_workspace_id == res.run.execution_workspace_id)
+      assert(rc1.review_closure.child_thread_id == res.thread.id)
+      assert(rc1.messages[2].run_id == res.run.run_id)
+      assert(rc1.messages[2].execution_workspace_id == res.run.execution_workspace_id)
+    end)
+  end
+)
+
+test(
+  "dispatch_subagent fanout mode spawns per-comment child threads with isolated write-back",
+  function()
+    helpers.with_workspace({
+      prefix = "fanout-split",
+      reply_rules = {
+        rules = {
+          {
+            contains = "FANOUT_ALPHA",
+            reply = "[C-1] Isolated reply alpha.\n[C-2] Cross-talk must be ignored.",
+          },
+          {
+            contains = "FANOUT_BETA",
+            reply = "[C-2] Isolated reply beta.\n[C-1] Cross-talk must be ignored.",
+          },
+        },
+      },
+    }, function(ctx)
+      local ws = ctx.ws
+      local wt_base = ctx.run_dir .. "/worktrees"
+      vim.fn.mkdir(wt_base, "p")
+
+      local parent = assert(thread.create({ ws_id = ws.id, title = "FanoutParent" }))
+      local c1 = assert(comments.create_comment({
+        ws_id = ws.id,
+        file = "app.lua",
+        start_line = 2,
+        end_line = 2,
+        text = "FANOUT_ALPHA fix app",
+      }))
+      local c2 = assert(comments.create_comment({
+        ws_id = ws.id,
+        file = "helper.lua",
+        start_line = 3,
+        end_line = 3,
+        text = "FANOUT_BETA fix helper",
+      }))
+
+      local res, err = comments.dispatch_subagent(ws.id, { c1.id, c2.id }, {
+        mode = "fanout",
+        parent_thread_id = parent.id,
+        worktree_base = wt_base,
+        silent = true,
+      })
+      assert(res ~= nil and err == nil, tostring(err))
+      assert(res.mode == "fanout")
+      assert(#res.runs == 2 and #res.threads == 2)
+      assert(res.runs[1].run_id ~= res.runs[2].run_id)
+      assert(res.threads[1].id ~= res.threads[2].id)
+      assert(res.runs[1].execution_workspace_id ~= res.runs[2].execution_workspace_id)
+      assert(res.runs[1].execution_workspace_id ~= ws.id)
+      assert(res.runs[2].execution_workspace_id ~= ws.id)
+
+      wait_for(function()
+        return c1.confirmation == "pending" and c2.confirmation == "pending"
+      end, 8000, "waiting for fan-out subagent replies")
+
+      assert(#c1.messages == 2 and c1.messages[2].text == "Isolated reply alpha.")
+      assert(#c2.messages == 2 and c2.messages[2].text == "Isolated reply beta.")
+      assert(c1.review_closure.run_id == res.runs[1].run_id)
+      assert(c1.review_closure.child_thread_id == res.threads[1].id)
+      assert(c1.review_closure.execution_workspace_id == res.runs[1].execution_workspace_id)
+      assert(c2.review_closure.run_id == res.runs[2].run_id)
+      assert(c2.review_closure.child_thread_id == res.threads[2].id)
+      assert(c2.review_closure.execution_workspace_id == res.runs[2].execution_workspace_id)
+      assert(c1.target_thread_id == res.threads[1].id and c2.target_thread_id == res.threads[2].id)
+    end)
+  end
+)
+
+test(
+  "dispatch_subagent maps cross-workspace comments and preserves execution_range after post-edit",
+  function()
+    helpers.with_workspace({
+      prefix = "fanout-b03-map",
+      reply_rules = {
+        rules = {
+          {
+            contains = "MAP_SHIFTED",
+            delay_ms = 200,
+            reply = "[C-1] Relocated cross-workspace edit complete.",
+          },
+        },
+      },
+    }, function(ctx)
+      local ws = ctx.ws
+      local wt_base = ctx.run_dir .. "/worktrees"
+      vim.fn.mkdir(wt_base, "p")
+
+      local ws_exec = assert(workspace.create_managed({
+        source_root = ws.root,
+        name = "wt-shifted",
+        branch = "feat/wt-shifted",
+        worktree_base = wt_base,
+        silent = true,
+      }))
+      vim.fn.writefile({
+        "-- header 1",
+        "-- header 2",
+        "local a = 1",
+        "local b = 2",
+        "local c = 3",
+        "return a + b + c",
+      }, ws_exec.root .. "/app.lua")
+      helpers.git(ws_exec.root, "add", "app.lua")
+      helpers.git(ws_exec.root, "commit", "-m", "shift lines")
+
+      local c1 = assert(comments.create_comment({
+        ws_id = ws.id,
+        file = "app.lua",
+        start_line = 2,
+        end_line = 2,
+        base_ref = "HEAD",
+        text = "MAP_SHIFTED rename b",
+      }))
+
+      local other_repo = helpers.make_git_repo(ctx.run_dir, "other-project")
+      local ws_other = assert(workspace.open_default(other_repo, { silent = true }))
+      assert(workspace.switch(ws.id))
+
+      local bad_proj, bad_proj_err = comments.dispatch_subagent(ws.id, { c1.id }, {
+        mode = "combined",
+        execution_workspace_id = ws_other.id,
+        notify = false,
+      })
+      assert(bad_proj == nil and bad_proj_err == "cross_project_workspace")
+
+      local res_map, map_err = comments.dispatch_subagent(ws.id, { c1.id }, {
+        mode = "combined",
+        execution_workspace_id = ws_exec.id,
+        silent = true,
+      })
+      assert(res_map ~= nil and map_err == nil, tostring(map_err))
+      assert(res_map.mappings[c1.id].relative_path == "app.lua")
+      assert(res_map.mappings[c1.id].anchor == "moved")
+      assert(res_map.mappings[c1.id].range.start_line == 4)
+      assert(res_map.mappings[c1.id].base_ref == c1.base_ref)
+      assert(
+        res_map.task_package.comment_block:find("app.lua:L4", 1, true) ~= nil,
+        "subagent prompt must use B0-3 relocated line range"
+      )
+      assert(
+        c1.review_closure == nil,
+        "review_closure must not be persisted prematurely before reply write-back"
+      )
+
+      -- Simulate the subagent editing the quoted line in the execution worktree before finishing.
+      vim.fn.writefile({
+        "-- header 1",
+        "-- header 2",
+        "local a = 1",
+        "local count = 2",
+        "local c = 3",
+        "return a + count + c",
+      }, ws_exec.root .. "/app.lua")
+
+      wait_for(function()
+        return c1.confirmation == "pending"
+      end, 8000, "waiting for shifted cross-workspace reply")
+      assert(c1.review_closure.anchor == "outdated")
+      assert(
+        c1.review_closure.execution_range.start_line == 4,
+        "outdated post-edit re-mapping must preserve pre-edit mapped execution_range"
+      )
+      assert(c1.review_closure.base_ref == c1.base_ref)
+
+      local closure = assert(comments.get_review_closure(ws.id, c1.id))
+      assert(
+        closure.jump_targets.execution_file.line == 4,
+        "get_review_closure must preserve execution_range when post-edit anchor is outdated"
+      )
+
+      -- Follow-up re-dispatch clears stale review_closure until the new reply lands.
+      assert(comments.set_follow_up(c1.id, "MAP_SHIFTED follow-up", ws.id))
+      assert(comments.dispatch_subagent(ws.id, { c1.id }, {
+        mode = "combined",
+        execution_workspace_id = ws_exec.id,
+        silent = true,
+        notify = false,
+      }))
+      assert(
+        c1.review_closure == nil,
+        "follow-up subagent re-dispatch must clear stale review_closure until reply lands"
+      )
+      wait_for(function()
+        return c1.confirmation == "pending" and type(c1.review_closure) == "table"
+      end, 8000, "waiting for follow-up subagent reply")
+
+      -- Default worktree mode (base_ref = nil) runs pre-spawn cross-workspace checks against HEAD.
+      local head_sha = assert(workspace.resolve_base_ref(ws.root, "HEAD"))
+      local c_base = assert(comments.create_comment({
+        ws_id = ws.id,
+        file = "app.lua",
+        source_type = "diff",
+        side = "base",
+        base_ref = workspace.EMPTY_TREE_SHA,
+        start_line = 2,
+        end_line = 2,
+        text = "Unreadable base_ref in default worktree mode",
+      }))
+      local c_head = assert(comments.create_comment({
+        ws_id = ws.id,
+        file = "app.lua",
+        source_type = "diff",
+        side = "modified",
+        start_line = 2,
+        end_line = 2,
+        text = "Symbolic HEAD fallback in default worktree mode",
+      }))
+      c_head.base_ref = "HEAD"
+      local pre_form, pre_err = comments.dispatch_subagent(ws.id, { c_base.id, c_head.id }, {
+        mode = "combined",
+        interactive = true,
+        notify = false,
+      })
+      assert(pre_form ~= nil and pre_err == nil, tostring(pre_err))
+      local pre_block = pre_form.get_state().comment_block or ""
+      assert(
+        pre_block:find("Anchor: outdated (!outdated)", 1, true) ~= nil,
+        "default worktree pre-spawn must mark unreadable base_ref outdated via cat-file"
+      )
+      assert(
+        pre_block:find("base_ref: " .. head_sha, 1, true) ~= nil,
+        "default worktree pre-spawn must resolve HEAD into virtual_exec.base_ref"
+      )
+      pre_form.close({ restore_focus = true })
+    end)
+  end
+)
+
+test(
+  "dispatch_subagent downgrades uncommitted worktree isolation and fails closed on git status",
+  function()
+    helpers.with_workspace({
+      prefix = "fanout-b03-iso",
+      reply_rules = {
+        rules = {
+          {
+            contains = "DIRTY_DOWNGRADE",
+            reply = "[C-1] Handled in downgraded current workspace.",
+          },
+        },
+      },
+    }, function(ctx)
+      local ws = ctx.ws
+      local wt_base = ctx.run_dir .. "/worktrees"
+      vim.fn.mkdir(wt_base, "p")
+
+      vim.fn.writefile({
+        "local M = {}",
+        "function M.double(x)",
+        "  return x * 3 -- uncommitted edit",
+        "end",
+        "return M",
+      }, ws.root .. "/helper.lua")
+
+      local c1 = assert(comments.create_comment({
+        ws_id = ws.id,
+        file = "helper.lua",
+        start_line = 3,
+        end_line = 3,
+        text = "DIRTY_DOWNGRADE review uncommitted helper",
+      }))
+
+      local orig_run_git = util.run_git
+      util.run_git = function(root, args, opts)
+        if type(args) == "table" and vim.tbl_contains(args, "status") then
+          return nil, "fatal: not a git repository"
+        end
+        return orig_run_git(root, args, opts)
+      end
+      local ok_fail, fail_err = pcall(function()
+        local res_fail, git_err = comments.dispatch_subagent(ws.id, { c1.id }, {
+          mode = "combined",
+          workspace = { mode = "worktree" },
+          worktree_base = wt_base,
+          notify = false,
+        })
+        assert(res_fail == nil, "git status failure must fail closed")
+        assert(type(git_err) == "string" and git_err:find("git status failed", 1, true) ~= nil)
+      end)
+      util.run_git = orig_run_git
+      assert(ok_fail, tostring(fail_err))
+
+      local res_down, down_err = comments.dispatch_subagent(ws.id, { c1.id }, {
+        mode = "combined",
+        workspace = { mode = "worktree" },
+        worktree_base = wt_base,
+        silent = true,
+      })
+      assert(res_down ~= nil and down_err == nil, tostring(down_err))
+      assert(res_down.isolation.decision == "disable_isolation")
+      assert(res_down.isolation.reason_code == "uncommitted_changes")
+      assert(res_down.run.execution_workspace_id == ws.id)
+
+      wait_for(function()
+        return c1.confirmation == "pending"
+      end, 8000, "waiting for downgraded current-workspace reply")
+      assert(c1.review_closure.cross_workspace == false)
+    end)
+  end
+)
+
+test("dispatch_subagent blocks read-only dispatch and reply write-back", function()
+  helpers.with_workspace({
+    prefix = "fanout-b03-ro",
+    reply_rules = {
+      rules = {
+        {
+          contains = "RO_WRITEBACK",
+          delay_ms = 250,
+          reply = "[C-1] Must not persist to read-only source workspace.",
+        },
+      },
+    },
+  }, function(ctx)
+    local ws = ctx.ws
+
+    local c1 = assert(comments.create_comment({
+      ws_id = ws.id,
+      file = "app.lua",
+      start_line = 3,
+      end_line = 3,
+      text = "RO_WRITEBACK guard reply persistence",
+    }))
+    local res_ro = assert(comments.dispatch_subagent(ws.id, { c1.id }, {
+      mode = "combined",
+      workspace = { mode = "current" },
+      silent = true,
+      notify = false,
+    }))
+    assert(c1.review_closure == nil, "review_closure must remain nil until write-back")
+
+    local orig_ro = workspace.is_read_only
+    workspace.is_read_only = function(target_ws)
+      if target_ws and target_ws.id == ws.id then
+        return true
+      end
+      return orig_ro(target_ws)
+    end
+    local ro_ok, ro_err = pcall(function()
+      local blocked, blk_err = comments.dispatch_subagent(ws.id, { c1.id }, {
+        mode = "combined",
+        notify = false,
+      })
+      assert(blocked == nil and blk_err == "read_only")
+
+      wait_for(function()
+        local r = subagents.get(res_ro.run.run_id)
+        return r ~= nil and r.status == "completed"
+      end, 8000, "waiting for read-only write-back run to finish")
+      assert(#c1.messages == 1 and c1.confirmation == nil, "read-only source must block reply")
+      assert(c1.review_closure == nil, "blocked write-back must not leave review_closure")
+    end)
+    workspace.is_read_only = orig_ro
+    assert(ro_ok, tostring(ro_err))
+  end)
+end)
+
+test("rollback_dispatch clears review_closure when prev_review_closure is nil", function()
+  helpers.with_workspace({
+    prefix = "fanout-b03-rollback",
+  }, function(ctx)
+    local ws = ctx.ws
+
+    local c1 = assert(comments.create_comment({
+      ws_id = ws.id,
+      file = "app.lua",
+      start_line = 3,
+      end_line = 3,
+      text = "Initial comment",
+    }))
+    assert(comments.mark_sent(c1.id, { ws_id = ws.id, await_reply = true }, ws.id))
+    assert(comments.record_agent_reply(c1.id, {
+      text = "Round 1 reply",
+      turn_ref = "t1",
+      review_closure = {
+        execution_workspace_id = ws.id,
+        execution_file = "app.lua",
+        execution_range = { start_line = 3, end_line = 3 },
+        cross_workspace = false,
+      },
+    }, ws.id))
+    assert(type(c1.review_closure) == "table")
+    assert(comments.set_follow_up(c1.id, "Follow-up prompt", ws.id))
+    assert(comments.mark_sent(c1.id, { ws_id = ws.id, await_reply = true }, ws.id))
+    assert(comments.rollback_dispatch({
+      id = c1.id,
+      ws_id = ws.id,
+      mode = "follow_up",
+      prev_text = "Follow-up prompt",
+      prev_confirmation = "pending",
+      prev_review_closure = nil,
+    }))
+    assert(
+      c1.review_closure == nil,
+      "follow_up rollback must clear review_closure when prev is nil"
+    )
+  end)
+end)
+
+test("write-back notifies user and jumps to execution worktree and child thread", function()
+  helpers.with_workspace({
+    prefix = "fanout-jump",
+    reply_rules = {
+      rules = {
+        {
+          contains = "JUMP_VERIFY",
+          reply = "[C-1] Updated line 2 in isolated worktree.",
+        },
+      },
+    },
+  }, function(ctx)
+    local ws = ctx.ws
+    local wt_base = ctx.run_dir .. "/worktrees"
+    vim.fn.mkdir(wt_base, "p")
+
+    local c1 = assert(comments.create_comment({
+      ws_id = ws.id,
+      file = "app.lua",
+      start_line = 2,
+      end_line = 2,
+      text = "JUMP_VERIFY rename b",
+    }))
+
+    local notices = {}
+    local orig_notify = vim.notify
+    vim.notify = function(msg, level)
+      table.insert(notices, { msg = tostring(msg), level = level })
+    end
+
+    local ok_run, run_err = pcall(function()
+      local res, err = comments.dispatch_subagent(ws.id, { c1.id }, {
+        mode = "combined",
+        worktree_base = wt_base,
+        silent = true,
+      })
+      assert(res ~= nil and err == nil, tostring(err))
+
+      wait_for(function()
+        return c1.confirmation == "pending" and #c1.messages == 2
+      end, 8000, "waiting for jump verification reply")
+
+      local found_notice = false
+      for _, n in ipairs(notices) do
+        if n.msg:find("C-1", 1, true) and n.msg:find("worktree", 1, true) then
+          found_notice = true
+          break
+        end
+      end
+      assert(found_notice, "write-back must notify user with cross-workspace worktree hint")
+
+      local closure = assert(comments.get_review_closure(ws.id, c1.id))
+      assert(closure.cross_workspace == true)
+      assert(closure.primary_jump == "execution_file")
+      assert(closure.jump_targets.child_thread.thread_id == res.thread.id)
+
+      local exec_jump, exec_err = comments.jump_to_execution_worktree(ws.id, c1.id)
+      assert(exec_jump ~= nil and exec_err == nil, tostring(exec_err))
+      assert(exec_jump.target == "execution_file" and exec_jump.fallback == false)
+      assert(workspace.current().id == res.run.execution_workspace_id)
+      assert(vim.api.nvim_buf_get_name(exec_jump.buf):find("app%.lua$"))
+      assert(vim.api.nvim_win_get_cursor(exec_jump.win)[1] == 2)
+
+      assert(workspace.switch(ws.id))
+      local th_jump, th_err = comments.jump_to_subagent_thread(ws.id, c1.id)
+      assert(th_jump ~= nil and th_err == nil, tostring(th_err))
+      assert(th_jump.thread_id == res.thread.id)
+      assert(ui.active_thread_id() == res.thread.id)
+      assert(workspace.current().id == res.run.execution_workspace_id)
+    end)
+
+    vim.notify = orig_notify
+    assert(ok_run, tostring(run_err))
+  end)
+end)
+
+test(
+  "archived execution worktree falls back to source file jump with unavailable notice",
+  function()
+    helpers.with_workspace({
+      prefix = "fanout-fallback",
+      reply_rules = {
+        rules = {
+          {
+            contains = "FALLBACK_VERIFY",
+            reply = "[C-1] Updated line 2 before worktree archive.",
+          },
+        },
+      },
+    }, function(ctx)
+      local ws = ctx.ws
+      local wt_base = ctx.run_dir .. "/worktrees"
+      vim.fn.mkdir(wt_base, "p")
+
+      local c1 = assert(comments.create_comment({
+        ws_id = ws.id,
+        file = "app.lua",
+        start_line = 2,
+        end_line = 2,
+        text = "FALLBACK_VERIFY rename b",
+      }))
+
+      local res, err = comments.dispatch_subagent(ws.id, { c1.id }, {
+        mode = "combined",
+        worktree_base = wt_base,
+        silent = true,
+      })
+      assert(res ~= nil and err == nil, tostring(err))
+
+      wait_for(function()
+        return c1.confirmation == "pending" and #c1.messages == 2
+      end, 8000, "waiting for fallback test reply")
+
+      assert(subagents.get(res.run.run_id).status == "completed")
+      assert(workspace.archive(res.run.execution_workspace_id, { force = true }))
+
+      local unavail_closure = assert(comments.get_review_closure(ws.id, c1.id))
+      assert(unavail_closure.primary_jump == "source_file")
+      assert(unavail_closure.notice.code == "execution_workspace_unavailable")
+
+      local fb_jump, fb_err = comments.jump_to_execution_worktree(ws.id, c1.id)
+      assert(fb_jump ~= nil and fb_err == nil, tostring(fb_err))
+      assert(fb_jump.target == "source_file" and fb_jump.fallback == true)
+      assert(fb_jump.workspace_id == ws.id)
+    end)
+  end
+)
 
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)

@@ -182,7 +182,13 @@ function M.open_view(comment_id, opts)
 
   vim.keymap.set("n", "t", function()
     local cur = comment_state.get(comment_id, ws_id)
-    local target_tid = cur and cur.target_thread_id or nil
+    local target_tid = (
+      cur
+      and type(cur.review_closure) == "table"
+      and cur.review_closure.child_thread_id
+    )
+      or (cur and cur.target_thread_id)
+      or nil
     session.close({ restore_focus = true })
     local _, err = ui.open_thread(target_tid)
     if err then

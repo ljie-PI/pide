@@ -3,6 +3,7 @@ local comment_dispatch = require("pide.comments.dispatch")
 local comment_dock_format = require("pide.comments.dock_format")
 local comment_float = require("pide.comments.float")
 local comment_state = require("pide.comments.state")
+local comment_subagent = require("pide.comments.subagent")
 local thread = require("pide.thread")
 local ui = require("pide.ui")
 local util = require("pide.util")
@@ -179,6 +180,9 @@ local function bind_hooks()
     comment_dispatch.on_status_change(function()
       refresh_open_docks()
     end),
+    comment_subagent.on_status_change(function()
+      refresh_open_docks()
+    end),
     thread.on_event(function(ev)
       if ev and (ev.type == "status_changed" or ev.type == "thread_created") then
         vim.schedule(refresh_open_docks)
@@ -320,6 +324,71 @@ local function action_edit_comment(st)
   })
 end
 
+local function action_dispatch_subagent(st)
+  local ws_id = resolve_ws_id(st.tab)
+  if not ws_id then
+    util.notify("No active workspace", vim.log.levels.WARN)
+    return
+  end
+  local selected = comment_state.list(ws_id, { include_dismissed = false, selected = true })
+  local sendable = {}
+  for _, c in ipairs(selected) do
+    if comment_state.is_sendable(c) then
+      table.insert(sendable, c)
+    end
+  end
+
+  local focused = focused_comment(st)
+  local single_matches_focused = #sendable == 0
+    or (#sendable == 1 and focused ~= nil and sendable[1].id == focused.id)
+  if focused and single_matches_focused then
+    local dispatcher = comment_state.get_review_dispatcher()
+    if type(dispatcher) == "function" then
+      local handle, err = dispatcher(focused)
+      if handle or err then
+        return handle, err
+      end
+    end
+  end
+
+  local sendable_count = #sendable
+  if sendable_count == 0 then
+    util.notify("No sendable comments selected", vim.log.levels.WARN)
+    return
+  end
+
+  local active_th = resolve_active_thread_for_ws(ws_id)
+  local parent_thread_id = active_th and active_th.id or nil
+  local items = {
+    {
+      mode = "combined",
+      label = string.format(
+        "Combined task — merge %d comment(s) into 1 subagent",
+        sendable_count
+      ),
+    },
+    {
+      mode = "fanout",
+      label = string.format(
+        "Fan-out per comment — spawn %d independent subagent(s)",
+        sendable_count
+      ),
+    },
+  }
+  return ui.floats.open_picker({
+    title = "Subagent Dispatch Mode",
+    footer = "j/k move · Enter select · Esc close",
+    items = items,
+    on_select = function(item)
+      comment_subagent.dispatch_subagent(ws_id, nil, {
+        mode = item.mode,
+        interactive = true,
+        parent_thread_id = parent_thread_id,
+      })
+    end,
+  })
+end
+
 local function action_open_comment(st)
   local c = focused_comment(st)
   if not c then
@@ -330,6 +399,23 @@ local function action_open_comment(st)
     return
   end
   local needs_review = c.side == "base" or c.target_ref ~= nil
+  if type(c.review_closure) == "table" and c.review_closure.cross_workspace == true then
+    local closure = comment_subagent.get_review_closure(c.workspace_id, c.id)
+    local has_exec_jump = closure ~= nil
+      and closure.primary_jump == "execution_file"
+      and type(closure.jump_targets) == "table"
+      and closure.jump_targets.execution_file ~= nil
+    if has_exec_jump or not needs_review then
+      local jumped = comment_subagent.jump_to_execution_worktree(c.workspace_id, c.id)
+      if jumped and jumped.win and vim.api.nvim_win_is_valid(jumped.win) then
+        comment_float.open_view(c.id, { ws_id = c.workspace_id, origin_win = jumped.win })
+      end
+      return
+    end
+    if closure and closure.notice then
+      util.notify(closure.notice.summary .. " — " .. closure.notice.hint, vim.log.levels.WARN)
+    end
+  end
   local review_opener = comment_state.get_review_opener()
   if type(review_opener) == "function" then
     local handled, open_err = review_opener(c, ws)
@@ -365,6 +451,10 @@ end
 local function action_open_thread(st)
   local c = focused_comment(st)
   if not c then
+    return
+  end
+  if type(c.review_closure) == "table" and util.non_empty(c.review_closure.child_thread_id) then
+    comment_subagent.jump_to_subagent_thread(c.workspace_id, c.id)
     return
   end
   if not c.target_thread_id then
@@ -414,21 +504,6 @@ local function action_dismiss_comment(st)
   end
 end
 
-local function action_dispatch_subagent(st)
-  local c = focused_comment(st)
-  if not c then
-    return
-  end
-  local dispatcher = comment_state.get_review_dispatcher()
-  if type(dispatcher) == "function" then
-    local handle, err = dispatcher(c)
-    if handle or err then
-      return
-    end
-  end
-  util.notify("Focused comment is not linked to a review finding", vim.log.levels.INFO)
-end
-
 local DOCK_KEYMAPS = {
   {
     "<Down>",
@@ -457,12 +532,12 @@ local DOCK_KEYMAPS = {
       dispatch_from_dock(st, true)
     end,
   },
+  { "a", action_dispatch_subagent },
   { "<CR>", action_open_comment },
   { "t", action_open_thread },
   { "r", action_resolve_comment },
   { "R", action_reopen_comment },
   { "d", action_dismiss_comment },
-  { "a", action_dispatch_subagent },
 }
 
 local function dock_buf_name(tab)

@@ -149,6 +149,8 @@ local function build_dispatch_records(sendable)
       prev_confirmation = c.confirmation,
       prev_target_thread_id = c.target_thread_id,
       prev_target_label = c.target_label,
+      prev_review_closure = type(c.review_closure) == "table" and vim.deepcopy(c.review_closure)
+        or nil,
     })
   end
   return ids, dispatches
@@ -165,6 +167,7 @@ local function finalize_sent_batch(sendable, target, queued)
       target_thread_id = target.id,
       target_label = target.title,
       await_reply = true,
+      review_closure = false,
     }, c.workspace_id)
     if queued then
       comment_state.mark_queued(c.id, c.workspace_id)
@@ -235,6 +238,7 @@ local function handle_comment_rollback(th, dispatches)
       prev_confirmation = d.prev_confirmation,
       prev_target_thread_id = d.prev_target_thread_id,
       prev_target_label = d.prev_target_label,
+      prev_review_closure = d.prev_review_closure,
     })
     table.insert(rolled_ids, cid)
   end
