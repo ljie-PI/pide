@@ -159,7 +159,7 @@ local function require_writable_thread(thread_id)
   if not th then
     return nil, nil, "unknown thread: " .. tostring(thread_id)
   end
-  if thread_store.is_workspace_read_only(th.ws_id) then
+  if thread_store.is_workspace_read_only(th.ws_id) or th.read_only then
     return nil, nil, "read_only"
   end
   return th, runtime_for(th), nil
@@ -892,6 +892,14 @@ function M.reconcile(thread_id, opts)
   if not th then
     return false, err
   end
+  if thread_adopt.is_subagent_thread(th) then
+    thread_adopt.sync_transcript(th, adopt_hooks(), {
+      session_file = th.session_file,
+      persist = true,
+      emit = true,
+    })
+    return true, nil
+  end
   if not th.backend_session_id and not th.session_file then
     return true, nil
   end
@@ -922,6 +930,7 @@ function M.restore_workspace(ws)
     return {}, read_err
   end
   wire_workspace_hooks(ws)
+  subagents.restore_workspace(ws)
 
   local read_only = thread_store.is_workspace_read_only(ws.id)
   local restored = {}
@@ -953,24 +962,35 @@ function M.restore_workspace(ws)
       table.insert(thread_order, th.id)
       local rt = runtime_for(th)
 
-      local reconciled = false
-      if not read_only and (th.backend_session_id or th.session_file) then
-        reconciled = M.reconcile(th.id, { full = true })
-      end
-      if not reconciled then
-        transcript.load_fallback_messages(th, rt.seen_entries, raw.messages)
-        th.leaf_entry_id = raw.leaf_entry_id
-        if not read_only and th.session_file then
-          system_delivery.reconcile_delivered(th, th.session_file)
+      if thread_adopt.is_subagent_thread(th) then
+        thread_adopt.reconcile_restored_thread(th, adopt_hooks(), {
+          raw_messages = raw.messages,
+          raw_leaf_entry_id = raw.leaf_entry_id,
+          read_only = read_only,
+        })
+        if not read_only then
+          thread_queue.strip_system_folds(th)
         end
-      end
-      if not read_only then
-        thread_queue.strip_system_folds(th)
-      end
+      else
+        local reconciled = false
+        if not read_only and (th.backend_session_id or th.session_file) then
+          reconciled = M.reconcile(th.id, { full = true })
+        end
+        if not reconciled then
+          transcript.load_fallback_messages(th, rt.seen_entries, raw.messages)
+          th.leaf_entry_id = raw.leaf_entry_id
+          if not read_only and th.session_file then
+            system_delivery.reconcile_delivered(th, th.session_file)
+          end
+        end
+        if not read_only then
+          thread_queue.strip_system_folds(th)
+        end
 
-      -- Hanging user turns restore as interrupted and are never auto-resent.
-      if not read_only and (was_active or transcript.has_hanging_user_turn(th)) then
-        th.status = "interrupted"
+        -- Hanging user turns restore as interrupted and are never auto-resent.
+        if not read_only and (was_active or transcript.has_hanging_user_turn(th)) then
+          th.status = "interrupted"
+        end
       end
 
       table.insert(restored, th)

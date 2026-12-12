@@ -80,6 +80,28 @@ function M.put(run)
 end
 
 ---@param run_id string|nil
+---@return boolean
+function M.remove(run_id)
+  if type(run_id) ~= "string" or run_id == "" then
+    return false
+  end
+  local existing = runs_by_id[run_id]
+  if not existing then
+    return false
+  end
+  runs_by_id[run_id] = nil
+  index_remove(by_exec_ws, existing.execution_workspace_id, run_id)
+  index_remove(by_source_ws, existing.source_workspace_id, run_id)
+  for i = #run_order, 1, -1 do
+    if run_order[i] == run_id then
+      table.remove(run_order, i)
+      break
+    end
+  end
+  return true
+end
+
+---@param run_id string|nil
 ---@return table|nil
 function M.get(run_id)
   if type(run_id) ~= "string" or run_id == "" then

@@ -4,6 +4,179 @@ local M = {}
 
 local uv = vim.uv
 
+local function is_windows()
+  return vim.fn.has("win32") == 1
+end
+
+local function is_linux()
+  return vim.fn.has("linux") == 1
+end
+
+local function is_dead_linux_state(state)
+  return state == "Z" or state == "X" or state == "x"
+end
+
+local function read_linux_proc_stat(pid)
+  local path = string.format("/proc/%d/stat", pid)
+  local f = io.open(path, "r")
+  if not f then
+    return nil
+  end
+  local raw = f:read("*a")
+  f:close()
+  if type(raw) ~= "string" or raw == "" then
+    return nil
+  end
+  -- Field 2 (comm) is wrapped in parentheses and may contain spaces or ')'.
+  local after = raw:match(".*%)%s*(.+)")
+  if not after then
+    return nil
+  end
+  local fields = {}
+  for tok in after:gmatch("%S+") do
+    fields[#fields + 1] = tok
+    if #fields >= 20 then
+      break
+    end
+  end
+  if #fields < 20 then
+    return nil
+  end
+  return {
+    state = fields[1],
+    pgrp = tonumber(fields[3]),
+    starttime = fields[20],
+  }
+end
+
+local PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+local win_ffi_cache = nil
+
+local WIN_FFI_CDEFS = {
+  [[
+    typedef struct {
+      uint32_t dwLowDateTime;
+      uint32_t dwHighDateTime;
+    } pide_win_filetime_t;
+  ]],
+  [[
+    void* __stdcall OpenProcess(
+      uint32_t dwDesiredAccess,
+      int32_t bInheritHandle,
+      uint32_t dwProcessId
+    );
+  ]],
+  [[
+    int32_t __stdcall GetProcessTimes(
+      void* hProcess,
+      pide_win_filetime_t* lpCreationTime,
+      pide_win_filetime_t* lpExitTime,
+      pide_win_filetime_t* lpKernelTime,
+      pide_win_filetime_t* lpUserTime
+    );
+  ]],
+  [[
+    int32_t __stdcall CloseHandle(void* hObject);
+  ]],
+}
+
+local function get_win_ffi()
+  if win_ffi_cache ~= nil then
+    return win_ffi_cache or nil
+  end
+  local ok, state = pcall(function()
+    local ffi = require("ffi")
+    for _, decl in ipairs(WIN_FFI_CDEFS) do
+      pcall(ffi.cdef, decl)
+    end
+    return {
+      ffi = ffi,
+      kernel32 = ffi.load("kernel32"),
+      shift32 = ffi.cast("uint64_t", 4294967296),
+    }
+  end)
+  win_ffi_cache = ok and state or false
+  return win_ffi_cache or nil
+end
+
+local function read_windows_start_token_ffi(w, pid)
+  local ok_open, handle = pcall(function()
+    return w.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
+  end)
+  if not ok_open then
+    return false, nil
+  end
+  if handle == nil then
+    return true, nil
+  end
+  local ok_times, times_res, creation = pcall(function()
+    local c = w.ffi.new("pide_win_filetime_t[1]")
+    local e = w.ffi.new("pide_win_filetime_t[1]")
+    local k = w.ffi.new("pide_win_filetime_t[1]")
+    local u = w.ffi.new("pide_win_filetime_t[1]")
+    local res = w.kernel32.GetProcessTimes(handle, c, e, k, u)
+    return res, c
+  end)
+  pcall(function()
+    w.kernel32.CloseHandle(handle)
+  end)
+  if not ok_times then
+    return false, nil
+  end
+  if times_res ~= 0 then
+    local ok_conv, digits = pcall(function()
+      local ft = w.ffi.cast("uint64_t", creation[0].dwHighDateTime) * w.shift32
+        + w.ffi.cast("uint64_t", creation[0].dwLowDateTime)
+      return (tostring(ft):gsub("ULL$", ""))
+    end)
+    if not ok_conv then
+      return false, nil
+    end
+    if digits:match("^%d+$") then
+      return true, "win:" .. digits
+    end
+  end
+  return true, nil
+end
+
+local function read_windows_start_token(pid)
+  local w = get_win_ffi()
+  if w then
+    local ffi_ok, token = read_windows_start_token_ffi(w, pid)
+    if ffi_ok then
+      return token, true
+    end
+  end
+
+  local ps = vim.fn.exepath("powershell.exe")
+  if ps == "" then
+    ps = vim.fn.exepath("pwsh")
+  end
+  if ps == "" then
+    ps = "powershell.exe"
+  end
+  local ok, res = pcall(function()
+    local script =
+      string.format("(Get-Process -Id %d -ErrorAction Stop).StartTime.ToFileTimeUtc()", pid)
+    return vim
+      .system({
+        ps,
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        script,
+      }, { text = true })
+      :wait(5000)
+  end)
+  if ok and res and res.code == 0 then
+    local trimmed = vim.trim(res.stdout or "")
+    if trimmed:match("^%d+$") then
+      return "win:" .. trimmed, true
+    end
+  end
+  return nil, true
+end
+
 ---@return string
 function M.hostname()
   return uv.os_gethostname() or "unknown"
@@ -36,6 +209,92 @@ function M.is_pid_alive(pid)
   end
   local ok, _, err_name = uv.kill(pid, 0)
   return M.classify_probe(ok, err_name)
+end
+
+---@param pid integer
+---@return boolean
+function M.probe_pid(pid)
+  if not M.is_pid_alive(pid) then
+    return false
+  end
+  if is_linux() then
+    local stat = read_linux_proc_stat(pid)
+    if stat and is_dead_linux_state(stat.state) then
+      return false
+    end
+  end
+  return true
+end
+
+---@param pid integer
+---@return integer|nil
+function M.read_pgid(pid)
+  if not M.is_positive_int(pid) or is_windows() then
+    return nil
+  end
+  if is_linux() then
+    local stat = read_linux_proc_stat(pid)
+    if not stat or is_dead_linux_state(stat.state) then
+      return nil
+    end
+    return M.is_positive_int(stat.pgrp) and stat.pgrp or nil
+  end
+  local ok, res = pcall(function()
+    local cmd = { "ps", "-o", "pgid=", "-p", tostring(pid) }
+    return vim.system(cmd, { text = true, env = { LC_ALL = "C" } }):wait(1000)
+  end)
+  if ok and res and res.code == 0 then
+    local pgid = tonumber(vim.trim(res.stdout or ""))
+    if M.is_positive_int(pgid) then
+      return pgid
+    end
+  end
+  return nil
+end
+
+---@param pid integer
+---@return string|nil token, boolean supported
+function M.read_os_start_token(pid)
+  if not M.is_positive_int(pid) then
+    return nil, false
+  end
+  if is_windows() then
+    return read_windows_start_token(pid)
+  end
+  if is_linux() then
+    local stat = read_linux_proc_stat(pid)
+    if not stat or is_dead_linux_state(stat.state) then
+      return nil, true
+    end
+    if type(stat.starttime) == "string" and stat.starttime:match("^%d+$") then
+      return "linux-proc-stat:" .. stat.starttime, true
+    end
+    return nil, true
+  end
+  local ok, res = pcall(function()
+    local cmd = { "ps", "-o", "lstart=", "-p", tostring(pid) }
+    return vim.system(cmd, { text = true, env = { LC_ALL = "C" } }):wait(1000)
+  end)
+  if ok and res and res.code == 0 then
+    local trimmed = vim.trim(res.stdout or "")
+    if trimmed ~= "" then
+      return "posix-lstart:" .. trimmed, true
+    end
+  end
+  return nil, true
+end
+
+---@param pid integer|nil
+---@return string
+function M.capture_start_token(pid)
+  if M.is_positive_int(pid) then
+    local token = M.read_os_start_token(pid)
+    if token then
+      return token
+    end
+    return string.format("spawn:%d:%s", pid, tostring(uv.hrtime()))
+  end
+  return string.format("spawn:0:%s", tostring(uv.hrtime()))
 end
 
 local function is_group_alive(pgid)
@@ -77,10 +336,6 @@ function M.build_cmd_shim(path, args)
     parts[#parts + 1] = quote_cmd_element(arg)
   end
   return '"' .. table.concat(parts, " ") .. '"'
-end
-
-local function is_windows()
-  return vim.fn.has("win32") == 1
 end
 
 local function is_shim_path(path)
@@ -392,6 +647,66 @@ function M.stop(handle, opts)
   else
     stop_posix(handle, grace_ms, term_ms, wait_ms)
   end
+end
+
+---@param pid integer
+---@param pgid? integer
+---@param opts? { term_ms?: integer, kill_ms?: integer }
+---@return boolean terminated
+function M.terminate_pid(pid, pgid, opts)
+  if not M.is_positive_int(pid) or pid == vim.fn.getpid() then
+    return false
+  end
+  if not M.probe_pid(pid) then
+    return true
+  end
+
+  opts = opts or {}
+  local term_ms = opts.term_ms or 250
+  local kill_ms = opts.kill_ms or 300
+
+  if is_windows() then
+    kill_windows_tree(pid)
+    if not vim.wait(term_ms, function()
+      return not M.probe_pid(pid)
+    end, 10) then
+      pcall(uv.kill, pid, "sigkill")
+      vim.wait(kill_ms, function()
+        return not M.probe_pid(pid)
+      end, 10)
+    end
+    return not M.probe_pid(pid)
+  end
+
+  -- Only signal a process group when the live process is verified as its own detached group leader.
+  local live_pgid = M.read_pgid(pid)
+  local self_pgid = M.read_pgid(vim.fn.getpid())
+  local use_group = M.is_positive_int(pgid)
+    and pgid == pid
+    and live_pgid == pgid
+    and pgid ~= vim.fn.getpid()
+    and pgid ~= self_pgid
+  local function signal_target(sig)
+    if use_group then
+      local ok = pcall(uv.kill, -pgid, sig)
+      if not ok then
+        pcall(uv.kill, pid, sig)
+      end
+    else
+      pcall(uv.kill, pid, sig)
+    end
+  end
+
+  signal_target("sigterm")
+  if not vim.wait(term_ms, function()
+    return not M.probe_pid(pid)
+  end, 10) then
+    signal_target("sigkill")
+    vim.wait(kill_ms, function()
+      return not M.probe_pid(pid)
+    end, 10)
+  end
+  return not M.probe_pid(pid)
 end
 
 return M

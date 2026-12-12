@@ -13,6 +13,7 @@ local limits = require("pide.subagents.limits")
 local native = require("pide.subagents.native")
 local provider = require("pide.subagents.provider")
 local registry = require("pide.subagents.registry")
+local runs = require("pide.subagents.runs")
 local util = require("pide.util")
 local workspace = require("pide.workspace")
 local workspace_select = require("pide.subagents.workspace_select")
@@ -22,6 +23,7 @@ local M = {}
 M.RESERVED_EXTERNAL_TOOL_PATTERNS = vim.deepcopy(detect.RESERVED_EXTERNAL_TOOL_PATTERNS)
 
 local settings = nil
+local open_unsub = nil
 local flush_emitter = util.new_emitter()
 local leave_augroup = nil
 local leave_autocmd_id = nil
@@ -120,7 +122,11 @@ local function finish_queued_run(run, to_status, reason)
   if run.status ~= "queued" then
     return false
   end
-  return registry.finalize_terminal(run, to_status, { reason = reason })
+  local ok = registry.finalize_terminal(run, to_status, { reason = reason })
+  if ok then
+    runs.persist_run(run)
+  end
+  return ok
 end
 
 local function build_spawn_only_runner(selection, task_package, opts, ctx, check)
@@ -239,6 +245,15 @@ function M.setup(opts)
   end
   ensure_leave_hooks()
   limits.set_settings_getter(current_settings)
+  if open_unsub then
+    pcall(open_unsub)
+  end
+  open_unsub = workspace.on_open(function(ws)
+    M.restore_workspace(ws)
+  end)
+  for _, ws in ipairs(workspace.list()) do
+    M.restore_workspace(ws)
+  end
   return vim.deepcopy(settings)
 end
 
@@ -275,6 +290,13 @@ function M.spawn(task_package, opts)
   limits.record_spawn(check.parent_thread_id)
 
   if limits.has_queued() or not limits.has_slot(cfg) then
+    local ok_persist, perr = runs.persist_run(run)
+    if not ok_persist then
+      limits.remove_queued(run.run_id)
+      registry.remove(run.run_id)
+      limits.rollback_spawn(check.parent_thread_id)
+      return nil, perr
+    end
     registry.put(run)
     limits.enqueue(run, function()
       return start_fn(true)
@@ -320,7 +342,7 @@ function M.spawn_fanout(task_packages, opts)
     return nil, src_err
   end
 
-  local runs = {}
+  local spawned = {}
   local errors = {}
   for idx, pkg in ipairs(task_packages) do
     local run_opts = vim.tbl_extend("force", {}, opts)
@@ -341,16 +363,16 @@ function M.spawn_fanout(task_packages, opts)
 
     local run, err = M.spawn(run_pkg, run_opts)
     if run then
-      table.insert(runs, run)
+      table.insert(spawned, run)
     else
       table.insert(errors, { index = idx, error = err })
     end
   end
 
   if #errors > 0 then
-    return runs, errors
+    return spawned, errors
   end
-  return runs, nil
+  return spawned, nil
 end
 
 ---@param run_id string|nil
@@ -363,13 +385,54 @@ end
 ---@param thread_id string|nil
 ---@return boolean, string|nil
 function M.set_child_thread_id(run_id, thread_id)
-  return registry.set_child_thread_id(run_id, thread_id)
+  local existing = registry.get(run_id)
+  local prev_child_id = existing and existing.child_thread_id or nil
+  local prev_updated_at = existing and existing.updated_at or nil
+  local ok, err = registry.set_child_thread_id(run_id, thread_id)
+  if not ok then
+    return false, err
+  end
+  local run = registry.get(run_id)
+  if run then
+    local ok_persist, perr = runs.persist_run(run)
+    if not ok_persist then
+      run.child_thread_id = prev_child_id
+      run.updated_at = prev_updated_at
+      return false, perr
+    end
+  end
+  return true, nil
+end
+
+---@param run_id string|nil
+---@param reason? string
+---@return boolean, string|nil
+function M.mark_incomplete(run_id, reason)
+  return runs.mark_incomplete(run_id, reason, {
+    is_live_run = native.has_live_handle,
+  })
 end
 
 ---@param run_id string|nil
 ---@return boolean, string|nil
 function M.mark_orphaned(run_id)
-  return registry.mark_orphaned(run_id)
+  local existing = registry.get(run_id)
+  local prev_orphaned = existing and existing.orphaned
+  local prev_updated_at = existing and existing.updated_at or nil
+  local ok, err = registry.mark_orphaned(run_id)
+  if not ok then
+    return false, err
+  end
+  local run = registry.get(run_id)
+  if run then
+    local ok_persist, perr = runs.persist_run(run)
+    if not ok_persist then
+      run.orphaned = prev_orphaned
+      run.updated_at = prev_updated_at
+      return false, perr
+    end
+  end
+  return true, nil
 end
 
 ---@param ws_id? string
@@ -480,9 +543,9 @@ function M.stop(run_id, opts)
   return impl.stop(run.run_id, opts)
 end
 
-local function stop_runs(runs, opts)
+local function stop_runs(run_list, opts)
   local count = 0
-  for _, run in ipairs(runs) do
+  for _, run in ipairs(run_list) do
     if M.stop(run.run_id, opts) then
       count = count + 1
     end
@@ -556,6 +619,25 @@ function M.is_external_delegation_tool(tool_name)
   return detect.is_external_delegation_tool(tool_name)
 end
 
+---@param ws table|string
+---@return table[], string|nil
+function M.restore_workspace(ws)
+  return runs.restore_workspace(ws, {
+    is_live_run = native.has_live_handle,
+  })
+end
+
+---@param ws_id? string
+function M.flush(ws_id)
+  runs.flush(ws_id)
+end
+
+---@param record table|nil
+---@return PideRunProcessProbe
+function M.probe_run_process(record)
+  return runs.probe_run_process(record)
+end
+
 ---@param fn fun(ev: table)
 ---@return fun() unsubscribe
 function M.on_event(fn)
@@ -570,10 +652,10 @@ function M.on_flush(fn)
   return flush_emitter.on(fn)
 end
 
----@param runs? table[]
+---@param run_list? table[]
 ---@return string|nil
-function M.format_leave_notice(runs)
-  local active = runs or registry.active_runs()
+function M.format_leave_notice(run_list)
+  local active = run_list or registry.active_runs()
   if type(active) ~= "table" or #active == 0 then
     return nil
   end
@@ -607,11 +689,16 @@ end
 function M.reset()
   clear_leave_hooks()
   flush_emitter.clear()
+  if open_unsub then
+    pcall(open_unsub)
+    open_unsub = nil
+  end
   M.stop_all()
   limits.reset()
   native.reset()
   budget.reset()
   provider.reset()
+  runs.reset()
   registry.reset()
   workspace_select.reset()
   settings = nil

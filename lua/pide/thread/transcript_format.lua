@@ -329,6 +329,10 @@ end
 ---@return string[]
 function M.render_thread_lines(th)
   local lines = {}
+  if type(th.recovery_notice) == "string" and vim.trim(th.recovery_notice) ~= "" then
+    table.insert(lines, "> " .. vim.trim(th.recovery_notice))
+    table.insert(lines, "")
+  end
   local plan_lines = M.format_plan_lines(th.plan)
   append_lines(lines, plan_lines)
   if

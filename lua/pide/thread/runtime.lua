@@ -439,7 +439,7 @@ function Runtime:ensure_client(opts)
   if not ws then
     return nil, "unknown workspace: " .. tostring(th.ws_id)
   end
-  if thread_store.is_workspace_read_only(th.ws_id) then
+  if thread_store.is_workspace_read_only(th.ws_id) or th.read_only then
     return nil, "read_only"
   end
   if self.client and self.client:is_alive() then
