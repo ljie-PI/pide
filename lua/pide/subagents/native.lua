@@ -1,5 +1,6 @@
 --- Native `"pide"` subagent provider backed by L0 Pi RPC sessions.
 local agent = require("pide.transport_pi")
+local autonomy = require("pide.subagents.autonomy")
 local budget = require("pide.subagents.budget")
 local config = require("pide.config")
 local process = require("pide.process")
@@ -276,7 +277,7 @@ local function build_initial_prompt(task_package, isolation, resolution)
     table.insert(header, shared_notice)
   end
 
-  local parts = { table.concat(header, "\n") }
+  local parts = { table.concat(header, "\n"), autonomy.build_policy_section() }
   if instructions then
     table.insert(parts, "Instructions:\n" .. instructions)
   end
@@ -354,6 +355,8 @@ local function finalize_run(run, handle, status, reason, opts, before_emit)
     handle.unsub = nil
     pcall(unsub)
   end
+
+  run.pending_ui_request = nil
 
   local ok_tr = registry.transition(run, status, {
     reason = reason,
@@ -435,6 +438,47 @@ local function finalize_agent_end(run, handle)
   end
 end
 
+local function handle_extension_ui_request(run, handle, ev)
+  local eval = autonomy.evaluate_request(ev)
+  if eval.action == "notification" then
+    registry.emit_event({
+      type = "run_notification",
+      run_id = run.run_id,
+      method = ev.method,
+      request = vim.deepcopy(ev),
+    })
+    return
+  end
+
+  if eval.action == "auto_respond" then
+    if type(ev.id) == "string" and ev.id ~= "" and handle.client and handle.client:is_alive() then
+      pcall(handle.client.extension_ui_response, handle.client, ev.id, eval.reply)
+    end
+    local decision = autonomy.build_decision_record(ev, eval)
+    run.autonomous_decisions = run.autonomous_decisions or {}
+    table.insert(run.autonomous_decisions, decision)
+    run.updated_at = os.time()
+    registry.emit_event({
+      type = "run_autonomous_decision",
+      run_id = run.run_id,
+      decision = vim.deepcopy(decision),
+    })
+    return
+  end
+
+  if eval.action == "confirm_required" then
+    run.pending_ui_request = vim.deepcopy(ev)
+    run.updated_at = os.time()
+    registry.emit_event({
+      type = "run_needs_confirmation",
+      run_id = run.run_id,
+      request = vim.deepcopy(ev),
+      reason = eval.reason,
+      risk_reason = eval.risk_reason,
+    })
+  end
+end
+
 local function attach_client_events(run, handle, exec_root)
   handle.unsub = handle.client:subscribe({
     on_event = function(ev)
@@ -491,6 +535,8 @@ local function attach_client_events(run, handle, exec_root)
         if handle.budget_monitor then
           handle.budget_monitor:on_turn_end()
         end
+      elseif ev.type == "extension_ui_request" then
+        handle_extension_ui_request(run, handle, ev)
       elseif ev.type == "aborted" then
         handle.aborted = true
       elseif ev.type == "error" then
@@ -790,6 +836,8 @@ function M.prepare(task_package, opts, ctx)
     start_token = util.unique_token(),
     budget = budget_cfg,
     dedupe_key = task_package.dedupe_key or opts.dedupe_key,
+    autonomous_decisions = {},
+    pending_ui_request = nil,
     result = nil,
     created_at = now,
     updated_at = now,
@@ -856,6 +904,33 @@ function M.steer(run_id, text)
   if not ok then
     return false, rpc_err
   end
+  return true, nil
+end
+
+---@param run_id string|nil
+---@param reply { value?: string, confirmed?: boolean, cancelled?: boolean }
+---@return boolean, string|nil
+function M.respond_ui(run_id, reply)
+  local run, handle, err = resolve_active_handle(run_id)
+  if not handle then
+    return false, err
+  end
+  local req = run.pending_ui_request
+  if type(req) ~= "table" or type(req.id) ~= "string" or req.id == "" then
+    return false, "no pending ui request"
+  end
+  local ok, send_err = handle.client:extension_ui_response(req.id, reply)
+  if not ok then
+    return false, send_err
+  end
+  run.pending_ui_request = nil
+  run.updated_at = os.time()
+  registry.emit_event({
+    type = "run_confirmation_resolved",
+    run_id = run.run_id,
+    request_id = req.id,
+    reply = vim.deepcopy(reply),
+  })
   return true, nil
 end
 

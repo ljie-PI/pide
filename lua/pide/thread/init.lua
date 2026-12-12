@@ -15,6 +15,7 @@ local thread_queue = require("pide.thread.queue")
 local thread_run_binding = require("pide.thread.run_binding")
 local thread_runtime = require("pide.thread.runtime")
 local thread_store = require("pide.thread.store")
+local thread_ui_requests = require("pide.thread.ui_requests")
 local transcript = require("pide.thread.transcript")
 local transcript_format = require("pide.thread.transcript_format")
 local util = require("pide.util")
@@ -641,6 +642,17 @@ function M.withdraw_queue_item(thread_id, lane, index_or_id)
   local rolled = rollback_queued_items(th, { removed })
   event_emitter.emit({ type = "queue_changed", thread_id = th.id })
   return rolled, nil
+end
+
+---@param thread_id string
+---@param reply { value?: string, confirmed?: boolean, cancelled?: boolean }
+---@return boolean, PideRunGateError|string|nil
+function M.respond_ui(thread_id, reply)
+  local th, rt, gate_res, err = gate_writable_thread(thread_id, "respond_ui", reply)
+  if not th then
+    return gate_res == true, err
+  end
+  return thread_ui_requests.respond(th, rt, reply)
 end
 
 ---@param thread_id string

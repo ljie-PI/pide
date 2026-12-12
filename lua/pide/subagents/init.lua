@@ -5,6 +5,7 @@
 --- ever exposes agent-facing dispatch tools to Pi, their names MUST avoid
 --- `subagent*`, `contact_supervisor`, `structured_output`, and `bg_wait`, because
 --- duplicate tool names collide with `pi-subagents` and cause Pi to refuse startup.
+local autonomy = require("pide.subagents.autonomy")
 local budget = require("pide.subagents.budget")
 local config = require("pide.config")
 local detect = require("pide.subagents.detect")
@@ -408,6 +409,38 @@ function M.steer(run_id, text)
     return false, err
   end
   return impl.steer(run.run_id, text)
+end
+
+---@param run_id string|nil
+---@param reply { value?: string, confirmed?: boolean, cancelled?: boolean }
+---@return boolean, string|nil
+function M.respond_ui(run_id, reply)
+  local run, impl, err = resolve_run_provider(run_id)
+  if not impl then
+    return false, err
+  end
+  if type(impl.respond_ui) ~= "function" then
+    return false, "respond_ui_not_supported"
+  end
+  return impl.respond_ui(run.run_id, reply)
+end
+
+---@param req table|string|nil
+---@return table
+function M.classify_ui_request(req)
+  return autonomy.classify_request(req)
+end
+
+---@param req table|nil
+---@return table
+function M.evaluate_ui_request(req)
+  return autonomy.evaluate_request(req)
+end
+
+---@param req table|nil
+---@return boolean, string|nil
+function M.is_high_risk_ui_request(req)
+  return autonomy.is_high_risk(req)
 end
 
 ---@param run_id string|nil

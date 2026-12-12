@@ -635,6 +635,31 @@ class MockPi:
                     return line[len("Goal: ") :]
         return stripped
 
+    def _await_ui_request(self, req):
+        ui_id = req["id"]
+        wait_ev = threading.Event()
+        slot = {"response": None}
+        with self.lock:
+            self.ui_waiters[ui_id] = (wait_ev, slot)
+        self.emit(req)
+        while not self.abort_event.is_set() and not wait_ev.is_set():
+            time.sleep(0.02)
+        with self.lock:
+            self.ui_waiters.pop(ui_id, None)
+        if self.abort_event.is_set() or slot["response"] is None:
+            return None
+        return slot["response"]
+
+    @staticmethod
+    def _format_ui_reply(resp, prefix="ui"):
+        if resp.get("cancelled") is True:
+            return f"{prefix}:cancelled"
+        if "confirmed" in resp:
+            return f"{prefix}:confirmed:{'true' if resp['confirmed'] else 'false'}"
+        if "value" in resp:
+            return f"{prefix}:value:{resp['value']}"
+        return f"{prefix}:unknown"
+
     def _run_turn(self, message, images=None):
         directive = self._directive_text(message)
         turn_usage = None
@@ -750,36 +775,175 @@ class MockPi:
 
         if directive.startswith("NEEDS_INPUT:"):
             method = directive.split(":", 1)[1] or "confirm"
-            ui_id = "ui-1"
-            wait_ev = threading.Event()
-            slot = {"response": None}
-            with self.lock:
-                self.ui_waiters[ui_id] = (wait_ev, slot)
-            self.emit(
+            resp = self._await_ui_request(
                 {
                     "type": "extension_ui_request",
-                    "id": ui_id,
+                    "id": "ui-1",
                     "method": method,
                     "title": "Confirm action?",
                 }
             )
-            while not self.abort_event.is_set() and not wait_ev.is_set():
-                time.sleep(0.02)
-            with self.lock:
-                self.ui_waiters.pop(ui_id, None)
-            if self.abort_event.is_set() or slot["response"] is None:
+            if resp is None:
                 with self.lock:
                     self.is_streaming = False
                 return
-            resp = slot["response"]
-            if resp.get("cancelled") is True:
-                reply_text = "ui:cancelled"
-            elif "confirmed" in resp:
-                reply_text = f"ui:confirmed:{'true' if resp['confirmed'] else 'false'}"
-            elif "value" in resp:
-                reply_text = f"ui:value:{resp['value']}"
+            reply_text = self._format_ui_reply(resp, "ui")
+            self.emit({"type": "message_start", "message": {"role": "assistant", "content": []}})
+            self.emit(
+                {
+                    "type": "message_update",
+                    "assistantMessageEvent": {"type": "text_delta", "delta": reply_text},
+                }
+            )
+        elif directive.startswith("UI_NOTIFY:"):
+            raw_spec = directive.split(":", 1)[1] or "notify,setStatus"
+            items = [item.strip() for item in raw_spec.split(",") if item.strip()]
+            names = []
+            for idx, method in enumerate(items, start=1):
+                req = {
+                    "type": "extension_ui_request",
+                    "id": f"ui-notify-{idx}",
+                    "method": method,
+                    "title": f"Notice {method}",
+                    "message": f"status:{method}",
+                }
+                self.emit(req)
+                names.append(method)
+            reply_text = "notified:" + ",".join(names)
+            self.emit({"type": "message_start", "message": {"role": "assistant", "content": []}})
+            self.emit(
+                {
+                    "type": "message_update",
+                    "assistantMessageEvent": {"type": "text_delta", "delta": reply_text},
+                }
+            )
+        elif directive.startswith("UI_DIALOG:"):
+            kind = directive.split(":", 1)[1] or "confirm"
+            if kind == "mixed":
+                self.emit(
+                    {
+                        "type": "extension_ui_request",
+                        "id": "ui-notify-1",
+                        "method": "notify",
+                        "message": "starting step",
+                    }
+                )
+                self.emit(
+                    {
+                        "type": "extension_ui_request",
+                        "id": "ui-notify-2",
+                        "method": "setStatus",
+                        "message": "running checks",
+                    }
+                )
+                sel_resp = self._await_ui_request(
+                    {
+                        "type": "extension_ui_request",
+                        "id": "ui-dlg-1",
+                        "method": "select",
+                        "title": "Choose output layout",
+                        "options": ["Delete branch and reset", "compact", "verbose"],
+                    }
+                )
+                if sel_resp is None:
+                    with self.lock:
+                        self.is_streaming = False
+                    return
+                conf_resp = self._await_ui_request(
+                    {
+                        "type": "extension_ui_request",
+                        "id": "ui-dlg-2",
+                        "method": "confirm",
+                        "title": "Apply standard code formatting?",
+                    }
+                )
+                if conf_resp is None:
+                    with self.lock:
+                        self.is_streaming = False
+                    return
+                reply_text = (
+                    "mixed:"
+                    + self._format_ui_reply(sel_resp, "select")
+                    + ","
+                    + self._format_ui_reply(conf_resp, "confirm")
+                )
             else:
-                reply_text = "ui:unknown"
+                if kind == "select":
+                    req = {
+                        "type": "extension_ui_request",
+                        "id": "ui-dlg-1",
+                        "method": "select",
+                        "title": "Choose output layout",
+                        "options": ["Delete branch and reset", "compact", "verbose"],
+                    }
+                elif kind == "input":
+                    req = {
+                        "type": "extension_ui_request",
+                        "id": "ui-dlg-1",
+                        "method": "input",
+                        "title": "Helper module name",
+                        "default": "helper_utils",
+                        "placeholder": "module_name",
+                    }
+                elif kind == "editor":
+                    req = {
+                        "type": "extension_ui_request",
+                        "id": "ui-dlg-1",
+                        "method": "editor",
+                        "title": "Draft summary note",
+                        "default": "summary draft",
+                    }
+                else:
+                    req = {
+                        "type": "extension_ui_request",
+                        "id": "ui-dlg-1",
+                        "method": "confirm",
+                        "title": "Apply standard code formatting?",
+                    }
+                resp = self._await_ui_request(req)
+                if resp is None:
+                    with self.lock:
+                        self.is_streaming = False
+                    return
+                reply_text = self._format_ui_reply(resp, kind)
+            self.emit({"type": "message_start", "message": {"role": "assistant", "content": []}})
+            self.emit(
+                {
+                    "type": "message_update",
+                    "assistantMessageEvent": {"type": "text_delta", "delta": reply_text},
+                }
+            )
+        elif directive.startswith("UI_HIGH_RISK:"):
+            kind = directive.split(":", 1)[1] or "git_push"
+            if kind == "flag":
+                req = {
+                    "type": "extension_ui_request",
+                    "id": "ui-risk-1",
+                    "method": "confirm",
+                    "title": "Proceed with operation?",
+                    "irreversible": True,
+                }
+            elif kind == "rm_rf":
+                req = {
+                    "type": "extension_ui_request",
+                    "id": "ui-risk-1",
+                    "method": "confirm",
+                    "title": "Clean directory with rm -rf build/?",
+                }
+            else:
+                req = {
+                    "type": "extension_ui_request",
+                    "id": "ui-risk-1",
+                    "method": "confirm",
+                    "title": "Run git push --force to origin/main?",
+                    "message": "This will overwrite remote history.",
+                }
+            resp = self._await_ui_request(req)
+            if resp is None:
+                with self.lock:
+                    self.is_streaming = False
+                return
+            reply_text = self._format_ui_reply(resp, "risk")
             self.emit({"type": "message_start", "message": {"role": "assistant", "content": []}})
             self.emit(
                 {

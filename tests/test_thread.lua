@@ -1979,6 +1979,80 @@ test(
   end
 )
 
+test("read-only extension_ui_request notifications never set thread to needs_input", function()
+  with_workspace("th-ui-notifications", function(ws)
+    local thread = require("pide.thread")
+    local th = assert(thread.create({ ws_id = ws.id, title = "NotifyOnly" }))
+
+    local statuses = {}
+    local notifications = {}
+    local needs_input_events = 0
+    local unsub = thread.on_event(function(ev)
+      if ev.thread_id ~= th.id then
+        return
+      end
+      if ev.type == "status_changed" then
+        table.insert(statuses, ev.status)
+      elseif ev.type == "needs_input" then
+        needs_input_events = needs_input_events + 1
+      elseif ev.type == "extension_ui_notification" then
+        table.insert(notifications, ev.method)
+      end
+    end)
+
+    assert(thread.send(th.id, "UI_NOTIFY:notify,setStatus,setWidget,setTitle,set_editor_text"))
+    assert(vim.wait(3000, function()
+      return th.status == "idle"
+    end, 10))
+
+    assert(needs_input_events == 0)
+    assert(th.pending_ui_request == nil)
+    assert(not vim.tbl_contains(statuses, "needs_input"))
+    assert(
+      vim.deep_equal(
+        notifications,
+        { "notify", "setStatus", "setWidget", "setTitle", "set_editor_text" }
+      )
+    )
+    assert(
+      th.messages[#th.messages].text
+        == "notified:notify,setStatus,setWidget,setTitle,set_editor_text"
+    )
+
+    unsub()
+  end)
+end)
+
+test("thread.respond_ui replies to blocking dialog requests and resumes the turn", function()
+  with_workspace("th-ui-respond", function(ws)
+    local thread = require("pide.thread")
+    local th = assert(thread.create({ ws_id = ws.id, title = "DialogThread" }))
+
+    local needs_input_events = 0
+    local unsub = thread.on_event(function(ev)
+      if ev.thread_id == th.id and ev.type == "needs_input" then
+        needs_input_events = needs_input_events + 1
+      end
+    end)
+
+    assert(thread.send(th.id, "NEEDS_INPUT:confirm"))
+    assert(vim.wait(3000, function()
+      return th.status == "needs_input"
+    end, 10))
+    assert(needs_input_events == 1 and th.pending_ui_request ~= nil)
+
+    local ok_resp, resp_err = thread.respond_ui(th.id, { confirmed = true })
+    assert(ok_resp == true and resp_err == nil, tostring(resp_err))
+    assert(vim.wait(3000, function()
+      return th.status == "idle" and #th.messages >= 2
+    end, 10))
+    assert(th.pending_ui_request == nil)
+    assert(th.messages[#th.messages].text == "ui:confirmed:true")
+
+    unsub()
+  end)
+end)
+
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)
   if not ok then

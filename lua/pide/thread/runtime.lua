@@ -7,6 +7,7 @@ local thread_pi_subagents = require("pide.thread.pi_subagents")
 local thread_plan = require("pide.thread.plan")
 local thread_queue = require("pide.thread.queue")
 local thread_store = require("pide.thread.store")
+local thread_ui_requests = require("pide.thread.ui_requests")
 local thread_usage = require("pide.thread.usage")
 local transcript = require("pide.thread.transcript")
 local util = require("pide.util")
@@ -17,13 +18,6 @@ local M = {}
 local uv = vim.uv
 
 local DEFAULT_EPHEMERAL_TIMEOUT_MS = 15000
-
-local INTERACTIVE_UI_METHODS = {
-  confirm = true,
-  select = true,
-  input = true,
-  editor = true,
-}
 
 local runtimes = {}
 local running_count = 0
@@ -354,10 +348,8 @@ function Runtime:handle_event(ev)
       is_error = ev.isError == true,
       external_delegation = thread_pi_subagents.is_external_delegation_tool(ev.toolName) or nil,
     })
-  elseif ev_type == "extension_ui_request" and INTERACTIVE_UI_METHODS[ev.method] then
-    th.pending_ui_request = ev
-    self:set_status("needs_input")
-    self.hooks.on_event({ type = "needs_input", thread_id = th.id, request = ev })
+  elseif ev_type == "extension_ui_request" then
+    thread_ui_requests.handle_event(self, ev)
   elseif ev_type == "aborted" then
     th.pending_ui_request = nil
     self.pi_streaming = false
