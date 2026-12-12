@@ -1,0 +1,546 @@
+# pide.nvim 阶段二实施计划（可 handoff）
+
+## Summary
+
+**目标**：在已完成的阶段一（核心协同闭环）之上实现阶段二「并行执行与审查交付」。分四段交付，每段可独立合入：
+
+- **批零（B0）**：四项前置工作，阻塞后续批次——transport 下沉与事件分发、system 投递协议 spike、跨 Workspace fan-out 语义、Pi 能力面统一 spike。
+- **批一（B1）**：历史节点 Fork/Clone、用量展示、Common-prefix 与混合来源 Merge、prompt 附件、文档修正。
+- **批二（B2）**：subagents 与 background 域骨架、native provider、run 状态机/预算/回传/持久化、run ⇄ 子 Thread adopt、统一子代理创建流程与各入口、评论 fan-out、独立 reviewer 与修复循环。
+- **批三（B3）**：Shared Plans、基础 PR 创建、Workspace 生命周期（含上下文交接）、后台命令完整能力。
+
+**范围基线**：main 的 `doc/prd.md`（三阶段表）。`docs/update-prd` 分支（922 行、无阶段表、ThinkRail 基线）不作为基线；其中与阶段一不冲突的章节（非功能需求、Artifacts、Pi Extensions/MCP、Providers）留作阶段三输入。**`doc/ui.html` 的用法**：它只是交互意图参考与 `[Phase 2]` 标记的定位依据，行为定义以 `doc/prd.md` 条文为准；本文件引用的 ui.html 行号仅用于定位，不照搬原型的文案、布局或结构。
+
+**非目标**：ACP 后端（阶段三）、Spec Graph、Settled 生命周期、完整 PR 生命周期、通用 Extension UI、Skills 体系；Scratch Workspace 与 PR/CI 状态展示（阶段三）；pi-subagents adapter（预留接口，不实现）；PR 截图/录屏的外链上传（阶段三，见 D21）。
+
+**交付方式**：本文件写入仓库 `doc/plans/phase2.md`（git-tracked）。按 AGENTS.md 约定，计划具体到可执行后应转为 GitHub issues；任务编号（B0-1 … B3-6）可直接作为 issue 标题前缀与阻塞关系依据。B1-4、B2-7、B2-8 体量较大，拆 issue 时按垂直场景拆分（数据模型 / UI 入口 / 持久化 / 端到端验收各自成条），避免单次合入难以审查。
+
+### 关键设计决定
+
+- **D1 层级与依赖方向**：subagents 是低层独立域，rank 15，只依赖 L0（config/process/util/transport）与 workspace；它不认识 pide Thread、不读评论、不做 UI、不写谱系、不写 thread 状态与 `queue.system`，**不得 require `pide.thread` 或其内部模块**。**thread（rank 20）依赖 subagents（15）与 background（12）**：adopt、run/thread 状态同步、命令门控、`queue.system` 写入、workspace 独占检查都在 thread 域内闭合，L4 组合根保持极薄（只做注册与跨域回调）。
+- **D2 rank 重排**：`L0=0, workspace=10, background=12, subagents=15, thread=20, ui=30, comments=31, review=40, merge=40, pr=50, L4=50`；`pide.transport_pi` 归 L0，`pide.pr` 是 rank 50 封闭域（与 L4 同层）。B1-0 只重排 rank、不把新域写入 `DOMAINS`；B2-0 注册 subagents 与 background 骨架；B3-4 注册 pr。
+- **D3 provider 契约**：`spawn(task_package, opts) → run`、`status`、`steer`、`interrupt`、`stop`、`resume`、`result(run)`、事件订阅、`capabilities()`。**核心能力**：spawn / status / stop / result / **steer** / 预算与深度并发上限 / 去重键（steer 是核心，因为 PRD §8.3 要求预算触顶必须先内部 Steer 总结）。**可选能力**：interrupt、resume、上下文模式（fresh/fork/压缩）、独立 worktree、工具白名单、并行 fan-out。核心缺失即 provider 不可用。
+- **D4 provider 选择**：配置 `subagents.provider = "pide" | "pi-subagents"`，默认 `pide`；spawn 时绑定到 run，运行中不切换；不可用时回退 native 并在创建时与 health 明确提示，不静默降级。
+- **D5 run 状态机与预算**：`queued → running → completed | failed | cancelled | budget_exhausted`，触顶路径插入 `budget_summarizing`。**预算按 delta 计量**：spawn 后立即取一次 `get_session_stats` 作为基线，fork/resume 出来的 session 其 stats 含历史用量，必须减去基线。**触顶流程**：原 turn 结束 → 发内部 Steer 要求总结 → 进入 `budget_summarizing` 等待总结 turn → 总结完成即 `budget_exhausted` + `partial`；**总结超时（`budget_summary_timeout_ms`）、Steer 未被消费、或总结 turn 再次调用工具**时直接最终 abort 并标 `partial` + `summarize_timeout`/`summarize_tool_call` 原因。阈值字段 `max_turns` / `max_wall_ms` / `max_tokens` / `max_cost_usd` 与默认值见 B2-0（未配置即不启用该项）。run 状态与 thread 状态的映射见 D27。
+- **D6 结果回传**：subagents 只发 `run_result` 事件（`run_id`、`parent_thread_id`、状态、摘要、证据路径、去重键、`partial` 标记），不持有 thread 句柄；**thread 域订阅该事件并调用自己的 `enqueue_system(th, payload)` 写入父 thread 的 `queue.system`**；后台命令走同一通道（thread 订阅 background 事件）。**投递与触发分离：写入本身不产生模型调用**；状态查询（run registry、事件、`get_session_stats`、进程判活）也不需要 LLM。消费方式与 RPC 选择由 B0-2 spike 决定（当前倾向：pide 在下一次要发送 prompt 时把未投递 system 项折叠进该 prompt）。
+- **D7 会话与持久化布局**：子会话与 thread session **同处 `<ws>/.pide/sessions/` 的同级文件**（Pi 以 UUID 命名，`thread/fork.lua:52-79` 按文件名或 header `id` 匹配、非递归 `globpath` 正好覆盖），不使用 `<run>/` 嵌套目录，也不需要改 `fork.lua` 或给 merge 解析器加目录特判。run 元数据位置与双记录一致性见 D32。重启后未完成 run 的恢复见 D31。
+- **D8 硬限制**：`subagents.max_depth = 2`、`max_concurrency = 4`、`max_spawns_per_thread = 16`；预算按 run 独立计量，不共享父 run 预算。
+- **D9 绑定失败**：adopt 失败立即 stop run 并回收，记 `failed`，不留孤儿进程；父 thread 不存在时结果只写 run 记录并标 `orphaned`，事件仍发出但 thread 域不投递。
+- **D10 与 pi-subagents 共存**：子进程隔离策略归 provider，pide 只守「同一 run 内只有一个编排器」；native 收窄范围（`--exclude-tools` 拒绝其工具名，或 `-ne` + 显式 `-e` 白名单，**实际 flags 由 B0-4 spike 验证**），主 thread 进程保持用户原样配置；启动时用 `get_commands` 检测是否启用并在 `:checkhealth pide` 与 Thread 视图标注；主 thread 内 agent 自发调用 `subagent` 工具只做「外部委派」可见性标记，不纳入谱系与 `queue.system`；pide 将来若向 agent 暴露派发工具，名字避开 `subagent*`、`contact_supervisor`、`structured_output`（重名会让 Pi 拒绝启动）。
+- **D11 历史节点 Fork**：`clone` + `fork{entryId}` 组合，行为契约由 B0-4 spike 验证；不满足则退到「复制源 session JSONL 并截断到目标 entry」离线构造；仍不满足标记为 Pi 侧能力缺口，不硬做。Thread Tree `f` 统一为「从光标所在节点 fork」，子 thread 记 `parent_id` + `fork_entry_id` + `entry_lineage`，源 leaf 与 session 文件不变。**若 spike 结论为 Pi 侧缺口，历史 Fork 必须继续标为未完成，并相应下调阶段二验收，不得同时保留缺口又宣称阶段二已交付。**
+- **D12 Common-prefix Merge（含落地语义）**：离线解析各来源的 `session_file` 求最长公共前缀并提取后缀，`get_tree` 仅用于 label 与校验。**落地方式二选一并在 thread 记录中写明**：优先「从共同祖先 entry fork 出新 session + 注入各来源后缀摘要」（依赖 B0-4 的 fork 结论）；退路「空白 session + 结构化引用公共前缀（引用一次、不复制消息）」——PRD §8.4 允许「继承或引用一次」，两种都符合。来源身份与多谱系组规则见 D33。向导第 2 步按谱系分组（同源一组、标公共前缀 entry 范围与「只继承一次」，独立来源标 handoff）；第 3 步摘要三段化（公共前缀引用 / 各来源后缀结论与证据 / 冲突与未解决项）；冲突以「来源 A 结论 / 来源 B 结论 / 证据路径」呈现并标为待裁决，**不自动裁决**；合成仍走 `run_ephemeral`。**新 thread 必须记录**：全部来源 thread/branch 链接、所用策略与落地方式、纳入与排除内容、未解决冲突与假设、回到原始证据的路径、target workspace 与 backend/模型/thinking。
+- **D13 用量展示**：composer winbar 模型段旁显示（形如 `model · ctx 42% · $0.37`），turn 结束与 compact 后各刷新一次，不轮询，context 使用率 ≥85% 高亮；transcript 不插用量行。thinking `max` 用 `get_available_thinking_levels` 动态获取。prompt `images[]` 附件是独立任务 B1-7（见 D30）。
+- **D14 统一子代理创建流程**：所有入口只负责构造任务包，共享同一个创建流程与配置浮窗（目标、完成条件、前台/后台、模型与 thinking、角色、上下文模式、workspace、可用工具与 skills）。任务包 = `format_batch_prompt` 的 `[C-<id>]` 块（评论入口）+ run 头部（目标、完成条件、角色、可用工具与 skills、共享文件风险提示）；上下文默认 fresh。**入口清单**：评论批次（合并为一个任务 / 逐条 fan-out）、Thread Buffer `s` 拆分 skill、`⋯` 菜单 `s` 拆分 skill 派生子 Thread、Thread Tree 历史节点 `s`、另一个 thread 或其指定分支、merge 后上下文（以上随 B2-7 交付）；review item adapter 随 B2-8、plan item adapter 随 B3-0 交付。**创建浮窗落在 ui 域**（rank 30，可合法调用 thread/subagents/workspace，并被 comments/review/menus 复用）。**worker 自治边界（PRD §8.3）**：非交互子代理对可逆选择自行决策并说明原因，**不向用户弹窗阻塞**（`extension_ui_request` 需自动应答策略），仅在触及不可逆高危操作时停下等待确认。
+- **D15 reviewer**：**单个 run**，Standards 与 Spec 两轴写进同一份 instructions；Spec 轴必须带「原始要求」来源（issue、plan doc、task-spec 或派发时输入），缺失则不可发起并提示；finding 不复用 `[C-<id>]` 回复解析（`comments/protocol.lua:229` 只接受本轮预期 ID），改由 pide 解析 reviewer 的结构化输出（文件、行范围、side、证据、严重度）后创建评论并分配 `C-<id>`；必须附证据（`文件:行`、运行输出或规范条款），无证据观察不进正式列表；不新增 findings 面板。**finding 评论的落库方式（定稿）**：`persisted = "sent"`、`confirmation = "pending"`、首条 `messages[1].role = "agent"`、`draft_follow_up = nil`、`origin = "reviewer"`、`target_thread_id` 指向发起审查的 thread。**不新增评论状态、也不按 `origin` 排除 `is_sendable`**：`comments/state.lua:301` 的 `is_sendable` 对 `sent` 只看 `draft_follow_up` 是否非空，因此 finding 在无追问时天然不可批量投递；用户按 `e` 追加追问写入 `draft_follow_up` 后即可用 `s/S` 发送，`mark_sent` 走 follow-up 分支追加 `messages[2]`，撤回时 `rollback_dispatch`（`:551` 起）在 `#messages > 1 and last.role == "user"` 时精准弹出追加消息并保留 finding 原文。实现上需扩展 `comments/state.lua:323` 的 `create_comment`（当前硬编码首条 `role = "user"`、`persisted = "draft"`、`confirmation = nil`）接受 role/persisted/confirmation/origin/证据参数。锚点与 ref↔ref 相关字段见 D34。
+- **D16 修复循环**：返工只走 Follow-up 回原 thread 或新子 thread（不以 Steer 打断）；新增修订范围由 ReviewRun 记录决定（见 D34），**不能只存 baseline commit**：若初审包含未提交修改，仅存 commit 会让后续 baseline..worktree 同时包含原变更与修复，无法保证「只审查新增修订」。**blast radius 口径**：`workspace.extract_citations`（`workspace/source.lua:215`，扫描 `:45-87`）只从文本提取 `path:line` 标注，**不是代码引用分析**；`pide.ui.citations` 是 ui 内部模块，review/subagents 不得 require。因此 blast radius = 改动文件集合 + 对这些文件的文本 grep 命中文件 + finding 自带 citations，不做调用图分析。
+- **D17 workspace 选择**：**并行 fan-out 默认独立 worktree**（对齐 PRD 16.4）；当前 workspace 仅在显式选择时使用，并在任务包中列出共享文件风险与「不要触碰未提及文件」的约束。新建 Managed worktree 以当前 HEAD 为 base ref——**源工作区的未提交修改与未保存 buffer 不会自动带过去**，因此对 uncommitted Diff 评论做 worktree 隔离时必须显式处理（见 B0-3）。
+- **D18 Shared Plans**：结构化 plan 存 `thread.plan`（Group = 用户目标，Item = 可验证步骤；blocking edges、loose items）；plan doc 写 `<ws>/.pide/plans/`（`workspace/storage.lua:10` 已预留），Plan 评论复用 comments 全链路。**Agent 通道（唯一方案）**：Agent **不直接写** `thread.plan`，而是输出**带版本号的结构化 plan patch**；pide 校验 schema、blocking edges 合法性与 `in_progress` 约束后应用；每次 patch 携带 `expected_revision`，用 compare-and-swap 检测过期编辑，冲突时拒绝并要求 Agent 重新读取；**「用户优先」通过 revision 冲突实现**，不依赖操作时序。**Agent 如何获知最新版本**：每条发出的 prompt 自动附带轻量 `[Plan rev=N]` 快照（当前 revision 与条目摘要），用户编辑后下一条 prompt 即携带新 revision。**CAS 冲突后的处理**：拒绝时记入 `queue.system` 并在 Thread 视图提示，**不自动触发新一轮模型调用**（避免失败时自动重试死循环），由 Agent 在下一次自然步骤重新读取后再提交。不新增 pide 自有 Pi extension（避免与「主 thread 保持用户原样配置」冲突），该通道的输出可靠性纳入 B0-4 验证。**状态区分**：主 thread 当前执行项最多一个 `in_progress`；已派发给子代理的项标 `delegated` 并带 `run_id`/`thread_id`，以兼容 PRD §12.1「可并行处理所有无阻塞步骤」。**可编辑视图**：主区域只读渲染 + buffer-local 键（不新增 leader 键，`transcript_format.lua:125` 的 `## Plan` 渲染可复用）。**plan doc 触发**：规划 turn 结束且 plan 有变更时自动生成/更新；plan doc 更新时保留旧评论快照与修订历史。Nudge 按 thread 状态分流（空闲直发、运行中排 Follow-up、等待输入不催促）。
+- **D19 分步提交**：步骤开始记录 Git baseline，完成时计算真实 delta；仅当能**证明改动归属**时才自动提交。**独占检查范围**：同 workspace 内无其他活跃 background 任务、无其他活跃 subagent run、无其他运行中的 thread，**并且**能检测用户编辑与外部进程造成的变化（不能只表示「没有其他 pide 任务」）。**修改轨迹 fail closed**：Bash 等工具可写任意文件，仅靠 `tool_execution_end` 的文件路径无法形成完整写集合；出现未知写集合时必须拒绝自动提交并说明原因。证明手段至少包括：步骤执行期间 workspace 由该步骤独占、baseline 干净、pide 记录的 Agent 修改轨迹与 delta 一致、提交前再次复检。**绝不 `git add -A`**；`plans.auto_commit = false` 可整体关闭。
+- **D20 Plan doc 入口**：新增 **第 11 个** leader 键 `<leader>ap`（`keys.lua:20` 的 `LEADER_ITEMS` 现有 10 项；按 `ui.html:684` 把 `s`/`S` 合算为一项的口径则是第 10 项）与 `:PidePlanReview`；同步修订 PRD 14.6、`doc/ui.html:684` 的 9 键表述与 `lua/pide/keys.lua` 头部注释，三处口径必须一致。
+- **D21 基础 PR**：`gh` CLI + pide 编排——preflight（已提交、工作区状态、base 同步与冲突）→ 完整 diff 审查与最终 tree 验证（依赖 B2-8 的 ref↔ref diff 能力）→ 复用 `run_ephemeral` 按仓库 PR 模板与真实证据合成 title 与 body（Summary / Changes / Testing / Merge Danger / UI 媒体）→ **body 预览与编辑浮窗** → **pide 侧显式授权后 push**（不由 agent 自行 push）→ `gh pr create --draft|--ready`，失败给 compare URL；不引入 token 管理。需覆盖未推送分支（新 Managed branch 无 upstream）、base 冲突、dirty tree、`gh` 失败等路径。**UI 媒体来源**：用户在预览浮窗中从 workspace 内已存在的图片文件里选择，body 以仓库内路径引用；**不引入图床或外链上传**（阶段三），无媒体时省略 UI 段。**入口**为 Ex 命令 + `⋯` 菜单（不新增 leader 键）。模块归属见 D28。
+- **D22 Workspace 生命周期**：External（接管已有 worktree，不移动/重命名/回收）、rename / archive / restore、状态展示（branch、base、ahead/behind、未提交变更）；**从已有或合并 thread 创建 Managed worktree**，携带 handoff 摘要与来源链接、当前 plan/task-spec、相关 comments、未解决冲突、假设与完成条件，新 worktree 中创建执行 thread，原 thread 作为设计来源保持不变；**归档前必须展示仍在运行的 thread、子代理与后台命令**；**PRD §4.3「Agent 请求在 side workspace 中执行、由用户授权后创建并启动新 thread」纳入本任务**。**UI 入口**：PRD §14.3 规定左导航仅承载 Threads、§14.6 不设 Workspace 选择器 leader 键且工作区切换由 tabline 完成，因此状态展示与 rename/archive/restore/External 挂载走 **tabline + Ex 命令 + Thread 上下文菜单**，不放左导航、不新增 leader 键。
+- **D23 后台命令**：pide 自建进程监管（复用 `lua/pide/process.lua`），归属 thread + workspace，`start/list/output/stop`、有界日志与退出状态、精确停止（按任务 id，不按进程名）；结果摘要按 D6 通道写发起 thread 的 `queue.system`，不伪装成 chat session；**呈现**：底部 `shelf` 面板新增 Background 页——现有 `ui/nav.lua:204` 是单页 Queue Shelf（URI `pide://queue/<tab>`、winbar ` Queue Shelf `），需定义 Queue ⇄ Background 切页（buffer-local 键 + URI/winbar 变化）；按 PRD §9.2，后台命令的启动原因、运行状态、退出码与日志链接记录在发起 thread 的消息流、`queue.system` 回传通知或 Shelf 页中。**需同步修订 PRD §14.3 与 `doc/ui.html:722,2822`（原型把 Shelf 固定为 Queue）**。所属域见 D28，崩溃与退出恢复见 D31，持久化与恢复语义见 B3-6。
+- **D24 transport 归属与事件分发**（定案）：**`lua/pide/thread/transport_pi.lua` 下沉为 L0 模块 `lua/pide/transport_pi.lua`**——它只 require `pide.config` 与 `pide.process`（`:2-3`），下沉在依赖上合法；下沉后 thread 与 subagents 平等依赖 L0，subagents 不再需要注入 spawn 工厂，也可移除 `tests/test_agent.lua` 对 `pide.thread.transport_pi` 的白盒豁免。**必须同步**：`tests/arch_guard.lua` 的 `KNOWN_MODULES`（增 `pide.transport_pi = entry("L0", "transport")`）、`WHITEBOX_TEST_ALLOWLIST`、相关 require 路径，以及 AGENTS.md 的架构说明（L0 新增 transport）。**事件分发**：client 目前只有单回调字段（`:337`）与单一分发点（`:110`），`Runtime:attach_client` 直接覆盖三个回调（`runtime.lua:351`，赋值 `:354`）——改为多播订阅（`subscribe(fn) → unsubscribe`），Runtime 订阅而非覆盖。**唯一命令写入方**：run 活跃期间由 thread 域门控（thread 依赖 subagents，可查到该 thread 绑定的活跃 run），用户侧 steer/abort/stop 需路由到 run 监管器或被拒绝。**绑定表** `run_id ↔ thread_id ↔ client` 由 thread 域维护。
+- **D25 system 投递协议**（阻塞 B2）：`queue.system` 目前只有持久化结构、没有任何生产与消费实现——`thread/queue.lua:48` 的 `enqueue` 只支持 `steering`/`follow_up`，`:30` 的 `has_dedupe_key` 只扫这两条 lane，`:67` 的 `remove_item` 拒绝其他 lane，`:104` 的 `drain_user_queues` 仅保证 system 不被排空。投递 RPC、payload、消息角色、父 thread 在 idle / running / needs_input / failed 下的行为、RPC 已接受但持久化前崩溃的去重、以及子代理与后台命令是否共用同一协议，全部由 B0-2 spike 用真实 Pi 确定后再实现；thread 域需新增 `enqueue_system` 与 system lane 去重。
+- **D26 跨 Workspace fan-out 语义**（阻塞 B2）：现有 dispatch 明确拒绝跨 workspace 目标（`comments/dispatch.lua:112-125`，报错在 `:123`），因此「状态机与回复解析完全复用」对 worktree 隔离的 fan-out 不成立。必须显式区分评论所属 source workspace、子代理执行的 workspace、回复回写哪个 workspace 的评论，以及文件相对路径、base_ref 与锚点如何映射。**审查闭环**：子代理在执行 worktree B 改完并把回复回写源 workspace A 的评论后，用户在 A 的 Dock 按 `Enter` 看到的是 A 的旧代码——必须定义提示与跳转（跳到执行 worktree 的对应文件，或按 `t` 进入子 thread 审查），不能让回复与代码状态无声错位。
+- **D27 run ⇄ 子 Thread adopt**（阻塞 B2）：PRD §9.2 要求子代理**即关联子 Thread**（带 `parent_id`，在主区域 Thread 选择器、左导航与谱系树中可查看切换，拥有完整 transcript）。run 不是平行于 thread 的第二套模型：**spawn 成功即由 thread 域创建子 thread 记录**（`parent_id`、`fork_entry_id`、`entry_lineage`、`origin = "subagent"`，并新增 `run_id` 字段——`thread/store.lua:30-60` 目前没有该字段），run 与 thread 双向绑定；**状态映射**：run `queued`→thread `idle`（未启动）、`running`→`running`、`budget_summarizing`→`running`、`completed`→`unread`、`failed`→`failed`、`cancelled`→`interrupted`、`budget_exhausted`→`unread` + 结果标 `partial`；transcript 以 thread 记录 + Pi session 为事实来源，run 只持有预算与监管状态；adopt 失败按 D9 处理。
+- **D28 新增功能的域归属、rank 与注册**：**transport** 归 L0（`lua/pide/transport_pi.lua`）。**background** 独立域 rank 12（低于 subagents 15 与 thread 20），只依赖 L0 与 workspace；被 ui（30）读取、被 thread（20）依赖（独占检查、事件订阅写 `queue.system`）。**subagents** rank 15。**pr** 是 **rank 50 的封闭域**（与 L4 同层）：目录 `lua/pide/pr/` + `init.lua` 门面，子模块 preflight / body / preview / gh；`arch_guard` 登记 `DOMAINS`、`DOMAIN_RANK.pr = 50`、`KNOWN_MODULES` 门面条目（Rule 4b 已删除，无需登记域内边）。rank 50 的效果：L4 可 require `pide.pr` 门面但不能 require 其内部模块（Rule 2）；pr 不能 require 任何 L4 模块（`dst.domain == "L4"` 即违规）；pr 可依赖 review / merge（40）及以下所有域，review / merge 不能反向依赖 pr。**连带约束**：pr 的入口（Ex 命令、`⋯` 菜单项）必须在 L4 侧注册（`plugin/pide.lua`、`menus.lua`）并通过 `pide.pr` 门面调用，pr 内部不得 require `pide.menus` / `pide.keys` / `pide`。**注册时机在 B3-4**（B1-0 只重排 rank，不写入 `DOMAINS`）。**Plans** 数据在 `thread.plan`（thread 域），plan doc 与 Plan 评论归 comments 域。**Reviewer** 是 subagents 的一种角色 run；ReviewRun / Finding 与 diff 范围归 review 域。**注册要求**：新域必须改 `tests/arch_guard.lua` 的 `DOMAINS`、`DOMAIN_RANK`、`KNOWN_MODULES`（门面条目），并在 `lua/pide/init.lua:55` 的 `ensure_registered()`（现顺序 `workspace → thread → ui → comments → review → merge → menus → keys`，`:61-82`）中按依赖顺序注册：`workspace → background → subagents → thread → ui → comments → review → merge → pr → menus → keys`。
+- **D29 Pi 能力面统一 spike 前置**（阻塞 B1-1/B1-3/B1-7/B2-1/B2-6/B2-8/B3-0）：`clone`/`get_tree`/`get_session_stats`/`get_commands`/`get_available_thinking_levels`/`images[]`/工具隔离 flags 的行为契约统一前置到 B0-4。**已核实（Pi 1.8.0 文档）**：这些 RPC 与 `fork{entryId}`/`get_entries` 均存在，**无**后台命令、**无**会话内切分支、**无** `@file` 附件；spike 验的是**行为契约**（session 文件独立性、entry `id`/`parentId` 结构、flags 实际效果、images 编码与撤回、stdio 断开后是否继续写 session、结构化 plan patch 的输出可靠性），不是存在性。
+- **D30 prompt 附件（images[]）**：指发给 Pi 的**图片附件**——`prompt` / `steer` / `follow_up` 都接受可选 `images` 数组，元素形如 `{"type": "image", "data": "<base64>", "mimeType": "image/png"}`（Pi 1.8.0 `rpc-commands.md`）。PRD §5.2 要求支持图片上下文，且撤回排队消息时必须连同附件与引用回填草稿；阶段一**完全没有附件实现**（全仓无 `images`/`attachment` 代码，queue 项只有 `refs`）。单列为 B1-7，范围：选图入口、编码方式、transcript 展示、排队项携带、撤回回填、持久化与 mock。**降级规则**：若 B0-4 显示 TUI 下选图/编码成本过高或 Pi 侧契约不清，则标记未完成、保留 `[Phase 2]` 标注并下调阶段二验收，不硬做。
+- **D31 崩溃与退出恢复协议**（阻塞 B2-4/B3-6）：POSIX 下进程默认 detached（`lua/pide/process.lua:161` `detach = not is_windows()`，注释明确是为了让 Pi 在 Neovim 崩溃后存活），而 PRD §5.3 要求刷新/关闭不终止后台 thread、§9.1 要求页面关闭不终止后台任务——因此**保留 detached，不改为随宿主退出**。**`.pide/` 必须记录** thread 与 agent session 状态：`threads.json`（thread 记录，含 `run_id`、`session_file`、`leaf_entry_id`、状态）、`runs.json`（run 元数据、预算、状态、父子关系、去重键、workspace、**`pid`/`pgid`/`host`/启动标识**——启动标识用于防 PID 重用）、`background` 任务记录（命令、pid/pgid、host、启动标识、日志路径、退出状态）、`sessions/*.jsonl`（Pi session）。**正常退出（`VimLeavePre`）**：不终止 detached 的子代理与后台命令，先落盘最新状态，再**明确告知仍在运行的任务**（id、角色/命令、workspace、session 或日志路径、下次启动将如何恢复）。**现状冲突（已核实）**：`transport_pi.lua:12-24` 注册的 `PideAgentLeave` 在 `VimLeavePre` 无条件调用 `M.stop_all()` 终止所有活跃 Pi client，与本决定直接冲突——必须给 `agent.spawn` 增加 `leave_policy = "stop" | "detach"`（或让 `VimLeavePre` 只停普通空闲 thread、跳过仍运行中的 detached run），在 B0-1 落地。**Windows 差异**：`process.lua:161` 在 Windows 下 `detach = false`（子进程进 libuv Job Object 防孤儿树），因此 Windows 上正常退出后子进程不会像 POSIX 那样存活；退出与恢复语义按平台分别定义，Windows 预期为「退出即终止 + 重启只读恢复」，并在 windows-latest CI 上验证。**重启（同项目 / 同 workspace root）**：从 `.pide/` 恢复 thread 与 run 记录并对账；对每个未完成 run 探测进程（pid + pgid + host + 启动标识）。**恢复以 agent session 为事实来源**：thread 与 run 的状态、transcript 都从 `.pide/` 记录加 Pi session JSONL 恢复。**已知边界**：崩溃或退出后旧进程的 stdio 管道已随 Neovim 断开，**恢复的是记录、状态与 transcript，不是可继续对话的连接**。对仍存活的遗留进程：标记「失联运行中」，可继续观察其 session 文件或精确终止；进程已死则恢复为只读历史并标「未完成」，不自动重跑。**存活的硬前提**：后台命令必须把 stdout/stderr 重定向到有界日志文件而不是管道，否则宿主退出后进程会因 EPIPE 退出；pide 侧现状是 `lua/pide/process.lua` 的 `spawn_system` 只把 `opts.stdout` / `opts.stderr` 交给 `vim.system`，`uv.spawn` 分支仅在 `type(opts.stdout) == "function"` 时建管道，**尚无文件重定向**，需在 B3-6 扩展（`vim.system` 是否接受文件句柄需核实，不支持则改用 `uv.spawn` + 文件 fd）。子代理在 stdio 断开后是否继续写 session 文件由 B0-4 验证。**必须补真实崩溃恢复测试**（真实起进程、杀掉宿主、重启对账），不能只测 Lua 模块 reset。
+- **D32 run 记录位置与双记录一致性**（阻塞 B2-4）：跨 worktree fan-out 存在三个 workspace 语义（评论所属 source、子代理执行 execution、父 thread 所在）。**唯一事实来源**：run 完整记录写在**执行 workspace** 的 `.pide/runs.json`（与 session 文件、子 thread 记录同处，保证进程/session/记录同生共死），字段含 `source_workspace_id`、`execution_workspace_id`、`parent_thread_id`、`run_id`、provider、预算、状态、去重键、结果摘要与证据路径。**父 workspace 只写索引条目**（`run_id`、`execution_workspace_id`、`parent_thread_id`、状态、结果摘要、去重键、最后更新时间），索引可从执行 workspace 重建；恢复时先读索引再跳到执行 workspace 读完整记录，**不一致时以完整记录为准并修正索引**。**创建与持久化顺序**：先写 run 记录（`queued`）→ spawn → 写 pid/启动标识 → adopt 创建子 thread 记录并写 `run_id` → 置 `running`；任一步失败按 D9 回收。**对账规则**：spawn 与 adopt 之间崩溃 → 有 run 无 thread，记 `failed`（无孤儿进程则直接标未完成）；adopt 与置 `running` 之间崩溃 → 以 thread 记录的 `run_id` 与 run 记录互指为准，缺一侧则补记为未完成。**绑定关系的事实来源**：thread 记录是谱系事实来源，run 记录是执行事实来源，二者用 `run_id` 互指。
+- **D33 MergeSourceRef 与多谱系组**（阻塞 B1-4）：现有实现按 `thread_id` 选择与去重（`merge/core.lua:98`、`wizard.lua:38`、`:131`），无法表示「同一 thread 的多个 Branch」或「指定历史节点之前的上下文」。引入来源身份：
+
+  ```
+  MergeSourceRef {
+    thread_id,
+    session_file,
+    branch_leaf_entry_id,
+    cutoff_entry_id?,
+    attachments[]        -- comments / plans / artifacts / 决策日志
+  }
+  ```
+
+  **多谱系组规则**：混合来源可能形成多个互不相干的谱系组，而**一个新 session 只能真实 fork 自一个共同祖先**，不能同时物理继承多个组的公共前缀。因此必须指定 **primary lineage**（物理 fork 的那一组），其余组用结构化引用或 Handoff 加入；`parent_id` 只表示主谱系，全部关系放 `parent_ids` / `source_refs`；**每个谱系组分别记录策略、公共前缀范围、纳入与排除内容**。向导第 1 步需支持展开/勾选 branch、截断节点与附加材料；PRD §8.4 的 Comparison First 纳入为第 2 步的对比视图，Selected Context 精确到「来源级 + 公共前缀截断点 + 附加材料 + 排除来源」，不做逐条消息挑选。
+- **D34 ref↔ref 锚点模型与 ReviewRun/Finding 持久化**（阻塞 B2-8）：当前 Modified 侧固定读真实工作区（`review/diff.lua:214` 的 `open_modified_buf`、`comments/store.lua:57` 的 modified 优先 dirty buffer/磁盘），评论只有 `base_ref`（`comments/state.lua:16` 起无 `target_ref`），因此审查 `base_commit..head_commit` 时 finding 可能锚到当前工作区而非被审查的 head。**必须补**：评论新增 `target_ref` / `head_ref`（uncommitted 场景用快照 ID），ref↔ref 时 Base 与 Modified **都从 git blob 加载只读 buffer**；评论保存 `review_run_id`、`origin`、证据与 revision 信息并加入序列化（`comments/store.lua` 的 `serialize`）；ReviewRun / Finding 持久化定为 `<ws>/.pide/reviews.json`（与 `threads.json` / `comments.json` / `runs.json` 同一套 `Store:read_json` / `write_json` 约定），恢复规则必须定稿，否则重启后无法做正确的增量复审。**两条守卫（已核实现状）**：`review/init.lua:430` 的 `open_for_comment` 目前是 `if c.side ~= "base" and not cur_review then return nil, nil end`——`:PideReview` 已关闭时，对 ref↔ref 的 `side == "modified"`（带 `target_ref`）finding 按 `Enter` 会退回打开实时工作区文件，必须改为 `c.side == "base" or c.target_ref ~= nil` 时自动进入 review；`comments/relocate.lua:172-174` 只对 `side == "base"` 的固定 `base_ref` 跳过工作区漂移，`target_ref`（固定 commit SHA）必须同样跳过实时重定位。
+
+### 授权与限制
+
+- 允许重构阶段一代码，以项目整体架构合理性为前提；允许数据 schema 变更，不要求零迁移。
+- 允许远端写操作（PR push / create），但由 pide 侧显式授权，不由 agent 自行执行。
+- 除新增 `<leader>ap` 外不新增 leader 键；其余入口用 buffer-local 键、Dock 键、`⋯` 菜单与 Ex 命令。
+- 阶段一测试与 `tests/arch_guard.lua` 必须保持全绿；`make check`（luacheck + stylua）与 `make test` 必须通过；windows-latest CI 保持必需。
+- 实施阶段可以修改仓库代码与 git 状态；本文件是设计决定的唯一权威，确需偏离时先回写本文件再改代码。
+
+## 背景与现状
+
+阶段一已实现（约 19k 行）：Workspace（Default/Managed、`.pide/` 原子存储、单写锁、buffer guard）、双 Buffer Thread、`[C-<id>]` 评论（file/diff、Dock、浮窗、分批投递、重定位、Resolved/Reopen/Dismissed）、`:PideReview` 未提交 diff、当前节点 Fork、Handoff Merge 三步向导、leader 键边界。
+
+集成点（file:line）：
+
+| 领域 | 关键入口 |
+| --- | --- |
+| 传输 | `agent.spawn(opts)` `lua/pide/thread/transport_pi.lua:325`（**将下沉为 `lua/pide/transport_pi.lua`**，见 D24）；client 方法 `is_alive:132 / request:139 / call_sync:168 / get_state:196 / get_entries:210 / prompt:229 / steer:235 / follow_up:241 / abort:246 / clear_queue:251 / compact:256 / set_model:275 / set_thinking_level:281 / get_available_models:287 / fork(entry_id, cb):293 / stop:311`；**无 `notify` / `clone` / `get_tree` / `get_session_stats` / `get_available_thinking_levels` / `get_commands`**；client 只有单回调字段（`:337`）、单一事件分发点（`:110`）；模块只 require `pide.config` 与 `pide.process`（`:2-3`） |
+| 运行时 | `Runtime:attach_client` `runtime.lua:351`（**直接覆盖 client 的三个回调**，赋值 `:354`）、`ensure_client:375`（`session_dir = <ws>/.pide/sessions`，`:392`）、`set_status:89`（idle/running/unread/failed/interrupted/needs_input）、`handle_event:274`、`abort:467`；`thread/init.lua:449` 的 `restore_workspace` 与邻近 reconcile 路径会 `rt:ensure_client()` 拉起 Pi 进程（重启恢复必须避免复活未完成 run）；**空闲 thread 保持 Pi 进程存活**；无 thread 级 `stop_all`（只有 `agent.stop_all` `transport_pi.lua:402`，已挂 `VimLeavePre:11`） |
+| 进程 | `lua/pide/process.lua:161` `detach = not is_windows()`（POSIX detached，注释说明是为了让 Pi 在 Neovim 崩溃后存活）；Windows 下 detached 子进程会逃出 libuv Job Object |
+| 一次性调用 | `run_ephemeral` `runtime.lua:693`：**无 session、无工具**，不可作为子代理 run 底座 |
+| 存储 | `Store:read_json:138`、`write_json:146`（原子 + fsync）、`write_json_debounced:166`、`peek_json:304`；只读判定 `workspace.is_read_only` `workspace/init.lua:482`；`create_managed` `workspace/init.lua:302`（source_root/name/branch/base_ref/worktree_base/path/silent/initial_prompt）；`SUBDIRS = { artifacts, plans, sessions }` `workspace/storage.lua:10` |
+| Thread 记录 | `thread/store.lua:30-60`：`parent_id` / `parent_ids` / `fork_entry_id` / `entry_lineage` / `origin` / `strategy` / `source_refs` / `included_summary` / `target_workspace_id` / `handoff_context` / `plan` / `backend_session_id` / `session_file` / `leaf_entry_id` / `queue{steering,follow_up,system}`；**无 `run_id`** |
+| 队列 | `thread/queue.lua`：`enqueue:48`（仅 `steering`/`follow_up`）、`has_dedupe_key:30`（只扫这两条 lane）、`remove_item:67`（拒绝其他 lane）、`drain_user_queues:104`（**保留 `queue.system`**）；**system lane 无写入 API** |
+| 评论投递 | `send_comments` `comments/dispatch.lua:284`；`resolve_target_thread:112-125`（**拒绝跨 workspace 目标**，报错 `:123`，新建 thread 只能在评论所在 workspace）；`format_batch_prompt` `protocol.lua:100`；`parse_comment_replies:229`（**只接受本轮预期 ID**）；`handle_turn_complete:175`；回滚 `handle_comment_rollback:221` → `state.rollback_dispatch:536`；Dock 目标三模式 `dock.lua:229-265` |
+| 评论状态 | `create_comment` `comments/state.lua:323`（可编程创建，但首条消息硬编码 `role = "user"`、`persisted = "draft"`、`confirmation = nil`）；`is_sendable:301`（`sent` 只看 `draft_follow_up`）；`mark_sent:583`（follow-up 分支追加 `messages`）；`rollback_dispatch:536`（follow_up 分支 `:551` 起在 `#messages > 1 and last.role == "user"` 时弹出追加消息）；`VALID_SOURCE_TYPES` 含 `plan`（`:85`）、`VALID_ROLES` 含 `agent`（`:88`）、`confirmation` 取值 `"pending"`/`"resolved"`（`:31`）；字段表 `:16` 起**无 `target_ref` / `review_run_id` / `origin` / 证据字段**；`capture_source` 的 `hash` 是**片段** sha256（`comments/store.lua:95`），不是整篇文档 hash |
+| Review | `discover_changes` `review/diff.lua:79-100`：始终比较 `base_ref`→worktree 并含未跟踪文件；`opts.base_ref` 已支持任意 commit-ish（`workspace/source.lua:148`），`review/session.lua:1009` 会传入 session 的 base_ref，但入口 `:PideReview`（`review/init.lua:250`）只用默认 HEAD；**不支持 ref↔ref**；`open_modified_buf:214` 读真实工作区文件；`comments/store.lua:57` 的 modified 侧优先 dirty buffer / 磁盘、base 侧用 `git show base_ref:path` |
+| Merge | `validate_sources:98`（按 `thread_id` 去重）、`plan_target:163`、`prepare_preview:361`、`merge_threads:422`；向导 `STEPS` `wizard.lua:450`、`ACTION_KEYS:495`、`selected_source_ids:38`、`row_to_thread:131`；handoff 硬编码 `core.lua:467,472`、`wizard_format.lua:6,170,199`、`format.lua:169,195` |
+| UI 原语 | `panel.register:133 / open:188 / close:163 / toggle:267 / current:151 / on_toggle:278`、`bind_buf_keys:65`、`create_scratch_buf:25`；已注册 kind：nav（左导航，仅 Threads）、shelf（`ui/nav.lua:204`，`botright` split + `winfixheight`，URI `pide://queue/<tab>`，winbar ` Queue Shelf `）、comments；Thread Tree `build_tree_lines` `ui/thread_tree.lua:264`（节点键 `thread:<id>` / `history:<id>:<idx>`，`MAX_HISTORY_ENTRIES = 20`，`s` 未绑 `:383`，**历史节点只对活跃 thread 展开** `:246`）；`menus.open_more_menu` `menus.lua:132`（条目表硬编码 `:135-144`，**无 `s` 拆分 skill 项**，`register_action:13` 只提供 handler 不加行） |
+| 组合根 | `lua/pide/init.lua`（110 行）：`ensure_registered:55`，注册顺序 `workspace → thread → ui → comments → review → merge → menus → keys`（`:61-82`），`register_module:13` 走 `lifecycle` runner |
+| 体积 | `review/session.lua` 38.7 KB、`thread/runtime.lua` 761 行、`comments/state.lua` 1046 行、`merge/wizard.lua` 660 行、`merge/core.lua` 511 行——新增能力必须落到新子模块（见「新增子模块边界」），不得继续堆进这些文件 |
+| 测试 | `tests/run.lua:6` 收集 smoke + `tests/test_*.lua`，每个在子 nvim 跑；现有文件：`test_agent / test_comment_dock / test_comments / test_keys_nav_floats / test_merge / test_perf_transcript / test_review_relocate / test_thread / test_thread_tree / test_thread_view / test_ui_list / test_util_paths / test_util_primitives / test_workspace`；`tests/mock_pi.py` 已实现 get_state/get_entries/prompt/steer/follow_up/abort/clear_queue/compact/set_model/set_thinking_level，**未实现 fork/clone/get_tree/get_session_stats/get_available_thinking_levels/get_commands**；脚本前缀 `SPAWN_CHILD:/HANG:/HOLD:/NEEDS_INPUT:/ERROR:/BASH:/TOOL:/EDIT:/SPLIT:` |
+| 守卫 | `tests/arch_guard.lua`（649 行）：`DOMAINS:4`、`DOMAIN_RANK:25`（现 `thread=11, ui=20, comments=21, review=30, merge=30, L4=40`）、`KNOWN_MODULES:40`、`DOMAIN_SET:66`、`classify_module:96`（内部模块判定 = 模块名匹配 `pide.<domain>.<sub>` 且该 domain 同时在 `DOMAINS` 与 `DOMAIN_RANK` 中；`KNOWN_MODULES` 为精确匹配且 `is_internal = false`）、`check_cross_domain_ref:384`（`src.rank <= dst.rank` 即违规，同 rank 互不可引；**Rule 2 在 `:413` 对 L4 同样生效**——组合根也不能 require closed 域内部模块）、`check_intra_domain_ref:430`（无条件记录域内边供环检测）、`check_snapshot:505`（closed 检查 `:516`）、自测 `run_self_tests:547`；white-box 白名单含 `tests/test_agent.lua → pide.thread.transport_pi`（下沉后移除）。**Rule 4b（域内边白名单 `ALLOWED_INTRA_EDGES`）已删除**：新增子模块不再需要登记域内边，环检测（Rule 4a）保留 |
+
+已知偏差（实施时修正）：
+
+- `lua/pide/keys.lua` 头部注释写「9-entry」，`M.LEADER_ITEMS` 实际 10 项（a,c,s,S,r,l,q,t,m,M）；`doc/ui.html:684` 同样写「9 项」但已列出这 10 个键（`s`/`S` 被算作一项）。新增 `p` 后实际 11 项（按 `s`/`S` 合并口径为 10 项），修订 PRD 14.6 与 `doc/ui.html:684` 时沿用同一口径。
+- `doc/ui.html` 仍把 Merge 的 ACP backend 标为 Phase 2（`:744`、`:2520`）；Shelf 被固定为 Queue（`:722`、`:2822` `state.shelfTab = "queue"`），新增 Background 页需同步修订。
+- 阶段一**没有任何附件实现**（全仓无 `images`/`attachment`），queue 项只有 `refs`。
+
+## 全局不变量
+
+1. 同一 run 内只有一个编排器；同一 client 只有一个命令写入方。
+2. 主 thread 进程保持用户原样配置（不 `--no-extensions`、不 `--no-skills`、不注入 pide 自有 extension）。
+3. 已发送的评论消息不可修改；Resolved 评论不再随后续问答发送；reviewer finding 复用既有 `sent` + `pending` 状态参与追问与返工，**不新增评论状态、不按 `origin` 排除 `is_sendable`**。
+4. Merge 只组织上下文，不合并或移动来源代码；源 thread 历史不变；公共前缀只继承或引用一次；一个新 session 只能物理 fork 自一个谱系组。
+5. 隐藏面板不终止 thread、子代理或后台命令；**正常退出也不终止 detached 进程**，但必须先落盘状态并明确告知仍在运行的任务。
+6. 不覆盖带未保存修改的编辑窗口；插件窗口启用 `winfixbuf`。
+7. 写入 `.pide/` 前必须检查 `workspace.is_read_only`；只读 workspace 拒绝写入。
+8. 不自动 `git add -A`；无法证明改动归属（含未知写集合）时拒绝自动提交。
+9. **subagents / background 不得 require `pide.thread` 或其内部模块；`queue.system` 只能由 thread 域写入；thread 可以依赖 subagents 与 background。**
+10. 子代理即关联子 Thread（PRD §9.2）：每个 run 都有对应子 thread 记录与完整 transcript，不存在与 thread 平行且不可见的第二套会话。
+11. 遗留进程不得被静默接管或静默终止：重启必须对账并显式标注（失联运行中 / 已终止 / 只读未完成）。
+
+## 批零（B0）：前置工作（阻塞后续批次）
+
+**B0-1 transport 下沉与事件分发**（阻塞 B1-1 与 B2）：把 `lua/pide/thread/transport_pi.lua` 下沉为 L0 `lua/pide/transport_pi.lua`；同步 `tests/arch_guard.lua` 的 `KNOWN_MODULES`（增 `pide.transport_pi = entry("L0", "transport")`）、移除 `tests/test_agent.lua` 的白盒豁免、更新所有 require 路径与 AGENTS.md 架构说明；client 增加多播订阅（`subscribe(fn) → unsubscribe`），`Runtime:attach_client` 改为订阅而非覆盖；定义 run 活跃期间的唯一命令写入方（thread 域门控）与用户侧发送的路由/拒绝规则；建立 `run_id ↔ thread_id ↔ client` 绑定表（thread 域维护）；给 `agent.spawn` 增加 `leave_policy = "stop" | "detach"` 并改造 `transport_pi.lua:12-24` 的 `PideAgentLeave`（当前在 `VimLeavePre` 无条件 `M.stop_all()`），使 D31 的「正常退出不终止 detached run」成立。验收：守卫与 `make check` / `make test` 全绿；新增测试覆盖「同时更新 transcript、统计预算、停止 run」的并发场景、run 结束后 client 归属切换，以及 `leave_policy = "detach"` 时退出不终止进程。
+
+**B0-2 system 投递协议 spike**（阻塞 B2）：用真实 Pi 确定投递 RPC、payload 与消息角色；父 thread 在 idle / running / needs_input / failed 下的投递行为；「写入不触发模型调用」与「下一个合适步骤被 Agent 接收」如何同时成立（当前倾向：pide 在下一次要发 prompt 时把未投递 system 项折叠进该 prompt）；RPC 已接受但持久化前崩溃的去重策略；子代理与后台命令是否共用同一协议。结论写入本文件或 issue。验收：协议、payload、去重与各状态行为都有明确结论。
+
+**B0-3 跨 Workspace fan-out 语义**（阻塞 B2）：定义评论所属 source workspace、子代理执行 workspace、回复回写 workspace 三者的关系，以及文件相对路径、base_ref 与锚点映射规则；处理「Managed worktree 以 HEAD 创建、源工作区未提交修改与未保存 buffer 不会带过去」——对 uncommitted Diff 评论的 worktree 隔离必须显式选择：在执行 workspace 重放未提交改动（patch apply）、或对这类评论禁用 worktree 隔离并说明原因；**定义修改落地后的审查闭环**（回复回写源 workspace 后，用户在源 Dock 看到的是旧代码，必须提示并可跳转到执行 worktree 或子 thread）。验收：语义表、映射规则与审查闭环写入本文件，并有对应单测。
+
+**B0-4 Pi 能力面统一 spike**（阻塞 B1-1/B1-3/B1-7/B2-1/B2-6/B2-8/B3-0）：用真实 Pi 1.8.0 验证行为契约——`clone` 后进程是否切到新 session、`fork{entryId}` 是否产生独立 session 文件且源文件逐字节不变、entry 的 `id`/`parentId` 结构、`get_tree`/`get_entries` 返回形态、`get_session_stats` 字段（含是否能取到可用于 delta 的基线）、`get_commands` 能否检测 pi-subagents、`get_available_thinking_levels` 是否含 `max`、prompt `images[]` 的编码与大小限制、`--exclude-tools` / `-ne` + `-e` 的实际隔离效果、**stdio 断开后 Pi 是否继续工作并写 session 文件**（崩溃恢复前提）、**结构化 plan patch 的输出可靠性**（D18）、**`extension_ui_request` / `extension_ui_response` 的请求与应答协议**（D14 的 worker 自治边界需要自动应答）。**存在性已核实（见 D29），本 spike 只验行为契约**。验收：每项给出「可用 / 需退路 / Pi 侧缺口」结论；历史 Fork 的三条硬指标（子 session 独立、源 session 不变、子 thread 可独立继续对话且 lineage 记到 entry_id）在此一并判定。
+
+## 批次一（B1）
+
+**B1-0 rank 重排**：改 `tests/arch_guard.lua` 的 `DOMAIN_RANK` 为 D2 的值（`subagents`、`background`、`pr` 暂不写入 `DOMAINS`，避免 closed 检查要求 `init.lua`）；同步 `run_self_tests` 里写死的 rank 断言。验收：`make test` 与 `make check` 全绿，守卫自测通过。
+
+**B1-1 transport 方法补齐**（依赖 B0-1 与 B0-4）：在 L0 `transport_pi.lua` 增加 `clone`、`get_tree`、`get_session_stats`、`get_available_thinking_levels`、`get_commands`、**`extension_ui_response`**（以及需要时的 `notify`）client 方法，沿用 `call_sync` / `request` 现有模式；**不重复实现事件订阅**（已在 B0-1 落地）。`extension_ui_response` 是 B2-7 worker 自治边界的底层依赖——现状只有 `runtime.lua:312` 把 `extension_ui_request` 存进 `th.pending_ui_request` 并置 `needs_input`，transport 没有任何应答方法。验收：`tests/test_agent.lua` 覆盖新方法；mock 补对应分支。
+
+**B1-2 历史节点 Fork spike**：**已并入 B0-4**，保留编号以免引用漂移。
+
+**B1-3 历史节点 Fork 实现**（依赖 B0-4）：按 spike 结论实现；Thread Tree `f` 改为「从光标所在节点 fork」（`ui/thread_tree.lua` 的 `bind_tree_keys`），并**支持展开非活跃 thread 的历史节点**（当前 `thread_tree.lua:246` 只对 active thread 展开），以便从另一 thread 的指定分支/历史节点派生；子 thread 记 `parent_id` + `fork_entry_id` + `entry_lineage`，源 leaf 与 session 文件不变。验收：`tests/test_thread.lua` 新增用例覆盖历史节点 fork、非活跃 thread 历史展开与源不变。若 B0-4 判定为 Pi 侧缺口，按 D11 下调验收并保留 `[Phase 2]` 标注。
+
+**B1-4 Common-prefix 与混合来源 Merge**（依赖 D33、B0-4 与 B1-3）：新增 session JSONL 离线解析器，**直接读取各来源 thread 记录的 `session_file`**（子会话与 thread session 同级，见 D7），按 entry `id`/`parentId` 求最长公共前缀并提取后缀，`get_tree` 仅用于 label 与校验；引入 `MergeSourceRef`（thread_id、session_file、branch_leaf_entry_id、cutoff_entry_id、attachments）替换现有按 `thread_id` 的来源身份（`merge/core.lua:98`、`wizard.lua:38,131`）；按 D12/D33 明确 primary lineage 与其余谱系组的落地方式，并写入 `parent_ids`/`parent_id`/`fork_entry_id`/`entry_lineage`/`source_refs`/`handoff_context`；向导第 1 步支持展开/勾选 branch、截断节点与附加材料，第 2 步增「来源关系」分组区与 Comparison First 对比视图，第 3 步摘要三段化；新 thread 记录来源链接、策略与落地方式、纳入与排除内容、未解决冲突与假设、证据路径、target workspace 与 backend/模型/thinking；去掉 `core.lua:467,472`、`wizard_format.lua:6,170,199`、`format.lua:169,195` 的 handoff 硬编码；附加材料中的 plans 先按现有 `thread.plan` 与 `.pide/plans/` 文件读取，B3-0/B3-1 落地后再兼容新 plan 结构。验收：`tests/test_merge.lua` 覆盖公共前缀只继承一次、落地方式记录、多谱系组 primary/其余组处理、冲突呈现、纳入/排除记录、源历史不变、跨 Project 仍被拒绝。
+
+**B1-5 用量展示**：`get_session_stats` 接入；composer winbar 模型段旁显示 ctx% 与 cost，turn 结束与 compact 后刷新，不轮询，≥85% 高亮；thinking 列表改用 `get_available_thinking_levels`（含 `max`）。验收：`tests/test_thread_view.lua` 或新用例覆盖 winbar 文案与刷新时机。
+
+**B1-6 文档修正**：`doc/ui.html` 去掉 ACP backend 的 Phase 2 标注（`:744`、`:2520`）；`keys.lua` 头部注释与实际条目数对齐；PRD 14.6 与 `doc/ui.html:684` 的键位边界在 B3-1 引入 `p` 时一并修订。验收：文档与实现一致。
+
+**B1-7 prompt 附件（images[]）**（依赖 B0-4）：按 D30 实现选图入口、编码、transcript 展示、排队项携带、撤回回填（PRD §5.2 要求撤回时保留附件与引用）、持久化与 mock。验收：单测覆盖附件随 prompt 发送、随队列项撤回回填、持久化往返；降级按 D30 处理。
+
+## 批次二（B2）
+
+**B2-0 域骨架与共享基础设施**：新建 `lua/pide/subagents/init.lua`（rank 15）与 `lua/pide/background/init.lua`（rank 12）门面；`arch_guard` 注册两个域的 `DOMAINS`、`DOMAIN_RANK`、`KNOWN_MODULES`；`lua/pide/init.lua:55` 的 `ensure_registered()` 按 D28 顺序注册（background 骨架必须早于 B3-3/B3-5 的只读查询）；background 骨架至少提供 `active_tasks(ws_id)` 只读查询；`config.lua` 增 `subagents` 配置段（`provider`、`max_depth`、`max_concurrency`、`max_spawns_per_thread`、预算阈值 `max_turns` / `max_wall_ms` / `max_tokens` / `max_cost_usd` 与默认值、`budget_summary_timeout_ms`）与 `background` 配置段；**`menus.lua` 改为可注册项列表**（`register_action` 扩展为带分组与可见性条件的注册表），供 B2-7/B2-8/B3-4/B3-5 复用，避免散落修改硬编码 items。验收：守卫通过，两个域内无 thread/comments 依赖，配置字段与菜单注册有单测。
+
+**B2-1 native provider**（依赖 B0-1/B0-4）：用 L0 `pide.transport_pi` 的 `agent.spawn` 创建子 run，自带 session 与工具（不能用 `run_ephemeral`）；子进程参数由 provider 决定（`--exclude-tools` 拒绝 pi-subagents 工具名，或 `-ne` + 显式 `-e` 白名单，**实际 flags 以 B0-4 结论为准**）；子会话按 D7 与 thread session 同级存放；spawn 后立即记录 `get_session_stats` 基线（D5）。验收：单测覆盖 spawn/stop、目录布局与基线记录。
+
+**B2-2 run 状态机与预算监管**：实现 D5 的状态集合（含 `budget_summarizing`）与 delta 计量（turn 计数、wall-clock、`get_session_stats` 阈值减基线），触顶先内部 Steer 总结，总结超时或总结 turn 再次调用工具时最终 abort，结果标 `partial` 并记录原因。验收：单测覆盖各阈值触顶路径、delta 计量、`partial` 与总结超时路径。
+
+**B2-3 结果回传**（按 D6）：subagents 发 `run_result` 事件；thread 域订阅并调用新增的 `enqueue_system(th, payload)` 写 `queue.system`（含去重键，system lane 去重需覆盖 `queue.lua:30` 现有只扫 user lane 的实现）、标记未投递、在父 thread 下一个合适步骤消费、投递后标记已读；用户队列操作不得影响 system 项（`remove_item` 继续拒绝 system lane）。验收：单测覆盖事件→写入链路、投递时机、去重、`Clear queue` 不影响 system、崩溃窗口。
+
+**B2-4 持久化与恢复**（按 D31/D32）：`runs.json` 读写（`Store:read_json` / `write_json` / `write_json_debounced`），记录 `source_workspace_id` / `execution_workspace_id` / `parent_thread_id` / pid / pgid / host / 启动标识；父 workspace 写索引条目；按 D32 的创建与持久化顺序写入并实现对账；重启后未完成 run 恢复为只读历史并标注「未完成」，失联进程标「失联运行中」并可精确终止；只读 workspace 拒绝写入。验收：单测覆盖重启恢复、双记录对账、只读拒绝，**外加真实崩溃恢复测试**（真实起进程、杀掉宿主、重启对账）。
+
+**B2-5 硬限制与停止**：`max_depth` / `max_concurrency` / `max_spawns_per_thread` 生效；停止单个 run 与 `subagents.stop_all()`；**停止入口放在左导航 Threads、Thread Buffer 与 Thread Tree 的本地键**（PRD §14.3 规定 Comment Dock 只承载评论列表、§9.2 要求子代理在 Thread 视图可查看与停止）；正常退出不终止 detached 进程但必须落盘并告知（D31）。验收：单测覆盖上限、停止与退出告知。
+
+**B2-6 pi-subagents 检测与标注**（依赖 B0-4）：`get_commands` 检测启用状态，`health.lua` 与 Thread 视图标注；主 thread 内 agent 调用 `subagent` 工具时标为「外部委派」，不纳入谱系与 `queue.system`；命名约束写入 provider 文档与测试注释。验收：单测覆盖检测与标注。
+
+**B2-7 统一创建流程与入口**：实现 D14 的统一「创建子代理任务」流程与配置浮窗（落在 ui 域）；交付**核心流程 + 当时已具备数据模型的来源 adapter**：评论批次（合并为一个任务 / 逐条 fan-out）、Thread Buffer `s` 拆分 skill、`⋯` 菜单 `s` 拆分 skill 派生子 Thread、Thread Tree 历史节点 `s`（含非活跃 thread 历史节点，见 B1-3）、另一个 thread 或其指定分支、merge 后上下文；**review item adapter 随 B2-8、plan item adapter 随 B3-0 交付**；worker 自治边界按 D14 实现（可逆自决、不弹窗阻塞、不可逆高危才停下确认，`extension_ui_request` 需自动应答策略）；跨 workspace 语义与审查闭环按 B0-3 执行；逐条 fan-out 时每条评论一个独立子 thread，各自回写自己的评论；每个 run 按 D27 adopt 为子 thread。验收：`tests/test_comment_dock.lua` 覆盖两类评论目标与逐条 fan-out，另有用例覆盖 Tree/Thread/⋯ 菜单入口、worker 自治与跨 workspace 映射。
+
+**B2-8 reviewer**（依赖 B0-4）：单个 run，instructions 含 Standards 与 Spec 两轴；Spec 轴缺「原始要求」来源时拒绝发起；**ReviewRun 与 Finding 数据结构**（审查 base/head、workspace、原始要求来源、证据、锚点、初始快照、修订基线、`review_run_id`）与持久化/恢复规则按 D34 定稿；**扩展 diff 范围**：`review/diff.lua` 支持 PRD §7.1 的 uncommitted / branch / commit / merge-base / 指定 ref（含 ref↔ref），ref↔ref 时 Base 与 Modified 都从 git blob 加载只读 buffer（当前 `open_modified_buf:214` 读真实工作区），评论补 `target_ref` / `head_ref` / `review_run_id` / `origin` / 证据 / revision 并加入序列化，并按 D34 补 `open_for_comment`（`review/init.lua:430`）与 `relocate`（`comments/relocate.lua:172-174`）两条守卫；**定义用户触发入口**（Ex 命令 + `⋯` 菜单，不新增 leader 键）；reviewer 结构化输出由 pide 解析后按 D15 落评论（`persisted = "sent"`、`confirmation = "pending"`、首条 `role = "agent"`、`origin = "reviewer"`、`draft_follow_up = nil`）；finding 必须附证据；交付 review item 的子代理入口 adapter。验收：单测覆盖 findings 落评论、无证据不进列表、Spec 轴缺来源被拒、审查范围选择、ref↔ref 锚点正确、finding 追问与撤回保留原文、重启后 ReviewRun 可恢复。
+
+**B2-9 修复循环**：返工走 Follow-up 或新子 thread；新增修订范围由 ReviewRun 记录决定，含未提交变更的情形（不能只存 baseline commit，否则 baseline..worktree 会同时包含原变更与修复）；**blast radius 按 D16 口径**（改动文件集合 + 文本 grep 命中 + finding citations，不做调用图，不 require `pide.ui.citations`）；只把增量交给 reviewer 复审。验收：单测覆盖返工路由、增量范围与未提交场景；补「发起审查 → Dock 落 finding → 返工 → 增量复审」的端到端验收。
+
+**B2-10 workspace 选择**：默认独立 worktree（`create_managed`，base ref 取当前 HEAD），当前 workspace 仅显式选择时使用并附共享文件风险提示；逐条 fan-out 时每 run 一个 worktree，run 记录 `execution_workspace_id` 与 `source_workspace_id`；未提交改动的可见性按 B0-3 处理。验收：单测覆盖两种选择、记录字段与未提交场景。
+
+## 批次三（B3）
+
+**B3-0 Plans 数据模型与 UI**：扩展 `thread.plan`（Group/Item、blocking edges、loose items、`in_progress` 与 `delegated` 区分）；按 D18 实现结构化 plan patch 通道（schema 校验、blocking edges 校验、`expected_revision` CAS、冲突拒绝）、可编辑视图（主区域只读渲染 + buffer-local 键，不新增 leader 键）与并发编辑规则；交付 plan item 的子代理入口 adapter。验收：单测覆盖模型约束、patch 校验与 CAS 冲突、编辑操作、delegated 项与并行步骤。
+
+**B3-1 plan doc 与 Plan 评论**：plan doc 触发按 D18（规划 turn 结束且 plan 有变更时写 `<ws>/.pide/plans/`）；`<leader>ap`（`keys.lua:20` 的 `LEADER_ITEMS` 增 `p`）与 `:PidePlanReview`（`plugin/pide.lua`）加载到主工作区；`<leader>ac` 留评论，走 comments 全链路。**Plan 评论元数据需补齐**：`workspace/init.lua:574-576` 的 `resolve_buffer_context` 对普通文件 buffer 只返回 `file`/`diff`，plan doc 加载入口必须显式标 `source_type = "plan"`（`VALID_SOURCE_TYPES` 已含 `plan`）；`comments/store.lua:95` 的 `hash` 是片段 sha256，需**新增 plan doc 内容 hash 字段**（PRD §6.2/§16.2 要求 Plan 保存文档路径与内容 hash）；重定位沿用 quote/hash；plan doc 更新时保留旧评论快照与修订历史。验收：单测覆盖 plan doc 生成与加载、Plan 评论锚定与内容 hash、doc 更新后的评论重定位。
+
+**B3-2 步骤执行记录与 Nudge**：步骤记录含状态与负责人、工作说明与完成条件、实现摘要、验证命令与结果、commit subject、相关 files/specs/changes/commits、review 状态；重开步骤产生新修订记录不改写旧历史；Nudge 按 thread 状态分流。验收：单测覆盖记录字段与 Nudge 分流。
+
+**B3-3 分步提交**：baseline 记录、delta 计算、归属证明按 D19（独占检查覆盖 background + subagents + 同 workspace 其他活跃 thread + 用户编辑与外部进程变化；未知写集合 fail closed）、`plans.auto_commit` 开关；无法证明归属时拒绝自动提交并说明原因，禁止 `git add -A`；计划完成后产出 PR 用的 Summary / Changes / Testing。验收：单测覆盖归属证明各条、未知写集合拒绝路径与并发 run 拒绝路径。
+
+**B3-4 基础 PR 创建**：`gh` CLI 编排——preflight（已提交、工作区状态、base 同步与冲突）→ 完整 diff 审查与最终 tree 验证（**依赖 B2-8 的 ref↔ref diff 能力**）→ 按仓库 PR 模板与真实证据合成 title 与 body（Summary / Changes / Testing / Merge Danger / UI 媒体）→ **body 预览与编辑浮窗**（UI 媒体从 workspace 内图片文件选择，不引入图床）→ pide 侧显式授权后 push → `gh pr create --draft|--ready`，失败给 compare URL；不引入 token 管理，不让 agent 自行 push；**入口**为 Ex 命令 + `⋯` 菜单（不新增 leader 键），**由 L4 侧（`plugin/pide.lua`、`menus.lua`）注册并调用 `pide.pr` 门面**；模块为 rank 50 封闭域 `lua/pide/pr/`（`init.lua` 门面 + preflight / body / preview / gh），在 `arch_guard` 登记 `DOMAINS`、`DOMAIN_RANK.pr = 50`、`KNOWN_MODULES` 门面条目（见 D28）。验收：单测覆盖未推送分支、base 冲突、dirty tree、`gh` 失败、compare URL 兜底与 body 结构（用 mock `gh`）；守卫与 `make test` 全绿。
+
+**B3-5 Workspace 生命周期与上下文交接**：External 接管（不移动/重命名/回收）、rename / archive / restore、状态展示（branch、base、ahead/behind、未提交变更）；从已有或合并 thread 创建 Managed worktree，携带 handoff 摘要与来源链接、当前 plan/task-spec、相关 comments、未解决冲突、假设与完成条件，新 worktree 中创建执行 thread，原 thread 作为设计来源保持不变；归档前展示仍在运行的 thread、子代理与后台命令（依赖 B2-0 的 background 只读查询）；**PRD §4.3「Agent 请求在 side workspace 执行、用户授权后创建并启动新 thread」纳入本任务**；**UI 入口按 D22**（tabline + Ex 命令 + Thread 上下文菜单，不放左导航、不新增 leader 键）。验收：`tests/test_workspace.lua` 扩展覆盖接管规则、上下文交接内容、归档前展示与归档恢复。
+
+**B3-6 后台命令完整能力**（骨架已在 B2-0）：在 `lua/pide/process.lua` 之上实现 start/list/output/stop、有界日志与退出状态、按任务 id 精确停止、宿主退出清理策略（按 D31：正常退出不终止 detached 进程，落盘并告知；**stdout/stderr 必须重定向到有界日志文件而非管道**，否则宿主退出后进程会因 EPIPE 退出；`process.lua` 现状只支持管道与函数回调，需扩展文件重定向，必要时改用 `uv.spawn` + 文件 fd）；持久化位置定为 `<ws>/.pide/background.json`（与 `threads.json` / `runs.json` 同一套 `Store:read_json` / `write_json` 约定），重启恢复语义在此定稿；结果摘要按 D6 通道（background 事件 → thread 域写 `queue.system`）回传；底部 `shelf` 面板新增 Background 页并定义 Queue ⇄ Background 切页（`ui/nav.lua:204` 现为单页 `pide://queue/<tab>`）；按 PRD §9.2 把启动原因、运行状态、退出码与日志链接记录在发起 thread 的消息流 / `queue.system` / Shelf 页；同步修订 PRD §14.3 与 `doc/ui.html:722,2822`。验收：`tests/test_background.lua` 覆盖启停、日志边界、精确停止、重启恢复与 Shelf 切页。
+
+## 新增子模块边界
+
+现有大文件（`review/session.lua` 38.7 KB、`thread/runtime.lua` 761 行、`comments/state.lua` 1046 行、`merge/wizard.lua` 660 行）不得继续吸收阶段二能力。新增能力按下列子模块落位。守卫只要求：模块路径可被 `classify_module` 解析、不引入域内环（Rule 4a）、不 require 自己的域门面；域内边白名单（Rule 4b）已删除，新增子模块无需登记域内边：
+
+| 域 | 新增子模块 | 职责 |
+| --- | --- | --- |
+| L0 | `lua/pide/transport_pi.lua` | 从 `thread/` 下沉的 Pi RPC 传输与 client（含多播订阅） |
+| subagents | `init.lua` / `provider.lua` / `native.lua` / `budget.lua` / `runs.lua` / `registry.lua` | 门面、provider 契约、native 实现、预算监管、run 持久化与对账、活跃 run 注册表 |
+| background | `init.lua` / `runner.lua` / `registry.lua` / `log.lua` | 门面、进程启停、任务注册与只读查询、有界日志 |
+| thread | `adopt.lua` / `plan.lua` / `plan_patch.lua` / `commit.lua` | run ⇄ 子 thread adopt、plan 模型与校验、结构化 patch 应用与 CAS、分步提交归属证明；`queue.lua` 扩展 `enqueue_system` |
+| review | `refs.lua` / `run.lua` / `reviewer.lua` | ref↔ref diff 与 blob 只读 buffer、ReviewRun / Finding 与持久化、审查编排与 blast radius（B2-8/B2-9，避免 `review/init.lua` 与 `run.lua` 过重） |
+| merge | `lineage.lua` / `sources.lua` | session JSONL 谱系解析、`MergeSourceRef` 与谱系分组 |
+| pr | `init.lua` / `preflight.lua` / `body.lua` / `preview.lua` / `gh.lua` | PR 编排；rank 50 封闭域，门面 `pide.pr`（见 D28） |
+| ui | `subagent_create.lua` / `shelf.lua` / `plan_view.lua` | 统一「创建子代理任务」浮窗（供 comments / review / menus 复用）；Queue ⇄ Background 双页 Shelf（从 `ui/nav.lua` 拆出，B3-6）；plan 可编辑视图（B3-0） |
+
+## 跨域接口契约（schema 与 API）
+
+本节是跨域调用的实现依据：任务包、持久化 schema、门面 API、system 投递、Ex 命令与键位。与任务描述冲突时以本节为准；标注「定稿：<任务>」的字段或机制由该任务确定后回写本节。
+
+### 1. 任务包与上下文附件（B2-7；ui / comments / review / merge → subagents）
+
+```lua
+---@class PideContextAttachment
+---@field kind "comment"|"plan"|"artifact"|"decision"
+---@field id string|nil        -- comment id 或 plan item id
+---@field path string|nil     -- workspace 相对路径（plan doc、artifact）
+---@field revision string|nil -- plan revision 或内容 hash
+---@field note string|nil
+
+---@class PideTaskPackage
+---@field goal string
+---@field completion string|nil
+---@field role "worker"|"reviewer"
+---@field instructions string|nil
+---@field context_mode "fresh"|"fork"|"compact"
+---@field fork_entry_id string|nil
+---@field source_thread_id string|nil
+---@field comment_ids string[]
+---@field comment_block string|nil
+---@field attachments PideContextAttachment[]
+---@field workspace { mode: "current"|"worktree", ws_id?: string, base_ref?: string }
+---@field tools string[]|nil
+---@field skills string[]|nil
+---@field model string|nil
+---@field thinking string|nil
+---@field foreground boolean
+---@field dedupe_key string|nil
+```
+
+- `MergeSourceRef.attachments[]`（D33）与 `PideTaskPackage.attachments[]` 共用 `PideContextAttachment`。
+- `comment_block` 由现有 `comments/protocol.lua:100` 的 `format_batch_prompt` 产出，任务包不重新定义评论块格式。
+- `context_mode == "fork"` 必须带 `fork_entry_id`；`foreground` 的语义（是否阻塞 UI、是否 detached）定稿：B2-7。
+
+### 2. subagents 门面（rank 15；不 require `pide.thread`）
+
+```lua
+subagents.spawn(task_package, opts)   -- opts: { parent_thread_id, source_workspace_id, execution_workspace_id?, provider? } → run|nil, err
+subagents.get(run_id)                 -- → run|nil
+subagents.list(ws_id)                 -- → run[]
+subagents.active_runs(ws_id)          -- → run[]（B3-3 独占检查）
+subagents.status(run_id)              -- → status|nil
+subagents.steer(run_id, text)         -- → boolean, err
+subagents.interrupt(run_id)           -- → boolean, err（可选能力）
+subagents.stop(run_id, opts)          -- → boolean, err
+subagents.stop_all(opts)              -- → integer（停止数量）
+subagents.resume(run_id)              -- → run|nil, err（可选能力）
+subagents.result(run_id)              -- → { summary?: string, evidence: string[], partial?: boolean }|nil
+subagents.capabilities()              -- → table（provider 能力声明）
+subagents.on_event(fn)                -- → unsubscribe；fn(ev)
+```
+
+- 事件：`ev.type == "run_result"`，payload `{ run_id, parent_thread_id, status, summary, evidence = string[], dedupe_key, partial }`（D6）；状态迁移另发 `ev.type == "run_status"`，payload `{ run_id, status, reason? }`。
+- `run` 内存对象字段与 `runs.json` 记录同名（见 3）；门面不暴露 provider 内部句柄。
+- 订阅约定与 `thread.on_event` 一致：`on_event(fn)` 返回幂等 unsubscribe（`util.lua:192-198`）。
+
+### 3. `runs.json` 与父 workspace 索引（B2-4；D31 / D32）
+
+执行 workspace 的 `<ws>/.pide/runs.json`：
+
+```lua
+---@class PideRunsFile
+---@field version integer
+---@field runs table<string, PideRunRecord>
+
+---@class PideRunRecord
+---@field run_id string
+---@field provider "pide"|"pi-subagents"
+---@field role "worker"|"reviewer"
+---@field status "queued"|"running"|"budget_summarizing"|"completed"|"failed"|"cancelled"|"budget_exhausted"
+---@field partial boolean|nil
+---@field reason string|nil               -- summarize_timeout / summarize_tool_call，其它定稿：B2-2
+---@field parent_thread_id string|nil
+---@field child_thread_id string|nil      -- adopt 成功后写
+---@field source_workspace_id string
+---@field execution_workspace_id string
+---@field depth integer
+---@field parent_run_id string|nil
+---@field session_file string|nil
+---@field pid integer|nil
+---@field pgid integer|nil
+---@field host string|nil
+---@field start_token string|nil          -- 启动标识，取值来源定稿：B2-4
+---@field budget { max_turns?: integer, max_wall_ms?: integer, max_tokens?: integer, max_cost_usd?: number, summary_timeout_ms?: integer, baseline?: { tokens_total: integer, cost: number, assistant_messages: integer } }
+---@field dedupe_key string|nil
+---@field result { summary?: string, evidence?: string[] }|nil
+---@field created_at integer
+---@field updated_at integer
+---@field ended_at integer|nil
+```
+
+父 workspace 的 `<ws>/.pide/runs-index.json`：`{ version = 1, runs = { [run_id] = { run_id, execution_workspace_id, parent_thread_id, status, dedupe_key, summary, updated_at } } }`。source 与 execution 是同一 workspace 时两个文件都写（索引可从完整记录重建）。
+
+写入约定：完整记录走执行 workspace store 的 `write_json("runs.json", …)`（同步、默认 fsync）；索引用 `write_json_debounced("runs-index.json", …)`；读改写在同一 store 上串行完成；只读 workspace 由 `Store` 的可写检查拒绝（返回 `read_only`）。
+
+### 4. `queue.system` 项与 `enqueue_system`（B2-3；thread 域唯一写入方）
+
+```lua
+---@class PideSystemQueueItem
+---@field id string          -- "s" .. seq，与 user lane 的 "q" 前缀区分
+---@field lane "system"
+---@field kind "run_result"|"background_result"|"plan_conflict"|"notice"
+---@field text string        -- 折叠进 prompt 的正文
+---@field source { domain: "subagents"|"background"|"thread", run_id?: string, task_id?: string, thread_id?: string }
+---@field evidence string[]
+---@field partial boolean|nil
+---@field dedupe_key string
+---@field delivered boolean
+---@field created_at integer
+---@field delivered_at integer|nil
+
+thread.enqueue_system(thread_id, payload)  -- payload: { kind, text, source, evidence?, partial?, dedupe_key } → item|nil, err
+```
+
+- 去重：`dedupe_key` 命中未投递的 system 项时返回既有项、不新增；`queue.has_dedupe_key`（`thread/queue.lua:30`）扩到 system lane 且只扫未投递项。
+- 用户侧操作不触碰 system：`remove_item`（`:67`）继续拒绝 system lane，`drain_user_queues`（`:104`）保持不排空 system。
+- 持久化随 `threads.json` 的 `queue.system`（`thread/store.lua` 的 `serialize` 已整体带 `queue`）。
+- 消费方式（折叠进下一条 prompt 或独立 RPC）由 B0-2 定稿；投递后置 `delivered = true` 与 `delivered_at`。
+
+### 5. thread 域新增 API（B0-1 / B2-3 / B2-5 / D19 / D27）
+
+```lua
+thread.adopt_run(run_id, opts)   -- opts: { parent_thread_id, fork_entry_id?, entry_lineage? } → thread|nil, err；创建子 thread（origin = "subagent"）并写 run_id
+thread.run_binding(run_id)       -- → thread_id|nil（run_id ↔ thread_id ↔ client 绑定表查询）
+thread.enqueue_system(thread_id, payload)
+thread.workspace_busy(ws_id)     -- → boolean, reason|nil；reason ∈ background_task | subagent_run | active_thread | user_edit | external_change | unknown_write_set
+```
+
+- 绑定表由 thread 域维护，run 结束、client 退出与重启对账时清理（结构与存放位置定稿：B0-1）。
+- `workspace_busy` 只固定返回形状；用户编辑、外部进程变化与未知写集合的检测手段定稿：B3-3。
+
+### 6. background 门面（rank 12）与 `background.json`（B3-6）
+
+```lua
+background.start(opts)           -- opts: { ws_id, thread_id, command = string[], cwd?, reason, dedupe_key?, log_cap_bytes? } → task|nil, err
+background.list(ws_id)           -- → task[]
+background.get(task_id)          -- → task|nil
+background.output(task_id, opts) -- opts: { offset?: integer, max_bytes?: integer } → string|nil, err
+background.stop(task_id, opts)   -- → boolean, err
+background.active_tasks(ws_id)   -- → task[]（B2-0 骨架即提供）
+background.on_event(fn)          -- → unsubscribe
+```
+
+`<ws>/.pide/background.json`：`{ version = 1, tasks = { [task_id] = PideBackgroundTask } }`
+
+```lua
+---@class PideBackgroundTask
+---@field task_id string
+---@field ws_id string
+---@field thread_id string
+---@field command string[]
+---@field cwd string
+---@field reason string
+---@field status "running"|"exited"|"failed"|"stopped"|"lost"
+---@field pid integer|nil
+---@field pgid integer|nil
+---@field host string|nil
+---@field start_token string|nil
+---@field log_path string        -- workspace 相对路径
+---@field exit_code integer|nil
+---@field exit_signal integer|nil
+---@field dedupe_key string|nil
+---@field started_at integer
+---@field ended_at integer|nil
+```
+
+事件：`ev.type == "background_result"`，payload `{ task_id, ws_id, thread_id, status, exit_code, summary, evidence = { log_path }, dedupe_key }`；thread 域订阅后经 `enqueue_system`（`kind = "background_result"`）回传。日志上限与轮转策略定稿：B3-6。
+
+### 7. `reviews.json`：ReviewRun 与 Finding（B2-8；D34）
+
+`<ws>/.pide/reviews.json`：`{ version = 1, review_runs = { [review_run_id] = PideReviewRun }, findings = { [finding_id] = PideFinding } }`
+
+```lua
+---@class PideReviewRun
+---@field review_run_id string
+---@field ws_id string
+---@field thread_id string                 -- 发起审查的 thread
+---@field run_id string|nil                -- reviewer subagent run
+---@field requirement { kind: "issue"|"plan"|"task_spec"|"dispatch", ref: string, path?: string, revision?: string }
+---@field scope { kind: "uncommitted"|"branch"|"commit"|"merge_base"|"refs", base_ref: string, head_ref: string|nil, head_snapshot?: string }
+---@field axes { standards: boolean, spec: boolean }
+---@field baseline { kind: "commit"|"snapshot", ref: string, recorded_at: integer }|nil
+---@field status "running"|"completed"|"failed"|"cancelled"
+---@field created_at integer
+---@field updated_at integer
+
+---@class PideFinding
+---@field finding_id string
+---@field review_run_id string
+---@field comment_id string|nil             -- 落库后的 C-<id>
+---@field file string
+---@field side "base"|"modified"
+---@field range { start_line: integer, end_line: integer }
+---@field base_ref string|nil
+---@field target_ref string|nil
+---@field head_ref string|nil
+---@field severity string                   -- 取值集合定稿：B2-8（至少区分必须修复与建议）
+---@field evidence { kind: "file_line"|"command_output"|"spec_clause", ref: string, text?: string }
+---@field summary string
+---@field revision string|nil               -- 产生时的基线 revision
+```
+
+- `requirement` 是 Spec 轴的原始要求来源，缺失则拒绝发起；`head_snapshot` 是 uncommitted 场景的快照 ID，生成方式定稿：B2-8。
+- finding 落评论的字段按 D15：`persisted = "sent"`、`confirmation = "pending"`、`messages[1].role = "agent"`、`origin = "reviewer"`、`draft_follow_up = nil`、`target_thread_id` 指向发起 thread；评论新增 `target_ref` / `head_ref` / `review_run_id` / `origin` / 证据 / revision 并进 `comments/store.lua` 的 `serialize`。
+- reviewer 结构化输出的通道与解析失败处理定稿：B2-8；本节只固定落库 schema。
+
+### 8. plan 模型与 patch ops（B3-0 / B3-2；D18）
+
+plan 随 `thread.plan` 持久化在 `threads.json`（`thread/store.lua` 的 `build_thread` / `serialize` 已带 `plan`）：
+
+```lua
+---@class PidePlan
+---@field revision integer
+---@field goal string
+---@field items PidePlanItem[]
+---@field loose PidePlanItem[]
+---@field updated_at integer
+
+---@class PidePlanItem
+---@field id string
+---@field title string
+---@field completion string|nil
+---@field status "pending"|"in_progress"|"delegated"|"done"|"dropped"
+---@field blocked_by string[]
+---@field run_id string|nil        -- delegated 必填
+---@field thread_id string|nil     -- delegated 必填
+---@field steps PidePlanStepRecord[]
+
+---@class PidePlanStepRecord
+---@field revision integer         -- 重开步骤追加新记录，不改写旧记录
+---@field status "pending"|"running"|"done"|"failed"
+---@field owner string|nil         -- thread_id / run_id / "user"
+---@field brief string|nil
+---@field summary string|nil
+---@field verification { command?: string, result?: string, ok?: boolean }|nil
+---@field commit_subject string|nil
+---@field refs { files?: string[], specs?: string[], changes?: string[], commits?: string[] }|nil
+---@field review { review_run_id?: string, status?: string }|nil
+---@field started_at integer|nil
+---@field ended_at integer|nil
+
+---@class PidePlanPatch
+---@field expected_revision integer
+---@field ops PidePlanPatchOp[]
+-- op: { op = "set_goal", goal }
+--     { op = "add_item", item = { id?, title, completion?, blocked_by? }, loose?: boolean }
+--     { op = "update_item", id, set = { title?, completion?, status?, blocked_by?, run_id?, thread_id? } }
+--     { op = "remove_item", id }
+```
+
+校验：`expected_revision` 不等即拒绝（CAS）；`blocked_by` 引用必须存在且无环；`in_progress` 最多一个；`delegated` 必须同时带 `run_id` 与 `thread_id`。冲突处理按 D18：记 `queue.system`（`kind = "plan_conflict"`）并在 Thread 视图提示，不自动触发模型调用。
+
+### 9. `pide.pr` 门面（rank 50；L4 入口只调门面）
+
+```lua
+pr.preflight(ws_id)      -- → { ok: boolean, blockers: string[], base_ref?: string, head_ref?: string, upstream?: string }
+pr.compose(ws_id, opts)  -- opts: { base_ref, head_ref, media?: string[] } → { title, body, evidence = string[] }|nil, err（复用 run_ephemeral）
+pr.submit(ws_id, opts)   -- opts: { title, body, draft?: boolean, authorized: boolean } → { url?: string, compare_url?: string, error?: string }
+```
+
+`pr.submit` 在 `authorized ~= true` 时直接拒绝、不执行 push（授权交互形式定稿：B3-4）。preflight 判定项、PR 模板查找顺序与 body 各段输入来源定稿：B3-4。
+
+### 10. Ex 命令与 buffer-local 键位
+
+现有命令：`PideSend`、`PideTabNext`、`PideTabPrev`、`PideTab`、`PideReview`、`PideReviewClose`、`PideReviewToggleSide`。新增：
+
+| 命令 | 任务 | 作用 |
+| --- | --- | --- |
+| `:PideSubagent` | B2-7 | 打开统一「创建子代理任务」浮窗（无参 = 空任务包） |
+| `:PideReviewRun` | B2-8 | 发起 reviewer（缺原始要求来源时拒绝） |
+| `:PidePlanReview` | B3-1 | 加载 plan doc 到主工作区 |
+| `:PidePrCreate` | B3-4 | PR 编排（preflight → 预览 → 授权 → `gh`） |
+| `:PideWorkspaceAttach` | B3-5 | External 接管已有 worktree |
+| `:PideWorkspaceRename` / `:PideWorkspaceArchive` / `:PideWorkspaceRestore` | B3-5 | Workspace 生命周期 |
+| `:PideBackground` | B3-6 | 打开 Shelf 的 Background 页 |
+
+buffer-local 键（现有键位已核实，新增键均未占用）：
+
+| Buffer | 现有键 | 新增键 | 任务 |
+| --- | --- | --- | --- |
+| Thread buffer | `i` `<Tab>` `<S-Tab>` `n` `f` `r` `<CR>` `gf` `.` | `s` 拆分 skill 派生子代理；`X` 停止选中 thread 的 run | B2-7 / B2-5 |
+| Thread Tree | `j` `k` `<Down>` `<Up>` `p` `f` `m` `q` `<Esc>` | `f` 改为任意节点 fork；`s` 历史节点派生子代理；`X` 停止 | B1-3 / B2-7 / B2-5 |
+| 左导航 Threads | `<CR>` | `X` 停止选中 thread 的 run | B2-5 |
+| Queue Shelf | `r` | `<Tab>` Queue ⇄ Background 切页 | B3-6 |
+| Comment Dock | `<Space>` `e` `T` `s` `S` `<CR>` `t` `r` `R` `d` | `a` 用选中评论打开创建浮窗（合并为一个任务 / 逐条 fan-out） | B2-7 |
+| plan 视图（主区域） | — | 编辑键定稿：B3-0 | B3-0 |
+
+除 `<leader>ap` 外不新增 leader 键；Comment Dock 仍只承载评论列表，子代理入口只打开浮窗。
+
+### 本节未覆盖（由对应任务定稿并回写）
+
+`start_token` 取值来源（B2-4）、`foreground` 语义（B2-7）、reviewer 输出通道与 `severity` 取值（B2-8）、uncommitted 快照 ID 生成（B2-8）、预算默认值与 `partial` 原因枚举（B2-2）、超 `max_concurrency` 的排队策略（B2-5）、日志上限与轮转（B3-6）、用户编辑与外部变化的检测手段（B3-3）、PR preflight 判定项与授权交互（B3-4）、plan 视图编辑键（B3-0）、primary lineage 默认规则（B1-4）、Nudge 触发条件（B3-2）。
+
+## 状态、所有权、并发、失败与恢复语义
+
+- **所有权**：run 归 subagents 域；Thread 记录（含 `run_id`、`parent_id`/`parent_ids`/`entry_lineage`）归 thread 域；评论状态归 comments 域；**`queue.system` 项归 thread 域，只经 `enqueue_system` 写入**（写入方是 thread 域的事件订阅，subagents / background 只发事件）；client 的命令写入方在 run 活跃期间唯一（thread 域门控）；ReviewRun / Finding 归 review 域；后台任务归 background 域；PR 编排归 `pide.pr` 域（rank 50），L4 只注册入口并调门面。
+- **并发**：`max_concurrency` 控同时活跃 run；`max_depth` 控递归；`max_spawns_per_thread` 控单父 thread 派发总量；预算按 run 独立；B3-3 独占检查覆盖 background + subagents + 同 workspace 其他活跃 thread + 用户编辑与外部进程变化。
+- **持久化**：run 完整记录在执行 workspace 的 `.pide/runs.json`（含 `source_workspace_id` / `execution_workspace_id` / `parent_thread_id` / pid / pgid / host / 启动标识 / 去重键 / 结果 / 证据路径），父 workspace 只写索引条目（D32）；子会话与 thread session 同级（D7）；ReviewRun / Finding 持久化在 `<ws>/.pide/reviews.json`（D34）；background 任务记录在 `<ws>/.pide/background.json`（B3-6）；只读 workspace 拒绝写入。
+- **恢复**：重启后从 `.pide/` 恢复 thread 与 run 记录并对账；未完成 run 只读且标「未完成」，不自动重跑；失联进程标「失联运行中」，可继续观察其 session 文件或精确终止（D31）；子 thread 记录与 run 记录按 `run_id` 互指，缺一侧按 D32 补记。
+- **失败**：spawn 失败 → `failed`；adopt 失败 → stop + 回收 + `failed`；父 thread 缺失 → `orphaned`（事件仍发出，thread 域不投递）；provider 不可用 → 回退 native 并提示；投递幂等（去重键，system lane 单独去重）；RPC 已接受但持久化前崩溃按 B0-2 结论去重。
+
+## 测试与验收
+
+- 新增 `tests/test_subagents.lua`（provider 契约、状态机与 `budget_summarizing`、各预算阈值触顶 steer-then-abort 与总结超时、delta 计量、事件→`queue.system` 回传与去重、adopt 与状态映射、双记录对账、只读 workspace、硬限制、client 多播订阅）；新增 `tests/test_background.lua`（启停、日志边界、精确停止、重启恢复、Shelf 切页）；新增 `tests/test_plans.lua`（模型约束、plan patch 校验与 CAS、delegated 项、步骤执行记录、分步提交归属证明与拒绝路径）；新增 `tests/test_pr.lua`（mock `gh`：未推送分支、base 冲突、dirty tree、`gh` 失败、compare URL 兜底、body 结构与媒体引用）；扩展 `tests/test_merge.lua`（`MergeSourceRef`、公共前缀分组、落地方式记录、多谱系组、冲突呈现、纳入/排除记录）、`tests/test_thread.lua`（历史节点 fork、非活跃 thread 历史展开、clone、system 队列消费、崩溃恢复对账）、`tests/test_comment_dock.lua`（子代理目标、逐条 fan-out、跨 workspace 映射、finding 追问与撤回保留原文）、`tests/test_agent.lua`（新增 transport 方法）、`tests/test_review.lua`（ref↔ref diff 范围与锚点、ReviewRun/Finding 持久化与恢复、增量复审）、`tests/test_workspace.lua`（生命周期、上下文交接、归档前展示、side workspace 授权）、`tests/test_thread_view.lua`（用量 winbar、prompt 附件随队列撤回回填）。
+- `tests/mock_pi.py` 新增 `fork`（返回新 sessionId/sessionFile）、`clone`、`get_tree`、`get_session_stats`、`get_available_thinking_levels`、`get_commands` 分支，entry-id 寻址（ids 形如 `eN`），images 附件分支，stdio 断开后继续写 session 的模拟，以及第二个长驻 session/进程。
+- `tests/arch_guard.lua` 自测同步 rank 断言与新域条目；`lua/pide/init.lua` 注册顺序按 D28；`make check` 与 `make test` 全绿；windows-latest 保持必需。
+- **真实 Pi 验收（mock 单测之外）**：子代理结果回传与父 thread 消费、预算触顶总结、run ⇄ 子 Thread adopt 与 transcript、跨 worktree fan-out 与审查闭环、崩溃后遗留进程的识别与处理、完整 PR 工作流（含 push 与 compare URL 兜底）。这些不能只靠 mock 判定。
+- 验收对齐 PRD 16.2/16.3/16.4：逐条 fan-out 每条评论一个独立子 Thread；Merge 同 Project ≥2 来源、公共前缀只继承一次、源历史不变；后台结果在父 agent 下一步投递且不受 `Clear queue` 影响；子代理触顶先总结再终止；不安全时不自动提交；并行 Agent 默认在独立 worktree 中运行；Plan 评论的 `.pide/plans/` 路径与内容 hash 正确。
+
+## 风险与待验证
+
+- B0-2 的 system 投递协议未验证，结论可能改变 B2-3 与 B3-6 的实现。
+- B0-4 的 Pi 行为契约未验证，结论可能改变 B1-1/B1-3/B1-7/B2-1/B2-6/B2-8/B3-0；若 fork 为 Pi 侧缺口，需按 D11 下调阶段二验收。
+- **崩溃恢复依赖「stdio 断开后 Pi 是否继续工作并写 session 文件」**（B0-4）；若 Pi 因 EPIPE 立即退出，则「失联运行中」只能是「已终止」，恢复退化为只读历史。
+- 离线解析 session JSONL 的 entry 结构按 Pi 文档与 `fork.lua:52-79` 的 header 读取方式推断，需在 B0-4 中验证。
+- ref↔ref 锚点模型（D34）会改动评论 schema 与序列化；与既有重定位逻辑（`comments/relocate.lua`）的兼容性需在 B2-8 验证。
+- 多个谱系组只有一组能物理 fork（D33）；若 primary lineage 选择不当会造成上下文重复或丢失，需在 B1-4 给出可解释的默认规则（默认取公共前缀最长的一组，其余组结构化引用）。
+- prompt 附件（images[]）在 TUI 下的选图/编码成本未知，按 D30 允许降级。
+- pi-subagents adapter 留后续；其控制通道（`control/` 目录、intercom）协议未核实。
+- Windows 行为（新进程监管、路径、信号、Job Object）需在 windows-latest 上验证。
+
+## 交接说明
+
+1. 顺序：**B0 四项必须先完成**（B0-1 阻塞 B1-1 与 B2；B0-4 阻塞 B1-1/B1-3/B1-7/B2-1/B2-6/B2-8/B3-0；B0-2/B0-3 阻塞 B2）；随后 B1 → B2 → B3 依次推进。每段合入后 `make test` 与 `make check` 必须全绿。
+2. B0-4 是 B1-1 与 B1-3 的前置；结论为「Pi 侧缺口」时，B1-3 改为记录缺口、保留 `[Phase 2]` 标注，并同步下调阶段二验收。
+3. B2-0 之前不要把 `subagents` / `background` 写入 `DOMAINS`（closed 检查会要求 `init.lua`），B3-4 之前不要写入 `pr`；B2-0 必须同时交付 background 的只读查询，否则 B3-3/B3-5 无法验收。
+4. 新域注册顺序按 D28（`ensure_registered()` 依赖顺序 + `arch_guard` 的 `DOMAINS`/`DOMAIN_RANK`/`KNOWN_MODULES`）；transport 下沉后同步 AGENTS.md 的架构说明。
+5. 不要做的事：不引入 ACP 后端；不新增除 `p` 以外的 leader 键；不自动 `git add -A`；不让 agent 直接执行 push；不在主 thread 进程上禁用用户扩展或 skills、不注入 pide 自有 extension；**不让 subagents / background 直接写 thread 状态或 require `pide.thread`**；不在 transport 事件分发明确前让 run 监管器与 Thread Runtime 争抢同一个 client；不把阶段二能力继续堆进 `review/session.lua`、`thread/runtime.lua`、`comments/state.lua`、`merge/wizard.lua`。
+6. 每完成一个任务编号，更新对应 issue 状态；实现与本文件冲突时以本文件的设计决定为准，确需偏离先回写本文件再改代码。
+7. 跨域 schema 与 API 以「跨域接口契约」一节为准（任务包、`runs.json` / `runs-index.json` / `reviews.json` / `background.json` / plan、subagents / background / thread / pr 门面、`enqueue_system`、Ex 命令与键位）；该节标注「定稿：<任务>」的机制由对应任务确定后回写本文件。
+
+## 文档同步清单
+
+按 AGENTS.md「改代码时同步更新所有受影响文档」，阶段二必须同步：
+
+- **AGENTS.md**：架构说明——L0 新增 `transport_pi`；thread 依赖 subagents 与 background；`pide.pr` 为 rank 50 封闭域（与 L4 同层）；新增子模块边界。
+- **doc/prd.md**：§14.3（Shelf 新增 Background 页）、§14.6（leader 键位边界，11 项 / `s`+`S` 合并口径 10 项）、§6.2（Plan 评论内容 hash；reviewer finding 的 `sent` + `pending` 语义）、§7.1（ref↔ref diff 范围）、§8.4（Common-prefix 落地方式与 primary lineage）、§9.2（子代理即子 Thread、后台命令记录位置）、§4.3（side workspace 授权）。
+- **doc/ui.html**（仅同步与实现不一致的表述，不照搬原型内容）：键位数量表述、Shelf 固定为 Queue、ACP backend 的 Phase 2 标注、`s` 入口与历史节点 Fork 的阶段标注、Plan doc 评论标注。
+- **README.md** 与 **doc/pide.txt**：新增配置项（`subagents.*`、`background.*`、`plans.auto_commit`）、新增 Ex 命令（`:PidePlanReview`、reviewer 发起、PR 创建、workspace 操作）、新增键位（`<leader>ap`、各 buffer-local 键）、恢复与退出告知行为。
+- **lua/pide/keys.lua** 头部注释与实际条目数对齐。
