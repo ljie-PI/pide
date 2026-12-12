@@ -16,7 +16,6 @@ local workspace = require("pide.workspace")
 local M = {}
 
 M.THINKING_LEVELS = { "off", "minimal", "low", "medium", "high", "xhigh" }
-M.PHASE1_HISTORY_FORK_ERR = thread_fork.PHASE1_HISTORY_FORK_ERR
 M.resolve_fork_entry_id = thread_fork.resolve_fork_entry_id
 M.run_ephemeral = thread_runtime.run_ephemeral
 M.new_plan = thread_plan.new_plan
@@ -226,6 +225,16 @@ function M.fork(thread_id, opts)
     register_thread = register_thread,
     source_running = source_running,
   })
+end
+
+---@param thread_id string
+---@return table[]|nil, string|nil
+function M.get_history_entries(thread_id)
+  local th = threads[thread_id]
+  if not th then
+    return nil, "unknown thread: " .. tostring(thread_id)
+  end
+  return thread_fork.get_history_entries(th), nil
 end
 
 ---@param run_id string

@@ -135,65 +135,294 @@ test(
   end
 )
 
+test("thread.fork on materialized Pi Thread isolates session and records lineage", function()
+  with_workspace("fork-mat", function(ws)
+    local thread = require("pide.thread")
+
+    local src = assert(thread.create({
+      ws_id = ws.id,
+      title = "MainPi",
+      provider = "mock-provider",
+      model = "mock-sonnet",
+      thinking = "high",
+    }))
+    assert(thread.send(src.id, "first prompt"))
+    wait_idle(src, 2)
+    assert(thread.send(src.id, "second prompt"))
+    wait_idle(src, 4)
+
+    local leaf_before = src.leaf_entry_id
+    local src_session_id = src.backend_session_id
+    local src_session_file = src.session_file
+    local src_disk_before = helpers.read_file(src_session_file)
+    assert(leaf_before ~= nil and src_session_id ~= nil and src_session_file ~= nil)
+    assert(src.status == "idle")
+
+    local child = assert(thread.fork(src.id))
+    assert(child.id ~= src.id and child.origin == "fork" and child.parent_id == src.id)
+    assert(child.fork_entry_id == leaf_before and #child.entry_lineage == 1)
+    assert(child.backend_session_id ~= nil and child.backend_session_id ~= src_session_id)
+    assert(child.session_file ~= nil and child.session_file ~= src_session_file)
+    local child_header = vim.json.decode(vim.fn.readfile(child.session_file, "", 1)[1])
+    assert(child_header.version == 3 and child_header.id == child.backend_session_id)
+    assert(child_header.parentSession == src_session_file and child_header.cwd == ws.root)
+    assert(#child.messages == 4 and child.status == "idle")
+    assert(helpers.read_file(src_session_file) == src_disk_before and #src.messages == 4)
+
+    assert(thread.set_model(child.id, "openai", "gpt-5.2"))
+    assert(thread.set_thinking(child.id, "low"))
+    thread.update_draft(child.id, "child draft text")
+    assert(thread.send(child.id, "child follow prompt"))
+    wait_idle(child, 6)
+    assert(src.model == "mock-sonnet" and src.thinking == "high" and src.composer_draft == "")
+    assert(child.model == "gpt-5.2" and child.thinking == "low")
+    assert(#src.messages == 4 and helpers.read_file(src_session_file) == src_disk_before)
+    local grandchild = assert(thread.fork(child.id))
+    assert(grandchild.parent_id == child.id)
+    assert(#grandchild.entry_lineage == 2)
+    assert(
+      grandchild.entry_lineage[1].thread_id == src.id
+        and grandchild.entry_lineage[1].entry_id == leaf_before
+    )
+    assert(
+      grandchild.entry_lineage[2].thread_id == child.id
+        and grandchild.entry_lineage[2].entry_id == child.leaf_entry_id
+    )
+  end)
+end)
+
 test(
-  "thread.fork on materialized Pi Thread uses --fork, isolates session, guards history",
+  "thread.fork truncates historical assistant and user entries offline with byte-identical source",
   function()
-    with_workspace("fork-mat", function(ws)
+    with_workspace("fork-history-entries", function(ws)
       local thread = require("pide.thread")
 
       local src = assert(thread.create({
         ws_id = ws.id,
-        title = "MainPi",
+        title = "HistorySrc",
         provider = "mock-provider",
         model = "mock-sonnet",
         thinking = "high",
       }))
-      assert(thread.send(src.id, "first prompt"))
+      assert(thread.send(src.id, "turn one"))
       wait_idle(src, 2)
-      assert(thread.send(src.id, "second prompt"))
+      assert(thread.send(src.id, "turn two"))
       wait_idle(src, 4)
 
-      local leaf_before = src.leaf_entry_id
-      local src_session_id = src.backend_session_id
-      local src_session_file = src.session_file
-      local src_disk_before = helpers.read_file(src_session_file)
-      assert(leaf_before ~= nil and src_session_id ~= nil and src_session_file ~= nil)
-      assert(src.status == "idle")
+      local e1_id = assert(src.messages[1].entry_id)
+      local e2_id = assert(src.messages[2].entry_id)
+      local src_leaf_before = src.leaf_entry_id
+      local src_file = src.session_file
+      local src_bytes_before = helpers.read_file(src_file)
 
-      -- Historical entry_id must be rejected in Phase 1.
-      local bad, bad_err = thread.fork(src.id, { entry_id = src.messages[1].entry_id })
-      assert(bad == nil and bad_err == thread.PHASE1_HISTORY_FORK_ERR)
-      assert(#thread.list(ws.id) == 1)
-
-      local child = assert(thread.fork(src.id))
-      assert(child.id ~= src.id and child.origin == "fork" and child.parent_id == src.id)
-      assert(child.fork_entry_id == leaf_before and #child.entry_lineage == 1)
-      assert(child.backend_session_id ~= nil and child.backend_session_id ~= src_session_id)
-      assert(child.session_file ~= nil and child.session_file ~= src_session_file)
-      local child_header = vim.json.decode(vim.fn.readfile(child.session_file, "", 1)[1])
-      assert(child_header.parentSession == src_session_file)
-      assert(#child.messages == 4 and child.status == "idle")
-      assert(helpers.read_file(src_session_file) == src_disk_before and #src.messages == 4)
-
-      assert(thread.set_model(child.id, "openai", "gpt-5.2"))
-      assert(thread.set_thinking(child.id, "low"))
-      thread.update_draft(child.id, "child draft text")
-      assert(thread.send(child.id, "child follow prompt"))
-      wait_idle(child, 6)
-      assert(src.model == "mock-sonnet" and src.thinking == "high" and src.composer_draft == "")
-      assert(child.model == "gpt-5.2" and child.thinking == "low")
-      assert(#src.messages == 4 and helpers.read_file(src_session_file) == src_disk_before)
-      local grandchild = assert(thread.fork(child.id))
-      assert(grandchild.parent_id == child.id)
-      assert(#grandchild.entry_lineage == 2)
+      local child_asst = assert(thread.fork(src.id, { entry_id = e2_id }))
+      assert(child_asst.parent_id == src.id and child_asst.origin == "fork")
+      assert(child_asst.fork_entry_id == e2_id and child_asst.leaf_entry_id == e2_id)
       assert(
-        grandchild.entry_lineage[1].thread_id == src.id
-          and grandchild.entry_lineage[1].entry_id == leaf_before
+        #child_asst.entry_lineage == 1
+          and child_asst.entry_lineage[1].thread_id == src.id
+          and child_asst.entry_lineage[1].entry_id == e2_id
+      )
+      assert(child_asst.session_file ~= nil and child_asst.session_file ~= src_file)
+      local asst_hdr = vim.json.decode(vim.fn.readfile(child_asst.session_file, "", 1)[1])
+      assert(
+        asst_hdr.type == "session"
+          and asst_hdr.version == 3
+          and asst_hdr.id == child_asst.backend_session_id
+          and asst_hdr.cwd == ws.root
+          and asst_hdr.parentSession == src_file
+      )
+      assert(#child_asst.messages == 2 and child_asst.messages[2].entry_id == e2_id)
+      assert(thread.send(child_asst.id, "branch from assistant"))
+      wait_idle(child_asst, 4)
+      assert(
+        child_asst.messages[3].text == "branch from assistant"
+          and child_asst.messages[4].text == "echo:branch from assistant"
+      )
+
+      local child_user = assert(thread.fork(src.id, { entry_id = e1_id }))
+      assert(child_user.parent_id == src.id and child_user.fork_entry_id == e1_id)
+      assert(child_user.leaf_entry_id == e1_id and #child_user.messages == 1)
+      assert(child_user.session_file ~= nil and child_user.session_file ~= src_file)
+      assert(thread.send(child_user.id, "branch from user"))
+      wait_idle(child_user, 3)
+      assert(
+        child_user.messages[2].text == "branch from user"
+          and child_user.messages[3].text == "echo:branch from user"
+      )
+
+      local missing, missing_err = thread.fork(src.id, { entry_id = "nonexistent-id" })
+      assert(missing == nil and type(missing_err) == "string")
+
+      assert(helpers.read_file(src_file) == src_bytes_before)
+      assert(src.leaf_entry_id == src_leaf_before and #src.messages == 4)
+    end)
+  end
+)
+
+test(
+  "offline JSONL truncation filters chain labels, remaps compaction, and appends latest labels",
+  function()
+    with_workspace("fork-labels-compaction", function(ws)
+      local thread = require("pide.thread")
+
+      local sessions_dir = ws.root .. "/.pide/sessions"
+      vim.fn.mkdir(sessions_dir, "p")
+      local sid = "22222222-3333-4444-5555-666666666666"
+      local src_path = sessions_dir .. "/2026-04-01T00-00-00Z_" .. sid .. ".jsonl"
+      vim.fn.writefile({
+        vim.json.encode({ type = "session", version = 3, id = sid, cwd = ws.root }),
+        vim.json.encode({
+          type = "message",
+          id = "e1",
+          parentId = vim.NIL,
+          timestamp = "2026-04-01T00:00:01Z",
+          message = { role = "user", content = { { type = "text", text = "q1" } } },
+        }),
+        vim.json.encode({
+          type = "message",
+          id = "e2",
+          parentId = "e1",
+          timestamp = "2026-04-01T00:00:02Z",
+          message = { role = "assistant", content = { { type = "text", text = "a1" } } },
+        }),
+        vim.json.encode({
+          type = "label",
+          id = "l1",
+          parentId = "e2",
+          timestamp = "2026-04-01T00:00:03Z",
+          targetId = "e1",
+          label = "old-tag",
+        }),
+        vim.json.encode({
+          type = "message",
+          id = "e3",
+          parentId = "l1",
+          timestamp = "2026-04-01T00:00:04Z",
+          message = { role = "user", content = { { type = "text", text = "q2" } } },
+        }),
+        vim.json.encode({
+          type = "compaction",
+          id = "c1",
+          parentId = "e3",
+          timestamp = "2026-04-01T00:00:05Z",
+          firstKeptEntryId = "l1",
+          summary = "compacted prefix",
+          tokensBefore = 100,
+        }),
+        vim.json.encode({
+          type = "message",
+          id = "e4",
+          parentId = "c1",
+          timestamp = "2026-04-01T00:00:06Z",
+          message = { role = "assistant", content = { { type = "text", text = "a2" } } },
+        }),
+        vim.json.encode({
+          type = "label",
+          id = "l2",
+          parentId = "e4",
+          timestamp = "2026-04-01T00:00:07Z",
+          targetId = "e1",
+          label = "latest-tag",
+        }),
+        vim.json.encode({
+          type = "label",
+          id = "l3",
+          parentId = "l2",
+          timestamp = "2026-04-01T00:00:08Z",
+          targetId = "e4",
+          label = "checkpoint",
+        }),
+        vim.json.encode({
+          type = "label",
+          id = "l4",
+          parentId = "l3",
+          timestamp = "2026-04-01T00:00:09Z",
+          targetId = "e2",
+          label = "cleared-soon",
+        }),
+        vim.json.encode({
+          type = "label",
+          id = "l5",
+          parentId = "l4",
+          timestamp = "2026-04-01T00:00:10Z",
+          targetId = "e2",
+          label = vim.NIL,
+        }),
+        vim.json.encode({
+          type = "message",
+          id = "e5",
+          parentId = "l5",
+          timestamp = "2026-04-01T00:00:11Z",
+          message = { role = "user", content = { { type = "text", text = "future turn" } } },
+        }),
+        vim.json.encode({
+          type = "label",
+          id = "l6",
+          parentId = "e5",
+          timestamp = "2026-04-01T00:00:12Z",
+          targetId = "e5",
+          label = "future-label",
+        }),
+      }, src_path)
+      local src_bytes = helpers.read_file(src_path)
+
+      local src = assert(thread.create({
+        ws_id = ws.id,
+        title = "ComplexSession",
+        backend_session_id = sid,
+        session_file = src_path,
+      }))
+
+      local label_fork, label_err = thread.fork(src.id, { entry_id = "l1" })
+      assert(label_fork == nil and type(label_err) == "string")
+
+      local child = assert(thread.fork(src.id, { entry_id = "e4" }))
+      assert(child.parent_id == src.id and child.fork_entry_id == "e4")
+      assert(
+        #child.entry_lineage == 1
+          and child.entry_lineage[1].thread_id == src.id
+          and child.entry_lineage[1].entry_id == "e4"
+      )
+      assert(#child.messages == 4 and child.messages[4].text == "a2")
+
+      local child_lines = vim.fn.readfile(child.session_file)
+      assert(#child_lines == 8)
+      local hdr = vim.json.decode(child_lines[1])
+      assert(
+        hdr.type == "session"
+          and hdr.version == 3
+          and hdr.id == child.backend_session_id
+          and hdr.cwd == ws.root
+          and hdr.parentSession == src_path
+      )
+
+      local r1 = vim.json.decode(child_lines[2])
+      local r2 = vim.json.decode(child_lines[3])
+      local r3 = vim.json.decode(child_lines[4])
+      local r4 = vim.json.decode(child_lines[5])
+      local r5 = vim.json.decode(child_lines[6])
+      local t1 = vim.json.decode(child_lines[7])
+      local t2 = vim.json.decode(child_lines[8])
+
+      assert(r1.id == "e1" and r1.parentId == vim.NIL)
+      assert(r2.id == "e2" and r2.parentId == "e1")
+      assert(r3.id == "e3" and r3.parentId == "e2")
+      assert(r4.id == "c1" and r4.parentId == "e3" and r4.firstKeptEntryId == "e3")
+      assert(r5.id == "e4" and r5.parentId == "c1")
+      assert(
+        t1.type == "label"
+          and t1.targetId == "e1"
+          and t1.label == "latest-tag"
+          and t1.parentId == "e4"
       )
       assert(
-        grandchild.entry_lineage[2].thread_id == child.id
-          and grandchild.entry_lineage[2].entry_id == child.leaf_entry_id
+        t2.type == "label"
+          and t2.targetId == "e4"
+          and t2.label == "checkpoint"
+          and t2.parentId == t1.id
       )
+      assert(helpers.read_file(src_path) == src_bytes)
     end)
   end
 )
@@ -222,6 +451,8 @@ test("forking a running materialized Thread refuses cleanly and leaves source un
 
     local denied, fork_err = thread.fork(src.id)
     assert(denied == nil and type(fork_err) == "string" and fork_err:find("running", 1, true))
+    local hist_denied, hist_err = thread.fork(src.id, { entry_id = src.messages[1].entry_id })
+    assert(hist_denied == nil and type(hist_err) == "string" and hist_err:find("running", 1, true))
     assert(#thread.list(ws.id) == count_before)
     assert(src.session_file == src_session_file and src.leaf_entry_id == leaf_before)
     assert(assert(thread.stop(src.id)).count == 1)
@@ -412,7 +643,7 @@ test(
   end
 )
 
-test("<leader>at Thread Tree previews, guards fork, forks ★, and restores view", function()
+test("<leader>at Thread Tree previews, toggles history, forks node, and restores view", function()
   with_workspace("tree-ui", function(ws, repo)
     local keys = require("pide.keys")
     local thread = require("pide.thread")
@@ -457,15 +688,10 @@ test("<leader>at Thread Tree previews, guards fork, forks ★, and restores view
     vim.api.nvim_feedkeys("p", "x", false)
     assert(not helpers.buf_text(tree_buf):find("[preview]", 1, true))
 
-    local count_before = #thread.list(ws.id)
-    vim.api.nvim_feedkeys("j", "x", false)
-    vim.api.nvim_feedkeys("f", "x", false)
-    assert(#thread.list(ws.id) == count_before)
-
-    local existing_row = assert(st.row_by_key["thread:" .. child_existing.id])
-    vim.api.nvim_win_set_cursor(tree_win, { existing_row, 0 })
-    vim.api.nvim_feedkeys("f", "x", false)
-    assert(#thread.list(ws.id) == count_before)
+    vim.api.nvim_feedkeys(vim.keycode("<CR>"), "x", false)
+    assert(not helpers.buf_text(tree_buf):find("[history]", 1, true))
+    vim.api.nvim_feedkeys(vim.keycode("<CR>"), "x", false)
+    assert(helpers.buf_text(tree_buf):find("[history]", 1, true))
 
     vim.api.nvim_feedkeys("q", "x", false)
     assert(ui.view_stack_depth() == 0 and not vim.api.nvim_buf_is_valid(tree_buf))
@@ -482,6 +708,117 @@ test("<leader>at Thread Tree previews, guards fork, forks ★, and restores view
     assert(forked_from_tree.parent_id == child_existing.id and forked_from_tree.origin == "fork")
   end)
 end)
+
+test(
+  "Thread Tree expands non-active unloaded thread history offline and forks historical node",
+  function()
+    with_workspace("tree-nonactive-history-fork", function(ws)
+      local keys = require("pide.keys")
+      local thread = require("pide.thread")
+      local ui = require("pide.ui")
+
+      vim.notify = function() end
+
+      local sessions_dir = ws.root .. "/.pide/sessions"
+      vim.fn.mkdir(sessions_dir, "p")
+      local bg_sid = "77777777-8888-9999-aaaa-bbbbbbbbbbbb"
+      local bg_path = sessions_dir .. "/2026-04-02T00-00-00Z_" .. bg_sid .. ".jsonl"
+      vim.fn.writefile({
+        vim.json.encode({ type = "session", version = 3, id = bg_sid, cwd = ws.root }),
+        vim.json.encode({
+          type = "message",
+          id = "e1",
+          parentId = vim.NIL,
+          timestamp = "2026-04-02T00:00:01Z",
+          message = { role = "user", content = { { type = "text", text = "bg question 1" } } },
+        }),
+        vim.json.encode({
+          type = "message",
+          id = "e2",
+          parentId = "e1",
+          timestamp = "2026-04-02T00:00:02Z",
+          message = { role = "assistant", content = { { type = "text", text = "bg answer 1" } } },
+        }),
+        vim.json.encode({
+          type = "label",
+          id = "l1",
+          parentId = "e2",
+          timestamp = "2026-04-02T00:00:03Z",
+          targetId = "e2",
+          label = "good-point",
+        }),
+        vim.json.encode({
+          type = "message",
+          id = "e3",
+          parentId = "l1",
+          timestamp = "2026-04-02T00:00:04Z",
+          message = { role = "user", content = { { type = "text", text = "bg question 2" } } },
+        }),
+        vim.json.encode({
+          type = "message",
+          id = "e4",
+          parentId = "e3",
+          timestamp = "2026-04-02T00:00:05Z",
+          message = { role = "assistant", content = { { type = "text", text = "bg answer 2" } } },
+        }),
+      }, bg_path)
+      local bg_bytes_before = helpers.read_file(bg_path)
+
+      local bg_th = assert(thread.create({
+        ws_id = ws.id,
+        title = "BgThread",
+        backend_session_id = bg_sid,
+        session_file = bg_path,
+      }))
+      local active_th = assert(ui.open_thread(nil, { create_new = true }))
+      assert(ui.active_thread_id() == active_th.id)
+
+      keys.dispatch_key("t")
+      local st = assert(ui.current_thread_tree())
+      local tree_win = st.frame.win
+      local tree_buf = st.frame.buf
+      assert(st.row_by_key["history:" .. bg_th.id .. ":e2"] == nil)
+
+      local bg_row = assert(st.row_by_key["thread:" .. bg_th.id])
+      vim.api.nvim_win_set_cursor(tree_win, { bg_row, 0 })
+      vim.api.nvim_feedkeys(vim.keycode("<CR>"), "x", false)
+
+      st = assert(ui.current_thread_tree())
+      local hist_e2_row = assert(st.row_by_key["history:" .. bg_th.id .. ":e2"])
+      assert(st.row_by_key["history:" .. bg_th.id .. ":e1"] ~= nil)
+      assert(st.row_by_key["history:" .. bg_th.id .. ":e3"] ~= nil)
+      local expanded_text = helpers.buf_text(tree_buf)
+      assert(expanded_text:find("bg answer 1", 1, true))
+      assert(expanded_text:find("[good-point]", 1, true))
+      assert(helpers.read_file(bg_path) == bg_bytes_before)
+
+      vim.api.nvim_win_set_cursor(tree_win, { hist_e2_row, 0 })
+      vim.api.nvim_feedkeys("f", "x", false)
+
+      assert(ui.view_stack_depth() == 0)
+      local forked = assert(thread.get(ui.active_thread_id()))
+      assert(forked.id ~= bg_th.id and forked.id ~= active_th.id)
+      assert(forked.parent_id == bg_th.id and forked.origin == "fork")
+      assert(forked.fork_entry_id == "e2")
+      assert(
+        #forked.entry_lineage == 1
+          and forked.entry_lineage[1].thread_id == bg_th.id
+          and forked.entry_lineage[1].entry_id == "e2"
+      )
+      assert(#forked.messages == 2 and forked.messages[2].text == "bg answer 1")
+      assert(helpers.read_file(bg_path) == bg_bytes_before)
+
+      keys.dispatch_key("t")
+      st = assert(ui.current_thread_tree())
+      local bg_leaf_row = assert(st.row_by_key["thread:" .. bg_th.id])
+      vim.api.nvim_win_set_cursor(st.frame.win, { bg_leaf_row, 0 })
+      vim.api.nvim_feedkeys("f", "x", false)
+      local leaf_fork = assert(thread.get(ui.active_thread_id()))
+      assert(leaf_fork.parent_id == bg_th.id and leaf_fork.fork_entry_id == "e4")
+      assert(#leaf_fork.messages == 4 and helpers.read_file(bg_path) == bg_bytes_before)
+    end)
+  end
+)
 
 test("Thread buffer f keymap and ⋯ menu Fork / Thread Tree work end-to-end", function()
   with_workspace("tree-actions-menu", function()

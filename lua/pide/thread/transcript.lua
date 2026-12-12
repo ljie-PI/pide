@@ -59,7 +59,10 @@ function M.extract_text(content)
   return text
 end
 
-local function normalize_entry_message(entry, session_file)
+---@param entry table
+---@param session_file string|nil
+---@return table|nil
+function M.normalize_entry_message(entry, session_file)
   if type(entry) ~= "table" or entry.type ~= "message" or type(entry.message) ~= "table" then
     return nil
   end
@@ -142,7 +145,7 @@ end
 function M.apply_entries(th, seen, entries, leaf_id)
   local added = 0
   for _, entry in ipairs(entries or {}) do
-    local msg = normalize_entry_message(entry, th.session_file)
+    local msg = M.normalize_entry_message(entry, th.session_file)
     if msg then
       local key = msg.entry_id and entry_key(th.session_file, msg.entry_id) or nil
       if not key or not seen[key] then

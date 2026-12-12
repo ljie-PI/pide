@@ -328,7 +328,7 @@ thread.enqueue_system(thread_id, payload)  -- payload: { kind, text, source, evi
 - 持久化随 `threads.json` 的 `queue.system`（`thread/store.lua` 的 `serialize` 已整体带 `queue`）。
 - 投递协议、入队去重（`queue.find_system_by_dedupe_key`）、用户队列隔离、模块落位与崩溃对账规范均已定稿，见 `### B0-2 system 投递协议`。
 
-### 5. thread 域新增 API（B0-1 / B2-3 / B2-5 / D19 / D27）
+### 5. thread 域新增 API（B0-1 / B1-3 / B2-3 / B2-5 / D19 / D27）
 
 ```lua
 thread.bind_run(run_id, thread_id, opts) -- opts?: { client?: table, controller?: PideRunController } → PideRunBindingInfo|nil, err；建立 run_id ↔ thread_id ↔ client 绑定并在传入新 client 时挂接到 Runtime
@@ -337,6 +337,7 @@ thread.run_binding(run_id)               -- → thread_id|nil, PideRunBindingInf
 thread.binding_for_thread(thread_id)     -- → run_id|nil, PideRunBindingInfo|nil
 thread.binding_for_client(client)        -- → run_id|nil, PideRunBindingInfo|nil
 thread.abort(thread_id)                  -- → { aborted: true }|nil, PideRunGateError|string|nil（取消当前 turn、不排空用户队列；run 活跃期间受命令门控）
+thread.get_history_entries(thread_id)    -- → table[]|nil, err；离线读取指定 thread 当前分支的有序规范化消息（附最新 label，不启动 Pi；无 session 文件时回退 thread.messages）
 thread.adopt_run(run_id, opts)           -- opts: { parent_thread_id, fork_entry_id?, entry_lineage? } → thread|nil, err；创建子 thread（origin = "subagent"）并写 run_id
 thread.enqueue_system(thread_id, payload)
 thread.workspace_busy(ws_id)             -- → boolean, reason|nil；reason ∈ background_task | subagent_run | active_thread | user_edit | external_change | unknown_write_set
@@ -497,7 +498,7 @@ buffer-local 键（现有键位已核实，新增键均未占用）：
 | Buffer | 现有键 | 新增键 | 任务 |
 | --- | --- | --- | --- |
 | Thread buffer | `i` `<Tab>` `<S-Tab>` `n` `f` `r` `<CR>` `gf` `.` | `a` 附加/管理 prompt 图片（B1-7）；`s` 拆分 skill 派生子代理；`X` 停止选中 thread 的 run | B1-7 / B2-7 / B2-5 |
-| Thread Tree | `j` `k` `<Down>` `<Up>` `p` `f` `m` `q` `<Esc>` | `f` 改为任意节点 fork；`s` 历史节点派生子代理；`X` 停止 | B1-3 / B2-7 / B2-5 |
+| Thread Tree | `j` `k` `<Down>` `<Up>` `p` `f` `m` `q` `<Esc>` | `<CR>` / `<Space>` 展开/折叠历史节点；`f` 改为任意节点 fork；`s` 历史节点派生子代理；`X` 停止 | B1-3 / B2-7 / B2-5 |
 | 左导航 Threads | `<CR>` | `X` 停止选中 thread 的 run | B2-5 |
 | Queue Shelf | `r` | `<Tab>` Queue ⇄ Background 切页 | B3-6 |
 | Comment Dock | `<Space>` `e` `T` `s` `S` `<CR>` `t` `r` `R` `d` | `a` 用选中评论打开创建浮窗（合并为一个任务 / 逐条 fan-out） | B2-7 |

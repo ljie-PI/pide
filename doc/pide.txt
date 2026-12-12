@@ -21,7 +21,7 @@ Pide (`pide.nvim`) is a native agentic IDE plugin for Neovim 0.12+ powered by
 `pi --mode rpc`. It provides per-Workspace peer tabs, Dual-Buffer Threads
 (`pide://thread/<id>` + `pide://composer/<id>`), multi-turn `[C-<id>]` code
 and diff comments with automatic relocation, `:PideReview` wide/narrow diff
-review, current-node Fork (`pide://tree/<id>`), and same-Project Handoff
+review, current- and historical-node Fork (`pide://tree/<id>`), and same-Project Handoff
 Merge (`pide://merge`).
 
 Requirements & platform support:
@@ -166,8 +166,9 @@ Anchored Comment conversation float:
 
 Thread Tree (`pide://tree/<id>`):
     j / k           Move across Thread and history nodes
+    <CR> / <Space>  Expand or collapse Thread history nodes
     p               Toggle node summary preview
-    f               Fork from current (`★`) node
+    f               Fork from selected Thread or history node
     m               Open Handoff Merge wizard
     q / <Esc>       Pop view stack back to previous view
 
