@@ -12,6 +12,9 @@ vim.api.nvim_create_user_command("PideSend", function(command)
   if require("pide.merge").save_active_editor() then
     return
   end
+  if require("pide.pr").save_active_editor() then
+    return
+  end
   local res, err = require("pide.ui").send_command({
     args = command.args,
     bang = command.bang,
@@ -22,7 +25,7 @@ vim.api.nvim_create_user_command("PideSend", function(command)
 end, {
   nargs = "*",
   bang = true,
-  desc = "Send prompt to active Pide thread or save active comment/merge editor",
+  desc = "Send prompt to active Pide thread or save active comment/merge/PR editor",
 })
 
 vim.api.nvim_create_user_command("PideAttachImage", function(command)
@@ -123,5 +126,5 @@ vim.api.nvim_create_user_command("PidePrCreate", function(command)
   require("pide.pr").create(base_ref ~= "" and { base_ref = base_ref } or nil)
 end, {
   nargs = "?",
-  desc = "Run PR preflight and compose draft for active Pide Workspace",
+  desc = "Preview, authorize, push, and create a PR for active Pide Workspace",
 })

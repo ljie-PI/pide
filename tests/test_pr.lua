@@ -15,6 +15,15 @@ local function list_contains(list, target)
   return false
 end
 
+local function flag_value(args, flag)
+  for i = 1, #(args or {}) - 1 do
+    if args[i] == flag then
+      return args[i + 1]
+    end
+  end
+  return nil
+end
+
 local function ok_gh_runner(calls)
   return function(args)
     if calls then
@@ -424,13 +433,18 @@ test("compose gates UI Media section on non-empty repo-relative media", function
   end)
 end)
 
-test("submit rejects unauthorized calls without invoking gh", function()
+test("submit rejects unauthorized calls without invoking gh or push", function()
   helpers.with_workspace({ prefix = "pr-submit-auth" }, function(ctx)
     local pr = require("pide.pr")
 
     local gh_invocations = 0
+    local push_invocations = 0
     pr.set_gh_runner(function()
       gh_invocations = gh_invocations + 1
+      return { ok = true, code = 0, stdout = "" }
+    end)
+    pr.set_push_runner(function()
+      push_invocations = push_invocations + 1
       return { ok = true, code = 0, stdout = "" }
     end)
 
@@ -440,11 +454,467 @@ test("submit rejects unauthorized calls without invoking gh", function()
     assert(r2.error == "pr_submit_unauthorized" and e2 == "pr_submit_unauthorized")
     local r3, e3 = pr.submit(ctx.ws.id, nil)
     assert(r3.error == "pr_submit_unauthorized" and e3 == "pr_submit_unauthorized")
-    assert(gh_invocations == 0, "unauthorized submit must never invoke gh or push")
+    local r4, e4 = pr.submit(ctx.ws.id, { title = "T", body = "B", authorized = "yes" })
+    assert(r4.error == "pr_submit_unauthorized" and e4 == "pr_submit_unauthorized")
+    assert(gh_invocations == 0, "unauthorized submit must never invoke gh")
+    assert(push_invocations == 0, "unauthorized submit must never invoke git push")
+  end)
+end)
 
-    local r4, e4 = pr.submit(ctx.ws.id, { title = "T", body = "B", authorized = true })
-    assert(r4.error == "pr_submit_not_implemented" and e4 == "pr_submit_not_implemented")
-    assert(gh_invocations == 0)
+local function open_preview(pr, ws_id)
+  local created, err = pr.create(ws_id, {
+    base_ref = "main",
+    silent = true,
+    ephemeral_runner = function()
+      return {
+        ok = true,
+        text = "TITLE: Initial PR\n\n## Summary\n- initial",
+      }
+    end,
+  })
+  assert(created and created.preview and not err, "preview create failed: " .. tostring(err))
+  return created.preview
+end
+
+test("preview float edits title and body in scratch buffer", function()
+  helpers.with_workspace({ prefix = "pr-preview-edit" }, function(ctx)
+    local pr = require("pide.pr")
+    pr.set_gh_runner(ok_gh_runner())
+
+    commit_feature_file(ctx.repo, "feat/preview-edit", "view.lua", { "return 1" }, "feat: preview")
+    local preview = open_preview(pr, ctx.ws.id)
+    assert(pr.current_preview() == preview)
+
+    vim.api.nvim_buf_set_lines(preview.buf, 0, -1, false, {
+      "Title: Edited PR Title",
+      "",
+      "## Summary",
+      "- custom manual edit",
+    })
+    local st = preview.get_state()
+    assert(st.title == "Edited PR Title")
+    assert(st.body:find("custom manual edit", 1, true))
+    assert(not st.body:find("## UI Media", 1, true), "UI Media must be omitted when empty")
+    assert(st.draft == false)
+
+    preview.close({ restore_focus = false })
+    assert(pr.current_preview() == nil)
+  end)
+end)
+
+test("preview float discovers workspace images and syncs UI Media via picker", function()
+  helpers.with_workspace({ prefix = "pr-preview-media" }, function(ctx)
+    local pr = require("pide.pr")
+    pr.set_gh_runner(ok_gh_runner())
+
+    helpers.git(ctx.repo, "checkout", "-b", "feat/preview-media")
+    assert(vim.fn.mkdir(ctx.repo .. "/assets", "p") == 1)
+    vim.fn.writefile({ "return 1" }, ctx.repo .. "/view.lua")
+    vim.fn.writefile({ "png" }, ctx.repo .. "/assets/screen.png")
+    vim.fn.writefile({ "webp" }, ctx.repo .. "/assets/demo.webp")
+    helpers.git(ctx.repo, "add", "view.lua", "assets/screen.png", "assets/demo.webp")
+    helpers.git(ctx.repo, "commit", "-m", "feat: preview media")
+    vim.fn.writefile({ "ignored" }, ctx.repo .. "/.git/secret.png")
+    vim.fn.writefile({ "ignored" }, ctx.repo .. "/.pide/internal.png")
+
+    local preview = open_preview(pr, ctx.ws.id)
+    local images = preview.discover_images()
+    assert(
+      #images == 2 and images[1] == "assets/demo.webp" and images[2] == "assets/screen.png",
+      "must discover only workspace images outside .git/.pide: " .. vim.inspect(images)
+    )
+
+    vim.api.nvim_buf_set_lines(preview.buf, 0, -1, false, {
+      "Title: Edited PR Title",
+      "",
+      "## Summary",
+      "- custom manual edit",
+    })
+
+    local picker = assert(preview.open_media_picker())
+    picker.confirm()
+    local st1 = preview.get_state()
+    assert(#st1.media == 1 and st1.media[1] == "assets/demo.webp")
+    assert(st1.title == "Edited PR Title", "media sync must preserve edited title")
+    assert(st1.body:find("custom manual edit", 1, true), "media sync must preserve edited body")
+    assert(st1.body:find("## UI Media", 1, true), "UI Media section must be added")
+    assert(st1.body:find("assets/demo.webp", 1, true))
+
+    local bad, bad_err = preview.toggle_media("/outside/escape.png")
+    assert(bad == nil and bad_err ~= nil)
+    assert(preview.toggle_media("assets/demo.webp"))
+    local st2 = preview.get_state()
+    assert(#st2.media == 0)
+    assert(not st2.body:find("## UI Media", 1, true), "empty media must remove UI Media section")
+
+    preview.close({ restore_focus = false })
+  end)
+end)
+
+test("preview float toggles draft and ready mode", function()
+  helpers.with_workspace({ prefix = "pr-preview-draft" }, function(ctx)
+    local pr = require("pide.pr")
+    pr.set_gh_runner(ok_gh_runner())
+
+    commit_feature_file(ctx.repo, "feat/preview-draft", "view.lua", { "return 1" }, "feat: draft")
+    local preview = open_preview(pr, ctx.ws.id)
+    assert(preview.get_state().draft == false)
+    assert(preview.toggle_draft() == true and preview.get_state().draft == true)
+    assert(preview.toggle_draft() == false and preview.get_state().draft == false)
+    preview.close({ restore_focus = false })
+  end)
+end)
+
+test(
+  "create requires explicit authorization confirmation before pushing and creating PR",
+  function()
+    helpers.with_workspace({ prefix = "pr-auth-flow" }, function(ctx)
+      local pr = require("pide.pr")
+      local push_calls = {}
+      local pr_create_args = nil
+
+      pr.set_push_runner(function(args)
+        table.insert(push_calls, args)
+        return { ok = true, code = 0, stdout = "pushed" }
+      end)
+      pr.set_gh_runner(function(args)
+        if args[1] == "pr" and args[2] == "create" then
+          pr_create_args = args
+          return {
+            ok = true,
+            code = 0,
+            stdout = "https://github.com/pide-test/demo/pull/42\n",
+            stderr = "",
+          }
+        end
+        return ok_gh_runner()(args)
+      end)
+
+      commit_feature_file(ctx.repo, "feat/auth-flow", "auth.lua", { "return 1" }, "feat: auth flow")
+
+      local submitted_res = nil
+      local created = assert(pr.create(ctx.ws.id, {
+        base_ref = "main",
+        draft = true,
+        silent = true,
+        ephemeral_runner = function()
+          return { ok = true, text = "TITLE: Auth Flow PR\n\n## Summary\n- gated push" }
+        end,
+        on_submit = function(res)
+          submitted_res = res
+        end,
+      }))
+      local preview = created.preview
+
+      local auth_cancel = assert(preview.request_submit())
+      local auth_text =
+        table.concat(vim.api.nvim_buf_get_lines(auth_cancel.buf, 0, -1, false), "\n")
+      assert(auth_text:find("git push -u origin feat/auth-flow", 1, true))
+      assert(auth_text:find("Base: main", 1, true))
+      assert(auth_text:find("--draft", 1, true))
+      auth_cancel.confirm() -- default selection is Cancel
+      assert(#push_calls == 0 and pr_create_args == nil and submitted_res == nil)
+      assert(preview.is_open(), "canceling authorization must keep preview open")
+
+      local auth_confirm = assert(preview.request_submit())
+      auth_confirm.move(1)
+      auth_confirm.confirm()
+      assert(not preview.is_open())
+      assert(#push_calls == 1)
+      assert(table.concat(push_calls[1], " ") == "push -u origin feat/auth-flow")
+      assert(pr_create_args ~= nil and list_contains(pr_create_args, "--draft"))
+      assert(submitted_res and submitted_res.url == "https://github.com/pide-test/demo/pull/42")
+      assert(submitted_res.draft == true and submitted_res.pushed == true)
+    end)
+  end
+)
+
+test("submit pushes unpushed branch and creates draft PR via mock gh", function()
+  helpers.with_workspace({ prefix = "pr-submit-draft" }, function(ctx)
+    local pr = require("pide.pr")
+    local push_calls = {}
+    local gh_create_args = nil
+
+    pr.set_push_runner(function(args)
+      table.insert(push_calls, args)
+      return { ok = true, code = 0, stdout = "" }
+    end)
+    pr.set_gh_runner(function(args)
+      if args[1] == "pr" and args[2] == "create" then
+        gh_create_args = args
+        return {
+          ok = true,
+          code = 0,
+          stdout = "https://github.com/pide-test/demo/pull/1\n",
+          stderr = "",
+        }
+      end
+      return ok_gh_runner()(args)
+    end)
+
+    commit_feature_file(ctx.repo, "feat/submit", "submit.lua", { "return 1" }, "feat: submit")
+
+    local r_draft, e_draft = pr.submit(ctx.ws.id, {
+      title = "Draft PR",
+      body = "## Summary\n- draft",
+      base_ref = "main",
+      draft = true,
+      authorized = true,
+    })
+    assert(not e_draft, "draft submit failed: " .. tostring(e_draft))
+    assert(r_draft.url == "https://github.com/pide-test/demo/pull/1")
+    assert(r_draft.draft == true and r_draft.pushed == true)
+    assert(#push_calls == 1 and table.concat(push_calls[1], " ") == "push -u origin feat/submit")
+    assert(list_contains(gh_create_args, "--draft"))
+    assert(flag_value(gh_create_args, "--base") == "main")
+    assert(flag_value(gh_create_args, "--head") == "feat/submit")
+  end)
+end)
+
+test("submit skips push for already-pushed branch and creates ready PR via mock gh", function()
+  helpers.with_workspace({ prefix = "pr-submit-ready" }, function(ctx)
+    local pr = require("pide.pr")
+    local push_calls = {}
+    local gh_create_args = nil
+
+    pr.set_push_runner(function(args)
+      table.insert(push_calls, args)
+      return { ok = true, code = 0, stdout = "" }
+    end)
+    pr.set_gh_runner(function(args)
+      if args[1] == "pr" and args[2] == "create" then
+        gh_create_args = args
+        return {
+          ok = true,
+          code = 0,
+          stdout = "https://github.com/pide-test/demo/pull/2\n",
+          stderr = "",
+        }
+      end
+      return ok_gh_runner()(args)
+    end)
+
+    attach_bare_origin(ctx.repo, ctx.run_dir)
+    commit_feature_file(ctx.repo, "feat/submit", "submit.lua", { "return 1" }, "feat: submit")
+    helpers.git(ctx.repo, "push", "-u", "origin", "feat/submit")
+
+    local r_ready, e_ready = pr.submit(ctx.ws.id, {
+      title = "Ready PR",
+      body = "## Summary\n- ready",
+      draft = false,
+      authorized = true,
+    })
+    assert(not e_ready, "ready submit failed: " .. tostring(e_ready))
+    assert(r_ready.url == "https://github.com/pide-test/demo/pull/2")
+    assert(r_ready.draft == false and r_ready.pushed == false)
+    assert(#push_calls == 0, "already-pushed branch must not push again")
+    assert(not list_contains(gh_create_args, "--draft"))
+    assert(flag_value(gh_create_args, "--base") == "main")
+  end)
+end)
+
+test("submit normalizes origin/main base branch for non-origin fork remote", function()
+  helpers.with_workspace({ prefix = "pr-fork-origin-base" }, function(ctx)
+    local pr = require("pide.pr")
+    local push_calls = {}
+    local gh_create_args = nil
+
+    pr.set_push_runner(function(args)
+      table.insert(push_calls, args)
+      return { ok = true, code = 0, stdout = "" }
+    end)
+    pr.set_gh_runner(function(args)
+      if args[1] == "pr" and args[2] == "create" then
+        gh_create_args = args
+        return { ok = false, code = 1, stdout = "", stderr = "create failed" }
+      end
+      return ok_gh_runner()(args)
+    end)
+
+    attach_bare_origin(ctx.repo, ctx.run_dir)
+    helpers.git(ctx.repo, "remote", "add", "fork", "https://github.com/contributor/demo-repo.git")
+    commit_feature_file(ctx.repo, "feat/fork-pr", "fork.lua", { "return 'fork'" }, "feat: fork")
+
+    local res, err = pr.submit(ctx.ws.id, {
+      title = "Fork PR",
+      body = "## Summary\n- fork",
+      remote = "fork",
+      base_ref = "origin/main",
+      authorized = true,
+    })
+    assert(err ~= nil and res.error ~= nil)
+    assert(#push_calls == 1 and table.concat(push_calls[1], " ") == "push -u fork feat/fork-pr")
+    assert(flag_value(gh_create_args, "--base") == "main")
+    assert(
+      res.compare_url
+        == "https://github.com/contributor/demo-repo/compare/main...feat/fork-pr?expand=1",
+      "unexpected fork compare_url: " .. tostring(res.compare_url)
+    )
+  end)
+end)
+
+test("submit strips configured non-origin remote prefix from base_ref", function()
+  helpers.with_workspace({ prefix = "pr-upstream-base" }, function(ctx)
+    local pr = require("pide.pr")
+    local gh_create_args = nil
+
+    pr.set_push_runner(function()
+      return { ok = true, code = 0, stdout = "" }
+    end)
+    pr.set_gh_runner(function(args)
+      if args[1] == "pr" and args[2] == "create" then
+        gh_create_args = args
+        return { ok = true, code = 0, stdout = "https://github.com/pide-test/demo/pull/7\n" }
+      end
+      return ok_gh_runner()(args)
+    end)
+
+    local upstream = ctx.run_dir .. "/upstream.git"
+    assert(vim.fn.mkdir(upstream, "p") == 1)
+    helpers.git(upstream, "init", "--bare")
+    helpers.git(ctx.repo, "remote", "add", "upstream", upstream)
+    helpers.git(ctx.repo, "push", "upstream", "main")
+    helpers.git(ctx.repo, "remote", "add", "fork", "https://github.com/contributor/demo-repo.git")
+    commit_feature_file(
+      ctx.repo,
+      "feat/upstream-base",
+      "upstream.lua",
+      { "return 'up'" },
+      "feat: upstream"
+    )
+
+    local res, err = pr.submit(ctx.ws.id, {
+      title = "Upstream Base PR",
+      body = "## Summary\n- upstream",
+      remote = "fork",
+      base_ref = "upstream/main",
+      authorized = true,
+    })
+    assert(not err and res.url == "https://github.com/pide-test/demo/pull/7")
+    assert(flag_value(gh_create_args, "--base") == "main")
+  end)
+end)
+
+test("submit returns compare_url fallback on gh pr create failure for SSH remote", function()
+  helpers.with_workspace({ prefix = "pr-compare-ssh" }, function(ctx)
+    local pr = require("pide.pr")
+    pr.set_push_runner(function()
+      return { ok = true, code = 0, stdout = "" }
+    end)
+    pr.set_gh_runner(function(args)
+      if args[1] == "pr" and args[2] == "create" then
+        return {
+          ok = false,
+          code = 1,
+          stdout = "",
+          stderr = "GraphQL: pull request create failed",
+        }
+      end
+      return ok_gh_runner()(args)
+    end)
+
+    helpers.git(ctx.repo, "remote", "add", "origin", "git@github.com:octo-org/demo-repo.git")
+    commit_feature_file(
+      ctx.repo,
+      "feat/compare-ssh",
+      "ssh.lua",
+      { "return 'ssh'" },
+      "feat: ssh compare"
+    )
+
+    local res, err = pr.submit(ctx.ws.id, {
+      title = "SSH Fallback PR",
+      body = "## Summary\n- ssh",
+      base_ref = "main",
+      authorized = true,
+    })
+    assert(err ~= nil and res.error ~= nil)
+    assert(res.url == nil)
+    assert(
+      res.compare_url
+        == "https://github.com/octo-org/demo-repo/compare/main...feat/compare-ssh?expand=1",
+      "unexpected SSH compare_url: " .. tostring(res.compare_url)
+    )
+  end)
+end)
+
+test("submit returns compare_url fallback on gh pr create failure for HTTPS remote", function()
+  helpers.with_workspace({ prefix = "pr-compare-https" }, function(ctx)
+    local pr = require("pide.pr")
+    pr.set_push_runner(function()
+      return { ok = true, code = 0, stdout = "" }
+    end)
+    pr.set_gh_runner(function(args)
+      if args[1] == "pr" and args[2] == "create" then
+        return { ok = false, code = 1, stdout = "", stderr = "HTTP 500" }
+      end
+      return ok_gh_runner()(args)
+    end)
+
+    helpers.git(ctx.repo, "remote", "add", "origin", "https://github.com/octo-org/demo-repo.git")
+    commit_feature_file(
+      ctx.repo,
+      "feat/compare-https",
+      "https.lua",
+      { "return 'https'" },
+      "feat: https compare"
+    )
+
+    local res, err = pr.submit(ctx.ws.id, {
+      title = "HTTPS Fallback PR",
+      body = "## Summary\n- https",
+      base_ref = "main",
+      authorized = true,
+    })
+    assert(err ~= nil and res.error ~= nil)
+    assert(res.url == nil)
+    assert(
+      res.compare_url
+        == "https://github.com/octo-org/demo-repo/compare/main...feat/compare-https?expand=1",
+      "unexpected HTTPS compare_url: " .. tostring(res.compare_url)
+    )
+  end)
+end)
+
+test("submit returns structured error and compare_url when git push fails", function()
+  helpers.with_workspace({ prefix = "pr-push-fail" }, function(ctx)
+    local pr = require("pide.pr")
+    local gh_pr_create_called = false
+
+    pr.set_push_runner(function()
+      return { ok = false, code = 1, stdout = "", stderr = "rejected (non-fast-forward)" }
+    end)
+    pr.set_gh_runner(function(args)
+      if args[1] == "pr" and args[2] == "create" then
+        gh_pr_create_called = true
+        return { ok = true, code = 0, stdout = "https://github.com/octo-org/demo-repo/pull/9" }
+      end
+      return ok_gh_runner()(args)
+    end)
+
+    helpers.git(ctx.repo, "remote", "add", "origin", "git@github.com:octo-org/demo-repo.git")
+    commit_feature_file(
+      ctx.repo,
+      "feat/push-fail",
+      "fail.lua",
+      { "return false" },
+      "feat: push fail"
+    )
+
+    local res, err = pr.submit(ctx.ws.id, {
+      title = "Push Fail PR",
+      body = "## Summary\n- fail",
+      base_ref = "main",
+      authorized = true,
+    })
+    assert(not gh_pr_create_called, "gh pr create must not run after failed push")
+    assert(err ~= nil and res.error:find("non%-fast%-forward"))
+    assert(res.pushed == false)
+    assert(
+      res.compare_url
+        == "https://github.com/octo-org/demo-repo/compare/main...feat/push-fail?expand=1",
+      "push failure should include compare_url when determinable: " .. tostring(res.compare_url)
+    )
   end)
 end)
 

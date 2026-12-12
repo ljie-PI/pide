@@ -190,6 +190,46 @@ local function format_media_section(media)
   return table.concat(lines, "\n")
 end
 
+---@param body string
+---@return string
+local function strip_media_section(body)
+  local lines = vim.split(body or "", "\n", { plain = true })
+  local kept = {}
+  local skipping = false
+  for _, line in ipairs(lines) do
+    if skipping then
+      if line:match("^##%s+") then
+        skipping = false
+        table.insert(kept, line)
+      end
+    elseif line:lower():match("^##%s+ui%s+media%s*$") then
+      skipping = true
+      while #kept > 0 and vim.trim(kept[#kept]) == "" do
+        table.remove(kept)
+      end
+    else
+      table.insert(kept, line)
+    end
+  end
+  return vim.trim(table.concat(kept, "\n"))
+end
+
+---@param body string
+---@param root string
+---@param raw_media? string[]
+---@return string updated_body, string[] normalized_media
+function M.sync_media_section(body, root, raw_media)
+  local media = normalize_media(root, raw_media)
+  local base_body = strip_media_section(body)
+  if #media == 0 then
+    return base_body, media
+  end
+  if base_body == "" then
+    return format_media_section(media), media
+  end
+  return base_body .. "\n\n" .. format_media_section(media), media
+end
+
 ---@param ctx table
 ---@return string title, string body
 local function build_fallback_pr(ctx)

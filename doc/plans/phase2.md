@@ -503,9 +503,12 @@ Nudge 触发条件与分流规则（定稿：B3-2）：
 ```lua
 pr.preflight(ws_id, opts) -- opts?: { base_ref?: string } → { ok, blockers, warnings, base_ref, head_ref, branch, upstream, dirty, unpushed, has_conflicts, ahead, behind, repo? }
 pr.compose(ws_id, opts)   -- opts: { base_ref?, head_ref?, media?: string[], extra_evidence?: string|string[], ephemeral_runner?: fun(opts): table } → { title, body, evidence = string[], source, fallback, fallback_reason?, template_path?, base_ref, head_ref, changed_files, media }|nil, err（复用 run_ephemeral）
-pr.submit(ws_id, opts)    -- opts: { title, body, draft?: boolean, authorized: boolean } → { url?: string, compare_url?: string, error?: string }
-pr.create(opts)           -- L4 入口（:PidePrCreate 与 ⋯ 菜单「Create PR」）；preflight → compose
+pr.submit(ws_id, opts)    -- opts: { title, body, draft?: boolean, authorized: boolean, base_ref?, base_branch?, branch?, remote?, preflight?, push_runner? } → { url?: string, draft?: boolean, pushed?: boolean, compare_url?: string, blockers?: string[], error?: string }, err|nil
+pr.create(ws_id, opts)    -- L4 入口（:PidePrCreate 与 ⋯ 菜单「Create PR」，亦兼容 pr.create(opts)）；preflight → compose → preview.open → 显式授权 → submit
+pr.current_preview()      -- → table|nil（当前打开的 PR 预览浮窗会话句柄）
+pr.save_active_editor()   -- → boolean（:PideSend 在 PR 预览浮窗内触发显式授权步骤）
 pr.set_gh_runner(fn)      -- 可注入 mock `gh` 执行器（nil 还原为默认 `pide.process` 路径）
+pr.set_push_runner(fn)    -- 可注入 mock `git push` 执行器（nil 还原为默认 `git -C <root> push -u <remote> <branch>`）
 ```
 
 - **preflight 判定项（已定稿）**：
@@ -515,7 +518,10 @@ pr.set_gh_runner(fn)      -- 可注入 mock `gh` 执行器（nil 还原为默认
 - **PR 模板查找顺序与 body 合成（已定稿）**：
   - 模板按固定顺序查找首个可读非空文件：`.github/pull_request_template.md` → `.github/PULL_REQUEST_TEMPLATE.md` → `docs/pull_request_template.md` → `PULL_REQUEST_TEMPLATE.md`。
   - 证据收集优先通过 `review.resolve_scope` 解析 `merge_base` 范围（解析失败时回退为 `"refs"` 范围，取 `scope.base_ref..scope.head_ref` 真实变更，结合 `review.discover_ref_changes`、`git diff --stat`、`git log`、可选 `extra_evidence` 与 plan 验证记录）；通过 `thread.run_ephemeral` 合成，失败时回退确定性结构化模板（包含 `Summary` / `Changes` / `Testing` / `Merge Danger`）；`media` 归一化为仓库内相对路径，**仅在 `media` 非空时包含 `UI Media` 段，空则省略**。
-- `pr.submit` 在 `authorized ~= true` 时直接拒绝（返回 `{ error = "pr_submit_unauthorized" }`）、不执行 push；授权交互与实际 push/`gh pr create`/compare URL 兜底由 B3-4b 交付。
+- **PR 预览、显式授权与提交/兜底（已定稿：B3-4b）**：
+  - **预览与编辑浮窗（`pr/preview.lua`）**：基于 `pide.ui` 打开可编辑 Markdown 浮窗（首行 `Title: <title>` + 正文），支持实时编辑 title/body、`<C-x>d` 切换 `--draft` / `--ready`、`<C-x>m` 打开 workspace 图片选择器（扫描 `.png`/`.jpg`/`.jpeg`/`.gif`/`.webp`，排除 `.git/` 与 `.pide/`，按仓库内相对路径同步 `## UI Media` 段并在清空时省略该段，无图床上传）、`<C-CR>` / `<C-x><CR>` / `:PideSend` 进入显式授权确认浮窗、`<Esc>` 关闭取消。
+  - **pide 侧显式授权**：确认浮窗默认停在 `Cancel`，展示精确 `remote`、`branch`、`base`、推送命令（需推送时显示 `git push -u <remote> <branch>`）与 `--draft`/`--ready` 模式；仅当用户显式确认授权后才以 `authorized = true` 调用 `pr.submit`（绝不自动 push、不由 agent 自行 push、不引入 token 管理）。
+  - **提交与 compare URL 兜底**：`pr.submit` 对 `authorized ~= true` fail-closed 拒绝（返回 `{ error = "pr_submit_unauthorized" }`，零 push/gh 调用）；`authorized == true` 且分支未推送或无 upstream 时先经可注入 runner 执行 `git push -u <remote> <branch>`，随后调用 `gh pr create --base <base_branch> --head <branch> --title <title> --body <body>`（`draft == true` 时附加 `--draft`），成功返回 `{ url, draft, pushed }`；push 或 `gh pr create` 失败时解析 `remote`（SSH `git@host:owner/repo.git`、`ssh://`、`https://`、`git://`）或 `gh repo view` JSON 生成 `https://<host>/<owner>/<repo>/compare/<base>...<branch>?expand=1` 并返回 `{ compare_url, error, draft, pushed }`。
 
 ### 10. Ex 命令与 buffer-local 键位
 
@@ -544,12 +550,17 @@ buffer-local 键（现有键位已核实，新增键均未占用）：
 | Queue Shelf | `r` | `<Tab>` Queue ⇄ Background 切页 | B3-6 |
 | Comment Dock | `<Space>` `e` `T` `s` `S` `<CR>` `t` `r` `R` `d` | `a` 用选中评论打开创建浮窗（合并为一个任务 / 逐条 fan-out） | B2-7 |
 | plan 视图（主区域） | — | `j` `k` `<Down>` `<Up>` 移动；`g` 编辑目标；`a` 新增结构化条目；`A` 新增 loose 条目；`e` 编辑选中条目；`c` 编辑完成条件；`x` 选择状态；`b` 编辑 `blocked_by`；`m` 在 `items`/`loose` 间移动；`d` 删除条目；`q` `<Esc>` 返回 | B3-0 |
+| PR 预览浮窗 | — | `<C-x>d` 切换 `--draft`/`--ready`；`<C-x>m` 选择 workspace 图片媒体；`<C-CR>`/`<C-x><CR>`/`:PideSend` 打开显式授权确认；`<Esc>` 关闭 | B3-4 |
 
 除 `<leader>ap` 外不新增 leader 键；Comment Dock 仍只承载评论列表，子代理入口只打开浮窗。
 
 ### 本节未覆盖（由对应任务定稿并回写）
 
+<<<<<<< HEAD
 `start_token` 取值来源（B2-4）、`foreground` 语义（B2-7）、reviewer 输出通道（B2-8）、超 `max_concurrency` 的排队策略（B2-5）、日志上限与轮转（B3-6）、用户编辑与外部变化的检测手段（B3-3）、PR 授权交互与提交/兜底（B3-4b）。
+=======
+`start_token` 取值来源（B2-4）、`foreground` 语义（B2-7）、reviewer 输出通道（B2-8）、预算默认值与 `partial` 原因枚举（B2-2）、超 `max_concurrency` 的排队策略（B2-5）、日志上限与轮转（B3-6）、用户编辑与外部变化的检测手段（B3-3）。
+>>>>>>> 0b9b471 (feat(pr): add interactive PR preview/edit float, explicit push authorization, and compare URL fallback (#177))
 
 ## 状态、所有权、并发、失败与恢复语义
 

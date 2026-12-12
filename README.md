@@ -71,7 +71,7 @@ workspace.switch(ws.id)
 
 | Command | Description |
 | --- | --- |
-| `:PideSend[!] [--steer\|--interrupt] [text]` | Send composer draft (or inline `[text]`) to the active Thread; `!` or `--interrupt` aborts and re-prompts; `--steer` steers a running turn. Also saves an active Comment or Merge summary editor. |
+| `:PideSend[!] [--steer\|--interrupt] [text]` | Send composer draft (or inline `[text]`) to the active Thread; `!` or `--interrupt` aborts and re-prompts; `--steer` steers a running turn. Also submits or saves an active Comment, Merge summary, or PR preview editor. |
 | `:PideAttachImage [path]` | Attach an image file (`png`, `jpg`/`jpeg`, `gif`, `webp`) to the active Thread draft, or open the image picker when `[path]` is omitted. |
 | `:PideReview [scope\|file]` | Open Git diff review for the active Workspace (defaults to uncommitted; accepts `branch=<ref>`, `commit=<ref>`, `merge_base=<base>..<head>`, `refs=<base>..<head>`, or `[file]`). |
 | `:PideReviewScope` | Open the floating review scope picker for the active Workspace (also available in the `⋯` actions menu). |
@@ -79,7 +79,7 @@ workspace.switch(ws.id)
 | `:PideReviewClose` | Close `:PideReview` and restore the previous view. |
 | `:PidePlan` | Open editable Plan view (`pide://plan/<id>`) for the active Thread. |
 | `:PidePlanReview [thread_id]` | Load a generated Plan doc (`.pide/plans/<thread_id>.md`) into the main workspace for review and Plan comments. |
-| `:PidePrCreate [base_ref]` | Run PR preflight checks and compose a PR title/body draft for the active Workspace. |
+| `:PidePrCreate [base_ref]` | Run PR preflight, compose a draft, open the PR preview editor (with workspace image media selection and draft/ready toggle), and push/create via `gh` after explicit confirmation (falls back to a GitHub compare URL on failure). |
 | `:PideTabNext` | Switch to the next peer tab in the active Workspace. |
 | `:PideTabPrev` | Switch to the previous peer tab in the active Workspace. |
 | `:PideTab <n>` | Switch to peer tab `<n>` in the active Workspace. |
@@ -129,6 +129,7 @@ Insert-mode `<CR>` stays a normal newline by default.
 | **`:PideReview` (Base pane)** | `<Tab>` toggle Base/Modified · `]f`/`[f` next/prev file · `q` close |
 | **Thread Tree** | `j`/`k` move · `<CR>`/`<Space>` expand history · `p` preview · `f` fork · `m` merge · `q`/`<Esc>` back |
 | **Merge Wizard** | `j`/`k` move · `<Space>` toggle source · `w` target workspace · `M`/`T` model/thinking · `e` edit summary · `b`/`<BS>` back · `<CR>` next/confirm · `q`/`<Esc>` cancel |
+| **PR Preview float** | `<C-x>d` toggle draft/ready · `<C-x>m` pick workspace image media · `<C-CR>`/`<C-x><CR>`/`:PideSend` authorize & submit · `<Esc>` cancel |
 
 ## Configuration
 

@@ -60,8 +60,9 @@ COMMANDS                                                      *pide-commands*
     Send the active composer draft (or inline [text]) to the active Thread.
     With `!` or `--interrupt`, abort the running turn, roll queued user
     prompts back into the composer draft, and send immediately. With
-    `--steer`, steer a running Thread. When focus is inside an open Comment
-    or Merge summary editor float, `:PideSend` saves that editor instead.
+    `--steer`, steer a running Thread. When focus is inside an open Comment,
+    Merge summary, or PR preview editor float, `:PideSend` submits or saves
+    that editor instead.
 
 :PideAttachImage [path]                                   *:PideAttachImage*
     Attach an image file (`png`, `jpg`/`jpeg`, `gif`, `webp`) to the active
@@ -96,8 +97,11 @@ COMMANDS                                                      *pide-commands*
     and multiple plan docs exist, opens a picker.
 
 :PidePrCreate [base_ref]                                      *:PidePrCreate*
-    Run PR preflight checks and compose a PR title and body draft for the
-    active Workspace (also available via the Thread Actions `⋯` menu).
+    Run PR preflight checks, compose a PR title and body draft, and open the
+    PR preview editor float for the active Workspace (also available via the
+    Thread Actions `⋯` menu). Select repo-relative workspace image media,
+    toggle `--draft` or `--ready`, and confirm push and PR creation in the
+    authorization prompt. Falls back to a GitHub compare URL if `gh` fails.
 
 :PideTabNext                                                   *:PideTabNext*
     Switch to the next peer tab in the current Workspace.
@@ -230,6 +234,13 @@ Handoff Merge wizard (`pide://merge`):
     b / <BS>        Previous wizard step
     <CR>            Advance step / confirm Merge
     q / <Esc>       Cancel and pop view stack
+
+PR preview float (`:PidePrCreate`):
+    <C-x>d          Toggle `--draft` / `--ready` mode
+    <C-x>m          Toggle workspace image files for `## UI Media`
+    <C-CR>/<C-x><CR> Open explicit push & PR creation authorization prompt
+    :PideSend       Open explicit push & PR creation authorization prompt
+    <Esc>           Cancel and close preview float
 
 ==============================================================================
 CONFIGURATION                                                    *pide-config*
