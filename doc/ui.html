@@ -741,7 +741,7 @@
         <tr><td><strong>评论多轮跟踪与分批投递</strong></td><td>代码/Diff 中 <code>&lt;Space&gt;ac</code> 新建草稿或打开当前行对话浮窗；Dock 只显示摘要，<code>Enter</code> 跳转并弹多轮对话浮窗。所有发送统一经 Dock 勾选批量投递（<code>N = 0</code> 禁发）；已发送消息不可修改，通过追加 <code>user</code> message 形成多轮对话，Resolved 评论后续不再发送。</td></tr>
         <tr><td><strong>运行中发送与撤回</strong></td><td>空闲立即发送，运行中默认 Follow-up，显式 <code>S</code> 才 Steer；发送即真实入队/执行，撤回未消费项统一在 Thread / Queue 完成并精准回滚草稿</td></tr>
         <tr><td><strong>Fork 与 Skill 拆分</strong></td><td>Thread 内 <code>f</code> 显式 Fork（一期当前节点；历史节点 Fork <span class="tag tag-dim">Phase 2</span>）；<code>s</code> 拆分 skill 派生子 Thread <span class="tag tag-dim">Phase 2</span>；记录 <code>parentId</code>、<code>forkEntryId</code> 与 <code>entryLineage</code></td></tr>
-        <tr><td><strong>Merge 边界与目标</strong></td><td>至少选择同一 Project 内两个 Threads，阻止跨 Project Merge。只合并 Thread 上下文，不合并或移动代码；同一 Workspace 直接合并，跨 Workspace 可选现有 target 或新建 Managed Workspace，并配置 backend（ACP <span class="tag tag-dim">Phase 2</span>）、模型与 thinking level。</td></tr>
+        <tr><td><strong>Merge 边界与目标</strong></td><td>至少选择同一 Project 内两个 Threads，阻止跨 Project Merge。只合并 Thread 上下文，不合并或移动代码；同一 Workspace 直接合并，跨 Workspace 可选现有 target 或新建 Managed Workspace，并配置 backend、模型与 thinking level。</td></tr>
         <tr><td><strong>Handoff 与公共前缀</strong></td><td>Phase 1 默认使用结构化 Handoff Merge，绝不伪造共享历史；<span class="tag tag-dim">Phase 2</span> 支持真实公共前缀复用与混合来源合并。</td></tr>
       </table>
     </div>
@@ -2517,7 +2517,7 @@ function renderMergePane() {
             <div style="color:var(--foam);">${esc(mergeStrategyText(checked))}</div>
             <div style="margin-top:8px;">${targetConfig}</div>
             <div style="margin-top:8px;">新 Thread 配置：
-              <span class="wb-seg" onclick="event.stopPropagation(); cycleMergeBackend()">b backend: ${esc(state.mergeBackend)}${state.mergeBackend === "acp" ? " [Phase 2]" : ""}</span>
+              <span class="wb-seg" onclick="event.stopPropagation(); cycleMergeBackend()">b backend: ${esc(state.mergeBackend)}</span>
               <span class="wb-seg" onclick="event.stopPropagation(); cycleMergeModel()">M 模型: ${esc(MODELS[state.mergeModelIdx].id)}</span>
               <span class="wb-seg" onclick="event.stopPropagation(); cycleMergeThinking()">T thinking: ${esc(state.mergeThinking)}</span>
             </div>

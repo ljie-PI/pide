@@ -1,4 +1,4 @@
---- Strict `<leader>a` 9-entry key boundary and no-timeout which-key guide state machine.
+--- Strict `<leader>a` 10-entry key boundary and no-timeout which-key guide state machine.
 local menus = require("pide.menus")
 local ui = require("pide.ui")
 local util = require("pide.util")
