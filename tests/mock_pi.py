@@ -484,6 +484,14 @@ class MockPi:
                 return spec["default"]
         return f"echo:{message}"
 
+    @staticmethod
+    def _strip_plan_snapshot(message):
+        if message.startswith("[Plan rev="):
+            idx = message.find("\n\n")
+            if idx != -1:
+                return message[idx + 2 :]
+        return message
+
     def _run_turn(self, message, images=None):
         turn_usage = None
         with self.lock:
@@ -496,7 +504,9 @@ class MockPi:
         self.emit({"type": "message_start", "message": {"role": "user", "content": user_content}})
         self.emit({"type": "message_end", "message": {"role": "user", "content": user_content}})
 
-        if message.startswith("SPAWN_CHILD:"):
+        directive = self._strip_plan_snapshot(message)
+
+        if directive.startswith("SPAWN_CHILD:"):
             # Grandchild inherits stdout pipe to verify group-kill-then-wait.
             child = subprocess.Popen(
                 [sys.executable, "-c", "import time; time.sleep(30)"],
@@ -513,7 +523,7 @@ class MockPi:
             self.emit({"type": "agent_end"})
             return
 
-        if message.startswith("HANG:"):
+        if directive.startswith("HANG:"):
             self.emit({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "delta": "working..."}})
             while not self.abort_event.is_set():
                 time.sleep(0.02)
@@ -521,7 +531,7 @@ class MockPi:
                 self.is_streaming = False
             return
 
-        if message.startswith("HOLD:"):
+        if directive.startswith("HOLD:"):
             self.emit({"type": "message_start", "message": {"role": "assistant", "content": []}})
             self.emit(
                 {
@@ -543,7 +553,7 @@ class MockPi:
             self.emit({"type": "agent_end"})
             return
 
-        if message.startswith("HOLD_ABORTED:"):
+        if directive.startswith("HOLD_ABORTED:"):
             self.emit({"type": "message_start", "message": {"role": "assistant", "content": []}})
             self.emit(
                 {
@@ -569,22 +579,22 @@ class MockPi:
             self.emit({"type": "agent_end"})
             return
 
-        if message.startswith("ABORT_END:"):
+        if directive.startswith("ABORT_END:"):
             with self.lock:
                 self.is_streaming = False
             self.emit({"type": "agent_end", "aborted": True})
             return
 
-        if message.startswith("RPC_ERROR:"):
-            err_msg = message.split(":", 1)[1] or "rpc error"
+        if directive.startswith("RPC_ERROR:"):
+            err_msg = directive.split(":", 1)[1] or "rpc error"
             with self.lock:
                 self.is_streaming = False
             self.emit({"type": "error", "error": err_msg})
             self.emit({"type": "agent_end"})
             return
 
-        if message.startswith("ERROR:"):
-            err_msg = message.split(":", 1)[1] or "provider error"
+        if directive.startswith("ERROR:"):
+            err_msg = directive.split(":", 1)[1] or "provider error"
             with self.lock:
                 self.is_streaming = False
             self.emit(
@@ -602,8 +612,8 @@ class MockPi:
             self.emit({"type": "agent_end"})
             return
 
-        if message.startswith("NEEDS_INPUT:"):
-            method = message.split(":", 1)[1] or "confirm"
+        if directive.startswith("NEEDS_INPUT:"):
+            method = directive.split(":", 1)[1] or "confirm"
             ui_id = "ui-1"
             wait_ev = threading.Event()
             slot = {"response": None}
@@ -641,8 +651,8 @@ class MockPi:
                     "assistantMessageEvent": {"type": "text_delta", "delta": reply_text},
                 }
             )
-        elif message.startswith("BASH:"):
-            cmd_str = message.split(":", 1)[1] or "echo ok"
+        elif directive.startswith("BASH:"):
+            cmd_str = directive.split(":", 1)[1] or "echo ok"
             self.entry_seq += 1
             parent_id = self.entries[-1]["id"] if self.entries else None
             bash_entry = {
@@ -660,7 +670,7 @@ class MockPi:
             with self.lock:
                 self.entries.append(bash_entry)
             reply_text = "bash done"
-        elif message.startswith("TOOL:"):
+        elif directive.startswith("TOOL:"):
             self.entry_seq += 1
             parent_id = self.entries[-1]["id"] if self.entries else None
             tc_entry = {
@@ -696,8 +706,8 @@ class MockPi:
                 self.entries.append(tr_entry)
                 self._persist_entry(tr_entry)
             reply_text = "tool done"
-        elif message.startswith("EDIT:"):
-            _, rel, content = message.split(":", 2)
+        elif directive.startswith("EDIT:"):
+            _, rel, content = directive.split(":", 2)
             self.emit({"type": "tool_execution_start", "toolName": "write", "args": {"path": rel}})
             full = os.path.join(os.getcwd(), rel)
             os.makedirs(os.path.dirname(full), exist_ok=True)
@@ -712,7 +722,7 @@ class MockPi:
                 }
             )
             reply_text = f"edited {rel}"
-        elif message.startswith("SPLIT:"):
+        elif directive.startswith("SPLIT:"):
             part1 = json.dumps(
                 {
                     "type": "message_update",
@@ -768,8 +778,8 @@ class MockPi:
                     "assistantMessageEvent": {"type": "text_delta", "delta": reply_text},
                 }
             )
-        elif message.startswith("USAGE:"):
-            parts = message.split(":", 2)
+        elif directive.startswith("USAGE:"):
+            parts = directive.split(":", 2)
             ctx_tokens = int(parts[1]) if len(parts) > 1 and parts[1] else 84000
             cost_total = float(parts[2]) if len(parts) > 2 and parts[2] else 0.37
             turn_usage = {

@@ -200,7 +200,7 @@
 | L0 | `lua/pide/transport_pi.lua` | 从 `thread/` 下沉的 Pi RPC 传输与 client（含多播订阅） |
 | subagents | `init.lua` / `provider.lua` / `native.lua` / `budget.lua` / `runs.lua` / `registry.lua` | 门面、provider 契约、native 实现、预算监管、run 持久化与对账、活跃 run 注册表 |
 | background | `init.lua` / `runner.lua` / `registry.lua` / `log.lua` | 门面、进程启停、任务注册与只读查询、有界日志 |
-| thread | `attachments.lua` / `run_binding.lua` / `adopt.lua` / `system_delivery.lua` / `usage.lua` / `plan.lua` / `plan_patch.lua` / `commit.lua` | 图片附件 MIME 校验、base64 编码、Pi `images[]` 载荷构造与模型能力校验；`run_id ↔ thread_id ↔ client` 双向绑定表与单写入方命令门控、run ⇄ 子 thread adopt、`queue.system` 信封构造/折叠/消费确认与崩溃对账（`queue.lua` 负责 lane 读写、去重、队列隔离与 `resync_client`；`runtime.lua` 仅保留薄生命周期钩子）、`get_session_stats` 用量归一化与按需刷新、plan 模型与校验、结构化 patch 应用与 CAS、分步提交归属证明 |
+| thread | `attachments.lua` / `run_binding.lua` / `adopt.lua` / `system_delivery.lua` / `usage.lua` / `plan.lua` / `plan_steps.lua` / `plan_patch.lua` / `commit.lua` | 图片附件 MIME 校验、base64 编码、Pi `images[]` 载荷构造与模型能力校验；`run_id ↔ thread_id ↔ client` 双向绑定表与单写入方命令门控、run ⇄ 子 thread adopt、`queue.system` 信封构造/折叠/消费确认与崩溃对账（`queue.lua` 负责 lane 读写、去重、队列隔离与 `resync_client`；`runtime.lua` 仅保留薄生命周期钩子）、`get_session_stats` 用量归一化与按需刷新、plan 模型与校验、步骤执行记录与 Nudge 状态分流、结构化 patch 应用与 CAS、分步提交归属证明 |
 | comments | `fanout.lua` | 跨 workspace fan-out 三方映射、路径归一化、未提交隔离策略与审查闭环纯语义模块（经 `require("pide.comments").fanout` 暴露） |
 | review | `refs.lua` / `run.lua` / `reviewer.lua` | ref↔ref diff 与 blob 只读 buffer、ReviewRun / Finding 与持久化、审查编排与 blast radius（B2-8/B2-9，避免 `review/init.lua` 与 `run.lua` 过重） |
 | merge | `lineage.lua` / `sources.lua` | session JSONL 谱系解析、`MergeSourceRef` 与谱系分组 |
@@ -451,11 +451,12 @@ plan 随 `thread.plan` 持久化在 `threads.json`（`thread/store.lua` 的 `bui
 ---@field status "pending"|"running"|"done"|"failed"
 ---@field owner string|nil         -- thread_id / run_id / "user"
 ---@field brief string|nil
+---@field completion string|nil
 ---@field summary string|nil
 ---@field verification { command?: string, result?: string, ok?: boolean }|nil
 ---@field commit_subject string|nil
 ---@field refs { files?: string[], specs?: string[], changes?: string[], commits?: string[] }|nil
----@field review { review_run_id?: string, status?: string }|nil
+---@field review { review_run_id?: string, status?: string, feedback?: string }|nil
 ---@field started_at integer|nil
 ---@field ended_at integer|nil
 
@@ -468,7 +469,25 @@ plan 随 `thread.plan` 持久化在 `threads.json`（`thread/store.lua` 的 `bui
 --     { op = "remove_item", id }
 ```
 
-校验：`expected_revision` 不等即拒绝（CAS）；`blocked_by` 引用必须存在且无环；`in_progress` 最多一个；`delegated` 必须同时带 `run_id` 与 `thread_id`。冲突处理按 D18：记 `queue.system`（`kind = "plan_conflict"`）并在 Thread 视图提示，不自动触发模型调用。
+```lua
+thread.record_plan_step(thread_id, item_id, record, opts) -- 记录/更新当前步骤修订（不可改写旧历史，支持 expected_revision CAS 与单调 revision 递增）→ PidePlanStepRecord|nil, err
+thread.reopen_plan_step(thread_id, item_id, opts)         -- 追加 revision = prev + 1 新记录，不改写旧记录；item 为 done/dropped 时默认置回 pending → PidePlanStepRecord|nil, err
+thread.get_plan_steps(thread_id, item_id)                 -- 返回按 revision 升序的步骤执行记录副本 → PidePlanStepRecord[]|nil, err
+thread.nudge_plan(thread_id, opts)                        -- 按 thread 状态分流推进计划步骤（opts: { item_id?, message?, reason?, dedupe_key? }）→ PidePlanNudgeResult|nil, err
+```
+
+校验：`expected_revision` 不等即拒绝（CAS）；`blocked_by` 引用必须存在且无环；`in_progress` 最多一个；`delegated` 必须同时带 `run_id` 与 `thread_id`；`steps[].revision` 严格递增且旧修订只读。冲突处理按 D18：记 `queue.system`（`kind = "plan_conflict"`）并在 Thread 视图提示，不自动触发模型调用。
+
+Nudge 触发条件与分流规则（定稿：B3-2）：
+
+- **触发时机**：用户或上层工作流在具备计划的 thread 上显式调用 `thread.nudge_plan(thread_id, opts)`（如恢复空闲/中断步骤、重开步骤后推进、或阻塞项/子代理完成后推进下一就绪步骤）；不因 CAS 冲突自动触发，也不在 `needs_input` / `failed` 态触发模型调用。
+- **目标项选择**：若指定 `opts.item_id` 则定位该项（不存在报错）；否则优先取当前 `in_progress` 项，其次取 `ready_plan_items(plan)` 首项；无可执行项时返回 `{ action = "skipped", reason = "no_actionable_item" }`。
+- **状态分流**：
+  - `idle` / `unread` / `interrupted`：经 `thread.send(..., { mode = "prompt" })` 直发（`action = "sent"`）；
+  - `running`：经 `thread.send(..., { mode = "follow_up" })` 排入 `follow_up` 队列，绝不以 `steer` 打断当前轮次（`action = "queued_follow_up"`）；
+  - `needs_input`：跳过，返回 `{ action = "skipped", reason = "needs_input" }`，零发送、零队列变更且保留 `pending_ui_request`；
+  - `failed`：跳过，返回 `{ action = "skipped", reason = "failed" }`，零发送、零队列变更。
+- **门控与提示词**：只读 workspace 返回 `"read_only"`；活跃 run 绑定经 `thread.send` 的 `run_binding.gate` 路由或拒绝；提示词包含 `[Plan rev=N]`、目标项 ID/标题/状态、完成条件与最新步骤修订摘要。
 
 ### 9. `pide.pr` 门面（rank 50；L4 入口只调门面）
 
@@ -511,7 +530,7 @@ buffer-local 键（现有键位已核实，新增键均未占用）：
 
 ### 本节未覆盖（由对应任务定稿并回写）
 
-`start_token` 取值来源（B2-4）、`foreground` 语义（B2-7）、reviewer 输出通道与 `severity` 取值（B2-8）、uncommitted 快照 ID 生成（B2-8）、预算默认值与 `partial` 原因枚举（B2-2）、超 `max_concurrency` 的排队策略（B2-5）、日志上限与轮转（B3-6）、用户编辑与外部变化的检测手段（B3-3）、PR preflight 判定项与授权交互（B3-4）、primary lineage 默认规则（B1-4）、Nudge 触发条件（B3-2）。
+`start_token` 取值来源（B2-4）、`foreground` 语义（B2-7）、reviewer 输出通道与 `severity` 取值（B2-8）、uncommitted 快照 ID 生成（B2-8）、预算默认值与 `partial` 原因枚举（B2-2）、超 `max_concurrency` 的排队策略（B2-5）、日志上限与轮转（B3-6）、用户编辑与外部变化的检测手段（B3-3）、PR preflight 判定项与授权交互（B3-4）、primary lineage 默认规则（B1-4）。
 
 ## 状态、所有权、并发、失败与恢复语义
 

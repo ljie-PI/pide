@@ -15,12 +15,14 @@ local M = {}
 ---@class PidePlanStepReview
 ---@field review_run_id? string
 ---@field status? string
+---@field feedback? string
 
 ---@class PidePlanStepRecord
 ---@field revision integer
 ---@field status "pending"|"running"|"done"|"failed"
 ---@field owner string|nil
 ---@field brief string|nil
+---@field completion string|nil
 ---@field summary string|nil
 ---@field verification PidePlanStepVerification|nil
 ---@field commit_subject string|nil
@@ -131,6 +133,7 @@ local function normalize_step(raw)
     status = nil_if_json_null(raw.status),
     owner = nil_if_json_null(raw.owner),
     brief = nil_if_json_null(raw.brief),
+    completion = nil_if_json_null(raw.completion),
     summary = nil_if_json_null(raw.summary),
     commit_subject = nil_if_json_null(raw.commit_subject),
     started_at = nil_if_json_null(raw.started_at),
@@ -164,6 +167,7 @@ local function normalize_step(raw)
     step.review = {
       review_run_id = nil_if_json_null(review.review_run_id),
       status = nil_if_json_null(review.status),
+      feedback = nil_if_json_null(review.feedback),
     }
   elseif review ~= nil then
     step.review = review
@@ -228,7 +232,7 @@ local function validate_step(item_id, idx, step)
   if type(step.status) ~= "string" or not VALID_STEP_STATUSES[step.status] then
     return false, string.format("%s has invalid status: %s", loc, tostring(step.status))
   end
-  for _, field in ipairs({ "owner", "brief", "summary", "commit_subject" }) do
+  for _, field in ipairs({ "owner", "brief", "completion", "summary", "commit_subject" }) do
     if step[field] ~= nil and type(step[field]) ~= "string" then
       return false, string.format("%s.%s must be a string or nil", loc, field)
     end
@@ -272,6 +276,9 @@ local function validate_step(item_id, idx, step)
     if step.review.status ~= nil and type(step.review.status) ~= "string" then
       return false, loc .. ".review.status must be a string or nil"
     end
+    if step.review.feedback ~= nil and type(step.review.feedback) ~= "string" then
+      return false, loc .. ".review.feedback must be a string or nil"
+    end
   end
   return true, nil
 end
@@ -280,11 +287,23 @@ local function validate_steps(item_id, steps)
   if not is_list(steps) then
     return false, string.format("item %q steps must be a list", item_id)
   end
+  local prev_rev = 0
   for idx, step in ipairs(steps) do
     local ok, err = validate_step(item_id, idx, step)
     if not ok then
       return false, err
     end
+    if step.revision <= prev_rev then
+      return false,
+        string.format(
+          "item %q steps[%d].revision must strictly increase (got %d after %d)",
+          item_id,
+          idx,
+          step.revision,
+          prev_rev
+        )
+    end
+    prev_rev = step.revision
   end
   return true, nil
 end
@@ -591,6 +610,63 @@ local function resolve_next_revision(cur_rev, candidate_rev)
   return candidate_rev, nil
 end
 
+local function validate_step_history(prev, candidate)
+  for _, list in ipairs({ prev.items, prev.loose }) do
+    for _, prev_item in ipairs(list or {}) do
+      local prev_steps = prev_item.steps or {}
+      local prev_count = #prev_steps
+      if prev_count > 0 then
+        local cand_item = M.find_item(candidate, prev_item.id)
+        if cand_item then
+          local cand_steps = cand_item.steps or {}
+          local immutable_count = #cand_steps > prev_count and prev_count or (prev_count - 1)
+          for i = 1, immutable_count do
+            local prev_step = prev_steps[i]
+            local cand_step = cand_steps[i]
+            if
+              cand_step == nil
+              or cand_step.revision ~= prev_step.revision
+              or not vim.deep_equal(cand_step, prev_step)
+            then
+              return false,
+                string.format(
+                  "item %q historical step revision %d is read-only",
+                  prev_item.id,
+                  prev_step.revision
+                )
+            end
+          end
+          local latest_prev = prev_steps[prev_count]
+          local latest_cand = cand_steps[prev_count]
+          if latest_cand == nil or latest_cand.revision ~= latest_prev.revision then
+            return false,
+              string.format(
+                "item %q historical step revision %d cannot be dropped",
+                prev_item.id,
+                latest_prev.revision
+              )
+          end
+          if
+            #cand_steps == prev_count
+            and (latest_prev.status == "done" or latest_prev.status == "failed")
+            and latest_cand.status ~= latest_prev.status
+          then
+            return false,
+              string.format(
+                "item %q finalized step revision %d (%s) cannot change status; append revision %d",
+                prev_item.id,
+                latest_prev.revision,
+                latest_prev.status,
+                latest_prev.revision + 1
+              )
+          end
+        end
+      end
+    end
+  end
+  return true, nil
+end
+
 ---@param prev_raw any
 ---@param input any
 ---@param opts? { expected_revision?: integer, updated_at?: integer }
@@ -632,7 +708,15 @@ function M.prepare_update(prev_raw, input, opts)
     return nil, val_err
   end
 
-  return M.normalize(candidate), nil
+  local normalized = M.normalize(candidate)
+  if prev ~= nil then
+    local hist_ok, hist_err = validate_step_history(prev, normalized)
+    if not hist_ok then
+      return nil, hist_err
+    end
+  end
+
+  return normalized, nil
 end
 
 ---@param plan PidePlan|nil

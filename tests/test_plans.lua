@@ -864,6 +864,462 @@ test(
   end
 )
 
+test(
+  "record_plan_step stores all step fields and persists round-trip through threads.json",
+  function()
+    with_workspace("plan-step-record", function(ws, repo)
+      local events = {}
+      thread.on_event(function(ev)
+        if ev.type == "plan_changed" then
+          table.insert(events, ev)
+        end
+      end)
+
+      local th = assert(thread.create({ ws_id = ws.id, title = "StepRecord" }))
+      assert(thread.set_plan(
+        th.id,
+        thread.new_plan({
+          goal = "Track execution",
+          items = {
+            {
+              id = "s1",
+              title = "Implement step records",
+              completion = "all step fields persisted",
+              status = "in_progress",
+            },
+          },
+        })
+      ))
+
+      local started = assert(thread.record_plan_step(th.id, "s1", {
+        status = "running",
+        owner = th.id,
+        brief = "Record start of step s1",
+        started_at = 1700001000,
+      }, { expected_revision = 1, now = 1700001000 }))
+      assert(started.revision == 1 and started.status == "running")
+      assert(started.completion == "all step fields persisted")
+      assert(assert(thread.get_plan(th.id)).revision == 2)
+
+      local done = assert(thread.record_plan_step(th.id, "s1", {
+        status = "done",
+        summary = "Added plan_steps module and facade methods",
+        verification = { command = "make test", result = "all suites passed", ok = true },
+        commit_subject = "feat(plans): add step execution records",
+        refs = {
+          files = { "lua/pide/thread/plan_steps.lua" },
+          specs = { "#174" },
+          changes = { "added record_plan_step" },
+          commits = { "abc1234" },
+        },
+        review = {
+          review_run_id = "rev-9",
+          status = "approved",
+          feedback = "clean and minimal",
+        },
+        ended_at = 1700001200,
+      }, { item_status = "done", expected_revision = 2, now = 1700001200 }))
+      assert(done.revision == 1 and done.status == "done" and done.owner == th.id)
+      assert(done.brief == "Record start of step s1")
+      assert(done.completion == "all step fields persisted")
+      assert(done.summary == "Added plan_steps module and facade methods")
+      assert(done.verification.command == "make test" and done.verification.ok == true)
+      assert(done.commit_subject == "feat(plans): add step execution records")
+      assert(
+        done.refs.files[1] == "lua/pide/thread/plan_steps.lua" and done.refs.commits[1] == "abc1234"
+      )
+      assert(done.review.review_run_id == "rev-9" and done.review.status == "approved")
+      assert(done.started_at == 1700001000 and done.ended_at == 1700001200)
+      assert(assert(thread.get_plan(th.id)).revision == 3)
+      assert(#events == 3 and events[3].revision == 3)
+
+      local saved_id = th.id
+      ws.store:close()
+      helpers.reset_all_modules()
+
+      local ws2 = assert(workspace.open_default(repo, { silent = true }))
+      assert(thread.restore_workspace(ws2))
+      local steps = assert(thread.get_plan_steps(saved_id, "s1"))
+      assert(#steps == 1 and vim.deep_equal(steps[1], done))
+    end)
+  end
+)
+
+test("record_plan_step rejects writes on read-only workspace", function()
+  with_workspace("plan-step-ro", function(ws)
+    local th = assert(thread.create({ ws_id = ws.id, title = "StepReadOnly" }))
+    assert(thread.set_plan(
+      th.id,
+      thread.new_plan({
+        goal = "Guard read-only writes",
+        items = { { id = "s1", title = "Step 1", status = "in_progress" } },
+      })
+    ))
+
+    ws.store.read_only = true
+    local ro_res, ro_err = thread.record_plan_step(th.id, "s1", {
+      status = "running",
+      summary = "blocked",
+    })
+    ws.store.read_only = false
+
+    assert(ro_res == nil and ro_err == "read_only")
+    assert(#assert(thread.get_plan_steps(th.id, "s1")) == 0)
+  end)
+end)
+
+test(
+  "set_plan rejects mutating or dropping historical step revisions while allowing appends",
+  function()
+    with_workspace("plan-step-history-readonly", function(ws)
+      local th = assert(thread.create({ ws_id = ws.id, title = "HistoryReadOnly" }))
+      assert(thread.set_plan(
+        th.id,
+        thread.new_plan({
+          goal = "Protect historical steps",
+          items = {
+            {
+              id = "s1",
+              title = "Tracked item",
+              status = "in_progress",
+              steps = {
+                {
+                  revision = 1,
+                  status = "done",
+                  brief = "First attempt",
+                  summary = "Original summary",
+                  refs = { files = { "app.lua" } },
+                },
+                {
+                  revision = 2,
+                  status = "running",
+                  brief = "Second attempt",
+                },
+              },
+            },
+          },
+        })
+      ))
+
+      local base_plan = assert(thread.get_plan(th.id))
+      local orig_steps = assert(thread.get_plan_steps(th.id, "s1"))
+
+      local mutated = vim.deepcopy(base_plan)
+      mutated.items[1].steps[1].summary = "Tampered summary"
+      local mut_res, mut_err = thread.set_plan(th.id, mutated)
+      assert(mut_res == nil and mut_err:find("historical", 1, true) ~= nil)
+
+      local dropped_old = vim.deepcopy(base_plan)
+      dropped_old.items[1].steps = { vim.deepcopy(orig_steps[2]) }
+      local drop_res, drop_err = thread.set_plan(th.id, dropped_old)
+      assert(drop_res == nil and drop_err:find("historical", 1, true) ~= nil)
+
+      local dropped_all = vim.deepcopy(base_plan)
+      dropped_all.items[1].steps = {}
+      local drop_all_res, drop_all_err = thread.set_plan(th.id, dropped_all)
+      assert(drop_all_res == nil and drop_all_err:find("historical", 1, true) ~= nil)
+
+      local mutated_while_appending = vim.deepcopy(base_plan)
+      mutated_while_appending.items[1].steps[2].brief = "Tampered rev 2"
+      table.insert(mutated_while_appending.items[1].steps, {
+        revision = 3,
+        status = "pending",
+        brief = "Third attempt",
+      })
+      local mwa_res, mwa_err = thread.set_plan(th.id, mutated_while_appending)
+      assert(mwa_res == nil and mwa_err:find("historical", 1, true) ~= nil)
+
+      assert(vim.deep_equal(assert(thread.get_plan_steps(th.id, "s1")), orig_steps))
+
+      local appended = vim.deepcopy(base_plan)
+      table.insert(appended.items[1].steps, {
+        revision = 3,
+        status = "pending",
+        brief = "Third attempt",
+      })
+      local saved = assert(thread.set_plan(th.id, appended))
+      assert(saved.revision == 2)
+      local after_steps = assert(thread.get_plan_steps(th.id, "s1"))
+      assert(#after_steps == 3)
+      assert(vim.deep_equal(after_steps[1], orig_steps[1]))
+      assert(vim.deep_equal(after_steps[2], orig_steps[2]))
+      assert(after_steps[3].revision == 3 and after_steps[3].brief == "Third attempt")
+
+      local finalized = vim.deepcopy(saved)
+      finalized.items[1].steps[3].status = "done"
+      local done_plan = assert(thread.set_plan(th.id, finalized))
+
+      local reopened_in_place = vim.deepcopy(done_plan)
+      reopened_in_place.items[1].steps[3].status = "running"
+      local rip_res, rip_err = thread.set_plan(th.id, reopened_in_place)
+      assert(rip_res == nil and rip_err:find("finalized", 1, true) ~= nil)
+      assert(assert(thread.get_plan_steps(th.id, "s1"))[3].status == "done")
+    end)
+  end
+)
+
+test("reopen_plan_step appends a new revision without mutating prior step history", function()
+  with_workspace("plan-step-reopen", function(ws)
+    local th = assert(thread.create({ ws_id = ws.id, title = "ReopenStep" }))
+    assert(thread.set_plan(
+      th.id,
+      thread.new_plan({
+        goal = "Preserve step history",
+        items = {
+          {
+            id = "s1",
+            title = "Ship feature",
+            completion = "review approved",
+            status = "done",
+          },
+          {
+            id = "s2",
+            title = "Failed attempt",
+            completion = "tests green",
+            status = "pending",
+          },
+        },
+      })
+    ))
+
+    local rev1 = assert(thread.record_plan_step(th.id, "s1", {
+      status = "done",
+      owner = "run-1",
+      brief = "Initial pass",
+      summary = "Implemented v1",
+      verification = { command = "make test", result = "passed", ok = true },
+      commit_subject = "feat: v1",
+      refs = { files = { "app.lua" }, commits = { "1111111" } },
+      review = { review_run_id = "rev-1", status = "changes_requested" },
+      started_at = 1700002000,
+      ended_at = 1700002100,
+    }, { now = 1700002100 }))
+    local rev1_snapshot = vim.deepcopy(rev1)
+
+    local mutate_res, mutate_err =
+      thread.record_plan_step(th.id, "s1", { status = "running", summary = "overwrite" })
+    assert(mutate_res == nil and mutate_err:find("reopen", 1, true) ~= nil)
+
+    local rev2 = assert(thread.reopen_plan_step(th.id, "s1", {
+      status = "running",
+      owner = "run-2",
+      brief = "Address review findings",
+      started_at = 1700002200,
+      now = 1700002200,
+    }))
+    assert(rev2.revision == 2 and rev2.status == "running" and rev2.owner == "run-2")
+    assert(rev2.brief == "Address review findings" and rev2.completion == "review approved")
+    assert(rev2.summary == nil and rev2.ended_at == nil and rev2.review == nil)
+
+    local plan_after_reopen = assert(thread.get_plan(th.id))
+    local item_after_reopen = assert(thread.find_plan_item(plan_after_reopen, "s1"))
+    assert(item_after_reopen.status == "pending")
+
+    local hist_res, hist_err =
+      thread.record_plan_step(th.id, "s1", { revision = 1, summary = "tamper" })
+    assert(hist_res == nil and hist_err:find("historical", 1, true) ~= nil)
+
+    local rev2_done = assert(thread.record_plan_step(th.id, "s1", {
+      status = "done",
+      summary = "Addressed review feedback",
+      verification = { command = "make test", result = "passed", ok = true },
+      commit_subject = "fix: address review",
+      review = { review_run_id = "rev-2", status = "approved" },
+      ended_at = 1700002300,
+    }, { item_status = "done", now = 1700002300 }))
+    assert(rev2_done.revision == 2 and rev2_done.status == "done")
+
+    local steps = assert(thread.get_plan_steps(th.id, "s1"))
+    assert(#steps == 2)
+    assert(vim.deep_equal(steps[1], rev1_snapshot))
+    assert(steps[2].revision == 2 and steps[2].summary == "Addressed review feedback")
+
+    assert(thread.record_plan_step(th.id, "s2", {
+      status = "failed",
+      owner = th.id,
+      brief = "First run",
+      summary = "Test failed",
+      verification = { command = "make test", result = "1 failure", ok = false },
+      ended_at = 1700002400,
+    }))
+    local s2_reopened = assert(thread.reopen_plan_step(th.id, "s2"))
+    local s2_steps = assert(thread.get_plan_steps(th.id, "s2"))
+    assert(#s2_steps == 2 and s2_steps[1].status == "failed" and s2_reopened.revision == 2)
+    assert(s2_reopened.status == "pending")
+  end)
+end)
+
+test("nudge_plan sends directly on idle and queues follow_up on running without steer", function()
+  with_workspace("plan-nudge-active", function(ws)
+    local th = assert(thread.create({ ws_id = ws.id, title = "NudgeActive" }))
+    assert(thread.set_plan(
+      th.id,
+      thread.new_plan({
+        goal = "Deliver B3-2",
+        items = {
+          {
+            id = "p1",
+            title = "Implement nudge routing",
+            completion = "all states routed cleanly",
+            status = "in_progress",
+            steps = {
+              {
+                revision = 1,
+                status = "running",
+                brief = "Wire state-aware routing",
+                summary = "Implemented idle and running branches",
+              },
+            },
+          },
+          {
+            id = "p2",
+            title = "Blocked step",
+            status = "pending",
+            blocked_by = { "p1" },
+          },
+        },
+      })
+    ))
+
+    local idle_res = assert(thread.nudge_plan(th.id, { reason = "resume work" }))
+    assert(idle_res.action == "sent" and idle_res.mode == "prompt" and idle_res.item_id == "p1")
+    assert(idle_res.revision == 1)
+    assert(idle_res.prompt:find("[Plan rev=1]", 1, true) ~= nil)
+    assert(idle_res.prompt:find("Implement nudge routing", 1, true) ~= nil)
+    assert(idle_res.prompt:find("all states routed cleanly", 1, true) ~= nil)
+    assert(idle_res.prompt:find("Brief: Wire state-aware routing", 1, true) ~= nil)
+    assert(idle_res.prompt:find("Summary: Implemented idle and running branches", 1, true) ~= nil)
+    assert(vim.wait(3000, function()
+      return th.status == "idle"
+    end))
+    assert(#th.messages == 2 and th.messages[1].text:find("[Plan rev=1]", 1, true) ~= nil)
+
+    assert(thread.send(th.id, "HOLD:active-turn"))
+    assert(th.status == "running")
+
+    local run_res = assert(thread.nudge_plan(th.id, { dedupe_key = "nudge-p1" }))
+    assert(run_res.action == "queued_follow_up" and run_res.mode == "follow_up")
+    assert(#th.queue.follow_up == 1 and #th.queue.steering == 0)
+    assert(th.queue.follow_up[1].text:find("[Plan rev=1]", 1, true) ~= nil)
+
+    local dup_res, dup_err = thread.nudge_plan(th.id, { dedupe_key = "nudge-p1" })
+    assert(dup_res == nil and dup_err == "duplicate_queue_item")
+    assert(#th.queue.follow_up == 1 and #th.queue.steering == 0)
+
+    assert(thread.stop(th.id))
+  end)
+end)
+
+test("nudge_plan skips needs_input and failed threads without mutating state", function()
+  with_workspace("plan-nudge-skip", function(ws)
+    local th = assert(thread.create({ ws_id = ws.id, title = "NudgeSkip" }))
+    assert(thread.set_plan(
+      th.id,
+      thread.new_plan({
+        goal = "Respect thread state",
+        items = {
+          { id = "p1", title = "Pending step", completion = "done", status = "pending" },
+        },
+      })
+    ))
+
+    assert(thread.send(th.id, "NEEDS_INPUT:confirm"))
+    assert(vim.wait(3000, function()
+      return th.status == "needs_input"
+    end))
+    local pending_req = th.pending_ui_request
+    local msg_count = #th.messages
+
+    local ni_res = assert(thread.nudge_plan(th.id))
+    assert(ni_res.action == "skipped" and ni_res.reason == "needs_input")
+    assert(th.status == "needs_input" and th.pending_ui_request == pending_req)
+    assert(#th.queue.steering == 0 and #th.queue.follow_up == 0 and #th.messages == msg_count)
+
+    assert(thread.stop(th.id))
+    assert(thread.send(th.id, "ERROR:boom"))
+    assert(vim.wait(3000, function()
+      return th.status == "failed"
+    end))
+    local fail_msgs = #th.messages
+
+    local fail_res = assert(thread.nudge_plan(th.id))
+    assert(fail_res.action == "skipped" and fail_res.reason == "failed")
+    assert(th.status == "failed")
+    assert(#th.queue.steering == 0 and #th.queue.follow_up == 0 and #th.messages == fail_msgs)
+  end)
+end)
+
+test("nudge_plan skips with no_actionable_item when no item is actionable", function()
+  with_workspace("plan-nudge-no-actionable", function(ws)
+    local done_th = assert(thread.create({ ws_id = ws.id, title = "AllDone" }))
+    assert(thread.set_plan(
+      done_th.id,
+      thread.new_plan({
+        goal = "Finished",
+        items = { { id = "d1", title = "Already done", status = "done" } },
+      })
+    ))
+    local none_res = assert(thread.nudge_plan(done_th.id))
+    assert(none_res.action == "skipped" and none_res.reason == "no_actionable_item")
+    assert(#done_th.messages == 0)
+  end)
+end)
+
+test("nudge_plan rejects read-only workspace", function()
+  with_workspace("plan-nudge-ro", function(ws)
+    local th = assert(thread.create({ ws_id = ws.id, title = "NudgeReadOnly" }))
+    assert(thread.set_plan(
+      th.id,
+      thread.new_plan({
+        goal = "Guard read-only nudge",
+        items = {
+          { id = "p1", title = "Step 1", completion = "verified", status = "pending" },
+        },
+      })
+    ))
+
+    ws.store.read_only = true
+    local ro_res, ro_err = thread.nudge_plan(th.id)
+    ws.store.read_only = false
+
+    assert(ro_res == nil and ro_err == "read_only")
+    assert(#th.messages == 0)
+  end)
+end)
+
+test("nudge_plan enforces run-binding gate", function()
+  with_workspace("plan-nudge-run-gate", function(ws)
+    local th = assert(thread.create({ ws_id = ws.id, title = "NudgeRunGate" }))
+    assert(thread.set_plan(
+      th.id,
+      thread.new_plan({
+        goal = "Enforce run gate",
+        items = {
+          { id = "p1", title = "Step 1", completion = "verified", status = "pending" },
+        },
+      })
+    ))
+
+    local routed = {}
+    assert(thread.bind_run("run-gate-1", th.id, {
+      controller = {
+        prompt = function(payload)
+          table.insert(routed, { cmd = "prompt", text = payload.text })
+          return { accepted = true }, nil
+        end,
+      },
+    }))
+    local bound_res = assert(thread.nudge_plan(th.id))
+    assert(bound_res.action == "sent" and #routed == 1 and routed[1].cmd == "prompt")
+    assert(routed[1].text:find("[Plan rev=1]", 1, true) ~= nil)
+    assert(thread.unbind_run("run-gate-1"))
+
+    assert(thread.bind_run("run-gate-2", th.id, {}))
+    local gate_res, gate_err = thread.nudge_plan(th.id)
+    assert(gate_res == nil and type(gate_err) == "table" and gate_err.code == "run_active")
+    assert(thread.unbind_run("run-gate-2"))
+  end)
+end)
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)
   if not ok then

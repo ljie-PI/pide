@@ -4,6 +4,7 @@ local config = require("pide.config")
 local thread_attachments = require("pide.thread.attachments")
 local thread_fork = require("pide.thread.fork")
 local thread_plan = require("pide.thread.plan")
+local thread_plan_steps = require("pide.thread.plan_steps")
 local thread_queue = require("pide.thread.queue")
 local thread_run_binding = require("pide.thread.run_binding")
 local thread_runtime = require("pide.thread.runtime")
@@ -313,7 +314,7 @@ end
 
 ---@param thread_id string
 ---@param input string|table
----@param opts? { steer?: boolean, mode?: "follow_up"|"steer" }
+---@param opts? { steer?: boolean, mode?: "prompt"|"follow_up"|"steer" }
 ---@return table|nil, PideRunGateError|string|nil
 function M.send(thread_id, input, opts)
   opts = opts or {}
@@ -743,6 +744,29 @@ function M.get_plan(thread_id)
   return thread_plan.normalize(th.plan), nil
 end
 
+local function commit_plan(th, rt, stored)
+  th.plan = stored
+  local rolled_queue = false
+  if
+    not thread_run_binding.is_bound(th.id)
+    and th.status == "running"
+    and rt.pi_streaming
+    and (#th.queue.steering > 0 or #th.queue.follow_up > 0)
+  then
+    local failed = thread_queue.resync_client(th, rt, comment_rollback_emitter.emit)
+    rolled_queue = #failed > 0
+  end
+  persist_workspace(th.ws_id)
+  if rolled_queue then
+    event_emitter.emit({ type = "queue_changed", thread_id = th.id })
+  end
+  event_emitter.emit({
+    type = "plan_changed",
+    thread_id = th.id,
+    revision = stored.revision,
+  })
+end
+
 ---@param thread_id string
 ---@return string|nil, string|nil
 function M.format_plan_snapshot(thread_id)
@@ -771,27 +795,75 @@ function M.set_plan(thread_id, input_plan, opts)
     return nil, prep_err
   end
 
-  th.plan = stored
-  local rolled_queue = false
-  if
-    not thread_run_binding.is_bound(thread_id)
-    and th.status == "running"
-    and rt.pi_streaming
-    and (#th.queue.steering > 0 or #th.queue.follow_up > 0)
-  then
-    local failed = thread_queue.resync_client(th, rt, comment_rollback_emitter.emit)
-    rolled_queue = #failed > 0
-  end
-  persist_workspace(th.ws_id)
-  if rolled_queue then
-    event_emitter.emit({ type = "queue_changed", thread_id = th.id })
-  end
-  event_emitter.emit({
-    type = "plan_changed",
-    thread_id = th.id,
-    revision = stored.revision,
-  })
+  commit_plan(th, rt, stored)
   return thread_plan.clone(stored), nil
+end
+
+---@param thread_id string
+---@param item_id string
+---@param record table
+---@param opts? PidePlanStepRecordOpts
+---@return PidePlanStepRecord|nil, string|nil
+function M.record_plan_step(thread_id, item_id, record, opts)
+  local th, rt, err = require_writable_thread(thread_id)
+  if not th then
+    return nil, err
+  end
+
+  local stored, step, step_err = thread_plan_steps.prepare_record(th.plan, item_id, record, opts)
+  if not stored then
+    return nil, step_err
+  end
+
+  commit_plan(th, rt, stored)
+  return step, nil
+end
+
+---@param thread_id string
+---@param item_id string
+---@param opts? PidePlanReopenStepOpts
+---@return PidePlanStepRecord|nil, string|nil
+function M.reopen_plan_step(thread_id, item_id, opts)
+  local th, rt, err = require_writable_thread(thread_id)
+  if not th then
+    return nil, err
+  end
+
+  local stored, step, step_err = thread_plan_steps.prepare_reopen(th.plan, item_id, opts)
+  if not stored then
+    return nil, step_err
+  end
+
+  commit_plan(th, rt, stored)
+  return step, nil
+end
+
+---@param thread_id string
+---@param item_id string
+---@return PidePlanStepRecord[]|nil, string|nil
+function M.get_plan_steps(thread_id, item_id)
+  local th = threads[thread_id]
+  if not th then
+    return nil, "unknown thread: " .. tostring(thread_id)
+  end
+  return thread_plan_steps.get_steps(th.plan, item_id)
+end
+
+---@param thread_id string
+---@param opts? PidePlanNudgeOpts
+---@return PidePlanNudgeResult|nil, PideRunGateError|string|nil
+function M.nudge_plan(thread_id, opts)
+  local th, _, err = require_writable_thread(thread_id)
+  if not th then
+    return nil, err
+  end
+  local plan = thread_plan.normalize(th.plan)
+  if not plan then
+    return nil, "thread has no plan"
+  end
+  return thread_plan_steps.route_nudge(th, plan, opts, function(payload, send_opts)
+    return M.send(th.id, payload, send_opts)
+  end)
 end
 
 ---@param thread_id string
