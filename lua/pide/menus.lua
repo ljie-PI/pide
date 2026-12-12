@@ -492,6 +492,15 @@ local function register_default_items()
         M.workspace_restore()
       end,
     },
+    {
+      id = "create_pr",
+      label = "Create PR",
+      group = "pr",
+      order = 10,
+      handler = function()
+        require("pide.pr").create()
+      end,
+    },
   }
   for _, spec in ipairs(defaults) do
     M.register_item(spec)

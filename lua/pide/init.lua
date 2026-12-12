@@ -112,6 +112,7 @@ local function ensure_registered()
     end,
   })
   register_module("merge", "pide.merge")
+  register_module("pr", "pide.pr")
   register_module("menus", "pide.menus")
   register_module("keys", "pide.keys", {
     enable = function(m, cfg)

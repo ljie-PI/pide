@@ -77,6 +77,7 @@ workspace.switch(ws.id)
 | `:PideReviewToggleSide` | Toggle between `Base` and `Modified` sides in `:PideReview`. |
 | `:PideReviewClose` | Close `:PideReview` and restore the previous view. |
 | `:PidePlan` | Open editable Plan view (`pide://plan/<id>`) for the active Thread. |
+| `:PidePrCreate [base_ref]` | Run PR preflight checks and compose a PR title/body draft for the active Workspace. |
 | `:PideTabNext` | Switch to the next peer tab in the active Workspace. |
 | `:PideTabPrev` | Switch to the previous peer tab in the active Workspace. |
 | `:PideTab <n>` | Switch to peer tab `<n>` in the active Workspace. |
