@@ -189,6 +189,7 @@ pide 是一个以 Neovim 为中心的 Agentic IDE：用户从需求、Spec 或 i
 - 当前状态：`draft`、`sent`、`dismissed`；发送后另向用户展示排队、处理中、待确认和 Resolved 等处理进度；
 - `待确认` 表示 Agent 已按 `[C-<id>]` 关联回复并追加为 `agent` message、等待用户核对，不等于问题已解决；用户确认后标记 `Resolved`，折叠但保留评论与锚点，可再次展开查看，**且在后续 Thread 问答与批量投递中不再发送**；
 - Resolved 评论支持 `Reopen`，恢复为待确认后才允许继续追加 `user` message，且保留原始对话与 Thread 历史；`dismissed` 仅表示用户主动清理评论与锚点，不代替 Resolved；
+- 独立 reviewer 产出的 finding 直接以 `sent` + `待确认` 落成评论（首条 `messages[1]` 为 `role = "agent"`、来源标注 `reviewer`、无初始追问草稿，不新增评论状态）；用户可追加追问并发送，撤回未消费追问时保留原始 finding 正文；
 - 锚点状态：`anchored`、`moved`、`outdated`；
 - 发送目标 thread、发送时间与最新回复摘要；
 - 关联的 Thread / Turn 消息引用（Thread 为完整执行上下文与工具过程的事实来源，单条 Comment 的 `messages` 以 `[C-<id>]` 归档属于该评论的多轮「评论—回复」对话）。
@@ -338,8 +339,8 @@ Merge 方式：
 
 Common-prefix Merge 相比无公共前缀的 Handoff Merge，可以复用真实共享祖先，避免重复继承相同消息，减少 token 消耗和多轮摘要造成的信息损耗；比较范围只需覆盖分叉后的后缀，因此更容易识别方案差异、结论冲突及其来源，同时保留可回溯谱系。它不自动判断哪个结论正确，也不合并代码。
 
-1. **Common-prefix Merge（有真实公共祖先时优先）**：对于通过显式 Fork 或拆分 skill 派生、共享真实谱系的 Threads，公共前缀只继承或引用一次，仅比较和合并分叉点之后的后缀结论、证据与冲突。
-2. **Handoff Merge（无公共祖先时默认）**：对于完全独立的 Threads 或跨后端无谱系会话，生成结构化合并摘要，包括共同目标、各来源结论、决策、证据、未解决项、冲突和 artifacts 链接，绝不伪造共享历史前缀。阶段一先以 Handoff Merge 建立核心闭环，阶段二再加入公共前缀复用。
+1. **Common-prefix Merge（有真实公共祖先时优先）**：对于通过显式 Fork 或拆分 skill 派生、共享真实谱系的 Threads，主谱系组（primary lineage）优先从共同祖先离线截断物理 fork 一次（无法物理 fork 时退回空白 session + 结构化引用公共前缀，一个新 session 最多物理 fork 自一个谱系组），其余共享谱系组以结构化引用并入；公共前缀只继承或引用一次，仅比较和合并分叉点之后的后缀结论、证据与冲突。
+2. **Handoff Merge（无公共祖先时默认）**：对于完全独立的 Threads 或跨后端无谱系会话，生成结构化合并摘要，包括共同目标、各来源结论、决策、证据、未解决项、冲突和 artifacts 链接，绝不伪造共享历史前缀。
 3. **混合来源**：允许同时选择有共同祖先的 Threads 和完全独立的 Threads。相关来源保留公共前缀关系，独立来源通过 Handoff 加入；不能因混入独立来源而丢弃已有的公共前缀关系。
 4. **Selected Context / Comparison First**：支持先对比各来源差异与冲突，或按需挑选关键条目组织进新 Thread。
 
