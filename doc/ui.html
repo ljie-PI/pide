@@ -643,11 +643,11 @@
     </div>
     <div id="loopCard3" class="loop-card" onclick="startLoop(3)">
       <div class="loop-head">
-        <span>闭环 3：Fork 与跨 Thread Merge（含 <span class="tag tag-dim">Phase 2</span> 扩展）</span>
-        <span class="tag tag-iris">Handoff / 谱系</span>
+        <span>闭环 3：Fork 与跨 Thread Merge</span>
+        <span class="tag tag-iris">Common-prefix / Handoff</span>
       </div>
       <div class="loop-steps">
-        Thread 内 <kbd>f</kbd> 当前节点 Fork（<kbd>s</kbd> 拆分 skill）→ <kbd>m</kbd> 选同 Project 至少 2 个 Threads；同 Workspace 直接合并，跨 Workspace 选目标；一期 Handoff（公共前缀 <span class="tag tag-dim">Phase 2</span>），只合并上下文不合并代码
+        Thread 内 <kbd>f</kbd> 当前节点 Fork（<kbd>s</kbd> 拆分 skill）→ <kbd>m</kbd> 选同 Project 至少 2 个来源；同 Workspace 直接合并，跨 Workspace 选目标；支持公共前缀复用与 Handoff 混合来源，只合并上下文不合并代码
       </div>
     </div>
   </section>
@@ -730,7 +730,7 @@
   └── 共用 rollbackQueuedItemsToDraft(items):
         1. 合并还原未消费文字 + 去重保留全部引用/附件 (refs)
         2. 首次发送的未消费评论退回 draft；已发送评论的未消费追问仅退回待发追问草稿（保留此前已发送 messages）
-        3. 独立保留 queue.system（Phase 1 预留结构，<span class="tag tag-dim">Phase 2</span> 用于子代理与后台命令通知）</pre>
+        3. 独立保留 queue.system（承载子代理与后台命令结果通知）</pre>
     </div>
 
     <div class="acard">
@@ -742,7 +742,7 @@
         <tr><td><strong>运行中发送与撤回</strong></td><td>空闲立即发送，运行中默认 Follow-up，显式 <code>S</code> 才 Steer；发送即真实入队/执行，撤回未消费项统一在 Thread / Queue 完成并精准回滚草稿</td></tr>
         <tr><td><strong>Fork 与 Skill 拆分</strong></td><td>Thread 内 <code>f</code> 显式 Fork（当前节点；Thread Tree 支持从任意历史节点 Fork）；<code>s</code> 拆分 skill 派生子 Thread；记录 <code>parentId</code>、<code>forkEntryId</code> 与 <code>entryLineage</code></td></tr>
         <tr><td><strong>Merge 边界与目标</strong></td><td>至少选择同一 Project 内两个 Threads，阻止跨 Project Merge。只合并 Thread 上下文，不合并或移动代码；同一 Workspace 直接合并，跨 Workspace 可选现有 target 或新建 Managed Workspace，并配置 backend、模型与 thinking level。</td></tr>
-        <tr><td><strong>Handoff 与公共前缀</strong></td><td>Phase 1 默认使用结构化 Handoff Merge，绝不伪造共享历史；<span class="tag tag-dim">Phase 2</span> 支持真实公共前缀复用与混合来源合并。</td></tr>
+        <tr><td><strong>Handoff 与公共前缀</strong></td><td>有真实共享祖先时优先复用主谱系公共前缀（只继承或引用一次），无公共祖先来源使用结构化 Handoff Merge，绝不伪造共享历史；支持混合来源合并。</td></tr>
       </table>
     </div>
   </section>
@@ -1270,7 +1270,7 @@ function startLoop(n) {
     state.statusNotice = "闭环 2：Space a c 新建草稿或查看对话；右侧勾选分批投递，Enter 浮窗查看多轮对话并按 e 追加追问。";
   } else if (n === 3) {
     openMergeView();
-    state.statusNotice = "闭环 3：同一 Project 至少两个来源；同 Workspace 直接合并，跨 Workspace 选目标；一期 Handoff，不合并代码。";
+    state.statusNotice = "闭环 3：同一 Project 至少两个来源；同 Workspace 直接合并，跨 Workspace 选目标；复用公共前缀或 Handoff，不合并代码。";
   }
   render();
 }
@@ -2399,7 +2399,7 @@ function mergeStrategyText(sources) {
   const groups = relatedMergeGroups(sources);
   const shared = groups.filter(g => g.length > 1);
   const independent = groups.filter(g => g.length === 1).flat();
-  const parts = shared.map(g => `[Phase 2 公共前缀] ${commonMergePrefix(g).join(" → ")} 只继承一次（${g.map(s => s.name).join(" + ")}）`);
+  const parts = shared.map(g => `[公共前缀] ${commonMergePrefix(g).join(" → ")} 只继承一次（${g.map(s => s.name).join(" + ")}）`);
   if (independent.length) parts.push(`Handoff 加入（${independent.map(s => s.name).join(" + ")}）`);
   return parts.join("；") || "无真实公共祖先，全部使用 Handoff，不伪造共享历史";
 }
