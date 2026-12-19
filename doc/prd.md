@@ -4,7 +4,6 @@
 - **产品名称**：pide.nvim
 - **产品形态**：Neovim 0.12+ 原生 Agentic IDE（交互规格原型见 [`doc/ui.html`](./ui.html)）
 - **主要 Agent**：Pi coding agent
-- **扩展方向**：通过统一能力模型兼容支持 ACP 的其他 Agent
 - **需求基线**：覆盖项目管理、隔离工作区、Agent 会话、规划、审查与交付的完整开发闭环，并提供代码、Diff、Plan 评论以及 Thread 分叉与合并等 Neovim 原生工作流
 - **交付策略**：分三个阶段实现；下文描述完整产品行为，阶段表界定各期交付范围
 
@@ -14,19 +13,18 @@
 
 ### 1.1 产品形态
 
-pide 是一个以 Neovim 为中心的 Agentic IDE：用户从需求、Spec 或 issue 出发，在隔离 Workspace 中组织多个 Agent Threads，通过代码、Diff 与 Plan 评论驱动修改，利用 Fork、子代理和 Merge 并行探索方案，再以真实验证证据完成 Review、项目知识更新和 PR 交付。
+pide 是一个以 Neovim 为中心的 Agentic IDE：用户从需求或 issue 出发，在隔离 Workspace 中组织多个 Agent Threads，通过代码、Diff 与 Plan 评论驱动修改，利用 Fork、子代理和 Merge 并行探索方案，再以真实验证证据完成 Review 和 PR 交付。
 
-代码始终是工作中心。右侧评论侧边栏提供轻量摘要，主区域承载原文、完整评论、Thread、Diff 与计划；Workspace 隔离代码修改，Thread Merge 只整理上下文和结论，不隐式合并代码。Pi 提供完整 Agent 能力，其他后端在后续阶段按能力接入并明确降级。
+代码始终是工作中心。右侧评论侧边栏提供轻量摘要，主区域承载原文、完整评论、Thread、Diff 与计划；Workspace 隔离代码修改，Thread Merge 只整理上下文和结论，不隐式合并代码。Pi 提供完整 Agent 能力。
 
 产品的核心闭环是：
 
 ```text
 理解项目与需求
-  → 按需形成 Spec 和实施计划
+  → 按需形成实施计划
   → 在隔离 Workspace 中执行
   → 代码、Diff、Plan 评论和运行时证据共同驱动修改
   → 人工/Agent 审查
-  → 更新长期项目知识
   → 提交并交付 PR
 ```
 
@@ -35,9 +33,7 @@ pide 是一个以 Neovim 为中心的 Agentic IDE：用户从需求、Spec 或 i
 - **代码是中心，Agent 是协作者**：任何 Agent 操作都不能无故抢走代码窗口、破坏当前布局或覆盖用户未保存的修改。
 - **证据优先**：完成工作必须有测试、运行输出、真实 UI、文件状态、diff 或其他可检查证据，不能只依赖 Agent 自我声明。
 - **隔离与可审查**：并行工作优先使用独立 worktree；变更必须可定位、可评论、可回滚、可审查。
-- **长期知识属于项目**：重要意图、决策、约束和术语不随 thread 消失。
 - **原始历史不被改写**：fork、clone、merge、compact 等操作都保留源 thread 和来源关系。
-- **能力按后端暴露**：Pi 的完整能力不被压缩成最低公分母；其他后端按实际接入能力开放功能，无替代方案的隐藏，有替代方案的明确标注降级差异。
 - **不重复造已有能力**：Neovim 已有的编辑、文件树、终端、diff、搜索和窗口管理直接复用；已有 Pi extensions 直接安装使用。
 
 ### 1.3 目标用户
@@ -54,7 +50,7 @@ pide 是一个以 Neovim 为中心的 Agentic IDE：用户从需求、Spec 或 i
 | --- | --- | --- |
 | **阶段一：核心协同闭环** | 验证 Thread、Comments 与隔离工作区能否形成顺畅开发闭环 | Pi；Default 与 Managed Workspace；双 Buffer Thread、流式响应、Stop、Follow-up 与恢复；普通文件及 uncommitted Diff Comments；右侧评论侧边栏；基础 Diff 与验证证据；当前节点 Fork；同一 Project 内的 Handoff Merge |
 | **阶段二：并行执行与审查交付** | 支持可追踪的并行工作、计划、独立审查和基础交付 | Common-prefix 与混合来源 Merge；子代理与系统结果回传；完整 Workspace 生命周期；Shared Plans；独立 reviewer 与修复循环；基础 PR 创建 |
-| **阶段三：长期知识与多后端生态** | 形成完整 Agentic IDE 与可持续项目知识体系 | ACP 能力接入；Spec Graph；Settled；完整 PR 生命周期；通用 Extension UI；完整 Skills 体系 |
+| **阶段三：Pi 完整交付与交互闭环** | 围绕 Pi 形成完整的交付、交互与工作区生命周期闭环 | AI Reviewer 交互入口与需求 Fallback；通用 Extension UI；完整 PR 生命周期与 PR/CI 状态展示；Workspace Settled 生命周期；Queue / Thread / Composer 交互完善 |
 
 各阶段都必须保证已有能力可恢复、可审查且不丢失用户工作。后续章节描述完整产品能力，不代表所有能力都在阶段一同时交付。
 
@@ -62,16 +58,15 @@ pide 是一个以 Neovim 为中心的 Agentic IDE：用户从需求、Spec 或 i
 
 | 概念 | 定义 |
 | --- | --- |
-| Project | 一个 Git 仓库，或一个无仓库的临时工作容器。不同仓库属于不同 Project。 |
-| Workspace | Project 下一个实际工作目录。可以是原项目、独立 git worktree、已有外部 worktree 或临时聊天目录；Workspace 不是 Project 或 Git worktree 的同义词。 |
+| Project | 一个 Git 仓库。不同仓库属于不同 Project。 |
+| Workspace | Project 下一个实际工作目录。可以是原项目、独立 git worktree 或已有外部 worktree；Workspace 不是 Project 或 Git worktree 的同义词。 |
 | Thread | 一个独立的 Agent 会话及其持久化历史，对应 Pi 的 session。产品文档与 UI 统一使用 Thread。 |
 | Thread Branch | 同一个 Thread 内部的一条历史路径，不是独立 Thread，也不同于 Git branch。 |
 | Turn | 一次模型响应及其产生的工具调用和结果。 |
-| Comment | 用户对代码文件、diff、plan doc、spec 或 artifact 留下的结构化行级评论。 |
+| Comment | 用户对代码文件、diff、plan doc 或 artifact 留下的结构化行级评论。 |
 | Comment Batch | 一组勾选待发的 draft comments，可发往当前、已有或新建 Thread。 |
 | Plan | 当前 Thread 内嵌的步骤计划；每次规划结束另行生成 `.pide/plans/` 下可 Review 的 plan doc。 |
-| Artifact | Agent 产生的 spec、设计、报告、验证证据、PR body 等持久文件。 |
-| Spec | 描述产品目标、架构、模块边界、合同和长期决策的项目文档。 |
+| Artifact | Agent 产生的设计、报告、验证证据、PR body 等持久文件。 |
 | Fork | 从已有 Thread 的某个历史节点创建关联的新 Thread，记录父子关系且源历史不变。 |
 | Merge | 将同一 Project 内至少两个 Threads 的有效上下文通过公共前缀继承或 handoff 整理成一个新 Thread 的操作；不改写原始历史，也不合并或移动来源代码。 |
 
@@ -79,16 +74,15 @@ pide 是一个以 Neovim 为中心的 Agentic IDE：用户从需求、Spec 或 i
 
 | 模块 | 主要能力 |
 | --- | --- |
-| Projects & Workspaces | Git worktree 隔离、外部工作区、临时聊天、并行任务、Settled 生命周期 |
+| Projects & Workspaces | Git worktree 隔离、外部工作区、并行任务、Settled 生命周期 |
 | Agent Threads | 主区域双 Buffer 会话、多模型、流式消息、steer/follow-up/interrupt、队列撤回、恢复、compact |
 | Code Comments | 代码、Diff 与 Plan 行级评论、勾选子集分批投递、重定位、右侧评论侧边栏摘要、按需展开全文、Resolved/Reopen |
 | Thread Fork & Merge | 显式 Fork、拆分 skill 派生子 Thread、公共前缀与 handoff 合并 |
-| Spec Graph | 创建、搜索、导航、验证和持续维护项目长期知识 |
 | Shared Plans | Thread 内嵌共享计划、`.pide/plans/` 计划文档、步骤状态、验证摘要、分步提交 |
 | Changes & Review | 双侧/单栏 Git diff、逐行评论、独立 reviewer、修复循环 |
 | Subagents & Background | 关联子 Threads、并行 fan-out、后台命令状态记录与结果投递 |
 | PR & Delivery | PR body、push/create/sync、checks、review、merge-ready |
-| Skills & Extensions | 精简核心 skills，直接复用用户已有 Pi packages、extensions、MCP 与认证 |
+| Extensions | 直接复用用户已有 Pi packages、extensions、MCP 与认证及通用 Extension UI |
 | Workbench | Neovim 0.12+ 原生 TUI 窗口、代码/Diff/Plan/Thread/Comments 协同与远程透明运行 |
 
 ---
@@ -98,7 +92,6 @@ pide 是一个以 Neovim 为中心的 Agentic IDE：用户从需求、Spec 或 i
 ### 4.1 Project 类型
 
 - **Git Project**：普通 Git 仓库。
-- **Scratch Project**：没有仓库的临时讨论或草稿空间。
 - **Remote Project**：通过远程 Neovim/SSH/Tailscale 打开的项目，体验与本地一致。
 
 ### 4.2 Workspace 类型
@@ -106,7 +99,6 @@ pide 是一个以 Neovim 为中心的 Agentic IDE：用户从需求、Spec 或 i
 - **Default**：原项目目录，必须由用户显式选择，不作为并行 Agent 的默认隔离方式。
 - **Managed**：pide 创建的独立 git worktree 和 branch，用于普通任务隔离。
 - **External**：用户已有 worktree，pide 只接管展示和会话，不擅自移动、重命名或回收。
-- **Scratch**：无 Git 的独立目录，用于问答、设计和临时文件，不提供 branch/review/PR 功能。
 
 ### 4.3 Workspace 操作
 
@@ -114,8 +106,7 @@ pide 是一个以 Neovim 为中心的 Agentic IDE：用户从需求、Spec 或 i
 - 创建时选择 base ref、显示名称和初始 prompt。
 - 展示 branch、base、ahead/behind、未提交变更、PR、CI 和活跃任务状态。
 - 支持 Agent 请求“在 side workspace 中执行”，由用户授权后创建并启动新 thread。
-- 支持从 scratch chat 继续到正式 workspace：先形成 handoff summary，再创建新 thread，保留来源链接。
-- 支持从已有 thread（包括 merge 产生的 thread）创建 Managed workspace：携带 handoff 摘要与来源链接、当前 plan/task-spec、相关 comments、未解决冲突、假设和完成条件；新 worktree 中创建执行 thread，原 thread 作为设计来源保持不变。
+- 支持从已有 thread（包括 merge 产生的 thread）创建 Managed workspace：携带 handoff 摘要与来源链接、当前 plan、相关 comments、未解决冲突、假设和完成条件；新 worktree 中创建执行 thread，原 thread 作为设计来源保持不变。
 - 每个 workspace 有独立 artifacts、plans、comments 和 thread 列表。
 
 ### 4.4 Settled 生命周期
@@ -147,7 +138,6 @@ pide 是一个以 Neovim 为中心的 Agentic IDE：用户从需求、Spec 或 i
 - 用户主动执行 Stop 或手动 Compact 前，默认排空未消费的用户排队消息并回填至输入草稿，防止停止后意外继续执行或丢失输入。
 - Thread 处于等待交互回答（如弹窗提问或确认）状态时，直接发送新的 Steer 或 Follow-up 会自动取消挂起的旧交互并继续推进。
 - 支持图片、文件引用、buffer、selection、diagnostics、comment 和 git diff 上下文；在代码区选中内容时可通过 `<Space>as` / `<Space>aS` 免切窗快速提问（默认发往当前活跃 Thread，运行中默认 Follow-up，显式 `S` 才走 Steer），不抢走编辑器焦点。
-- 支持 skill 和 prompt template 调用与补全。
 - 支持手动 compact、自动 compact 状态、token/cost/context usage 展示。
 - 支持切换模型与 thinking level，并明确当前 thread 实际使用的模型。
 
@@ -170,7 +160,7 @@ pide 是一个以 Neovim 为中心的 Agentic IDE：用户从需求、Spec 或 i
 - **代码文件**：用户按日常方式打开和阅读普通文件，在一行或连续行（visual selection）上留 comment。
 - **Diff**：通过 `:PideReview` 将未提交 diff、指定 branch/commit diff 加载到 Neovim buffer（Base 侧评论定位时自动进入），在新旧两侧（`Base` / `Modified`）留 comment。
 - **Plan**：每次规划结束后，必须将本次 plan doc 写入当前 Workspace 的 `.pide/plans/`；通过 `:PidePlanReview` 或 `<Space>ap` 选择并加载 plan doc 到主工作区 buffer，再按相同方式留 comment。
-- 在主工作区打开的 Spec、task-spec、artifact 或 PR body 文本。
+- 在主工作区打开的 artifact 或 PR body 文本。
 
 创建 comment 不修改源文件内容，不插入 `//`、`#` 等真实代码注释。
 
@@ -181,7 +171,7 @@ pide 是一个以 Neovim 为中心的 Agentic IDE：用户从需求、Spec 或 i
 - 唯一 ID（`C-<id>`）；
 - 追加式多轮对话消息列表 `messages`（`{ role: "user" | "agent", text, turn_ref?, ts }`）：新建 `draft` 阶段的首条 `user` 消息可直接编辑；一旦发送，所有已发送的 `user` 与 `agent` 消息均**不可修改**；
 - 可选未发送追问草稿 `pending_user_message`（对未 Resolved 的已发送评论追加新 `user` message 时暂存，待批量投递后锁定并追加进 `messages`）；
-- 来源类型：`file`、`diff` 或 `plan`（Spec、artifact 等其他文本文档按 `file` 处理）；
+- 来源类型：`file`、`diff` 或 `plan`（artifact 等其他文本文档按 `file` 处理）；
 - 文件路径及所在 workspace；Plan 必须记录 `.pide/plans/` 下的文档路径；
 - diff side（`base` / `modified`）与固定 `base_ref`，仅 Diff 评论需要；
 - 创建时的行范围、原文片段及必要上下文；
@@ -255,7 +245,7 @@ pide 是一个以 Neovim 为中心的 Agentic IDE：用户从需求、Spec 或 i
 - Review 复用右侧评论侧边栏、评论行附近的多轮对话浮窗和所属 Thread：侧边栏展示摘要，按 `Enter` 确认跳转后以「用户评论 / Agent 回复」多轮对话浮窗展示完整记录；Agent 按 `[C-<id>]` 回复后进入待确认，用户可 `r` 标记 Resolved（后续问答不再发送），或 `e` 追加新的 `user` message 再次批量投递，也可 `R` Reopen 或按 `t` 打开所属 Thread，不单独拆出与 Thread 脱节的审查页。
 - 支持独立 reviewer 子代理从两条轴进行冷审查：
   - **Standards**：仓库规范、架构和代码质量；
-  - **Spec**：是否满足原始要求、是否遗漏或扩大范围。
+  - **Spec**：是否满足原始要求、是否遗漏或扩大范围（未显式指定需求来源时，依次回退取当前 Thread 的 Shared Plan / `.pide/plans/<id>.md`、Workspace `initial_prompt` 或 Thread 初始需求/交接上下文；均为空时自动降级为仅跑 Standards 轴并提示）。
 - 只有能由代码、运行或明确规范支持的 finding 才进入正式问题列表。
 
 ### 7.3 修复循环
@@ -325,7 +315,7 @@ Merge 的语义是：**在同一 Project 内创建一个新的工作 Thread，�
 - 第一阶段及当前最终范围均不支持跨 Project Merge；所有来源和 target Workspace 必须属于同一 Project。跨 Project 的信息传递需要未来作为独立能力定义。
 - 所有来源位于同一个 Workspace 时，跳过 Workspace 选择，直接在该 Workspace 创建合并 Thread。
 - 来源来自同一 Project 的多个 Workspaces 时，必须选择现有 target Workspace，或当场新建 Managed Workspace。
-- 执行 Merge 时可选择新 Thread 的 backend、模型和 thinking level；同一 Workspace 时只跳过 Workspace 选择，不跳过这些配置。
+- 执行 Merge 时可选择新 Thread 的模型和 thinking level；同一 Workspace 时只跳过 Workspace 选择，不跳过这些配置。
 - 选择 target Workspace 只决定新 Thread 的工作目录和代码上下文。代码同步、cherry-pick、patch 或重新实施是后续独立操作，不属于 Merge 本身。
 
 支持选择：
@@ -340,7 +330,7 @@ Merge 方式：
 Common-prefix Merge 相比无公共前缀的 Handoff Merge，可以复用真实共享祖先，避免重复继承相同消息，减少 token 消耗和多轮摘要造成的信息损耗；比较范围只需覆盖分叉后的后缀，因此更容易识别方案差异、结论冲突及其来源，同时保留可回溯谱系。它不自动判断哪个结论正确，也不合并代码。
 
 1. **Common-prefix Merge（有真实公共祖先时优先）**：对于通过显式 Fork 或拆分 skill 派生、共享真实谱系的 Threads，主谱系组（primary lineage）优先从共同祖先离线截断物理 fork 一次（无法物理 fork 时退回空白 session + 结构化引用公共前缀，一个新 session 最多物理 fork 自一个谱系组），其余共享谱系组以结构化引用并入；公共前缀只继承或引用一次，仅比较和合并分叉点之后的后缀结论、证据与冲突。
-2. **Handoff Merge（无公共祖先时默认）**：对于完全独立的 Threads 或跨后端无谱系会话，生成结构化合并摘要，包括共同目标、各来源结论、决策、证据、未解决项、冲突和 artifacts 链接，绝不伪造共享历史前缀。
+2. **Handoff Merge（无公共祖先时默认）**：对于完全独立的 Threads，生成结构化合并摘要，包括共同目标、各来源结论、决策、证据、未解决项、冲突和 artifacts 链接，绝不伪造共享历史前缀。
 3. **混合来源**：允许同时选择有共同祖先的 Threads 和完全独立的 Threads。相关来源保留公共前缀关系，独立来源通过 Handoff 加入；不能因混入独立来源而丢弃已有的公共前缀关系。
 4. **Selected Context / Comparison First**：支持先对比各来源差异与冲突，或按需挑选关键条目组织进新 Thread。
 
@@ -353,7 +343,7 @@ Merge 不采用简单时间顺序拼接全部消息，因为这样会重复上�
 - 纳入与排除的内容；
 - 未解决冲突和假设；
 - 可回到原始证据的路径；
-- target Workspace 及新 Thread 的 backend、模型和 thinking level。
+- target Workspace 及新 Thread 的模型和 thinking level。
 
 Merge 后仍可对任意来源再次 fork，形成可追踪的工作图。
 
@@ -412,48 +402,9 @@ Merge 后仍可对任意来源再次 fork，形成可追踪的工作图。
 - 默认只读取一次状态；只有用户要求等待远端完成时才持续 watch。
 - “CI green”不自动等于“可以 merge”，仍需独立检查完整变更和分支状态。
 
-## 11. Skills 体系
+## 11. Shared Plans 与分步执行
 
-### 11.1 设计原则
-
-- 只保留少量核心 skills，避免把每个按钮或每种说法都做成 skill。
-- Router、主要 workflow、共享 concept/reference 分离。
-- 多数能力首先由产品 UI 和 Pi tools 提供，不通过新增 skill 重复实现。
-- 同一概念只有一个权威定义，其他 skills 引用它。
-- 支持加载用户已有 Pi skills，以及 Claude、Codex、Copilot、Gemini 等兼容 Agent Skills。
-- 支持按项目启停、搜索、手动 `/skill:name` 调用和重新加载。
-
-### 11.2 精简后的核心 Skills：12 个
-
-| 核心 Skill | 用途 |
-| --- | --- |
-| `choosing-a-workflow` | 根据任务进入 onboarding、设计、调试、执行、审查、交付或直接回答，避免所有请求都走重流程。 |
-| `onboarding-a-project` | 空项目形成目标文档，已有代码生成 Spec 图谱，已有 Spec 则审查和补齐。 |
-| `designing-a-change` | 通过多轮访谈明确产品和技术决策，必要时用原型比较方案，并写入 task-spec、Glossary 或 ADR。 |
-| `diagnosing-bugs` | 建立可复现反馈回路，最小化、假设、instrument、修复和回归验证；覆盖性能和 trace 分支。 |
-| `executing-with-todos` | 将工作拆成可验证任务图，维护共享计划、证据和分步提交。 |
-| `verifying-behavior` | 建立并维护项目验证路径，检查真实行为、性能数字和必要的形式化属性。 |
-| `reviewing-changes` | 从 Standards 与 Spec 两轴审查，支持逐行评论、对抗审查和修复复审。 |
-| `shipping-a-pr` | 完成最终验证、生成 PR、同步、处理 CI/review 并交付。 |
-| `researching-and-explaining` | 基于代码、历史、文档和 primary sources 调研，并形成引用明确的解释或 handoff。 |
-| `coordinating-agents` | 管理子代理、并行切片、方案竞赛、后台结果和长期任务决策日志。 |
-| `maintaining-project-knowledge` | 维护 Spec 图谱、统一术语、ADR 和跨 compact 的关键上下文。 |
-| `improving-agent-environment` | 将会话经验变成架构、类型、lint、CI、测试或更准确的 skill，而不是堆积提示词。 |
-
-### 11.3 不单独新增的内容
-
-以下能力作为上述 skills 的 sibling reference、产品功能或已有 extension 使用，不额外扩展 skill 数量：
-
-- `ask_user_question`、visualize、web access；
-- `managing-mcp-servers` 等 MCP 配置说明；
-- PR body、comment package、decision log 等格式模板；
-- `writing-for-agents`、`writing-workflow-skills`、`unslop/technical-writing` 等写作与工作流编写指南；
-- TDD、Triage、Wayfinder、Software Factory、Formal Verification 的细分 playbook；
-- UI 操作，如创建 comment、合并 thread、切换窗口。
-
-## 12. Shared Plans 与分步执行
-
-### 12.1 共享 TODO
+### 11.1 共享 TODO
 
 - 每个 thread 有独立 plan，用户和 Agent 都可编辑。
 - Group 表示一个用户目标，Item 表示可验证步骤。
@@ -464,7 +415,7 @@ Merge 后仍可对任意来源再次 fork，形成可追踪的工作图。
 - 用户可以重排、取消、添加和重新打开步骤。
 - 自动推进未阻塞步骤（Nudge）时按 thread 状态分流：空闲时直接发送，运行中排入 Follow-up，处于等待用户输入状态时不催促。
 
-### 12.2 步骤执行记录
+### 11.2 步骤执行记录
 
 每个步骤可记录：
 
@@ -473,10 +424,10 @@ Merge 后仍可对任意来源再次 fork，形成可追踪的工作图。
 - 实现摘要；
 - 验证命令和结果；
 - commit subject；
-- 相关 files、specs、changes 和 commits；
+- 相关 files、changes 和 commits；
 - review 状态与反馈。
 
-### 12.3 分步提交
+### 11.3 分步提交
 
 - 步骤开始时记录 Git baseline。
 - 步骤完成时计算该步骤的真实 delta。
@@ -485,42 +436,11 @@ Merge 后仍可对任意来源再次 fork，形成可追踪的工作图。
 - 重新打开步骤后产生新的修订记录，不改写旧审查历史。
 - 计划完成后形成可直接用于 PR 的 Summary、Changes 和 Testing。
 
-## 13. Spec Graph 与长期项目知识
-
-### 13.1 Spec 类型
-
-- `goal-and-requirements`：产品目标、问题、用户、能力和 non-goals。
-- `architecture-design`：系统拓扑、跨模块决策和 invariants。
-- `module-design` / `submodule-design`：模块职责、边界和合同。
-- `task-spec`：一项工作的临时设计，完成后标记 done 并保留为 artifact。
-
-### 13.2 Spec 操作
-
-- 搜索相关 spec 和具体段落。
-- 查看 parent、depends-on、references、implements 关系。
-- 创建、编辑、删除和验证 specs。
-- 检查重复 ID、断链和 parent cycle。
-- 支持从已有代码和文档初始化完整 spec graph。
-- 支持将现有 ADR、架构文档和模块文档原地纳入，而不是制造重复副本。
-
-### 13.3 统一语言与决策
-
-- `GLOSSARY.md`（或单上下文仓库 `AGENTS.md` 的 Glossary 章节）维护项目统一术语，不包含实现细节。
-- ADR 只记录难逆转、缺少背景会令人意外、存在真实 trade-off 的决策。
-- 修改代码行为、模块边界或既有决策时，必须同时评估并更新相应 spec。
-- 用户可以在 spec 上直接留 comment，并发送给 Agent 修正文档。
-
-### 13.4 Skills 与 Compaction 后的知识连续性
-
-- 只将与当前任务有关的 spec 和 skill 内容提供给 Agent。
-- 大量 skills 采用搜索和按需加载，避免常驻上下文过大。
-- compact 后恢复仍在指导当前工作的 skill/spec 摘要，必要时重新读取原文。
-
-## 14. Neovim 0.12+ 界面与交互设计
+## 12. Neovim 0.12+ 界面与交互设计
 
 > 完整可交互视觉与按键原型见 [`doc/ui.html`](./ui.html)。
 
-### 14.1 设计目标与原生 TUI 边界
+### 12.1 设计目标与原生 TUI 边界
 
 - **纯正 Neovim 0.12+ 原生 TUI**：所有界面完全由普通窗口、真实命名 buffer、单行 `winbar`（含 `%@` 可点击文本段）、`nvim_buf_set_extmark`（行号标记 + 下划线 + 行级高亮）和轻量 `minimal` 浮窗构成，**绝不假设存在 Web/HTML 按钮控件**。
 - **Buffer 模型**：文件与 Thread Buffer 平级，tabline 为 buffer 页签（非原生 Tabpage）；只有 Workspace 使用原生 Tabpage（`:tcd` 绑定工作目录做隔离）。Thread Buffer 为 listed scratch buffer（`buftype=nofile`、`bufhidden=hide`、`swapfile=false`），切走不销毁、内容/草稿/光标状态保留。
@@ -529,7 +449,7 @@ Merge 后仍可对任意来源再次 fork，形成可追踪的工作图。
 - **主区域承载重阅读，侧栏保持单一轻量**：长对话、代码块、Plan 与多行输入放在宽敞的主区域 Thread 视图；右侧评论侧边栏只承载“评论列表”，不把聊天和任务塞进狭窄侧边栏。
 - **隐藏面板不杀进程**：收起侧栏或切回代码只隐藏窗口，不终止后台 Thread、子代理或后台命令。
 
-### 14.2 核心工作布局
+### 12.2 核心工作布局
 
 **模式 A：日常代码阅读与行级评论（默认）**
 
@@ -561,7 +481,7 @@ Merge 后仍可对任意来源再次 fork，形成可追踪的工作图。
 └──────────────────────────────────────────────────────────────────┘
 ```
 
-### 14.3 各区域职责
+### 12.3 各区域职责
 
 #### 主区域：平级 buffer 页签与双 Buffer Thread
 
@@ -573,7 +493,7 @@ Merge 后仍可对任意来源再次 fork，形成可追踪的工作图。
 
 #### 右侧评论列表（Comments Sidebar）
 
-- 右侧评论侧边栏**仅承载评论列表**（不包含 Thread 页和任务页），在宽屏和窄屏下都可切换显示（`<Space>ar`）。
+- 右侧评论侧边栏**仅承载评论列表**（不包含 Thread 页和任务页），在宽屏和窄屏下都可切换显示（`<Space>aR`）。
 - 列表项显示行号、截断的原文引用、最新评论/回复摘要和必要状态（含待发追问标记），不展示 Comment ID；完整多轮对话在确认跳转后查看。行内不放置“定位”“查看 Thread”等按钮，动作全部由本地键承担。
 - 顶部清晰展示发送目标（`T` 切换）与 `已勾选 N 条待发 / 发送勾选评论 (s)`，未勾选时禁止发送；已 `Resolved` 评论不可勾选发送。
 - 键盘闭环：`j/k` 只移动列表高亮（整条多行高亮，extmark 行级高亮实现），`Space` 勾选待发草稿或追问，`e` 编辑未发草稿或追加追问，`T` 选择发送目标，`s/S` 批量发送（Follow-up / Steer），`Enter` 确认并跳转到原文弹多轮对话浮窗，`t` 查看所属 Thread，`r/R` Resolved / Reopen，`d` 清理，`q` 收起评论侧边栏并归还焦点。
@@ -588,10 +508,10 @@ Merge 后仍可对任意来源再次 fork，形成可追踪的工作图。
 
 #### 左侧导航栏与底部 Shelf
 
-- **左导航（`<Space>al`）**：仅展示 Threads，每项包含 Thread 标题、所属 Workspace 和状态（Running / Idle / Unread 等），不显示“当前目标”；点击或 `Enter` 打开对应 Thread Buffer。
+- **左导航（`<Space>aL`）**：仅展示 Threads，每项包含 Thread 标题、所属 Workspace 和状态（Running / Idle / Unread 等），不显示“当前目标”；点击或 `Enter` 打开对应 Thread Buffer。
 - **底部 Shelf（`<Space>aq`，`:PideBackground` 直达 Background 页）**：承载 Queue（`pide://queue/<tab>`）⇄ Background（`pide://background/<tab>`）双页，按 `<Tab>`（或 `1`/`2`）切页，buffer URI 与 winbar 随之变化。Queue 页展示当前 Thread 的 Steer / Follow-up 待消费项并支持 `r` 撤回回填草稿；Background 页展示当前 Workspace 后台命令的运行状态、退出码、启动原因、命令与日志路径，支持 `<CR>` 查看有界日志、`X` 精确停止；评论始终通过右侧评论侧边栏查看。
 
-### 14.4 Review 布局
+### 12.4 Review 布局
 
 ```text
 ┌───────────────────────┬───────────────────────┬──────────────────┐
@@ -605,34 +525,34 @@ Merge 后仍可对任意来源再次 fork，形成可追踪的工作图。
 - 从评论侧边栏确认定位 Base 评论时自动切到 Base 侧对应行，确认 Modified 评论时切到 Modified 侧；仅移动列表选择不触发切换。
 - Plan Review 使用主区域单栏 plan doc 加右侧评论侧边栏，行级锚点、分批投递和确认跳转行为与代码、Diff 一致。
 
-### 14.5 Thread Tree 与 Merge 视图
+### 12.5 Thread Tree 与 Merge 视图
 
 - Thread Tree（`<Space>at`）使用主区域只读 buffer，展示 Pi 会话历史分支、节点摘要与当前节点，支持 `f` Fork、`s` 干净上下文派发子代理、`m` 进入合并、`q` 栈式返回。
 - Merge（`<Space>am`）以 `pide://merge` scratch buffer 呈现三步视图：
   1. 勾选同一 Project 内至少两个来源 Threads；支持来自不同 Workspaces 的来源。
-  2. 核对合并策略并配置新 Thread：同一 Workspace 来源自动沿用原 Workspace；跨 Workspace 来源选择现有 target Workspace 或新建 Managed Workspace；同时可选择 backend、模型和 thinking level。混合来源分别保留公共前缀与 Handoff 关系。
+  2. 核对合并策略并配置新 Thread：同一 Workspace 来源自动沿用原 Workspace；跨 Workspace 来源选择现有 target Workspace 或新建 Managed Workspace；同时可选择模型和 thinking level。混合来源分别保留公共前缀与 Handoff 关系。
   3. 预览或修订合并摘要后创建新 Thread。界面明确提示“只合并 Thread 上下文，不合并或移动来源代码”。
 - Merge 全程可通过键盘完成；摘要修订与返回路径保持清晰，源 Thread 历史不变；合并结果以新的 Thread Buffer 页签打开。
 
-### 14.6 临时交互与窗口保护
+### 12.6 临时交互与窗口保护
 
 - 评论相关浮窗（查看、编辑）锚定在所评论行附近；发送目标、模型等选择器浮窗居中。均使用 `style = "minimal"` 浮窗，关闭后精确归还焦点；浮窗底部一行简短按键提示（快捷键 + 一两个词）。
 - `<Space>a` 前缀引导（which-key 式）不设置自动消失定时器：执行完整序列、序列不匹配或按 Esc 时才消失。
-- 当前 `<leader>a` 键位共 11 项（`s/S` 合算为 10 项）：`c` 评论、`a` 打开Thread、`s/S` 发送/Steer、`r` 评论栏、`l` 左导航、`q` 底部 Shelf（Queue ⇄ Background）、`t` Thread Tree、`m` Merge、`M` 模型、`p` 打开 Plan doc。不提供 AI 提问回答、Workspace 选择器、Diff/新旧侧切换等 leader 入口（工作区切换由 tabline 页签完成，Diff 由 `:PideReview` 或 Base 评论定位进入）。
+- 当前 `<leader>a` 键位共 13 项（`s/S` 合算为 12 项）：`a` 打开 Thread、`c` 评论、`s/S` 选区快问（Follow-up/Steer）、`d` Diff 视图（`:PideReview`）、`r` AI 独立审查（`:PideReviewRun`）、`R` 右侧评论栏、`L` 左侧导航、`q` 底部 Shelf（Queue ⇄ Background）、`t` Thread Tree、`m` Merge、`M` 模型、`p` 打开 Plan doc。不提供 Workspace 选择器或新旧侧切换等全局 leader 入口（工作区切换由 tabline 页签完成）。
 - 所有插件专用窗口（评论列表、底部 Shelf、左导航、Thread 上下双窗口）统一启用 Neovim 0.12 `winfixbuf = true`（配合 `winfixwidth` / `winfixheight`），防止 `:e`、`:bnext`、`:cnext` 误替换插件面板，同时严禁覆盖用户带有未保存修改 `[+]` 的编辑窗口。
 
-## 15. 核心端到端工作流
+## 13. 核心端到端工作流
 
-### 15.1 Feature 开发与分步验证
+### 13.1 Feature 开发与分步验证
 
 ```text
-明确需求与设计（更新 Spec / 创建共享 Plan）
+明确需求与设计（创建共享 Plan）
   → 在隔离 Managed worktree 中按步骤实现与验证
   → 代码区审查 Diff、留评论修正细节
   → 生成证据明确的 PR 并交付
 ```
 
-### 15.2 代码、Diff 与 Plan 评论驱动修改
+### 13.2 代码、Diff 与 Plan 评论驱动修改
 
 ```text
 代码：用户直接打开文件阅读
@@ -646,7 +566,7 @@ Plan：规划结束写入 .pide/plans/，按 Space ap 或执行 :PidePlanReview 
   → Resolved 评论需先 R Reopen 才可继续追问；按 d 才主动清理评论与锚点
 ```
 
-### 15.3 分叉探索与多 Thread 合并
+### 13.3 分叉探索与多 Thread 合并
 
 ```text
 当前 Thread 遇到复杂子任务或多方案取舍
@@ -657,15 +577,15 @@ Plan：规划结束写入 .pide/plans/，按 Space ap 或执行 :PidePlanReview 
   → 在合并产生的新 Thread 中继续实施；源历史不变，来源代码不由 Merge 移动或合并
 ```
 
-## 16. 验收标准
+## 14. 验收标准
 
-### 16.1 核心闭环
+### 14.1 核心闭环
 
-- 用户可以不离开 Neovim，从已有代码库初始化 Spec，完成一个 feature，审查变更并创建 PR。
+- 用户可以不离开 Neovim，在已有代码库中完成一个 feature，审查变更并创建 PR。
 - 每一步都有可见状态、证据和可返回的原始材料。
 - Agent 修改代码后，代码区和 diff 能正确刷新，且不丢失用户未保存修改。
 
-### 16.2 Comments
+### 14.2 Comments
 
 - 能在普通文件和 Diff 新旧两侧通过 `<Space>ac` 直接新建或编辑行级草稿评论；`:PideReview` 能正确加载 Diff，Base 侧评论定位时自动进入并切到 Base 侧。
 - 每次规划结束都在当前 Workspace 的 `.pide/plans/` 生成 plan doc；`:PidePlanReview` / `<Space>ap` 能加载文档，并通过相同 `<Space>ac` 流程留评论。
@@ -676,29 +596,27 @@ Plan：规划结束写入 .pide/plans/，按 Space ap 或执行 :PidePlanReview 
 - 在评论侧边栏中移动选择不自动跳转；按 `Enter` 后复用已打开的原文窗口，或在主工作区打开原文（不覆盖 `[+]` 未保存窗口），再在评论行附近以浮窗展示完整多轮「用户 / Agent」对话，浮窗内 `e` 编辑未发草稿或追加新的 `user` message、`Esc` 关闭，切换 buffer 页签时浮窗自动关闭。Resolved 后折叠保留且后续问答不再发送，可 Reopen 后再追问；按 `d` 才主动清理。
 - 新建草稿与未发送追问草稿可直接编辑；已发送的 `user`/`agent` 消息均不可修改。Agent 回复按 `[C-<id>]` 拆解并 append 为各评论的 `agent` message（未分段时以 Turn 简短摘要兜底），追加新 `user` message 再次批量投递后继续 append，形成以 `[C-<id>]` 全周期追踪的多轮对话。
 
-### 16.3 Fork 与 Merge
+### 14.3 Fork 与 Merge
 
 - 能通过显式 Fork 或拆分 skill 从当前或指定历史节点创建关联子 Thread（记录 `parent_id` 与 `fork_entry_id`）。
 - Fork / 拆分后原 Thread 不变，子 Thread 拥有独立 transcript 与队列。
 - 从同一 Thread 勾选多条 comments 并选择逐条 fan-out 时，每条 comment 都创建一个独立子 Thread，携带各自完整上下文与来源链接，可独立停止和审查。
 - Merge 至少选择同一 Project 内两个来源 Threads，不支持跨 Project Merge；单个 Thread 只提供 Fork 或 Clone。
-- 同一 Workspace 来源直接在该 Workspace 创建合并 Thread；跨 Workspace 来源可选择现有 target Workspace 或新建 Managed Workspace，并配置 backend、模型和 thinking level。
+- 同一 Workspace 来源直接在该 Workspace 创建合并 Thread；跨 Workspace 来源可选择现有 target Workspace 或新建 Managed Workspace，并配置模型和 thinking level。
 - Merge 只组织 Thread 上下文，不合并或移动来源代码。混合来源中，相关 Threads 的公共前缀只继承一次，独立 Threads 通过 Handoff 加入，不伪造共享历史或改写源历史。
 
-### 16.4 Workspaces 与 Plans
+### 14.4 Workspaces 与 Plans
 
 - 并行 Agent 默认在独立 worktree 中运行。
-- 能从已有或合并 thread 创建 Managed worktree，并携带 handoff、plan/task-spec、相关 comments 和来源链接。
+- 能从已有或合并 thread 创建 Managed worktree，并携带 handoff、plan、相关 comments 和来源链接。
 - 共享 plan 能反映步骤、阻塞、验证和提交状态；规划结束后的 plan doc 位于 `.pide/plans/` 且可打开 Review。
 - 不安全的情况下不自动提交，不把其他任务或用户 WIP 混入 commit。
 
-### 16.5 Extensions 与 Skills
+### 14.5 Extensions
 
-- 能直接复用用户已安装的 Pi packages、skills 与通用交互协议。
-- 核心 skill 数量保持精简，没有为重复说法或单个 UI 操作新增大量 skills。
-- ACP backend 下不支持的能力明确降级，不影响基本聊天、comments 和 review。
+- 能直接复用用户已安装的 Pi packages 与通用交互协议（`extension_ui_request`）。
 
-### 16.6 UI（Neovim 0.12+ 原生 TUI）
+### 14.6 UI（Neovim 0.12+ 原生 TUI）
 
 - 界面全部使用 Neovim 0.12+ 原生 buffer、window、`winbar`、extmark（行号标记、下划线与行级高亮）与 `minimal` 浮窗实现，不依赖任何 HTML 按钮假设；专用窗口启用 `winfixbuf` 保护。
 - 可编辑代码、Diff 与 Plan buffer 仅使用 `<leader>a…` 前缀键，不覆盖任何原生 Vim 操作符或窗口跳转键。
