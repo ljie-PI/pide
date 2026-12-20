@@ -13,16 +13,11 @@ local workspace = require("pide.workspace")
 
 local M = {}
 
-M.MIN_SOURCES_ERR = "Merge requires at least 2 source Threads; use Fork for a single Thread"
-M.CROSS_PROJECT_ERR = "Cross-project Merge is not supported"
+M.MIN_SOURCES_ERR = merge_sources.MIN_SOURCES_ERR
+M.CROSS_PROJECT_ERR = merge_sources.CROSS_PROJECT_ERR
 M.TARGET_REQUIRED_ERR = "Cross-workspace Merge requires selecting an existing target Workspace"
   .. " or creating a new Managed Workspace"
-M.READ_ONLY_ERR = "read_only"
-
-local function thread_project_id(th)
-  local ws = workspace.get(th.ws_id)
-  return (ws and ws.project_id) or th.project_id
-end
+M.READ_ONLY_ERR = merge_sources.READ_ONLY_ERR
 
 ---@param project_id string
 ---@return table[]
@@ -47,25 +42,11 @@ function M.project_threads(project_id)
     return out
   end
   for _, th in ipairs(thread.list()) do
-    if thread_project_id(th) == project_id then
+    if merge_sources.thread_project_id(th) == project_id then
       table.insert(out, th)
     end
   end
   return out
-end
-
-local function validate_existing_target(target_ws_id, project_id)
-  local target_ws = workspace.get(target_ws_id)
-  if not target_ws then
-    return nil, "unknown target workspace: " .. tostring(target_ws_id)
-  end
-  if target_ws.project_id ~= project_id then
-    return nil, M.CROSS_PROJECT_ERR
-  end
-  if workspace.is_read_only(target_ws) then
-    return nil, M.READ_ONLY_ERR
-  end
-  return target_ws, nil
 end
 
 local function resolve_managed_source_root(validation, cm)
@@ -128,7 +109,7 @@ function M.validate_sources(source_ids, opts)
   local ws_ids = {}
   local seen_ws = {}
   for _, th in ipairs(sources) do
-    local pid = thread_project_id(th)
+    local pid = merge_sources.thread_project_id(th)
     if type(pid) ~= "string" or pid == "" then
       return nil, "source thread has no project_id: " .. th.id
     end
@@ -144,7 +125,7 @@ function M.validate_sources(source_ids, opts)
   end
 
   if opts.target_ws_id ~= nil then
-    local _, target_err = validate_existing_target(opts.target_ws_id, project_id)
+    local _, target_err = merge_sources.validate_existing_target(opts.target_ws_id, project_id)
     if target_err then
       return nil, target_err
     end
@@ -203,7 +184,7 @@ function M.plan_target(sources_or_validation, opts)
   end
 
   if opts.target_ws_id ~= nil then
-    local ws, err = validate_existing_target(opts.target_ws_id, validation.project_id)
+    local ws, err = merge_sources.validate_existing_target(opts.target_ws_id, validation.project_id)
     if not ws then
       return nil, err
     end
@@ -234,7 +215,8 @@ function M.plan_target(sources_or_validation, opts)
   end
 
   if validation.same_workspace then
-    local ws, err = validate_existing_target(validation.shared_ws_id, validation.project_id)
+    local ws, err =
+      merge_sources.validate_existing_target(validation.shared_ws_id, validation.project_id)
     if not ws then
       return nil, err
     end

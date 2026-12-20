@@ -1,4 +1,5 @@
 --- Explicit Thread Fork (current and historical nodes) via offline JSONL session truncation.
+local thread_lineage = require("pide.thread.lineage")
 local transcript = require("pide.thread.transcript")
 local workspace = require("pide.workspace")
 
@@ -10,10 +11,6 @@ M.RUNNING_FORK_ERR = "cannot fork while source thread is running; wait or stop f
 
 local function is_non_empty_string(value)
   return type(value) == "string" and value ~= ""
-end
-
-local function is_json_nil(value)
-  return value == nil or value == vim.NIL
 end
 
 local function generate_uuid()
@@ -99,184 +96,13 @@ function M.build_entry_lineage(source, fork_entry_id)
   return lineage
 end
 
-local function find_session_file_by_id(session_dir, session_id)
-  if not is_non_empty_string(session_id) then
-    return nil
-  end
-  if vim.fn.isdirectory(session_dir) ~= 1 then
-    return nil
-  end
-  local files = vim.fn.globpath(session_dir, "*.jsonl", false, true)
-  table.sort(files)
-  for _, path in ipairs(files) do
-    local base = vim.fn.fnamemodify(path, ":t")
-    if base:find(session_id, 1, true) and vim.fn.filereadable(path) == 1 then
-      return path
-    end
-  end
-  for _, path in ipairs(files) do
-    if vim.fn.filereadable(path) == 1 then
-      local first = vim.fn.readfile(path, "", 1)[1]
-      if is_non_empty_string(first) then
-        local ok, hdr = pcall(vim.json.decode, first)
-        if ok and type(hdr) == "table" and hdr.type == "session" and hdr.id == session_id then
-          return path
-        end
-      end
-    end
-  end
-  return nil
-end
-
-local function resolve_source_session_file(ws, source)
-  if is_non_empty_string(source.session_file) and vim.fn.filereadable(source.session_file) == 1 then
-    return source.session_file
-  end
-  return find_session_file_by_id(ws.root .. "/.pide/sessions", source.backend_session_id)
-end
-
-local function read_session_jsonl(path)
-  if not is_non_empty_string(path) or vim.fn.filereadable(path) ~= 1 then
-    return nil, "session file not readable: " .. tostring(path)
-  end
-  local ok_read, lines = pcall(vim.fn.readfile, path)
-  if not ok_read or type(lines) ~= "table" then
-    return nil, "failed to read session file: " .. tostring(path)
-  end
-
-  local entries = {}
-  local by_id = {}
-  for _, line in ipairs(lines) do
-    local trimmed = vim.trim(line)
-    if trimmed ~= "" then
-      local ok_dec, obj = pcall(vim.json.decode, trimmed)
-      if ok_dec and type(obj) == "table" and obj.type ~= "session" then
-        table.insert(entries, obj)
-        if is_non_empty_string(obj.id) then
-          by_id[obj.id] = obj
-        end
-      end
-    end
-  end
-
-  return {
-    entries = entries,
-    by_id = by_id,
-  }, nil
-end
-
-local function collect_latest_labels(entries)
-  local latest = {}
-  for _, entry in ipairs(entries) do
-    if entry.type == "label" and is_non_empty_string(entry.targetId) then
-      if is_non_empty_string(entry.label) then
-        latest[entry.targetId] = {
-          label = entry.label,
-          timestamp = is_non_empty_string(entry.timestamp) and entry.timestamp or nil,
-        }
-      else
-        latest[entry.targetId] = nil
-      end
-    end
-  end
-  return latest
-end
-
-local function find_default_leaf_id(entries)
-  for i = #entries, 1, -1 do
-    local entry = entries[i]
-    if entry.type ~= "label" and is_non_empty_string(entry.id) then
-      return entry.id
-    end
-  end
-  return nil
-end
-
-local function resolve_non_label_leaf(parsed, candidate_id)
-  local visited = {}
-  local cur_id = candidate_id
-  while is_non_empty_string(cur_id) do
-    if visited[cur_id] then
-      break
-    end
-    visited[cur_id] = true
-    local entry = parsed.by_id[cur_id]
-    if not entry then
-      break
-    end
-    if entry.type ~= "label" then
-      return cur_id
-    end
-    cur_id = not is_json_nil(entry.parentId) and entry.parentId or nil
-  end
-  return find_default_leaf_id(parsed.entries)
-end
-
-local function resolve_non_label_ancestor(parsed, entry_id)
-  local visited = {}
-  local cur_id = entry_id
-  while is_non_empty_string(cur_id) do
-    if visited[cur_id] then
-      return nil
-    end
-    visited[cur_id] = true
-    local entry = parsed.by_id[cur_id]
-    if not entry then
-      return nil
-    end
-    if entry.type ~= "label" then
-      return entry.id
-    end
-    cur_id = not is_json_nil(entry.parentId) and entry.parentId or nil
-  end
-  return nil
-end
-
-local function trace_chain(parsed, target_entry_id)
-  if not is_non_empty_string(target_entry_id) then
-    return nil, "missing target entry_id"
-  end
-  local target = parsed.by_id[target_entry_id]
-  if not target then
-    return nil, "entry not found in session: " .. target_entry_id
-  end
-  if target.type == "label" then
-    return nil, "cannot fork from label entry: " .. target_entry_id
-  end
-
-  local chain_rev = {}
-  local visited = {}
-  local cur_id = target_entry_id
-  while not is_json_nil(cur_id) do
-    if not is_non_empty_string(cur_id) then
-      return nil, "invalid parentId in session chain"
-    end
-    if visited[cur_id] then
-      return nil, "cycle detected in session entry chain"
-    end
-    visited[cur_id] = true
-    local entry = parsed.by_id[cur_id]
-    if not entry then
-      return nil, "broken parentId chain: missing entry " .. cur_id
-    end
-    table.insert(chain_rev, entry)
-    cur_id = entry.parentId
-  end
-
-  local chain = {}
-  for i = #chain_rev, 1, -1 do
-    table.insert(chain, chain_rev[i])
-  end
-  return chain, nil
-end
-
 local function truncate_session_jsonl(
   source_session_file,
   target_entry_id,
   target_ws,
   explicit_target
 )
-  local parsed, read_err = read_session_jsonl(source_session_file)
+  local parsed, read_err = thread_lineage.parse_session(source_session_file)
   if not parsed then
     return nil, read_err
   end
@@ -285,7 +111,7 @@ local function truncate_session_jsonl(
   if explicit_target then
     effective_target_id = target_entry_id
   else
-    effective_target_id = resolve_non_label_leaf(parsed, target_entry_id)
+    effective_target_id = thread_lineage.resolve_non_label_leaf(parsed, target_entry_id)
   end
 
   local ws_root = target_ws.root
@@ -317,7 +143,9 @@ local function truncate_session_jsonl(
       nil
   end
 
-  local chain, chain_err = trace_chain(parsed, effective_target_id)
+  local chain, chain_err = thread_lineage.trace_raw_chain(parsed, effective_target_id, {
+    label_error = "cannot fork from label entry: " .. tostring(effective_target_id),
+  })
   if not chain then
     return nil, chain_err
   end
@@ -355,7 +183,7 @@ local function truncate_session_jsonl(
     end
   end
 
-  local latest_labels = collect_latest_labels(parsed.entries)
+  local latest_labels = parsed.labels
   local out_entries = {}
   for _, entry in ipairs(kept) do
     table.insert(out_entries, entry)
@@ -438,19 +266,20 @@ function M.read_local_session_messages(ws, source)
   if type(ws) ~= "table" or type(source) ~= "table" then
     return nil, nil, nil
   end
-  local session_file = resolve_source_session_file(ws, source)
+  local session_file = thread_lineage.resolve_session_file(source, { ws = ws })
   if not session_file then
     return nil, nil, nil
   end
-  local parsed = read_session_jsonl(session_file)
+  local parsed = thread_lineage.parse_session(session_file)
   if not parsed or #parsed.entries == 0 then
     return nil, nil, session_file
   end
-  local saved_leaf = resolve_non_label_ancestor(parsed, M.resolve_fork_entry_id(source))
-  local latest_leaf = find_default_leaf_id(parsed.entries)
+  local saved_leaf =
+    thread_lineage.resolve_non_label_ancestor(parsed, M.resolve_fork_entry_id(source))
+  local latest_leaf = parsed.latest_leaf_id
   local target_leaf = saved_leaf or latest_leaf
   if saved_leaf and latest_leaf and saved_leaf ~= latest_leaf then
-    local latest_chain = trace_chain(parsed, latest_leaf)
+    local latest_chain = thread_lineage.trace_raw_chain(parsed, latest_leaf)
     if latest_chain then
       for _, entry in ipairs(latest_chain) do
         if entry.id == saved_leaf then
@@ -463,13 +292,11 @@ function M.read_local_session_messages(ws, source)
   if not target_leaf then
     return nil, nil, session_file
   end
-  local chain = trace_chain(parsed, target_leaf)
+  local chain = thread_lineage.trace_raw_chain(parsed, target_leaf)
   if not chain then
     return nil, nil, session_file
   end
-  return normalize_chain_messages(chain, collect_latest_labels(parsed.entries), session_file),
-    target_leaf,
-    session_file
+  return normalize_chain_messages(chain, parsed.labels, session_file), target_leaf, session_file
 end
 
 --- Read ordered normalized message entries along a Thread's branch without spawning Pi.
@@ -484,19 +311,18 @@ function M.get_history_entries(source, opts)
   local branch_leaf_id = is_non_empty_string(opts.branch_leaf_id) and opts.branch_leaf_id or nil
   local cutoff_entry_id = is_non_empty_string(opts.entry_id) and opts.entry_id or nil
 
-  local ws = workspace.get(source.ws_id)
-  local source_session_file = ws and resolve_source_session_file(ws, source) or nil
+  local source_session_file = thread_lineage.resolve_session_file(source)
   if source_session_file then
-    local parsed = read_session_jsonl(source_session_file)
+    local parsed = thread_lineage.parse_session(source_session_file)
     if parsed and #parsed.entries > 0 then
       local chain = nil
       if branch_leaf_id then
-        local leaf_id = resolve_non_label_ancestor(parsed, branch_leaf_id)
+        local leaf_id = thread_lineage.resolve_non_label_ancestor(parsed, branch_leaf_id)
         if leaf_id then
-          local full_chain = trace_chain(parsed, leaf_id)
+          local full_chain = thread_lineage.trace_raw_chain(parsed, leaf_id)
           if full_chain then
             if cutoff_entry_id then
-              local cut_id = resolve_non_label_ancestor(parsed, cutoff_entry_id)
+              local cut_id = thread_lineage.resolve_non_label_ancestor(parsed, cutoff_entry_id)
               chain = cut_id and slice_chain_to_entry(full_chain, cut_id) or nil
             else
               chain = full_chain
@@ -505,23 +331,20 @@ function M.get_history_entries(source, opts)
         end
       end
       if not chain and cutoff_entry_id then
-        local cut_id = resolve_non_label_ancestor(parsed, cutoff_entry_id)
+        local cut_id = thread_lineage.resolve_non_label_ancestor(parsed, cutoff_entry_id)
         if cut_id then
-          chain = trace_chain(parsed, cut_id)
+          chain = thread_lineage.trace_raw_chain(parsed, cut_id)
         end
       end
       if not chain and not branch_leaf_id and not cutoff_entry_id then
-        local leaf_id = resolve_non_label_leaf(parsed, M.resolve_fork_entry_id(source))
+        local leaf_id =
+          thread_lineage.resolve_non_label_leaf(parsed, M.resolve_fork_entry_id(source))
         if leaf_id then
-          chain = trace_chain(parsed, leaf_id)
+          chain = thread_lineage.trace_raw_chain(parsed, leaf_id)
         end
       end
       if chain then
-        return normalize_chain_messages(
-          chain,
-          collect_latest_labels(parsed.entries),
-          source_session_file
-        )
+        return normalize_chain_messages(chain, parsed.labels, source_session_file)
       end
     end
   end
@@ -548,44 +371,25 @@ function M.list_branches(source)
   if type(source) ~= "table" then
     return {}
   end
-  local ws = workspace.get(source.ws_id)
-  local source_session_file = ws and resolve_source_session_file(ws, source) or nil
+  local source_session_file = thread_lineage.resolve_session_file(source)
   if source_session_file then
-    local parsed = read_session_jsonl(source_session_file)
+    local parsed = thread_lineage.parse_session(source_session_file)
     if parsed and #parsed.entries > 0 then
-      local latest_labels = collect_latest_labels(parsed.entries)
-      local active_leaf = resolve_non_label_leaf(parsed, M.resolve_fork_entry_id(source))
-      local has_child = {}
-      local non_labels = {}
-      for _, entry in ipairs(parsed.entries) do
-        if entry.type ~= "label" and is_non_empty_string(entry.id) then
-          table.insert(non_labels, entry)
-          local pid = resolve_non_label_ancestor(
-            parsed,
-            not is_json_nil(entry.parentId) and entry.parentId or nil
-          )
-          if is_non_empty_string(pid) then
-            has_child[pid] = true
-          end
-        end
-      end
-
+      local active_leaf =
+        thread_lineage.resolve_non_label_leaf(parsed, M.resolve_fork_entry_id(source))
       local leaves = {}
-      for _, entry in ipairs(non_labels) do
-        if not has_child[entry.id] then
-          local chain = trace_chain(parsed, entry.id) or {}
-          local msgs = normalize_chain_messages(chain, latest_labels, source_session_file)
-          local last_msg = msgs[#msgs]
-          local lbl = latest_labels[entry.id]
-          table.insert(leaves, {
-            entry_id = entry.id,
-            role = last_msg and last_msg.role or nil,
-            text = last_msg and last_msg.text or "",
-            label = lbl and lbl.label or (last_msg and last_msg.label or nil),
-            depth = #msgs,
-            is_active = entry.id == active_leaf,
-          })
-        end
+      for _, leaf in ipairs(parsed.leaves) do
+        local chain = thread_lineage.trace_raw_chain(parsed, leaf.entry_id) or {}
+        local msgs = normalize_chain_messages(chain, parsed.labels, source_session_file)
+        local last_msg = msgs[#msgs]
+        table.insert(leaves, {
+          entry_id = leaf.entry_id,
+          role = last_msg and last_msg.role or nil,
+          text = last_msg and last_msg.text or "",
+          label = leaf.label or (last_msg and last_msg.label or nil),
+          depth = #msgs,
+          is_active = leaf.entry_id == active_leaf,
+        })
       end
       return leaves
     end
@@ -740,8 +544,12 @@ function M.execute(source, opts, hooks)
     return nil, M.RUNNING_FORK_ERR
   end
 
-  local source_session_file = explicit_session_file
-    or (source_materialized and resolve_source_session_file(source_ws, source) or nil)
+  local source_session_file = source_materialized
+      and thread_lineage.resolve_session_file(source, {
+        ws = source_ws,
+        session_file = explicit_session_file,
+      })
+    or nil
 
   if source_session_file then
     local target_entry_id = requested_entry_id or M.resolve_fork_entry_id(source)

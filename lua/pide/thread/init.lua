@@ -7,6 +7,7 @@ local system_delivery = require("pide.thread.system_delivery")
 local thread_adopt = require("pide.thread.adopt")
 local thread_attachments = require("pide.thread.attachments")
 local thread_fork = require("pide.thread.fork")
+local thread_lineage = require("pide.thread.lineage")
 local thread_pi_subagents = require("pide.thread.pi_subagents")
 local thread_plan = require("pide.thread.plan")
 local thread_plan_doc = require("pide.thread.plan_doc")
@@ -32,6 +33,9 @@ local M = {}
 M.THINKING_LEVELS = { "off", "minimal", "low", "medium", "high", "xhigh", "max" }
 M.index_state = thread_store.index_state
 M.resolve_fork_entry_id = thread_fork.resolve_fork_entry_id
+M.parse_session_lineage = thread_lineage.parse_session
+M.list_session_branches = thread_lineage.list_branch_leaves
+M.trace_session_path = thread_lineage.trace_path
 M.run_ephemeral = thread_runtime.run_ephemeral
 M.PLAN_STATUS_MARKS = thread_plan.PLAN_STATUS_MARKS
 M.new_plan = thread_plan.new_plan
@@ -544,6 +548,14 @@ function M.list_branches(thread_id)
     return nil, "unknown thread: " .. tostring(thread_id)
   end
   return thread_fork.list_branches(th), nil
+end
+
+---@param thread_or_id string|table|nil
+---@param opts? PideResolveSessionFileOpts
+---@return string|nil
+function M.resolve_session_file(thread_or_id, opts)
+  local source = type(thread_or_id) == "string" and threads[thread_or_id] or thread_or_id
+  return thread_lineage.resolve_session_file(source, opts)
 end
 
 ---@param run_id string

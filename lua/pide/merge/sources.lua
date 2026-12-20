@@ -231,17 +231,22 @@ function M.normalize_source_refs(raw_list)
   return refs, nil
 end
 
-local function thread_project_id(th)
+---@param th table
+---@return string|nil
+function M.thread_project_id(th)
   local ws = workspace.get(th.ws_id)
   return (ws and ws.project_id) or th.project_id
 end
 
-local function validate_existing_target(target_ws_id, project_id)
+---@param target_ws_id any
+---@param project_id string|nil
+---@return table|nil, string|nil
+function M.validate_existing_target(target_ws_id, project_id)
   local target_ws = workspace.get(target_ws_id)
   if not target_ws then
     return nil, "unknown target workspace: " .. tostring(target_ws_id)
   end
-  if target_ws.project_id ~= project_id then
+  if type(project_id) ~= "string" or project_id == "" or target_ws.project_id ~= project_id then
     return nil, M.CROSS_PROJECT_ERR
   end
   if workspace.is_read_only(target_ws) then
@@ -307,7 +312,7 @@ function M.validate_source_refs(raw_list, opts)
   local ws_ids = {}
   local seen_ws = {}
   for _, th in ipairs(unique_threads) do
-    local pid = thread_project_id(th)
+    local pid = M.thread_project_id(th)
     if type(pid) ~= "string" or pid == "" then
       return nil, "source thread has no project_id: " .. th.id
     end
@@ -323,7 +328,7 @@ function M.validate_source_refs(raw_list, opts)
   end
 
   if opts.target_ws_id ~= nil then
-    local _, target_err = validate_existing_target(opts.target_ws_id, project_id)
+    local _, target_err = M.validate_existing_target(opts.target_ws_id, project_id)
     if target_err then
       return nil, target_err
     end
