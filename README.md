@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source srcset="assets/pide.svg">
+    <img src="assets/pide.png" width="128" alt="pide.nvim">
+  </picture>
+</p>
+
 # pide.nvim
 
 A native agentic IDE inside Neovim 0.12+, powered by `pi --mode rpc`.
