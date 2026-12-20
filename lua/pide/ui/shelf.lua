@@ -68,28 +68,6 @@ local function format_command(cmd)
   return tostring(cmd or "")
 end
 
-local function write_readonly_and_clamp(st, lines, rows)
-  if not st.buf or not vim.api.nvim_buf_is_valid(st.buf) then
-    return
-  end
-  st.rows = rows
-  util.write_readonly_lines(st.buf, lines)
-  if st.win and vim.api.nvim_win_is_valid(st.win) then
-    local cur = vim.api.nvim_win_get_cursor(st.win)[1]
-    if not rows[cur] then
-      local first_row = nil
-      for r in pairs(rows) do
-        if not first_row or r < first_row then
-          first_row = r
-        end
-      end
-      if first_row then
-        pcall(vim.api.nvim_win_set_cursor, st.win, { first_row, 0 })
-      end
-    end
-  end
-end
-
 local function format_queue_item_line(label, item)
   local preview = (item.text or ""):gsub("\n", " ")
   local att_n = #(item.attachments or {})
@@ -155,7 +133,9 @@ local function render_queue(st)
   if next(rows) == nil then
     table.insert(lines, "  (queue empty)")
   end
-  write_readonly_and_clamp(st, lines, rows)
+  if list.render_readonly(st.buf, st.win, lines, rows) then
+    st.rows = rows
+  end
 end
 
 local function resolve_active_ws()
@@ -210,7 +190,9 @@ local function render_background(st)
   if next(rows) == nil then
     table.insert(lines, "  (no background tasks)")
   end
-  write_readonly_and_clamp(st, lines, rows)
+  if list.render_readonly(st.buf, st.win, lines, rows) then
+    st.rows = rows
+  end
 end
 
 local function render_shelf(st)

@@ -515,6 +515,53 @@ local function read_workspace_meta(root)
   return raw_meta, nil, "ok"
 end
 
+---@class PideWorkspacePathInfo
+---@field path string
+---@field is_git boolean
+---@field root? string
+---@field branch? string
+---@field head_sha? string
+---@field is_linked_worktree? boolean
+---@field meta_kind? string
+---@field meta_error? string
+---@field error? string
+
+--- Read-only inspection of a filesystem path without creating `.pide/` or locks.
+---@param path? string
+---@return PideWorkspacePathInfo
+function M.inspect_path(path)
+  local target = util.normalize_path(util.non_empty(path) or vim.fn.getcwd())
+  if vim.fn.isdirectory(target) ~= 1 then
+    return {
+      path = target,
+      is_git = false,
+      error = "path is not a directory: " .. target,
+    }
+  end
+
+  local id_info, err = read_git_identity(target)
+  if not id_info then
+    return {
+      path = target,
+      is_git = false,
+      error = err or "not a git repository",
+    }
+  end
+
+  local raw_meta, meta_err = read_workspace_meta(id_info.root)
+  return {
+    path = target,
+    is_git = true,
+    root = id_info.root,
+    branch = id_info.branch,
+    head_sha = id_info.head_sha,
+    is_linked_worktree = id_info.is_linked_worktree == true,
+    meta_kind = type(raw_meta) == "table" and type(raw_meta.kind) == "string" and raw_meta.kind
+      or nil,
+    meta_error = meta_err,
+  }
+end
+
 local function open_existing_workspace(root, expected_kind, opts)
   opts = opts or {}
   local id_info, err = read_git_identity(root)

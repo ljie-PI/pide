@@ -1,5 +1,8 @@
 --- Shared list view primitives: sparse-row cursor navigation, free cursor
---- movement, index selection, and optional range highlight.
+--- movement, index selection, read-only rendering with cursor clamping, and
+--- optional range highlight.
+local util = require("pide.util")
+
 local M = {}
 
 ---@param map table
@@ -54,6 +57,43 @@ end
 ---@return integer
 function M.clamp_index(count, current, delta)
   return math.max(1, math.min(count, (current > 0 and current or 1) + delta))
+end
+
+---@param buf integer
+---@param win integer|nil
+---@param lines string[]
+---@param rows? table<integer, any>
+---@return boolean written
+function M.render_readonly(buf, win, lines, rows)
+  if not buf or not vim.api.nvim_buf_is_valid(buf) then
+    return false
+  end
+  local valid_win = win ~= nil
+    and vim.api.nvim_win_is_valid(win)
+    and vim.api.nvim_win_get_buf(win) == buf
+  local prev_row = valid_win and vim.api.nvim_win_get_cursor(win)[1] or nil
+  util.write_readonly_lines(buf, lines)
+  if not valid_win then
+    return true
+  end
+
+  local line_count = math.max(1, #lines)
+  local target_row = math.max(1, math.min(line_count, prev_row or 1))
+  if type(rows) == "table" and not rows[target_row] then
+    local sorted = M.sorted_keys(rows)
+    if #sorted > 0 then
+      local clamped = sorted[#sorted]
+      for _, r in ipairs(sorted) do
+        if r >= target_row then
+          clamped = r
+          break
+        end
+      end
+      target_row = math.max(1, math.min(line_count, clamped))
+    end
+  end
+  pcall(vim.api.nvim_win_set_cursor, win, { target_row, 0 })
+  return true
 end
 
 ---@param buf integer

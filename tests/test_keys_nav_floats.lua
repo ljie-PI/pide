@@ -7,6 +7,35 @@ local function with_workspace(prefix, fn)
   end)
 end
 
+local function pick_line_matching(picker, needle)
+  local lines = vim.api.nvim_buf_get_lines(picker.buf, 0, -1, false)
+  for i, line in ipairs(lines) do
+    if line:find(needle, 1, true) then
+      vim.api.nvim_win_set_cursor(picker.win, { i, 0 })
+      picker.confirm()
+      return
+    end
+  end
+  error("picker line not found: " .. needle)
+end
+
+local function write_live_lock(ctx, repo, nonce)
+  local process = require("pide.process")
+  assert(vim.fn.mkdir(repo .. "/.pide", "p") == 1)
+  local holder = vim.system({ helpers.PYTHON, "-c", "import time; time.sleep(30)" })
+  ctx.on_cleanup("stop ro lock holder", function()
+    pcall(holder.kill, holder, "sigkill")
+    pcall(holder.wait, holder, 1000)
+  end)
+  assert(vim.fn.writefile({
+    vim.json.encode({
+      pid = holder.pid,
+      host = process.hostname(),
+      nonce = nonce,
+    }),
+  }, repo .. "/.pide/lock") == 0)
+end
+
 local tests = {}
 local function test(name, fn)
   table.insert(tests, { name = name, fn = fn })
@@ -472,6 +501,9 @@ test(
       "model",
       "attach_image",
       "plan",
+      "tab_prev",
+      "tab_next",
+      "tab_first",
       "create_subagent",
       "split_skill",
       "review_scope",
@@ -538,6 +570,9 @@ test(
       "model",
       "attach_image",
       "plan",
+      "tab_prev",
+      "tab_next",
+      "tab_first",
       "create_subagent",
       "split_skill",
       "review_scope",
@@ -556,7 +591,7 @@ test(
     )
 
     menus.reset()
-    assert(#menus.list_items() == 19, "reset must restore only the 19 default menu items")
+    assert(#menus.list_items() == 22, "reset must restore only the 22 default menu items")
   end
 )
 
@@ -901,6 +936,394 @@ test("Queue Shelf falls back to unknown when Pi get_state omits queue modes", fu
     local text = helpers.buf_text(shelf.buf)
     assert(text:find("Modes: steer=unknown · follow-up=unknown", 1, true))
     assert(thread.abort(th.id))
+  end)
+end)
+
+test("direct ui.open_thread without active workspace returns error with no picker", function()
+  helpers.with_workspace({
+    prefix = "knf-open-thread-api",
+    open_default = false,
+  }, function(ctx)
+    local ui = require("pide.ui")
+
+    vim.cmd("edit " .. vim.fn.fnameescape(ctx.repo .. "/app.lua"))
+    local code_win = vim.api.nvim_get_current_win()
+    local code_buf = vim.api.nvim_get_current_buf()
+
+    local th, err = ui.open_thread()
+    assert(th == nil and err == "no active workspace")
+    assert(#ui.floats.active_floats() == 0, "programmatic open_thread must not open picker")
+    assert(vim.api.nvim_get_current_win() == code_win)
+    assert(vim.api.nvim_get_current_buf() == code_buf)
+    assert(vim.fn.isdirectory(ctx.repo .. "/.pide") == 0)
+  end)
+end)
+
+test(
+  "first-time <leader>aa in main Git repo offers all choices and Cancel keeps state untouched",
+  function()
+    helpers.with_workspace({
+      prefix = "knf-onboard-cancel",
+      open_default = false,
+    }, function(ctx)
+      local keys = require("pide.keys")
+      local ui = require("pide.ui")
+      local workspace = require("pide.workspace")
+
+      vim.cmd("edit " .. vim.fn.fnameescape(ctx.repo .. "/app.lua"))
+      local code_win = vim.api.nvim_get_current_win()
+      local code_buf = vim.api.nvim_get_current_buf()
+      vim.api.nvim_buf_set_lines(code_buf, 0, 1, false, { "local a = 42" })
+      vim.api.nvim_win_set_cursor(code_win, { 2, 0 })
+
+      keys.arm_leader_seq()
+      vim.api.nvim_feedkeys("a", "x", false)
+      local picker = assert(ui.floats.active_floats()[1], "<leader>aa must open onboarding picker")
+      local text = helpers.buf_text(picker.buf)
+      assert(text:find("Default", 1, true) and text:find("Managed", 1, true))
+      assert(text:find("External", 1, true) and text:find("Cancel", 1, true))
+
+      picker.confirm()
+      assert(#ui.floats.active_floats() == 0)
+      assert(workspace.current() == nil)
+      assert(vim.api.nvim_get_current_win() == code_win)
+      assert(vim.api.nvim_get_current_buf() == code_buf)
+      assert(vim.bo[code_buf].modified == true)
+      assert(vim.api.nvim_win_get_cursor(code_win)[1] == 2)
+      assert(vim.fn.isdirectory(ctx.repo .. "/.pide") == 0)
+    end)
+  end
+)
+
+test("onboarding in a linked Git worktree omits Default and offers External and Managed", function()
+  helpers.with_workspace({
+    prefix = "knf-onboard-linked-wt",
+    open_default = false,
+  }, function(ctx)
+    local ui = require("pide.ui")
+
+    local wt_dir = helpers.make_linked_worktree(ctx.repo, ctx.run_dir .. "/wt-ext", "feat/ext")
+    vim.cmd("edit " .. vim.fn.fnameescape(wt_dir .. "/app.lua"))
+    vim.cmd("PideThread")
+    local wt_picker = assert(ui.floats.active_floats()[1])
+    local wt_text = helpers.buf_text(wt_picker.buf)
+    assert(not wt_text:find("Default —", 1, true), "linked worktree must not offer Default")
+    assert(wt_text:find("External — attach this Git worktree", 1, true))
+    assert(wt_text:find("Managed — create an isolated new Git worktree", 1, true))
+    wt_picker.close({ restore_focus = true })
+    assert(vim.fn.isdirectory(wt_dir .. "/.pide") == 0)
+  end)
+end)
+
+test("onboarding in a non-Git directory notifies guidance and omits Default and Managed", function()
+  helpers.with_workspace({
+    prefix = "knf-onboard-nongit",
+    create_repo = false,
+    open_default = false,
+  }, function(ctx)
+    local keys = require("pide.keys")
+    local ui = require("pide.ui")
+
+    local notices = {}
+    vim.notify = function(msg, level)
+      table.insert(notices, { msg = tostring(msg), level = level })
+    end
+
+    local non_git = helpers.make_external_temp_dir("knf-nongit")
+    ctx.on_cleanup("remove non-git dir", function()
+      helpers.rm_rf(non_git)
+    end)
+    vim.fn.writefile({ "notes" }, non_git .. "/notes.txt")
+    vim.cmd("edit " .. vim.fn.fnameescape(non_git .. "/notes.txt"))
+
+    keys.dispatch_key("a")
+    local ng_picker = assert(ui.floats.active_floats()[1])
+    local ng_text = helpers.buf_text(ng_picker.buf)
+    assert(not ng_text:find("Default —", 1, true) and not ng_text:find("Managed —", 1, true))
+    assert(ng_text:find("External —", 1, true) and ng_text:find("Cancel", 1, true))
+    assert(
+      #notices > 0 and notices[#notices].msg:find("not a Git repository", 1, true),
+      "non-Git dir must notify actionable guidance"
+    )
+    ng_picker.close({ restore_focus = true })
+    assert(vim.fn.isdirectory(non_git .. "/.pide") == 0)
+  end)
+end)
+
+test(
+  "onboarding Default restores existing persisted Thread without creating a duplicate",
+  function()
+    helpers.with_workspace({
+      prefix = "knf-onboard-default",
+      open_default = false,
+    }, function(ctx)
+      local keys = require("pide.keys")
+      local pide = require("pide")
+      local thread = require("pide.thread")
+      local ui = require("pide.ui")
+      local workspace = require("pide.workspace")
+
+      local seed_ws = assert(workspace.open_default(ctx.repo, { silent = true }))
+      local saved = assert(thread.create({ ws_id = seed_ws.id, title = "PersistedThread" }))
+      local saved_id = saved.id
+
+      pide.reset_all()
+      pide.setup({ agent = { command = { helpers.PYTHON, helpers.MOCK_PI } } })
+
+      vim.cmd("edit " .. vim.fn.fnameescape(ctx.repo .. "/app.lua"))
+      keys.dispatch_key("a")
+      pick_line_matching(assert(ui.floats.active_floats()[1]), "Default —")
+      local bound_def = assert(workspace.current())
+      assert(bound_def.kind == "default")
+      assert(ui.active_thread_id() == saved_id, "must open restored Thread first")
+      assert(#thread.list(bound_def.id) == 1, "must not create a duplicate Thread on restore")
+    end)
+  end
+)
+
+test("onboarding Managed creates a new worktree and initial Thread", function()
+  helpers.with_workspace({
+    prefix = "knf-onboard-managed",
+    open_default = false,
+  }, function(ctx)
+    local keys = require("pide.keys")
+    local thread = require("pide.thread")
+    local ui = require("pide.ui")
+    local workspace = require("pide.workspace")
+
+    vim.cmd("edit " .. vim.fn.fnameescape(ctx.repo .. "/app.lua"))
+    keys.dispatch_key("a")
+    pick_line_matching(assert(ui.floats.active_floats()[1]), "Managed — create")
+    local branch_input = assert(ui.floats.active_floats()[1])
+    vim.api.nvim_buf_set_lines(branch_input.buf, 0, -1, false, { "feat/onboard-managed" })
+    branch_input.submit()
+
+    local bound_mgd = assert(workspace.current())
+    assert(bound_mgd.kind == "managed" and bound_mgd.branch == "feat/onboard-managed")
+    assert(ui.active_thread_id() ~= nil and #thread.list(bound_mgd.id) == 1)
+  end)
+end)
+
+test("onboarding External attaches a linked worktree and creates an initial Thread", function()
+  helpers.with_workspace({
+    prefix = "knf-onboard-external",
+    open_default = false,
+  }, function(ctx)
+    local keys = require("pide.keys")
+    local thread = require("pide.thread")
+    local ui = require("pide.ui")
+    local workspace = require("pide.workspace")
+
+    local wt_dir = helpers.make_linked_worktree(ctx.repo, ctx.run_dir .. "/wt-attach", "feat/wt")
+    vim.cmd("edit " .. vim.fn.fnameescape(wt_dir .. "/app.lua"))
+    keys.dispatch_key("a")
+    pick_line_matching(
+      assert(ui.floats.active_floats()[1]),
+      "External — attach this Git worktree"
+    )
+
+    local bound_ext = assert(workspace.current())
+    assert(bound_ext.kind == "external")
+    assert(ui.active_thread_id() ~= nil and #thread.list(bound_ext.id) == 1)
+  end)
+end)
+
+test("onboarding empty read-only workspace warns without creating a Thread", function()
+  helpers.with_workspace({
+    prefix = "knf-onboard-ro-empty",
+    open_default = false,
+  }, function(ctx)
+    local keys = require("pide.keys")
+    local thread = require("pide.thread")
+    local ui = require("pide.ui")
+    local workspace = require("pide.workspace")
+
+    write_live_lock(ctx, ctx.repo, "onboard-ro-holder")
+    local notices = {}
+    vim.notify = function(msg, level)
+      table.insert(notices, { msg = tostring(msg), level = level })
+    end
+
+    vim.cmd("edit " .. vim.fn.fnameescape(ctx.repo .. "/app.lua"))
+    keys.dispatch_key("a")
+    pick_line_matching(assert(ui.floats.active_floats()[1]), "Default —")
+    local ro_ws = assert(workspace.current())
+    assert(workspace.is_read_only(ro_ws) == true)
+    assert(#thread.list(ro_ws.id) == 0 and ui.active_thread_id() == nil)
+    local saw_ro_msg = false
+    for _, n in ipairs(notices) do
+      if n.level == vim.log.levels.WARN and n.msg:find("read-only", 1, true) then
+        saw_ro_msg = true
+      end
+    end
+    assert(saw_ro_msg, "read-only empty workspace must show actionable warning")
+  end)
+end)
+
+test("onboarding read-only workspace with persisted Thread opens that Thread", function()
+  helpers.with_workspace({
+    prefix = "knf-onboard-ro-seeded",
+    open_default = false,
+  }, function(ctx)
+    local keys = require("pide.keys")
+    local pide = require("pide")
+    local thread = require("pide.thread")
+    local ui = require("pide.ui")
+    local workspace = require("pide.workspace")
+
+    local seed_ws = assert(workspace.open_default(ctx.repo, { silent = true }))
+    local seed_th = assert(thread.create({ ws_id = seed_ws.id, title = "ReadOnlySaved" }))
+    local seed_th_id = seed_th.id
+
+    pide.reset_all()
+    write_live_lock(ctx, ctx.repo, "onboard-ro-seeded")
+    pide.setup({ agent = { command = { helpers.PYTHON, helpers.MOCK_PI } } })
+
+    vim.cmd("edit " .. vim.fn.fnameescape(ctx.repo .. "/app.lua"))
+    keys.dispatch_key("a")
+    pick_line_matching(assert(ui.floats.active_floats()[1]), "Default —")
+    local ro_ws = assert(workspace.current())
+    assert(workspace.is_read_only(ro_ws) == true)
+    assert(ui.active_thread_id() == seed_th_id, "read-only workspace must open restored Thread")
+    assert(#thread.list(ro_ws.id) == 1)
+  end)
+end)
+
+test("onboarding with corrupt threads.json warns without overwriting disk file", function()
+  helpers.with_workspace({
+    prefix = "knf-onboard-corrupt",
+    open_default = false,
+  }, function(ctx)
+    local keys = require("pide.keys")
+    local thread = require("pide.thread")
+    local ui = require("pide.ui")
+    local workspace = require("pide.workspace")
+
+    assert(vim.fn.mkdir(ctx.repo .. "/.pide", "p") == 1)
+    local bad_json = "{corrupt-json"
+    assert(vim.fn.writefile({ bad_json }, ctx.repo .. "/.pide/threads.json") == 0)
+
+    local notices = {}
+    vim.notify = function(msg, level)
+      table.insert(notices, { msg = tostring(msg), level = level })
+    end
+
+    vim.cmd("edit " .. vim.fn.fnameescape(ctx.repo .. "/app.lua"))
+    keys.dispatch_key("a")
+    pick_line_matching(assert(ui.floats.active_floats()[1]), "Default —")
+    local bad_ws = assert(workspace.current())
+    assert(#thread.list(bad_ws.id) == 0 and ui.active_thread_id() == nil)
+    local saw_corrupt_msg = false
+    for _, n in ipairs(notices) do
+      if n.level == vim.log.levels.WARN and n.msg:find("threads.json", 1, true) then
+        saw_corrupt_msg = true
+      end
+    end
+    assert(saw_corrupt_msg, "corrupt threads.json must show actionable warning")
+    assert(
+      table.concat(vim.fn.readfile(ctx.repo .. "/.pide/threads.json"), "\n") == bad_json,
+      "corrupt threads.json must not be overwritten"
+    )
+  end)
+end)
+
+test("ui.floats closing one float keeps sibling indexed and closes idempotently", function()
+  helpers.with_workspace({
+    prefix = "knf-floats-sibling",
+    create_repo = false,
+    open_default = false,
+  }, function()
+    local ui = require("pide.ui")
+
+    local tab1 = vim.api.nvim_get_current_tabpage()
+    local f1_closed = 0
+    local f1 = ui.floats.open({
+      lines = { "float-1" },
+      on_close = function()
+        f1_closed = f1_closed + 1
+      end,
+    })
+    local f2 = ui.floats.open({ lines = { "float-2" } })
+    assert(#ui.floats.active_floats(tab1) == 2)
+
+    f1.close()
+    f1.close()
+    assert(f1_closed == 1, "idempotent close must fire on_close once")
+    local remaining = ui.floats.active_floats(tab1)
+    assert(
+      #remaining == 1 and remaining[1] == f2,
+      "closing one float must preserve remaining float in tab index"
+    )
+    f2.close()
+  end)
+end)
+
+test(
+  "ui.floats cross-tab close does not restore focus across tabpages or to dead origin",
+  function()
+    helpers.with_workspace({
+      prefix = "knf-floats-crosstab",
+      create_repo = false,
+      open_default = false,
+    }, function()
+      local ui = require("pide.ui")
+
+      local tab1 = vim.api.nvim_get_current_tabpage()
+      local f2_closed = 0
+      local f1 = ui.floats.open({ lines = { "float-1" } })
+      local f2 = ui.floats.open({
+        lines = { "float-2" },
+        on_close = function()
+          f2_closed = f2_closed + 1
+        end,
+      })
+      f1.close()
+
+      vim.cmd("tabnew")
+      local tab2 = vim.api.nvim_get_current_tabpage()
+      local tab2_win = vim.api.nvim_get_current_win()
+      f2.close({ restore_focus = true })
+      f2.close({ restore_focus = true })
+      assert(f2_closed == 1, "idempotent cross-tab close must fire on_close once")
+      assert(#ui.floats.active_floats(tab1) == 0)
+      assert(vim.api.nvim_get_current_tabpage() == tab2)
+      assert(vim.api.nvim_get_current_win() == tab2_win)
+    end)
+  end
+)
+
+test("ui.floats tabclose prunes surviving float after an earlier same-tab float closed", function()
+  helpers.with_workspace({
+    prefix = "knf-floats-tabclose",
+    create_repo = false,
+    open_default = false,
+  }, function()
+    local ui = require("pide.ui")
+
+    local tab1_win = vim.api.nvim_get_current_win()
+    vim.cmd("tabnew")
+    local tab2 = vim.api.nvim_get_current_tabpage()
+    local f1_closed = 0
+    local f2_closed = 0
+    local f1 = ui.floats.open({
+      lines = { "tab2-f1" },
+      on_close = function()
+        f1_closed = f1_closed + 1
+      end,
+    })
+    local f2 = ui.floats.open({
+      lines = { "tab2-f2" },
+      on_close = function()
+        f2_closed = f2_closed + 1
+      end,
+    })
+    f1.close()
+    assert(#ui.floats.active_floats(tab2) == 1 and f1_closed == 1)
+
+    vim.cmd("tabclose!")
+    assert(not f2.is_open() and f2_closed == 1)
+    assert(#ui.floats.active_floats(tab2) == 0)
+    assert(vim.api.nvim_get_current_win() == tab1_win)
   end)
 end)
 

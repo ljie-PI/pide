@@ -31,28 +31,6 @@ function M.on_toggle(fn)
   return panel.on_toggle("nav", fn)
 end
 
-local function write_readonly_and_clamp(st, lines, rows)
-  if not st.buf or not vim.api.nvim_buf_is_valid(st.buf) then
-    return
-  end
-  st.rows = rows
-  util.write_readonly_lines(st.buf, lines)
-  if st.win and vim.api.nvim_win_is_valid(st.win) then
-    local cur = vim.api.nvim_win_get_cursor(st.win)[1]
-    if not rows[cur] then
-      local first_row = nil
-      for r in pairs(rows) do
-        if not first_row or r < first_row then
-          first_row = r
-        end
-      end
-      if first_row then
-        pcall(vim.api.nvim_win_set_cursor, st.win, { first_row, 0 })
-      end
-    end
-  end
-end
-
 local function render_nav(st)
   local lines = { "Threads", string.rep("─", NAV_WIDTH - 2) }
   local rows = {}
@@ -69,7 +47,9 @@ local function render_nav(st)
       rows[row_nr] = th.id
     end
   end
-  write_readonly_and_clamp(st, lines, rows)
+  if list.render_readonly(st.buf, st.win, lines, rows) then
+    st.rows = rows
+  end
 end
 
 local function refresh_open_panels()

@@ -50,7 +50,7 @@ local function remove_handle(handle, tab)
   local handles = tab and handles_by_tab[tab] or nil
   if handles then
     remove_from_list(handles, handle)
-    if #list == 0 then
+    if #handles == 0 then
       handles_by_tab[tab] = nil
     end
   end
@@ -163,7 +163,7 @@ function M.open(opts)
     if
       close_opts.restore_focus ~= false
       and origin_win
-      and vim.api.nvim_win_is_valid(origin_win)
+      and util.is_valid_win_in_tab(origin_win, vim.api.nvim_get_current_tabpage())
     then
       pcall(vim.api.nvim_set_current_win, origin_win)
     end
@@ -401,10 +401,12 @@ function M.close_all(opts)
   end
 end
 
+---@param tabpage? integer
 ---@return table[]
-function M.active_floats()
+function M.active_floats(tabpage)
+  local source = tabpage ~= nil and (handles_by_tab[tabpage] or {}) or active_handles
   local out = {}
-  for _, h in ipairs(active_handles) do
+  for _, h in ipairs(source) do
     if h.is_open() then
       table.insert(out, h)
     end

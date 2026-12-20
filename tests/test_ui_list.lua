@@ -66,6 +66,50 @@ test("list highlight_range marks the inclusive row range with the group", functi
   assert(#marks == 2 and marks[1][2] == 1 and marks[2][2] == 2)
 end)
 
+test(
+  "list render_readonly writes lines read-only and clamps cursor when current row is deleted",
+  function()
+    vim.cmd("enew")
+    local buf = vim.api.nvim_get_current_buf()
+    local win = vim.api.nvim_get_current_win()
+
+    local ok = ui.list.render_readonly(buf, win, {
+      "Header",
+      "------",
+      "item A",
+      "item B",
+      "item C",
+    }, { [3] = "a", [4] = "b", [5] = "c" })
+    assert(ok == true and vim.bo[buf].modifiable == false)
+    assert(vim.api.nvim_win_get_cursor(win)[1] == 3)
+
+    vim.api.nvim_win_set_cursor(win, { 4, 0 })
+    assert(ui.list.render_readonly(buf, win, {
+      "Header",
+      "------",
+      "item A",
+      "-- Historical --",
+      "item C",
+    }, { [3] = "a", [5] = "c" }))
+    assert(vim.api.nvim_win_get_cursor(win)[1] == 5)
+
+    assert(ui.list.render_readonly(buf, win, {
+      "Header",
+      "------",
+      "item A",
+      "(footer)",
+    }, { [3] = "a" }))
+    assert(vim.api.nvim_win_get_cursor(win)[1] == 3)
+
+    assert(ui.list.render_readonly(buf, win, {
+      "Header",
+      "  (empty)",
+    }, {}))
+    assert(vim.api.nvim_win_get_cursor(win)[1] == 2)
+    assert(vim.bo[buf].modifiable == false)
+  end
+)
+
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)
   if not ok then

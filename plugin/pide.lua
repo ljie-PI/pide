@@ -46,18 +46,33 @@ end, {
   desc = "Attach an image file or open the image picker for the active Pide Thread",
 })
 
+vim.api.nvim_create_user_command("PideThread", function()
+  require("pide.menus").open_thread_interactive()
+end, { desc = "Open or switch to active Pide Thread (guides Workspace binding if unbound)" })
+
 vim.api.nvim_create_user_command("PideTabNext", function()
-  require("pide.ui").cycle_tab(1)
+  local _, err = require("pide.ui").cycle_tab(1)
+  if err then
+    require("pide.util").notify("PideTabNext: " .. tostring(err), vim.log.levels.WARN)
+  end
 end, { desc = "Switch to next Pide workspace tab" })
 
 vim.api.nvim_create_user_command("PideTabPrev", function()
-  require("pide.ui").cycle_tab(-1)
+  local _, err = require("pide.ui").cycle_tab(-1)
+  if err then
+    require("pide.util").notify("PideTabPrev: " .. tostring(err), vim.log.levels.WARN)
+  end
 end, { desc = "Switch to previous Pide workspace tab" })
 
 vim.api.nvim_create_user_command("PideTab", function(command)
   local idx = tonumber(vim.trim(command.args))
-  if idx then
-    require("pide.ui").activate_tab(idx)
+  if not idx then
+    require("pide.util").notify("PideTab: numeric tab index required", vim.log.levels.WARN)
+    return
+  end
+  local _, err = require("pide.ui").activate_tab(idx)
+  if err then
+    require("pide.util").notify("PideTab: " .. tostring(err), vim.log.levels.WARN)
   end
 end, { nargs = 1, desc = "Switch to Pide workspace tab by index" })
 

@@ -340,6 +340,7 @@ M.list = {
   move_cursor = list.move_cursor,
   move_cursor_line = list.move_cursor_line,
   clamp_index = list.clamp_index,
+  render_readonly = list.render_readonly,
   highlight_range = list.highlight_range,
   sorted_keys = list.sorted_keys,
 }
