@@ -190,8 +190,8 @@ function M.is_path_within(path, root)
 end
 
 ---@class PideEmitter
----@field on fun(fn: fun(...)): fun()  -- returns an idempotent unsubscribe that removes every match
----@field emit fun(...)  -- calls a snapshot of the listeners in order, each wrapped in pcall
+---@field on fun(fn: fun(...)): fun()  -- returns an idempotent unsubscribe removing every match
+---@field emit fun(...): string[]|nil  -- calls a listener snapshot under pcall; returns error list
 ---@field clear fun()  -- removes all listeners
 
 ---@return PideEmitter
@@ -208,9 +208,15 @@ function M.new_emitter()
     end
   end
   local function emit(...)
+    local errs = nil
     for _, fn in ipairs(vim.list_slice(listeners)) do
-      pcall(fn, ...)
+      local ok, err = pcall(fn, ...)
+      if not ok then
+        errs = errs or {}
+        table.insert(errs, tostring(err))
+      end
     end
+    return errs
   end
   return {
     on = on,

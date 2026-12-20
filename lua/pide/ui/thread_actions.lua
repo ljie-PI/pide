@@ -132,6 +132,9 @@ function M.attach(thread_id, nav)
         util.notify("Workspace is read-only", vim.log.levels.WARN)
       elseif err == "queue empty" then
         util.notify("No queued prompt to withdraw", vim.log.levels.INFO)
+      elseif tostring(err):find("already consumed", 1, true) then
+        views.refresh_winbars()
+        util.notify("Queued prompt was already consumed", vim.log.levels.INFO)
       else
         util.notify("Withdraw failed: " .. tostring(err), vim.log.levels.WARN)
       end

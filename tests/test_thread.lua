@@ -4055,6 +4055,211 @@ test(
 )
 
 test(
+  "withdrawing queued A executes remaining B exactly once with original attachments and refs",
+  function()
+    helpers.with_workspace({
+      prefix = "th-withdraw-exec-once",
+      trace_log = true,
+      reply_rules = {
+        emit_queue_update = true,
+        rules = {
+          { contains = "active-hold", delay_ms = 1200, reply = "active-done" },
+          { contains = "steer-s", reply = "done-s" },
+          { contains = "queued-a", reply = "done-a" },
+          { contains = "queued-b", reply = "done-b" },
+        },
+      },
+    }, function(ctx)
+      local thread = require("pide.thread")
+      local img_b = ctx.repo .. "/keep-b.png"
+      write_binary(img_b, SAMPLE_PNG)
+
+      local th = assert(thread.create({ ws_id = ctx.ws.id, title = "WithdrawOnce" }))
+      assert(thread.send(th.id, "active-hold"))
+      local q_a = assert(thread.send(th.id, { text = "queued-a", refs = { "ref:a" } }))
+      local q_b = assert(thread.send(th.id, {
+        text = "queued-b",
+        refs = { "ref:b" },
+        attachments = { img_b },
+      }))
+      local q_s = assert(thread.send(th.id, { text = "steer-s" }, { steer = true }))
+
+      local w_res = assert(thread.withdraw_queue_item(th.id, "follow_up", q_a.item.id))
+      assert(w_res.count == 1 and w_res.status == "withdrawn")
+      assert(th.composer_draft == "queued-a")
+      assert(#w_res.reconciliation.confirmed == 2)
+      assert(q_s.item.phase == "queued" and q_b.item.phase == "queued")
+
+      helpers.wait_for(function()
+        return th.status == "idle" and #th.messages == 6
+      end, 6000, "steer-s and queued-b should execute once in lane order")
+
+      assert(th.messages[3].role == "user" and th.messages[3].text == "steer-s")
+      assert(th.messages[4].role == "assistant" and th.messages[4].text == "done-s")
+      assert(
+        th.messages[5].role == "user"
+          and th.messages[5].text == "queued-b"
+          and th.messages[5].images
+          and #th.messages[5].images == 1
+          and th.messages[5].images[1].mime_type == "image/png"
+      )
+      assert(th.messages[6].role == "assistant" and th.messages[6].text == "done-b")
+
+      local trace = helpers.read_jsonl(ctx.trace_log)
+      local turn_a, turn_b, turn_s = 0, 0, 0
+      for _, rec in ipairs(trace) do
+        if rec.kind == "turn" then
+          if rec.message == "queued-a" then
+            turn_a = turn_a + 1
+          elseif rec.message == "queued-b" then
+            turn_b = turn_b + 1
+          elseif rec.message == "steer-s" then
+            turn_s = turn_s + 1
+          end
+        end
+      end
+      assert(turn_a == 0 and turn_b == 1 and turn_s == 1)
+    end)
+  end
+)
+
+test("enqueue rejection preserves editable draft without mutating local queue", function()
+  helpers.with_workspace({
+    prefix = "th-enqueue-reject",
+    reply_rules = {
+      rules = {
+        { contains = "active-hold", delay_ms = 1200, reply = "active-done" },
+      },
+      command_faults = {
+        follow_up = {
+          { action = "reject", error = "queue full" },
+        },
+      },
+    },
+  }, function(ctx)
+    local thread = require("pide.thread")
+    local th = assert(thread.create({ ws_id = ctx.ws.id, title = "EnqueueReject" }))
+
+    local outcomes = {}
+    local unsub = thread.on_delivery_outcome(function(_, ev)
+      table.insert(outcomes, ev.outcome)
+    end)
+
+    th.composer_draft = "editable-draft"
+    assert(thread.send(th.id, "active-hold"))
+
+    local rej_res, rej_err = thread.send(th.id, { text = "will-reject" })
+    assert(rej_res == nil and tostring(rej_err):find("queue full", 1, true))
+    assert(#th.queue.follow_up == 0 and th.composer_draft == "editable-draft")
+    assert(vim.tbl_contains(outcomes, "rejected"))
+
+    unsub()
+    assert(thread.abort(th.id))
+  end)
+end)
+
+test("handled disposition on queued send is never retained in local queue or replayed", function()
+  helpers.with_workspace({
+    prefix = "th-enqueue-handled",
+    trace_log = true,
+    reply_rules = {
+      rules = {
+        { contains = "active-hold", delay_ms = 1200, reply = "active-done" },
+        { contains = "/handled-fu", disposition = "handled" },
+        { contains = "queued-a", reply = "done-a" },
+        { contains = "queued-b", reply = "done-b" },
+      },
+    },
+  }, function(ctx)
+    local thread = require("pide.thread")
+    local th = assert(thread.create({ ws_id = ctx.ws.id, title = "EnqueueHandled" }))
+
+    local outcomes = {}
+    local unsub = thread.on_delivery_outcome(function(_, ev)
+      table.insert(outcomes, ev.outcome)
+    end)
+
+    assert(thread.send(th.id, "active-hold"))
+
+    local hand_res = assert(thread.send(th.id, { text = "/handled-fu" }))
+    assert(hand_res.queued == false and hand_res.disposition == "handled")
+    assert(#th.queue.follow_up == 0)
+
+    local q_a = assert(thread.send(th.id, { text = "queued-a" }))
+    assert(thread.send(th.id, { text = "queued-b" }))
+    assert(thread.withdraw_queue_item(th.id, "follow_up", q_a.item.id))
+
+    helpers.wait_for(function()
+      return th.status == "idle" and #th.messages == 4
+    end, 6000, "only active-hold and queued-b should complete")
+
+    local trace = helpers.read_jsonl(ctx.trace_log)
+    local handled_cmds = 0
+    for _, rec in ipairs(trace) do
+      if rec.kind == "command" and rec.type == "follow_up" and rec.message == "/handled-fu" then
+        handled_cmds = handled_cmds + 1
+      end
+    end
+    assert(handled_cmds == 1, "handled item must never be replayed")
+    assert(
+      vim.tbl_contains(outcomes, "handled")
+        and vim.tbl_contains(outcomes, "withdrawn")
+        and vim.tbl_contains(outcomes, "replay_confirmed")
+    )
+    unsub()
+  end)
+end)
+
+test(
+  "pre-flight refuses selective withdraw on identical text with distinct attachments/dispatches",
+  function()
+    helpers.with_workspace({
+      prefix = "th-preflight-ambig",
+      trace_log = true,
+    }, function(ctx)
+      local thread = require("pide.thread")
+      local img1 = ctx.repo .. "/one.png"
+      local img2 = ctx.repo .. "/two.png"
+      write_binary(img1, SAMPLE_PNG)
+      write_binary(img2, SAMPLE_PNG)
+
+      local th = assert(thread.create({ ws_id = ctx.ws.id, title = "PreflightAmbig" }))
+      assert(thread.send(th.id, "HOLD:ambig"))
+
+      local q1 = assert(thread.send(th.id, {
+        text = "same prompt",
+        attachments = { img1 },
+        comment_ids = { "C-1" },
+      }))
+      assert(thread.send(th.id, {
+        text = "same prompt",
+        attachments = { img2 },
+        comment_ids = { "C-2" },
+      }))
+      local q3 = assert(thread.send(th.id, { text = "distinct prompt" }))
+
+      local w1, err1 = thread.withdraw_queue_item(th.id, "follow_up", q1.item.id)
+      assert(w1 == nil and tostring(err1):find("ambiguous", 1, true))
+      assert(#th.queue.follow_up == 3 and th.composer_draft == "")
+
+      local w3, err3 = thread.withdraw_queue_item(th.id, "follow_up", q3.item.id)
+      assert(w3 == nil and tostring(err3):find("ambiguous", 1, true))
+      assert(#th.queue.follow_up == 3)
+
+      local trace = helpers.read_jsonl(ctx.trace_log)
+      local clear_cmds = 0
+      for _, rec in ipairs(trace) do
+        if rec.kind == "command" and rec.type == "clear_queue" then
+          clear_cmds = clear_cmds + 1
+        end
+      end
+      assert(clear_cmds == 0, "ambiguous selective withdraw must refuse before clear_queue")
+      assert(thread.abort(th.id))
+    end)
+  end
+)
+
+test(
   "comment send and review rework on restored thread never replay or roll back historical queue",
   function()
     helpers.with_workspace({ prefix = "th-hist-comment-rework" }, function(ctx)
@@ -4165,6 +4370,718 @@ test(
     end)
   end
 )
+
+test(
+  "mid-flight consumption before clear_queue reports consumed and replays remaining item once",
+  function()
+    helpers.with_workspace({
+      prefix = "th-midflight-consume",
+      trace_log = true,
+      reply_rules = {
+        emit_queue_update = true,
+        rules = {
+          { contains = "active-hold", delay_ms = 1200, reply = "active-done" },
+          { contains = "queued-a", reply = "done-a" },
+          { contains = "queued-b", reply = "done-b" },
+        },
+        command_faults = {
+          clear_queue = {
+            { action = "accept", consume_head_lane = "follow_up" },
+          },
+        },
+      },
+    }, function(ctx)
+      local thread = require("pide.thread")
+      local th = assert(thread.create({ ws_id = ctx.ws.id, title = "ConsumeRace" }))
+
+      local rolled_comments = {}
+      thread.on_comment_rollback(function(_, dispatches)
+        for _, d in ipairs(dispatches) do
+          table.insert(rolled_comments, d.id)
+        end
+      end)
+
+      th.composer_draft = "keep-me"
+      assert(thread.send(th.id, "active-hold"))
+      local q_a = assert(thread.send(th.id, {
+        text = "queued-a",
+        comment_ids = { "C-Race" },
+        comment_dispatches = { { id = "C-Race", mode = "initial", prev_text = "" } },
+      }))
+      assert(thread.send(th.id, { text = "queued-b" }))
+
+      local w_res, w_err = thread.withdraw_queue_item(th.id, "follow_up", q_a.item.id)
+      assert(w_res == nil and tostring(w_err):find("already consumed", 1, true))
+      assert(th.composer_draft == "keep-me")
+      assert(#rolled_comments == 0)
+      assert(#th.queue.follow_up == 1 and th.queue.follow_up[1].text == "queued-b")
+
+      helpers.wait_for(function()
+        return th.status == "idle"
+      end, 6000, "thread should settle after replayed queued-b executes")
+
+      local trace = helpers.read_jsonl(ctx.trace_log)
+      local turn_a, turn_b = 0, 0
+      for _, rec in ipairs(trace) do
+        if rec.kind == "turn" then
+          if rec.message == "queued-a" then
+            turn_a = turn_a + 1
+          elseif rec.message == "queued-b" then
+            turn_b = turn_b + 1
+          end
+        end
+      end
+      assert(turn_a == 1 and turn_b == 1)
+    end)
+  end
+)
+
+test(
+  "partial replay failure isolates rejected and unknown items while confirming healthy peers",
+  function()
+    helpers.with_workspace({
+      prefix = "th-partial-replay",
+      trace_log = true,
+      reply_rules = {
+        rules = {
+          { contains = "active-hold", delay_ms = 2500, reply = "active-done" },
+          { contains = "queued-d", reply = "done-d" },
+        },
+        command_faults = {
+          follow_up = {
+            { action = "accept" },
+            { action = "accept" },
+            { action = "accept" },
+            { action = "accept" },
+            { action = "reject", error = "quota exceeded" },
+            { action = "drop_response" },
+            { action = "accept" },
+          },
+        },
+      },
+    }, function(ctx)
+      local thread = require("pide.thread")
+      local th = assert(thread.create({ ws_id = ctx.ws.id, title = "PartialReplay" }))
+
+      local rolled_ids = {}
+      thread.on_comment_rollback(function(_, dispatches)
+        for _, d in ipairs(dispatches) do
+          table.insert(rolled_ids, d.id)
+        end
+      end)
+
+      assert(thread.send(th.id, "active-hold"))
+      local q_a = assert(thread.send(th.id, { text = "queued-a" }))
+      local q_b = assert(thread.send(th.id, {
+        text = "queued-b",
+        comment_ids = { "C-FailB" },
+        comment_dispatches = { { id = "C-FailB", mode = "initial", prev_text = "" } },
+      }))
+      local q_c = assert(thread.send(th.id, {
+        text = "queued-c",
+        comment_ids = { "C-UnkC" },
+        comment_dispatches = { { id = "C-UnkC", mode = "initial", prev_text = "" } },
+      }))
+      local q_d = assert(thread.send(th.id, { text = "queued-d" }))
+
+      local w_res = assert(
+        thread.withdraw_queue_item(th.id, "follow_up", q_a.item.id, { replay_timeout_ms = 300 })
+      )
+      assert(w_res.status == "partial")
+      assert(#w_res.reconciliation.failed == 1 and w_res.reconciliation.failed[1].id == q_b.item.id)
+      assert(w_res.reconciliation.failed[1].reason:find("quota exceeded", 1, true))
+      assert(
+        #w_res.reconciliation.unknown == 1 and w_res.reconciliation.unknown[1].id == q_c.item.id
+      )
+      assert(w_res.reconciliation.unknown[1].reason:find("rpc timeout", 1, true))
+      assert(
+        #w_res.reconciliation.confirmed == 1 and w_res.reconciliation.confirmed[1].id == q_d.item.id
+      )
+
+      assert(th.composer_draft:find("queued-a", 1, true) ~= nil)
+      assert(th.composer_draft:find("queued-b", 1, true) ~= nil)
+      assert(th.composer_draft:find("queued-c", 1, true) == nil)
+      assert(vim.deep_equal(rolled_ids, { "C-FailB" }))
+      assert(q_c.item.phase == "unknown" and q_c.item.unknown_reason == "rpc timeout")
+      assert(q_d.item.phase == "queued")
+      assert(thread.abort(th.id))
+    end)
+  end
+)
+
+test(
+  "wire text mismatch on clear_queue marks unmatched item unknown without inferring by count",
+  function()
+    helpers.with_workspace({
+      prefix = "th-wire-mismatch",
+      trace_log = true,
+      reply_rules = {
+        command_faults = {
+          clear_queue = {
+            {
+              action = "accept",
+              rewrite_removed = {
+                steering = {},
+                followUp = { "ext-rewritten-a", "queued-b" },
+              },
+            },
+          },
+        },
+      },
+    }, function(ctx)
+      local thread = require("pide.thread")
+      local th = assert(thread.create({ ws_id = ctx.ws.id, title = "WireMismatch" }))
+
+      assert(thread.send(th.id, "HOLD:mismatch"))
+      local q_a = assert(thread.send(th.id, { text = "queued-a" }))
+      local q_b = assert(thread.send(th.id, { text = "queued-b" }))
+
+      local w_res, w_err = thread.withdraw_queue_item(th.id, "follow_up", q_a.item.id)
+      assert(w_res == nil and tostring(w_err):find("unknown", 1, true))
+      assert(tostring(w_err):find("wire text mismatch", 1, true))
+      assert(th.composer_draft == "")
+      assert(q_a.item.phase == "unknown")
+      assert(q_b.item.phase == "queued")
+
+      local trace = helpers.read_jsonl(ctx.trace_log)
+      local send_a, send_b = 0, 0
+      for _, rec in ipairs(trace) do
+        if rec.kind == "command" and rec.type == "follow_up" then
+          if rec.message == "queued-a" then
+            send_a = send_a + 1
+          elseif rec.message == "queued-b" then
+            send_b = send_b + 1
+          end
+        end
+      end
+      assert(send_a == 1 and send_b == 2, "unmatched A must not replay; confirmed B replays once")
+      assert(thread.abort(th.id))
+    end)
+  end
+)
+
+test("re-entrant queue mutation during in-flight clear_queue is rejected", function()
+  helpers.with_workspace({
+    prefix = "th-reentrant-guard",
+    reply_rules = {
+      command_faults = {
+        clear_queue = {
+          { action = "accept", delay_ms = 250 },
+        },
+      },
+    },
+  }, function(ctx)
+    local thread = require("pide.thread")
+    local th = assert(thread.create({ ws_id = ctx.ws.id, title = "ReentrantGuard" }))
+
+    assert(thread.send(th.id, "HOLD:reentrant"))
+    local q_a = assert(thread.send(th.id, { text = "queued-a" }))
+    local q_b = assert(thread.send(th.id, { text = "queued-b" }))
+
+    local reentrant_err = nil
+    vim.defer_fn(function()
+      local r_res, r_err = thread.withdraw_queue_item(th.id, "follow_up", q_b.item.id)
+      assert(r_res == nil)
+      reentrant_err = r_err
+    end, 40)
+
+    local w_res = assert(thread.withdraw_queue_item(th.id, "follow_up", 1))
+    assert(w_res.count == 1 and th.composer_draft == "queued-a")
+    assert(type(reentrant_err) == "string" and reentrant_err:find("in progress", 1, true))
+    assert(#th.queue.follow_up == 1 and th.queue.follow_up[1].id == q_b.item.id)
+    assert(q_a.item.phase == "withdrawn")
+    assert(thread.abort(th.id))
+  end)
+end)
+
+test("one-at-a-time queue mode from Pi get_state runs follow-up items in separate turns", function()
+  helpers.with_workspace({
+    prefix = "th-mode-one",
+    trace_log = true,
+    reply_rules = {
+      steering_mode = "one-at-a-time",
+      follow_up_mode = "one-at-a-time",
+      rules = {
+        { contains = "first-turn", delay_ms = 800, reply = "first-done" },
+        { contains = "fu-1", reply = "r1" },
+        { contains = "fu-2", reply = "r2" },
+      },
+    },
+  }, function(ctx)
+    local thread = require("pide.thread")
+    local th = assert(thread.create({ ws_id = ctx.ws.id, title = "ModeOne" }))
+    local initial_modes = thread.queue_modes(th.id)
+    assert(initial_modes.steering == "unknown" and initial_modes.follow_up == "unknown")
+
+    assert(thread.send(th.id, "first-turn"))
+    local live_modes = thread.queue_modes(th.id)
+    assert(live_modes.steering == "one-at-a-time" and live_modes.follow_up == "one-at-a-time")
+    assert(thread.send(th.id, "fu-1"))
+    assert(thread.send(th.id, "fu-2"))
+
+    helpers.wait_for(function()
+      return th.status == "idle" and #th.messages == 6
+    end, 6000, "one-at-a-time mode should execute fu-1 and fu-2 in separate turns")
+    assert(th.messages[4].text == "r1" and th.messages[6].text == "r2")
+
+    local trace = helpers.read_jsonl(ctx.trace_log)
+    for _, rec in ipairs(trace) do
+      assert(
+        rec.type ~= "set_steering_mode" and rec.type ~= "set_follow_up_mode",
+        "host must not force-set Pi queue modes"
+      )
+    end
+  end)
+end)
+
+test("all queue mode from Pi get_state batches follow-up items in one turn", function()
+  helpers.with_workspace({
+    prefix = "th-mode-all",
+    reply_rules = {
+      steering_mode = "all",
+      follow_up_mode = "all",
+      rules = {
+        { contains = "first-turn", delay_ms = 800, reply = "first-done" },
+        { contains = "fu-1", reply = "r1" },
+        { contains = "fu-2", reply = "r2" },
+      },
+    },
+  }, function(ctx)
+    local thread = require("pide.thread")
+    local th = assert(thread.create({ ws_id = ctx.ws.id, title = "ModeAll" }))
+
+    local completed_comment_ids = {}
+    thread.on_turn_complete(function(_, info)
+      for _, cid in ipairs(info.comment_ids or {}) do
+        table.insert(completed_comment_ids, cid)
+      end
+    end)
+
+    assert(thread.send(th.id, "first-turn"))
+    local live_modes = thread.queue_modes(th.id)
+    assert(live_modes.steering == "all" and live_modes.follow_up == "all")
+
+    local sys_item = assert(thread.enqueue_system(th.id, {
+      kind = "notice",
+      text = "batch sys",
+      source = { domain = "thread", thread_id = th.id },
+      dedupe_key = "sys-mode-all",
+    }))
+    assert(thread.send(th.id, { text = "fu-1", comment_ids = { "C-All1" } }))
+    assert(thread.send(th.id, { text = "fu-2", comment_ids = { "C-All2" } }))
+
+    helpers.wait_for(function()
+      return th.status == "idle" and #th.messages == 5
+    end, 6000, "all mode should consume fu-1 and fu-2 in one batch assistant turn")
+    assert(th.messages[5].role == "assistant" and th.messages[5].text == "batch:r1|r2")
+    assert(sys_item.delivered == true)
+    assert(vim.deep_equal(completed_comment_ids, { "C-All1", "C-All2" }))
+  end)
+end)
+
+test(
+  "system delivery advances only on actual consumption and never on reject, handled, or withdraw",
+  function()
+    helpers.with_workspace({
+      prefix = "th-sys-actual-consume",
+      trace_log = true,
+      reply_rules = {
+        rules = {
+          { contains = "active-hold", delay_ms = 1200, reply = "active-done" },
+          { contains = "/handled-cmd", disposition = "handled" },
+          { contains = "queued-a", reply = "done-a" },
+          { contains = "queued-b", reply = "done-b" },
+        },
+        command_faults = {
+          follow_up = {
+            { action = "reject", error = "rejected once" },
+          },
+        },
+      },
+    }, function(ctx)
+      local thread = require("pide.thread")
+      local th = assert(thread.create({ ws_id = ctx.ws.id, title = "SysActual" }))
+
+      assert(thread.send(th.id, "active-hold"))
+      local sys_item = assert(thread.enqueue_system(th.id, {
+        kind = "background_result",
+        text = "checks passed",
+        source = { domain = "background", task_id = "bg-actual" },
+        dedupe_key = "sys-actual-1",
+      }))
+      assert(sys_item.delivered == false)
+
+      local rej = thread.send(th.id, "will-reject")
+      assert(rej == nil and sys_item.delivered == false)
+
+      local h = assert(thread.send(th.id, "/handled-cmd"))
+      assert(h.disposition == "handled" and sys_item.delivered == false)
+
+      local q_a = assert(thread.send(th.id, "queued-a"))
+      assert(sys_item.delivered == false)
+      assert(thread.send(th.id, "queued-b"))
+      assert(thread.withdraw_queue_item(th.id, "follow_up", q_a.item.id))
+      assert(sys_item.delivered == false and #th.queue.system == 1)
+
+      helpers.wait_for(function()
+        return th.status == "idle" and sys_item.delivered == true
+      end, 6000, "system item should mark delivered only after queued-b is consumed")
+
+      local trace = helpers.read_jsonl(ctx.trace_log)
+      local sys_turns = 0
+      for _, rec in ipairs(trace) do
+        if rec.kind == "turn" and tostring(rec.message):find("sys-actual-1", 1, true) then
+          sys_turns = sys_turns + 1
+        end
+      end
+      assert(sys_turns == 1, "system item must appear in remote turns exactly once")
+    end)
+  end
+)
+
+test(
+  "reconnect after client crash isolates prior-client queue items from new connection",
+  function()
+    helpers.with_workspace({
+      prefix = "th-reconnect-isolate",
+      trace_log = true,
+    }, function(ctx)
+      local agent = require("pide.transport_pi")
+      local thread = require("pide.thread")
+
+      local th = assert(thread.create({ ws_id = ctx.ws.id, title = "ReconnectIsolate" }))
+      assert(thread.send(th.id, "HOLD:conn-1"))
+      local old_a = assert(thread.send(th.id, { text = "old-queued-a" }))
+      assert(thread.send(th.id, { text = "old-queued-b" }))
+
+      local client1_id = thread.queue_state(th.id).client_id
+      assert(type(client1_id) == "string")
+
+      agent.stop_all({ grace_ms = 20, term_ms = 50 })
+      helpers.wait_for(function()
+        return th.status == "interrupted" or th.status == "failed"
+      end, 4000, "client 1 exit should settle thread")
+
+      assert(thread.user_queue_count(th.id) == 0)
+      assert(th.queue.follow_up[1].historical == true and th.queue.follow_up[2].historical == true)
+      local hw, herr = thread.withdraw_queue_item(th.id, "follow_up", old_a.item.id)
+      assert(hw == nil and tostring(herr):find("historical", 1, true))
+
+      -- Reconnect spawns a fresh client; old items must never be mounted or sent to it.
+      assert(thread.send(th.id, "HOLD:conn-2"))
+      local client2_id = thread.queue_state(th.id).client_id
+      assert(type(client2_id) == "string" and client2_id ~= client1_id)
+
+      local new_a = assert(thread.send(th.id, { text = "new-queued-a" }))
+      assert(thread.send(th.id, { text = "new-queued-b" }))
+      assert(thread.withdraw_queue_item(th.id, "follow_up", new_a.item.id))
+      assert(thread.stop(th.id))
+
+      local trace = helpers.read_jsonl(ctx.trace_log)
+      local pids = {}
+      for _, rec in ipairs(trace) do
+        if rec.kind == "spawn" then
+          table.insert(pids, rec.pid)
+        end
+      end
+      assert(#pids == 2 and pids[1] ~= pids[2])
+      local pid2 = pids[2]
+      for _, rec in ipairs(trace) do
+        if rec.pid == pid2 and type(rec.message) == "string" then
+          assert(
+            not rec.message:find("old-queued-", 1, true),
+            "prior-client item must never mount on new client"
+          )
+        end
+      end
+    end)
+  end
+)
+
+test("withdraw options control draft refill and business comment rollback independently", function()
+  helpers.with_workspace({ prefix = "th-separate-rollback" }, function(ctx)
+    local thread = require("pide.thread")
+    local th = assert(thread.create({ ws_id = ctx.ws.id, title = "SeparateRollback" }))
+
+    local rolled_ids = {}
+    thread.on_comment_rollback(function(_, dispatches)
+      for _, d in ipairs(dispatches) do
+        table.insert(rolled_ids, d.id)
+      end
+    end)
+
+    assert(thread.send(th.id, "HOLD:sep"))
+    local q1 = assert(thread.send(th.id, {
+      text = "business-only",
+      comment_ids = { "C-Biz" },
+      comment_dispatches = { { id = "C-Biz", mode = "initial", prev_text = "" } },
+    }))
+    local q2 = assert(thread.send(th.id, {
+      text = "draft-only",
+      comment_ids = { "C-Draft" },
+      comment_dispatches = { { id = "C-Draft", mode = "initial", prev_text = "" } },
+    }))
+
+    local r1 = assert(thread.withdraw_queue_item(th.id, "follow_up", q1.item.id, {
+      refill_draft = false,
+      rollback_business = true,
+    }))
+    assert(r1.count == 1 and th.composer_draft == "")
+    assert(vim.deep_equal(rolled_ids, { "C-Biz" }))
+
+    local r2 = assert(thread.withdraw_queue_item(th.id, "follow_up", q2.item.id, {
+      refill_draft = true,
+      rollback_business = false,
+    }))
+    assert(r2.count == 1 and th.composer_draft == "draft-only")
+    assert(vim.deep_equal(rolled_ids, { "C-Biz" }))
+
+    assert(thread.abort(th.id))
+  end)
+end)
+
+test(
+  "delivery outcome listener failure records pending_reconcile and persists across restart",
+  function()
+    helpers.with_workspace({ prefix = "th-pending-reconcile-persist" }, function(ctx)
+      local pide = require("pide")
+      local thread = require("pide.thread")
+      local workspace = require("pide.workspace")
+
+      local th = assert(thread.create({ ws_id = ctx.ws.id, title = "PendingReconcilePersist" }))
+      assert(thread.send(th.id, "HOLD:reconcile"))
+      local q1 = assert(thread.send(th.id, { text = "queued-reconcile" }))
+
+      local pending_events = {}
+      local unsub_ev = thread.on_event(function(ev)
+        if ev.thread_id == th.id and ev.type == "reconcile_pending" then
+          table.insert(pending_events, ev)
+        end
+      end)
+      local unsub_bad = thread.on_delivery_outcome(function(_, ev)
+        if ev.outcome == "withdrawn" then
+          error("subscriber boom")
+        end
+      end)
+
+      local r = assert(thread.withdraw_queue_item(th.id, "follow_up", q1.item.id))
+      assert(r.pending_reconcile == true)
+      assert(#r.listener_errors == 1 and r.listener_errors[1]:find("subscriber boom", 1, true))
+      assert(#pending_events == 1 and #thread.queue_state(th.id).pending_reconcile == 1)
+
+      unsub_bad()
+      unsub_ev()
+      assert(thread.abort(th.id))
+
+      local cur = workspace.current()
+      if cur and cur.store then
+        cur.store:close()
+      end
+      helpers.reset_all_modules()
+      pide.setup({ agent = { command = ctx.cmd } })
+      local ws_next = assert(workspace.open_default(ctx.repo, { silent = true }))
+      local restored = assert(thread.restore_workspace(ws_next))
+      assert(#restored == 1)
+      local rec_list = thread.queue_state(restored[1].id).pending_reconcile
+      assert(#rec_list == 1 and rec_list[1].op == "withdraw")
+      assert(
+        type(rec_list[1].listener_errors) == "table"
+          and #rec_list[1].listener_errors == 1
+          and rec_list[1].listener_errors[1]:find("subscriber boom", 1, true)
+      )
+    end)
+  end
+)
+
+test(
+  "needs_input override rolls back cleared items when override prompt returns handled",
+  function()
+    helpers.with_workspace({
+      prefix = "th-override-handled-rollback",
+      reply_rules = {
+        rules = {
+          { contains = "prep-turn", delay_ms = 500, reply = "prep-done" },
+          { contains = "/handled-ovr", disposition = "handled" },
+        },
+      },
+    }, function(ctx)
+      local thread = require("pide.thread")
+      local th = assert(thread.create({ ws_id = ctx.ws.id, title = "OverrideHandled" }))
+
+      local rolled_ids = {}
+      thread.on_comment_rollback(function(_, dispatches)
+        for _, d in ipairs(dispatches) do
+          table.insert(rolled_ids, d.id)
+        end
+      end)
+
+      assert(thread.send(th.id, "prep-turn"))
+      assert(thread.send(th.id, "NEEDS_INPUT:confirm"))
+      assert(thread.send(th.id, {
+        text = "queued-before-override",
+        comment_ids = { "C-Ovr" },
+        comment_dispatches = { { id = "C-Ovr", mode = "initial", prev_text = "" } },
+      }))
+      helpers.wait_for(function()
+        return th.status == "needs_input" and #th.queue.follow_up == 1
+      end, 3000, "thread should reach needs_input with queued follow_up")
+
+      local ovr_res = assert(thread.send(th.id, "/handled-ovr"))
+      assert(ovr_res.disposition == "handled")
+      assert(#th.queue.follow_up == 0, "cleared override item must not remain stuck in queue")
+      assert(th.composer_draft:find("queued-before-override", 1, true) ~= nil)
+      assert(vim.deep_equal(rolled_ids, { "C-Ovr" }))
+    end)
+  end
+)
+
+test(
+  "needs_input override rolls back cleared items when override prompt fails on same client",
+  function()
+    helpers.with_workspace({
+      prefix = "th-override-fail-rollback",
+      reply_rules = {
+        rules = {
+          { contains = "prep-turn", delay_ms = 500, reply = "prep-done" },
+        },
+        command_faults = {
+          prompt = {
+            { action = "accept" },
+            { action = "reject", error = "override prompt failed" },
+          },
+        },
+      },
+    }, function(ctx)
+      local thread = require("pide.thread")
+      local th = assert(thread.create({ ws_id = ctx.ws.id, title = "OverrideFail" }))
+
+      local rolled_ids = {}
+      thread.on_comment_rollback(function(_, dispatches)
+        for _, d in ipairs(dispatches) do
+          table.insert(rolled_ids, d.id)
+        end
+      end)
+
+      assert(thread.send(th.id, "prep-turn"))
+      assert(thread.send(th.id, "NEEDS_INPUT:confirm"))
+      assert(thread.send(th.id, {
+        text = "queued-before-fail",
+        comment_ids = { "C-OvrFail" },
+        comment_dispatches = { { id = "C-OvrFail", mode = "initial", prev_text = "" } },
+      }))
+      helpers.wait_for(function()
+        return th.status == "needs_input" and #th.queue.follow_up == 1
+      end, 3000, "thread should reach needs_input with queued follow_up")
+
+      local ovr_res, ovr_err = thread.send(th.id, "override-fail")
+      assert(ovr_res == nil and tostring(ovr_err):find("override prompt failed", 1, true))
+      assert(
+        #th.queue.follow_up == 0,
+        "cleared override item must roll back when start_prompt fails"
+      )
+      assert(th.composer_draft:find("queued-before-fail", 1, true) ~= nil)
+      assert(vim.deep_equal(rolled_ids, { "C-OvrFail" }))
+    end)
+  end
+)
+
+test(
+  "steer resync synchronous rejection preserves draft and emits rejected without rollback",
+  function()
+    helpers.with_workspace({
+      prefix = "th-steer-resync-reject",
+      reply_rules = {
+        command_faults = {
+          steer = {
+            { action = "reject", error = "steer denied" },
+          },
+        },
+      },
+    }, function(ctx)
+      local thread = require("pide.thread")
+      local th = assert(thread.create({ ws_id = ctx.ws.id, title = "SteerResyncReject" }))
+
+      local rolled_ids = {}
+      local steer_outcomes = {}
+      local rejected_events = {}
+      thread.on_comment_rollback(function(_, dispatches)
+        for _, d in ipairs(dispatches) do
+          table.insert(rolled_ids, d.id)
+        end
+      end)
+      thread.on_delivery_outcome(function(_, ev)
+        if ev.lane == "steering" then
+          table.insert(steer_outcomes, ev.outcome)
+        end
+      end)
+      thread.on_event(function(ev)
+        if ev.thread_id == th.id and ev.type == "prompt_rejected" and ev.lane == "steering" then
+          table.insert(rejected_events, ev)
+        end
+      end)
+
+      assert(thread.send(th.id, "HOLD:resync-rej"))
+      assert(thread.enqueue_system(th.id, {
+        kind = "notice",
+        text = "sys-fold",
+        source = { domain = "thread", thread_id = th.id },
+        dedupe_key = "sys-resync-rej",
+      }))
+      assert(thread.send(th.id, { text = "fu-with-sys" }))
+      assert(#th.queue.follow_up == 1 and th.queue.follow_up[1].folded_system_ids ~= nil)
+
+      th.composer_draft = "keep-editable"
+      local s_res, s_err = thread.send(th.id, {
+        text = "steer-will-reject",
+        comment_ids = { "C-SteerRej" },
+        comment_dispatches = { { id = "C-SteerRej", mode = "initial", prev_text = "" } },
+      }, { steer = true })
+
+      assert(s_res == nil and tostring(s_err):find("steer denied", 1, true))
+      assert(th.composer_draft == "keep-editable")
+      assert(#rolled_ids == 0, "synchronously rejected steer must not trigger comment rollback")
+      assert(vim.deep_equal(steer_outcomes, { "rejected" }))
+      assert(#rejected_events == 1)
+      assert(#th.queue.steering == 0 and #th.queue.follow_up == 1)
+      assert(thread.abort(th.id))
+    end)
+  end
+)
+
+test("steer resync acceptance emits prompt_accepted and accepted delivery outcome", function()
+  helpers.with_workspace({ prefix = "th-steer-resync-accept" }, function(ctx)
+    local thread = require("pide.thread")
+    local th = assert(thread.create({ ws_id = ctx.ws.id, title = "SteerResyncAccept" }))
+
+    local steer_outcomes = {}
+    local accepted_events = {}
+    thread.on_delivery_outcome(function(_, ev)
+      if ev.lane == "steering" then
+        table.insert(steer_outcomes, ev.outcome)
+      end
+    end)
+    thread.on_event(function(ev)
+      if ev.thread_id == th.id and ev.type == "prompt_accepted" and ev.lane == "steering" then
+        table.insert(accepted_events, ev)
+      end
+    end)
+
+    assert(thread.send(th.id, "HOLD:resync-acc"))
+    assert(thread.enqueue_system(th.id, {
+      kind = "notice",
+      text = "sys-fold-acc",
+      source = { domain = "thread", thread_id = th.id },
+      dedupe_key = "sys-resync-acc",
+    }))
+    assert(thread.send(th.id, { text = "fu-with-sys" }))
+
+    local s_res = assert(thread.send(th.id, { text = "steer-accepted" }, { steer = true }))
+    assert(s_res.accepted == true and s_res.status == "queued")
+    assert(vim.deep_equal(steer_outcomes, { "accepted" }))
+    assert(#accepted_events == 1 and accepted_events[1].delivery_id == s_res.delivery_id)
+    assert(thread.abort(th.id))
+  end)
+end)
 
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)

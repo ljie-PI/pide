@@ -455,6 +455,11 @@ function M.route_nudge(th, plan, opts, send_fn)
   local sent, send_err = send_fn({
     text = prompt,
     dedupe_key = opts.dedupe_key,
+    metadata = {
+      kind = "plan_nudge",
+      item_id = item.id,
+      plan_revision = plan.revision,
+    },
   }, { mode = mode })
   if not sent then
     return nil, send_err

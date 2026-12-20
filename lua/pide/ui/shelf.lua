@@ -94,26 +94,45 @@ local function format_queue_item_line(label, item)
   local preview = (item.text or ""):gsub("\n", " ")
   local att_n = #(item.attachments or {})
   local att_tag = att_n > 0 and string.format("[%d img] ", att_n) or ""
-  return string.format(" [%s] %s%s", label, att_tag, preview)
+  local status_tag = ""
+  if item.historical == true and not vim.startswith(label, "history/") then
+    status_tag = "[history] "
+  elseif item.phase == "unknown" then
+    local reason = util.non_empty(item.unknown_reason) or "unconfirmed"
+    status_tag = string.format("[unknown: %s] ", reason)
+  end
+  return string.format(" [%s] %s%s%s", label, status_tag, att_tag, preview)
 end
 
 local function render_queue(st)
   local th = tabline.resolve_active_thread()
   st.thread_id = th and th.id or nil
   local header = th and ("Queue · " .. th.title) or "Queue · (no active thread)"
-  local lines = { header .. "  (r withdraw · <Tab> background · q close)", string.rep("─", 64) }
+  local lines = { header .. "  (r withdraw · <Tab> background · q close)" }
+  if th then
+    local modes = thread.queue_modes(th.id)
+    table.insert(
+      lines,
+      string.format("Modes: steer=%s · follow-up=%s", modes.steering, modes.follow_up)
+    )
+  end
+  table.insert(lines, string.rep("─", 64))
   local rows = {}
 
   if th then
     for _, item in ipairs(th.queue.steering or {}) do
-      local row_nr = #lines + 1
-      table.insert(lines, format_queue_item_line("steer", item))
-      rows[row_nr] = { lane = "steering", id = item.id, text = item.text }
+      if item.historical ~= true then
+        local row_nr = #lines + 1
+        table.insert(lines, format_queue_item_line("steer", item))
+        rows[row_nr] = { lane = "steering", id = item.id, text = item.text }
+      end
     end
     for _, item in ipairs(th.queue.follow_up or {}) do
-      local row_nr = #lines + 1
-      table.insert(lines, format_queue_item_line("follow-up", item))
-      rows[row_nr] = { lane = "follow_up", id = item.id, text = item.text }
+      if item.historical ~= true then
+        local row_nr = #lines + 1
+        table.insert(lines, format_queue_item_line("follow-up", item))
+        rows[row_nr] = { lane = "follow_up", id = item.id, text = item.text }
+      end
     end
     local hist = thread.historical_queue(th.id)
     if #hist > 0 then
@@ -397,8 +416,29 @@ local function bind_page_keys(tab, page, buf)
         end
         local rolled, err = thread.withdraw_queue_item(cur.thread_id, target.lane, target.id)
         if not rolled then
-          util.notify("Withdraw failed: " .. tostring(err), vim.log.levels.WARN)
+          local msg = tostring(err)
+          if msg:find("already consumed", 1, true) then
+            util.notify("Queued prompt was already consumed", vim.log.levels.INFO)
+          else
+            util.notify("Withdraw failed: " .. msg, vim.log.levels.WARN)
+          end
+          render_shelf(cur)
+          views.refresh_winbars()
           return
+        end
+        if rolled.reconciliation then
+          local failed_n = #(rolled.reconciliation.failed or {})
+          local unknown_n = #(rolled.reconciliation.unknown or {})
+          if failed_n > 0 or unknown_n > 0 then
+            util.notify(
+              string.format(
+                "Withdrew item, but replay had %d failed and %d unknown item(s)",
+                failed_n,
+                unknown_n
+              ),
+              vim.log.levels.WARN
+            )
+          end
         end
         buffers.sync_composer_from_thread(cur.thread_id)
         render_shelf(cur)
@@ -572,6 +612,7 @@ local function ensure_hooks()
           and (
             ev.type == "status_changed"
             or ev.type == "queue_changed"
+            or ev.type == "queue_modes_changed"
             or ev.type == "thread_created"
           )
         then

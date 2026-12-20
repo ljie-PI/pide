@@ -67,7 +67,7 @@ test("emitter emit iterates a listener snapshot taken before dispatch", function
   assert(#log == 4 and log[3] == "second" and log[4] == "late")
 end)
 
-test("emitter emit pcall-wraps each listener so one error cannot stop the rest", function()
+test("emitter emit pcall-wraps each listener and returns listener errors", function()
   local em = util.new_emitter()
   local got = {}
   em.on(function()
@@ -76,8 +76,17 @@ test("emitter emit pcall-wraps each listener so one error cannot stop the rest",
   em.on(function(v)
     table.insert(got, v)
   end)
-  assert(pcall(em.emit, "x"), "emit must not propagate listener errors")
+  local ok, errs = pcall(em.emit, "x")
+  assert(ok, "emit must not propagate listener errors")
+  assert(type(errs) == "table" and #errs == 1 and errs[1]:find("listener exploded", 1, true))
   assert(#got == 1 and got[1] == "x")
+
+  em.clear()
+  em.on(function(v)
+    table.insert(got, v)
+  end)
+  assert(em.emit("y") == nil, "emit must return nil when no listener fails")
+  assert(#got == 2 and got[2] == "y")
 end)
 
 test("emitter clear drops all listeners and the registry stays usable", function()

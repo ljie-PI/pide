@@ -215,6 +215,22 @@ local function normalize_restored_dispatch(
   return d
 end
 
+local function clone_pending_reconcile(items)
+  if type(items) ~= "table" or #items == 0 then
+    return nil
+  end
+  local out = {}
+  for _, rec in ipairs(items) do
+    if type(rec) == "table" then
+      local copy = vim.deepcopy(rec)
+      copy.persist_error = nil_if_json_null(copy.persist_error)
+      copy.listener_errors = nil_if_json_null(copy.listener_errors)
+      table.insert(out, copy)
+    end
+  end
+  return #out > 0 and out or nil
+end
+
 local function normalize_historical_item(item, default_lane, opts)
   local restored = type(opts) == "table" and opts.restored == true
   local ws = type(opts) == "table" and opts.ws or nil
@@ -436,6 +452,7 @@ function M.build_thread(ws, spec, opts)
     },
     historical_queue = historical_queue,
     last_queue_seq = is_positive_int(spec.last_queue_seq) and spec.last_queue_seq or nil,
+    pending_reconcile = clone_pending_reconcile(spec.pending_reconcile),
     composer_draft = spec.composer_draft or "",
     composer_refs = spec.composer_refs and vim.deepcopy(spec.composer_refs) or {},
     draft_attachments = thread_attachments.clone_metadata_list(spec.draft_attachments),
@@ -505,6 +522,7 @@ function M.serialize(th)
     },
     historical_queue = #hist > 0 and hist or nil,
     last_queue_seq = is_positive_int(th.last_queue_seq) and th.last_queue_seq or nil,
+    pending_reconcile = clone_pending_reconcile(th.pending_reconcile),
     composer_draft = th.composer_draft,
     composer_refs = th.composer_refs,
     draft_attachments = thread_attachments.clone_metadata_list(th.draft_attachments),
