@@ -9,6 +9,7 @@ local M = {}
 ---@class PideMenuContext
 ---@field thread_id? string
 ---@field thread? table
+---@field ws_id? string
 
 ---@class PideMenuItemSpec
 ---@field id string
@@ -224,12 +225,14 @@ function M.workspace_attach(path)
 end
 
 ---@param new_name? string
+---@param opts? { ws_id?: string }
 ---@return table|nil, string|nil
-function M.workspace_rename(new_name)
-  local ws = workspace.current()
+function M.workspace_rename(new_name, opts)
+  opts = type(opts) == "table" and opts or {}
+  local ws, ws_err = workspace.resolve(opts.ws_id, { writable = true })
   if not ws then
-    util.notify("No active workspace", vim.log.levels.WARN)
-    return nil, "no active workspace"
+    util.notify("Rename workspace failed: " .. tostring(ws_err), vim.log.levels.WARN)
+    return nil, ws_err
   end
   local trimmed = type(new_name) == "string" and vim.trim(new_name) or ""
   if trimmed ~= "" then
@@ -241,25 +244,26 @@ function M.workspace_rename(new_name)
     util.notify("Renamed workspace to: " .. renamed.name, vim.log.levels.INFO)
     return renamed, nil
   end
+  local target_ws_id = ws.id
   return ui.floats.open_input({
     relative = "editor",
     title = "Rename Workspace",
     initial = ws.name,
     on_submit = function(text)
-      M.workspace_rename(text)
+      M.workspace_rename(text, { ws_id = target_ws_id })
     end,
   }),
     nil
 end
 
----@param opts? { force?: boolean }
+---@param opts? { force?: boolean, ws_id?: string }
 ---@return table|nil, string|nil
 function M.workspace_archive(opts)
   opts = opts or {}
-  local ws = workspace.current()
+  local ws, ws_err = workspace.resolve(opts.ws_id, { writable = true })
   if not ws then
-    util.notify("No active workspace", vim.log.levels.WARN)
-    return nil, "no active workspace"
+    util.notify("Archive workspace failed: " .. tostring(ws_err), vim.log.levels.WARN)
+    return nil, ws_err
   end
   local preview, prev_err = workspace.preview_archive(ws.id)
   if not preview then
@@ -275,13 +279,14 @@ function M.workspace_archive(opts)
       ),
       vim.log.levels.WARN
     )
+    local target_ws_id = ws.id
     return ui.floats.open_picker({
       title = "Archive Workspace · Active Tasks",
       footer = "j/k move · Enter confirm · Esc cancel",
       items = build_archive_confirm_items(preview),
       on_select = function(item)
         if item.action == "force" then
-          M.workspace_archive({ force = true })
+          M.workspace_archive({ force = true, ws_id = target_ws_id })
         end
       end,
     }),
@@ -354,11 +359,20 @@ end
 ---@return table|nil, string|nil
 function M.worktree_handoff(branch, opts)
   opts = opts or {}
-  local th = (util.non_empty(opts.source_thread_id) and thread.get(opts.source_thread_id))
-    or ui.resolve_active_thread({ thread_id = opts.thread_id })
-  if not th then
-    util.notify("No active Thread for worktree handoff", vim.log.levels.WARN)
-    return nil, "no active thread"
+  local th
+  if opts.source_thread_id ~= nil then
+    th = util.non_empty(opts.source_thread_id) and thread.get(opts.source_thread_id) or nil
+    if not th then
+      local msg = "source thread not found: " .. tostring(opts.source_thread_id)
+      util.notify("Worktree handoff failed: " .. msg, vim.log.levels.WARN)
+      return nil, msg
+    end
+  else
+    th = ui.resolve_active_thread({ thread_id = opts.thread_id })
+    if not th then
+      util.notify("No active Thread for worktree handoff", vim.log.levels.WARN)
+      return nil, "no active thread"
+    end
   end
 
   local trimmed = type(branch) == "string" and vim.trim(branch) or ""
@@ -386,12 +400,13 @@ function M.worktree_handoff(branch, opts)
 
   local slug = (th.title or th.id):lower():gsub("[^a-z0-9]+", "-"):gsub("^%-+", ""):gsub("%-+$", "")
   local initial_branch = "pide/" .. (slug ~= "" and slug or "handoff")
+  local pinned_opts = vim.tbl_extend("force", opts, { source_thread_id = th.id })
   return ui.floats.open_input({
     relative = "editor",
     title = "Handoff Thread to Managed Worktree (branch)",
     initial = initial_branch,
     on_submit = function(text)
-      M.worktree_handoff(text, opts)
+      M.worktree_handoff(text, pinned_opts)
     end,
   }),
     nil
@@ -549,8 +564,8 @@ local function register_default_items()
       label = "Rename Workspace",
       group = "workspace",
       order = 20,
-      handler = function()
-        M.workspace_rename()
+      handler = function(ctx)
+        M.workspace_rename(nil, { ws_id = ctx.ws_id })
       end,
     },
     {
@@ -558,8 +573,8 @@ local function register_default_items()
       label = "Archive Workspace",
       group = "workspace",
       order = 30,
-      handler = function()
-        M.workspace_archive()
+      handler = function(ctx)
+        M.workspace_archive({ ws_id = ctx.ws_id })
       end,
     },
     {
@@ -585,8 +600,8 @@ local function register_default_items()
       label = "Create PR",
       group = "pr",
       order = 10,
-      handler = function()
-        require("pide.pr").create()
+      handler = function(ctx)
+        require("pide.pr").create(ctx.ws_id)
       end,
     },
   }
@@ -653,7 +668,8 @@ end
 function M.open_more_menu(thread_id)
   local th = ui.resolve_active_thread({ thread_id = thread_id })
   local tid = th and th.id or nil
-  local ctx = { thread_id = tid, thread = th }
+  local ws_id = (th and th.ws_id) or (workspace.current() and workspace.current().id) or nil
+  local ctx = { thread_id = tid, thread = th, ws_id = ws_id }
   local resolved = resolve_items(ctx)
   local picker_items = {}
   for _, item in ipairs(resolved) do

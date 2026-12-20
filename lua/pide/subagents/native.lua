@@ -852,6 +852,11 @@ function M.prepare(task_package, opts, ctx)
     return nil, nil, "read_only"
   end
 
+  local ok_idx, idx_err = runs.check_source_index_writable(source_ws_check)
+  if not ok_idx then
+    return nil, nil, idx_err
+  end
+
   local exec_ws, resolution, ws_err = workspace_select.resolve(task_package, opts)
   if not exec_ws then
     return nil, nil, ws_err

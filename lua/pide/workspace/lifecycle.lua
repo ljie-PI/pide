@@ -31,24 +31,49 @@ function M.is_read_only(ws)
     or ws.store.closed == true
 end
 
+local META_KEYS = {
+  "kind",
+  "name",
+  "branch",
+  "base_ref",
+  "base_name",
+  "initial_prompt",
+  "archived",
+  "archived_at",
+}
+
 ---@param ws table
+---@param fields? string[]
 ---@return boolean, string|nil
-function M.persist_meta(ws)
+function M.persist_meta(ws, fields)
   if M.is_read_only(ws) then
     return false, "read_only"
   end
-  local existing = ws.store:read_json(M.WORKSPACE_META_PATH, {})
-  if type(existing) ~= "table" then
-    existing = {}
+  local existing, read_err, status = ws.store:read_json(M.WORKSPACE_META_PATH, nil)
+  if read_err then
+    return false, read_err
   end
-  existing.kind = ws.kind
-  existing.name = ws.name
-  existing.branch = ws.branch
-  existing.base_ref = ws.base_ref
-  existing.base_name = ws.base_name
-  existing.initial_prompt = ws.initial_prompt
-  existing.archived = ws.archived == true
-  existing.archived_at = ws.archived_at
+  local all = {
+    kind = ws.kind,
+    name = ws.name,
+    branch = ws.branch,
+    base_ref = ws.base_ref,
+    base_name = ws.base_name,
+    initial_prompt = ws.initial_prompt,
+    archived = ws.archived == true,
+    archived_at = ws.archived_at,
+  }
+  if status == "missing" then
+    return ws.store:write_json(M.WORKSPACE_META_PATH, all)
+  end
+  if not util.is_json_object(existing) then
+    return false,
+      string.format("corrupt metadata in %s: expected JSON object", M.WORKSPACE_META_PATH)
+  end
+  local keys = type(fields) == "table" and fields or META_KEYS
+  for _, key in ipairs(keys) do
+    existing[key] = all[key]
+  end
   return ws.store:write_json(M.WORKSPACE_META_PATH, existing)
 end
 
@@ -263,7 +288,7 @@ function M.rename(ws, new_name, emit)
 
   local old_name = ws.name
   ws.name = trimmed
-  local ok, write_err = M.persist_meta(ws)
+  local ok, write_err = M.persist_meta(ws, { "name" })
   if not ok then
     ws.name = old_name
     return nil, write_err
@@ -301,14 +326,18 @@ function M.archive(ws, opts, preview, hide_tab, emit)
     return nil, msg, preview
   end
 
+  local prev_archived = ws.archived
+  local prev_archived_at = ws.archived_at
+  local prev_active = ws.active
   ws.archived = true
   ws.archived_at = os.time()
   ws.active = false
 
-  local ok, write_err = M.persist_meta(ws)
+  local ok, write_err = M.persist_meta(ws, { "archived", "archived_at" })
   if not ok then
-    ws.archived = false
-    ws.archived_at = nil
+    ws.archived = prev_archived
+    ws.archived_at = prev_archived_at
+    ws.active = prev_active
     return nil, write_err, preview
   end
 
@@ -331,11 +360,14 @@ function M.restore_archived(ws, emit)
     return nil, "read_only"
   end
 
+  local prev_archived = ws.archived
+  local prev_archived_at = ws.archived_at
   ws.archived = false
   ws.archived_at = nil
-  local ok, write_err = M.persist_meta(ws)
+  local ok, write_err = M.persist_meta(ws, { "archived", "archived_at" })
   if not ok then
-    ws.archived = true
+    ws.archived = prev_archived
+    ws.archived_at = prev_archived_at
     return nil, write_err
   end
 

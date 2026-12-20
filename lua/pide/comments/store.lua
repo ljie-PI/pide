@@ -5,11 +5,57 @@ local workspace = require("pide.workspace")
 local M = {}
 
 local COMMENTS_FILE = "comments.json"
+local SCHEMA_VERSION = 1
 local VALID_SOURCE_TYPES = { file = true, diff = true, plan = true }
 local VALID_SIDES = { modified = true, base = true }
 local VALID_ANCHORS = { anchored = true, moved = true, outdated = true }
 local VALID_PERSISTED = { draft = true, sent = true, dismissed = true }
 local VALID_ROLES = { user = true, agent = true }
+
+local index_guard = workspace.new_index_guard(COMMENTS_FILE)
+
+local function is_positive_int(v)
+  return type(v) == "number" and v >= 1 and math.floor(v) == v and v ~= math.huge
+end
+
+local function validate_comments_payload(data)
+  if not util.is_json_object(data) then
+    return false, "corrupt comments.json: root must be a JSON object"
+  end
+  if data.version ~= nil and data.version ~= SCHEMA_VERSION then
+    return false, "unsupported comments.json version: " .. tostring(data.version)
+  end
+  if data.next_seq ~= nil and not is_positive_int(data.next_seq) then
+    return false, "corrupt comments.json: next_seq must be a positive integer"
+  end
+  if type(data.comments) ~= "table" or not vim.islist(data.comments) then
+    return false, "corrupt comments.json: comments must be an array"
+  end
+  local seen = {}
+  for i, item in ipairs(data.comments) do
+    if not util.is_json_object(item) then
+      return false, string.format("corrupt comments.json: comments[%d] must be a JSON object", i)
+    end
+    if type(item.id) ~= "string" or vim.trim(item.id) == "" then
+      return false, string.format("corrupt comments.json: comments[%d] missing valid id", i)
+    end
+    if seen[item.id] then
+      return false, string.format("corrupt comments.json: duplicate comment id %q", item.id)
+    end
+    seen[item.id] = true
+    if item.file ~= nil and type(item.file) ~= "string" then
+      return false, string.format("corrupt comments.json: comments[%d].file must be a string", i)
+    end
+  end
+  return true, nil
+end
+
+---@param ws_or_id table|string|nil
+---@return "unloaded"|"empty"|"loaded"|"corrupt", string|nil
+function M.index_state(ws_or_id)
+  local ws = type(ws_or_id) == "string" and workspace.get(ws_or_id) or ws_or_id
+  return index_guard.index_state(ws)
+end
 
 local function nil_if_json_null(v)
   if v == nil or v == vim.NIL then
@@ -345,7 +391,28 @@ function M.load_workspace(ws)
   if not ws or not ws.store then
     return nil, "invalid workspace"
   end
-  return ws.store:read_json(COMMENTS_FILE, { version = 1, next_seq = 1, comments = {} })
+  local data, read_err, status = ws.store:read_json(COMMENTS_FILE, nil)
+  if read_err then
+    index_guard.mark_corrupt(ws.store, read_err)
+    return nil, read_err
+  end
+  if status == "missing" then
+    index_guard.mark_loaded(ws.store, false)
+    return { version = SCHEMA_VERSION, next_seq = 1, comments = {} }, nil
+  end
+  local ok_valid, valid_err = validate_comments_payload(data)
+  if not ok_valid then
+    index_guard.mark_corrupt(ws.store, valid_err)
+    return nil, valid_err
+  end
+  index_guard.mark_loaded(ws.store, #data.comments > 0)
+  return data, nil
+end
+
+---@param ws table
+---@param on_before_close fun(ws_id: string)
+function M.wire_close_hook(ws, on_before_close)
+  index_guard.wire_close_hook(ws, on_before_close)
 end
 
 ---@param ws table
@@ -357,16 +424,29 @@ function M.save_workspace(ws, next_seq, comment_list, opts)
   if workspace.is_read_only(ws) then
     return false, "read_only"
   end
+  local ok_idx, idx_err = index_guard.check_writable(ws)
+  if not ok_idx then
+    return false, idx_err
+  end
   local serialized = {}
   for _, c in ipairs(comment_list) do
     table.insert(serialized, M.serialize(c))
   end
   local sync = not opts or opts.sync ~= false
-  return ws.store:write_json(COMMENTS_FILE, {
-    version = 1,
+  local ok_write, write_err = ws.store:write_json(COMMENTS_FILE, {
+    version = SCHEMA_VERSION,
     next_seq = next_seq,
     comments = serialized,
   }, { sync = sync })
+  if not ok_write then
+    return false, write_err
+  end
+  index_guard.mark_loaded(ws.store, #serialized > 0)
+  return true, nil
+end
+
+function M.reset()
+  index_guard.reset()
 end
 
 return M

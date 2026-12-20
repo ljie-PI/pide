@@ -1,5 +1,4 @@
 --- Explicit Thread Fork (current and historical nodes) via offline JSONL session truncation.
-local thread_store = require("pide.thread.store")
 local transcript = require("pide.thread.transcript")
 local util = require("pide.util")
 local workspace = require("pide.workspace")
@@ -663,30 +662,24 @@ function M.execute(source, opts, hooks)
   if type(source) ~= "table" then
     return nil, "unknown thread"
   end
-  local source_ws = workspace.get(source.ws_id)
+  local source_ws, source_err = workspace.resolve(source.ws_id, { allow_archived = true })
   if not source_ws then
-    return nil, "unknown workspace: " .. tostring(source.ws_id)
+    return nil, source_err
   end
 
-  local target_ws = source_ws
+  local target_id = source_ws.id
   if opts.target_ws_id ~= nil then
-    if not is_non_empty_string(opts.target_ws_id) then
-      return nil, "unknown target workspace: " .. tostring(opts.target_ws_id)
-    end
-    target_ws = workspace.get(opts.target_ws_id)
-    if not target_ws then
-      return nil, "unknown target workspace: " .. tostring(opts.target_ws_id)
-    end
+    target_id = opts.target_ws_id
+  end
+  local target_ws, target_err = workspace.resolve(target_id, { writable = true })
+  if not target_ws then
+    return nil, target_err
+  end
+  if target_ws.id ~= source_ws.id then
     local source_pid = source_ws.project_id or source.project_id
-    if
-      target_ws.id ~= source_ws.id
-      and (not is_non_empty_string(source_pid) or target_ws.project_id ~= source_pid)
-    then
+    if not is_non_empty_string(source_pid) or target_ws.project_id ~= source_pid then
       return nil, "Cross-project Fork is not supported"
     end
-  end
-  if thread_store.is_workspace_read_only(target_ws.id) then
-    return nil, "read_only"
   end
 
   local requested_entry_id = opts.entry_id
@@ -736,9 +729,15 @@ function M.execute(source, opts, hooks)
       leaf_entry_id = truncated.leaf_id or effective_fork_entry_id,
     })
 
-    local child = hooks.register_thread(target_ws, spec, function(th, rt)
+    local child, reg_err = hooks.register_thread(target_ws, spec, function(th, rt)
       transcript.apply_entries(th, rt.seen_entries, truncated.entries, truncated.leaf_id)
     end)
+    if not child then
+      if truncated.session_file then
+        pcall(vim.uv.fs_unlink, truncated.session_file)
+      end
+      return nil, reg_err
+    end
     return child, nil
   end
 
@@ -770,7 +769,7 @@ function M.execute(source, opts, hooks)
   local spec = build_child_spec(source, opts, fork_entry_id, {
     messages = child_messages,
   })
-  return hooks.register_thread(target_ws, spec), nil
+  return hooks.register_thread(target_ws, spec)
 end
 
 return M

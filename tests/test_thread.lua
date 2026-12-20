@@ -2090,6 +2090,181 @@ test(
   end
 )
 
+test(
+  "thread.create rejects explicit unknown ws_id without falling back to active workspace",
+  function()
+    with_workspace("th-unknown-ws", function(ws, repo)
+      local thread = require("pide.thread")
+      local bad, err = thread.create({ ws_id = "ws-does-not-exist", title = "WrongWS" })
+      assert(bad == nil and type(err) == "string" and err:find("not found", 1, true))
+      assert(#thread.list(ws.id) == 0)
+      assert(vim.fn.filereadable(repo .. "/.pide/threads.json") == 0)
+    end)
+  end
+)
+
+test("unloaded threads.json blocks writes until restore_workspace succeeds", function()
+  with_workspace("th-unloaded-guard", function(ws, repo, _, _, ctx)
+    local pide = require("pide")
+    local thread = require("pide.thread")
+    local workspace = require("pide.workspace")
+
+    assert(thread.index_state(ws.id) == "unloaded")
+    local t1 = assert(thread.create({ ws_id = ws.id, title = "PersistedOne" }))
+    assert(thread.index_state(ws.id) == "loaded")
+    local saved_raw = helpers.read_file(repo .. "/.pide/threads.json")
+    assert(saved_raw and saved_raw:find("PersistedOne", 1, true))
+
+    pide.reset_all()
+    pide.setup({ agent = { command = ctx.cmd } })
+    local ws2 = assert(workspace.open_default(repo, { silent = true }))
+    assert(thread.index_state(ws2.id) == "unloaded")
+    local blocked, block_err = thread.create({ ws_id = ws2.id, title = "ClobberAttempt" })
+    assert(blocked == nil and type(block_err) == "string" and block_err:find("unloaded", 1, true))
+    assert(#thread.list(ws2.id) == 0)
+    assert(helpers.read_file(repo .. "/.pide/threads.json") == saved_raw)
+
+    local restored, rest_err = thread.restore_workspace(ws2)
+    assert(rest_err == nil and #restored == 1 and restored[1].id == t1.id)
+    assert(thread.index_state(ws2.id) == "loaded")
+    local t2 = assert(thread.create({ ws_id = ws2.id, title = "PersistedTwo" }))
+    assert(#thread.list(ws2.id) == 2 and t2.title == "PersistedTwo")
+  end)
+end)
+
+test("corrupt threads.json blocks writes and preserves disk payload", function()
+  with_workspace("th-corrupt-guard", function(_, repo, _, _, ctx)
+    local pide = require("pide")
+    local thread = require("pide.thread")
+    local workspace = require("pide.workspace")
+
+    for _, bad_payload in ipairs({
+      "{not-json",
+      vim.json.encode({ version = 99, threads = {} }),
+      vim.json.encode({ threads = { { id = "dup" }, { id = "dup" } } }),
+    }) do
+      pide.reset_all()
+      pide.setup({ agent = { command = ctx.cmd } })
+      vim.fn.mkdir(repo .. "/.pide", "p")
+      vim.fn.writefile({ bad_payload }, repo .. "/.pide/threads.json")
+      local corrupt_raw = helpers.read_file(repo .. "/.pide/threads.json")
+      local ws_bad = assert(workspace.open_default(repo, { silent = true }))
+      local bad_res, bad_err = thread.restore_workspace(ws_bad)
+      assert(#bad_res == 0 and type(bad_err) == "string")
+      assert(thread.index_state(ws_bad.id) == "corrupt")
+
+      local c_th, c_err = thread.create({ ws_id = ws_bad.id, title = "BlockedByCorrupt" })
+      assert(c_th == nil and type(c_err) == "string")
+      assert(helpers.read_file(repo .. "/.pide/threads.json") == corrupt_raw)
+    end
+  end)
+end)
+
+test("reset_all flushes pending debounced thread draft and preserves threads.json", function()
+  with_workspace("th-reset-flush", function(ws, repo)
+    local pide = require("pide")
+    local thread = require("pide.thread")
+
+    local th = assert(thread.create({ ws_id = ws.id, title = "DraftSurvivor" }))
+    assert(thread.update_draft(th.id, "pending draft before reset"))
+
+    pide.reset_all()
+    pide.reset_all()
+    vim.wait(100)
+
+    local after_reset = assert(vim.json.decode(helpers.read_file(repo .. "/.pide/threads.json")))
+    assert(#after_reset.threads == 1 and after_reset.threads[1].id == th.id)
+    assert(after_reset.threads[1].composer_draft == "pending draft before reset")
+  end)
+end)
+
+test("async debounced thread save failure notifies owning workspace and preserves disk", function()
+  with_workspace("th-async-fail", function(ws, repo)
+    local thread = require("pide.thread")
+
+    local th = assert(thread.create({ ws_id = ws.id, title = "AsyncGuard" }))
+    local disk_before = helpers.read_file(repo .. "/.pide/threads.json")
+
+    local orig_write = ws.store.write_json
+    ws.store.write_json = function()
+      return false, "simulated async disk full"
+    end
+    local warnings = {}
+    local orig_notify = vim.notify
+    vim.notify = function(msg, level)
+      table.insert(warnings, { msg = msg, level = level })
+    end
+    local failed_events = {}
+    local unsub = thread.on_event(function(ev)
+      if ev.type == "persist_failed" then
+        table.insert(failed_events, ev)
+      end
+    end)
+
+    assert(thread.update_draft(th.id, "unsaved in-memory draft"))
+    assert(vim.wait(1000, function()
+      return #failed_events >= 1
+    end))
+    unsub()
+    vim.notify = orig_notify
+    ws.store.write_json = orig_write
+
+    assert(th.composer_draft == "unsaved in-memory draft")
+    assert(helpers.read_file(repo .. "/.pide/threads.json") == disk_before)
+    assert(failed_events[1].ws_id == ws.id)
+    assert(#warnings >= 1 and warnings[1].msg:find(ws.id, 1, true))
+  end)
+end)
+
+test("update_draft restores composer_draft when synchronous debounced save fails", function()
+  with_workspace("th-draft-sync-fail", function(ws)
+    local thread = require("pide.thread")
+    local th = assert(thread.create({ ws_id = ws.id, title = "DraftRollback" }))
+    assert(thread.update_draft(th.id, "initial draft"))
+    ws.store:flush()
+
+    local orig_debounced = ws.store.write_json_debounced
+    ws.store.write_json_debounced = function()
+      return false, "simulated sync debounced error"
+    end
+    local ok, err = thread.update_draft(th.id, "rejected draft")
+    ws.store.write_json_debounced = orig_debounced
+
+    assert(ok == false and err == "simulated sync debounced error")
+    assert(th.composer_draft == "initial draft")
+  end)
+end)
+
+test(
+  "VimLeavePre on normal :qa flushes pending debounced thread draft and releases lock",
+  function()
+    with_workspace("th-qa-flush", function(_, repo, _, _, ctx)
+      local pide = require("pide")
+      pide.reset_all()
+
+      helpers.run_child_nvim(string.format(
+        [[
+      local pide = require("pide")
+      local workspace = require("pide.workspace")
+      local thread = require("pide.thread")
+      pide.setup({ agent = { command = %s } })
+      local w = assert(workspace.open_default(%q, { silent = true }))
+      local th = assert(thread.create({ ws_id = w.id, title = "ExitDraft" }))
+      assert(thread.update_draft(th.id, "saved on qa exit"))
+      vim.cmd.qall()
+      ]],
+        vim.inspect(ctx.cmd),
+        repo
+      ))
+
+      assert(vim.fn.filereadable(repo .. "/.pide/lock") == 0, "lock must be released on :qa")
+      local disk = assert(vim.json.decode(helpers.read_file(repo .. "/.pide/threads.json")))
+      assert(#disk.threads == 1 and disk.threads[1].title == "ExitDraft")
+      assert(disk.threads[1].composer_draft == "saved on qa exit")
+    end)
+  end
+)
+
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)
   if not ok then

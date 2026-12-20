@@ -12,6 +12,8 @@ local RUNS_FILE = "runs.json"
 local RUNS_INDEX_FILE = "runs-index.json"
 local SCHEMA_VERSION = 1
 
+M.RUNS_INDEX_FILE = RUNS_INDEX_FILE
+
 local index_cache = {}
 
 local function nil_if_json_null(v)
@@ -36,6 +38,14 @@ local function normalize_opt_path(path)
     return nil
   end
   return util.normalize_path(trimmed)
+end
+
+local function root_key(path)
+  local norm = normalize_opt_path(path)
+  if not norm then
+    return nil
+  end
+  return util.is_windows() and norm:lower() or norm
 end
 
 local function find_workspace_by_root(root)
@@ -377,36 +387,86 @@ function M.stop_detached(run, opts)
   return true, nil
 end
 
+local function encode_runs_map(runs_map)
+  return next(runs_map) ~= nil and vim.deepcopy(runs_map) or vim.empty_dict()
+end
+
+local function decode_runs_map(data, status, filename)
+  if status == "missing" then
+    return {}, nil
+  end
+  if not util.is_json_object(data) then
+    return nil, string.format("corrupt %s: root must be a JSON object", filename)
+  end
+  if data.version ~= nil and data.version ~= SCHEMA_VERSION then
+    return nil, string.format("unsupported %s version: %s", filename, tostring(data.version))
+  end
+  if not util.is_json_map(data.runs) then
+    return nil, string.format("corrupt %s: runs must be a JSON object", filename)
+  end
+  local runs_map = {}
+  for id, entry in pairs(data.runs) do
+    if type(id) ~= "string" or vim.trim(id) == "" then
+      return nil, string.format("corrupt %s: run key must be a non-empty string", filename)
+    end
+    if not util.is_json_object(entry) then
+      return nil, string.format("corrupt %s: runs[%q] must be a JSON object", filename, id)
+    end
+    runs_map[id] = entry
+  end
+  return runs_map, nil
+end
+
 local function load_source_index_cache(source_ws)
   local cached = index_cache[source_ws.id]
   if cached then
-    return cached
+    return cached, nil
   end
-  local saved = source_ws.store:read_json(RUNS_INDEX_FILE, nil)
-  local runs_map = {}
-  if type(saved) == "table" and type(saved.runs) == "table" then
-    for id, entry in pairs(saved.runs) do
-      if type(id) == "string" and type(entry) == "table" then
-        runs_map[id] = entry
-      end
-    end
+  local saved, read_err, status = source_ws.store:read_json(RUNS_INDEX_FILE, nil)
+  if read_err then
+    return nil, read_err
+  end
+  local runs_map, dec_err = decode_runs_map(saved, status, RUNS_INDEX_FILE)
+  if not runs_map then
+    return nil, dec_err
   end
   index_cache[source_ws.id] = runs_map
-  return runs_map
+  return runs_map, nil
+end
+
+---@param source_ws table|nil
+---@return boolean, string|nil
+function M.check_source_index_writable(source_ws)
+  if type(source_ws) ~= "table" or not source_ws.store then
+    return false, "invalid workspace"
+  end
+  if workspace.is_read_only(source_ws) then
+    return false, "read_only"
+  end
+  local loaded_idx, idx_err = load_source_index_cache(source_ws)
+  if not loaded_idx then
+    return false, idx_err
+  end
+  return true, nil
 end
 
 local function write_source_index(source_ws, runs_map, sync_flush)
-  index_cache[source_ws.id] = vim.deepcopy(runs_map)
+  local prev_cache = index_cache[source_ws.id]
   local payload = {
     version = SCHEMA_VERSION,
-    runs = vim.deepcopy(runs_map),
+    runs = encode_runs_map(runs_map),
   }
   local ok, err = source_ws.store:write_json_debounced(RUNS_INDEX_FILE, payload)
   if not ok then
     return false, err
   end
+  index_cache[source_ws.id] = vim.deepcopy(runs_map)
   if sync_flush then
-    source_ws.store:flush()
+    local ok_flush, flush_err = source_ws.store:flush(RUNS_INDEX_FILE)
+    if not ok_flush then
+      index_cache[source_ws.id] = prev_cache
+      return false, flush_err
+    end
   end
   return true, nil
 end
@@ -423,31 +483,35 @@ function M.persist_run(run)
     return false, ws_err
   end
 
-  local existing, read_err = exec_ws.store:read_json(RUNS_FILE, nil)
+  local existing, read_err, status = exec_ws.store:read_json(RUNS_FILE, nil)
   if read_err then
     return false, read_err
   end
-  local runs_map = {}
-  if type(existing) == "table" and type(existing.runs) == "table" then
-    for id, item in pairs(existing.runs) do
-      if type(id) == "string" and type(item) == "table" then
-        runs_map[id] = item
-      end
+  local runs_map, dec_err = decode_runs_map(existing, status, RUNS_FILE)
+  if not runs_map then
+    return false, dec_err
+  end
+
+  local idx_map = nil
+  if source_ws and source_ws.store then
+    local loaded_idx, idx_read_err = load_source_index_cache(source_ws)
+    if not loaded_idx then
+      return false, idx_read_err
     end
+    idx_map = vim.deepcopy(loaded_idx)
+    idx_map[run.run_id] = M.build_index_entry(run, exec_ws.root)
   end
 
   runs_map[run.run_id] = M.serialize_run(run)
   local ok_exec, exec_err = exec_ws.store:write_json(RUNS_FILE, {
     version = SCHEMA_VERSION,
-    runs = runs_map,
+    runs = encode_runs_map(runs_map),
   })
   if not ok_exec then
     return false, exec_err
   end
 
-  if source_ws and source_ws.store then
-    local idx_map = load_source_index_cache(source_ws)
-    idx_map[run.run_id] = M.build_index_entry(run, exec_ws.root)
+  if source_ws and source_ws.store and idx_map then
     local ok_idx, idx_err = write_source_index(source_ws, idx_map, false)
     if not ok_idx then
       return false, idx_err
@@ -658,21 +722,18 @@ local function sorted_run_ids(runs_map)
 end
 
 local function reconcile_exec_runs(exec_ws, is_live_run)
-  local saved, read_err = exec_ws.store:read_json(RUNS_FILE, nil)
+  local saved, read_err, status = exec_ws.store:read_json(RUNS_FILE, nil)
   if read_err then
     return {}, nil, read_err
   end
-  if saved == nil then
+  local raw_runs, dec_err = decode_runs_map(saved, status, RUNS_FILE)
+  if not raw_runs then
+    return {}, nil, dec_err
+  end
+  if status == "missing" then
     return {}, {}, nil
   end
-  if type(saved) ~= "table" then
-    return {}, nil, "corrupt runs.json: root must be a JSON object"
-  end
-  if saved.version ~= nil and saved.version ~= SCHEMA_VERSION then
-    return {}, nil, "unsupported runs.json version: " .. tostring(saved.version)
-  end
 
-  local raw_runs = type(saved.runs) == "table" and saved.runs or {}
   local read_only = workspace.is_read_only(exec_ws)
   local exec_runs_map = {}
   local restored = {}
@@ -700,7 +761,7 @@ local function reconcile_exec_runs(exec_ws, is_live_run)
   if runs_dirty and not read_only then
     exec_ws.store:write_json(RUNS_FILE, {
       version = SCHEMA_VERSION,
-      runs = exec_runs_map,
+      runs = encode_runs_map(exec_runs_map),
     })
   end
 
@@ -709,26 +770,40 @@ end
 
 local function peek_disk_runs(exec_root)
   local runs_path = exec_root .. "/.pide/" .. RUNS_FILE
+  local stat, _, stat_code = vim.uv.fs_stat(runs_path)
+  if not stat then
+    if stat_code == "ENOENT" and not vim.uv.fs_lstat(runs_path) then
+      return nil, "missing"
+    end
+    return nil, "read_error"
+  end
+  if stat.type ~= "file" then
+    return nil, "read_error"
+  end
   local f = io.open(runs_path, "rb")
   if not f then
-    return nil, "missing"
+    return nil, "read_error"
   end
   local raw = f:read("*a")
   f:close()
-  if type(raw) ~= "string" or vim.trim(raw) == "" then
+  if type(raw) ~= "string" then
+    return nil, "read_error"
+  end
+  if vim.trim(raw) == "" then
     return nil, "empty"
   end
   local ok, data = pcall(vim.json.decode, raw)
-  if not ok or type(data) ~= "table" then
+  if not ok then
     return nil, "corrupt"
   end
-  if data.version ~= nil and data.version ~= SCHEMA_VERSION then
-    return nil, "unsupported_version"
+  local runs_map, dec_err = decode_runs_map(data, "ok", RUNS_FILE)
+  if not runs_map then
+    if dec_err and dec_err:find("unsupported", 1, true) then
+      return nil, "unsupported_version"
+    end
+    return nil, "corrupt"
   end
-  if type(data.runs) ~= "table" then
-    return {}, nil
-  end
-  return data.runs, nil
+  return runs_map, nil
 end
 
 local function restore_peeked_run(id, raw_run, norm_exec_root, source_ws, is_live_run, expected)
@@ -745,7 +820,7 @@ local function restore_peeked_run(id, raw_run, norm_exec_root, source_ws, is_liv
   expected[id] = M.build_index_entry(run, norm_exec_root)
 end
 
-local function reconcile_source_index(source_ws, is_live_run)
+local function reconcile_source_index(source_ws, is_live_run, preserve_roots)
   local expected = {}
   for _, run in ipairs(registry.list(source_ws.id)) do
     if run.source_workspace_id == source_ws.id then
@@ -753,21 +828,20 @@ local function reconcile_source_index(source_ws, is_live_run)
     end
   end
 
-  local raw_idx, idx_err = source_ws.store:read_json(RUNS_INDEX_FILE, nil)
-  local disk_runs = nil
-  local valid_disk = (
-    idx_err == nil
-    and type(raw_idx) == "table"
-    and (raw_idx.version == nil or raw_idx.version == SCHEMA_VERSION)
-    and type(raw_idx.runs) == "table"
-  )
+  local raw_idx, idx_err, status = source_ws.store:read_json(RUNS_INDEX_FILE, nil)
+  if idx_err then
+    return false, idx_err
+  end
+  local disk_runs, dec_err = decode_runs_map(raw_idx, status, RUNS_INDEX_FILE)
+  if not disk_runs then
+    return false, dec_err
+  end
 
-  if valid_disk then
-    disk_runs = raw_idx.runs
+  if status ~= "missing" then
     local peek_cache = {}
     local peek_roots = {}
     local function get_peek(norm_exec_root)
-      local key = util.is_windows() and norm_exec_root:lower() or norm_exec_root
+      local key = root_key(norm_exec_root)
       local cached = peek_cache[key]
       if not cached then
         local runs_map, peek_err = peek_disk_runs(norm_exec_root)
@@ -783,7 +857,12 @@ local function reconcile_source_index(source_ws, is_live_run)
       local norm_exec_root = normalize_opt_path(entry.execution_workspace_root)
       local target_exec_id = trim_non_empty(entry.execution_workspace_id)
       if norm_exec_root then
-        if
+        local exec_key = root_key(norm_exec_root)
+        if preserve_roots and exec_key and preserve_roots[exec_key] then
+          if expected[id] == nil then
+            expected[id] = entry
+          end
+        elseif
           not util.path_eq(norm_exec_root, source_ws.root)
           and not find_workspace_by_root(norm_exec_root)
         then
@@ -797,18 +876,25 @@ local function reconcile_source_index(source_ws, is_live_run)
                   restore_peeked_run(id, raw_run, norm_exec_root, source_ws, is_live_run, expected)
                 end
               end
-            elseif cached.err == "corrupt" or cached.err == "unsupported_version" then
+            elseif
+              cached.err == "corrupt"
+              or cached.err == "unsupported_version"
+              or cached.err == "read_error"
+            then
               expected[id] = entry
             end
           end
         end
-      elseif
-        expected[id] == nil
-        and target_exec_id
-        and target_exec_id ~= source_ws.id
-        and not workspace.get(target_exec_id)
-      then
-        expected[id] = entry
+      elseif expected[id] == nil and target_exec_id then
+        local target_ws = workspace.get(target_exec_id)
+        if target_ws then
+          local target_key = root_key(target_ws.root)
+          if preserve_roots and target_key and preserve_roots[target_key] then
+            expected[id] = entry
+          end
+        elseif target_exec_id ~= source_ws.id then
+          expected[id] = entry
+        end
       end
     end
 
@@ -829,21 +915,24 @@ local function reconcile_source_index(source_ws, is_live_run)
     end
   end
 
-  index_cache[source_ws.id] = vim.deepcopy(expected)
-
   if workspace.is_read_only(source_ws) then
-    return
+    index_cache[source_ws.id] = vim.deepcopy(expected)
+    return true, nil
   end
 
   local has_expected = next(expected) ~= nil
-  local needs_write = (idx_err ~= nil)
-    or (raw_idx ~= nil and not valid_disk)
-    or (valid_disk and not vim.deep_equal(disk_runs, expected))
-    or (raw_idx == nil and has_expected)
+  local needs_write = (status ~= "missing" and not vim.deep_equal(disk_runs, expected))
+    or (status == "missing" and has_expected)
 
   if needs_write then
-    write_source_index(source_ws, expected, true)
+    local ok_write, write_err = write_source_index(source_ws, expected, true)
+    if not ok_write then
+      return false, write_err
+    end
+  else
+    index_cache[source_ws.id] = vim.deepcopy(expected)
   end
+  return true, nil
 end
 
 local function exec_runs_reference_source(other_ws, source_ws)
@@ -889,6 +978,17 @@ local function collect_indexed_open_exec_workspaces(source_ws)
   return out
 end
 
+local function build_preserve_roots(reconciled_roots)
+  local preserve = {}
+  for _, open_ws in ipairs(workspace.list()) do
+    local key = root_key(open_ws.root)
+    if key and not reconciled_roots[key] then
+      preserve[key] = true
+    end
+  end
+  return preserve
+end
+
 ---@param ws_or_id table|string
 ---@param opts? { is_live_run?: fun(run_id: string): boolean }
 ---@return table[], string|nil
@@ -908,6 +1008,13 @@ function M.restore_workspace(ws_or_id, opts)
     return {}, err
   end
 
+  local reconciled_roots = {}
+  local failed_roots = {}
+  local ws_key = root_key(ws.root)
+  if ws_key then
+    reconciled_roots[ws_key] = true
+  end
+
   local related_exec = collect_indexed_open_exec_workspaces(ws)
   for _, other_ws in ipairs(workspace.list()) do
     if other_ws.id ~= ws.id and other_ws.store and exec_runs_reference_source(other_ws, ws) then
@@ -915,10 +1022,20 @@ function M.restore_workspace(ws_or_id, opts)
     end
   end
   for _, other_ws in pairs(related_exec) do
-    reconcile_exec_runs(other_ws, is_live_run)
+    local other_key = root_key(other_ws.root)
+    if other_ws.store then
+      local _, _, other_err = reconcile_exec_runs(other_ws, is_live_run)
+      if other_key then
+        if other_err then
+          failed_roots[other_key] = true
+        else
+          reconciled_roots[other_key] = true
+        end
+      end
+    end
   end
 
-  reconcile_source_index(ws, is_live_run)
+  local _, idx_err = reconcile_source_index(ws, is_live_run, build_preserve_roots(reconciled_roots))
 
   local external_sources = {}
   for _, run in ipairs(restored) do
@@ -930,10 +1047,19 @@ function M.restore_workspace(ws_or_id, opts)
     end
   end
   for _, src_ws in pairs(external_sources) do
-    reconcile_source_index(src_ws, is_live_run)
+    local src_key = root_key(src_ws.root)
+    if src_ws.store and src_key and not reconciled_roots[src_key] and not failed_roots[src_key] then
+      local _, _, src_err = reconcile_exec_runs(src_ws, is_live_run)
+      if src_err then
+        failed_roots[src_key] = true
+      else
+        reconciled_roots[src_key] = true
+      end
+    end
+    reconcile_source_index(src_ws, is_live_run, build_preserve_roots(reconciled_roots))
   end
 
-  return restored, nil
+  return restored, idx_err
 end
 
 function M.reset()

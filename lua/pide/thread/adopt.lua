@@ -279,17 +279,14 @@ function M.adopt_run(run_id, opts, hooks)
     return nil, "run already adopted: " .. run_id
   end
 
-  local exec_ws_id = util.non_empty(opts.execution_workspace_id)
-    or util.non_empty(run.execution_workspace_id)
-  local ws = exec_ws_id and workspace.get(exec_ws_id) or workspace.current()
-  if not ws then
-    rollback_run(run_id, "unknown_workspace")
-    return nil, "unknown execution workspace: " .. tostring(exec_ws_id)
+  local exec_ws_id = opts.execution_workspace_id
+  if exec_ws_id == nil then
+    exec_ws_id = run.execution_workspace_id
   end
-
-  if thread_store.is_workspace_read_only(ws.id) then
-    rollback_run(run_id, "read_only")
-    return nil, "read_only"
+  local ws, ws_err = workspace.resolve(exec_ws_id, { writable = true })
+  if not ws then
+    rollback_run(run_id, ws_err == "read_only" and "read_only" or "unknown_workspace")
+    return nil, ws_err
   end
 
   local parent_id = util.non_empty(opts.parent_thread_id) or util.non_empty(run.parent_thread_id)
@@ -307,7 +304,7 @@ function M.adopt_run(run_id, opts, hooks)
 
   local bind_err = nil
   local created_id = nil
-  local ok_reg, th_or_err = pcall(hooks.register_thread, ws, {
+  local ok_reg, th_or_err, reg_err = pcall(hooks.register_thread, ws, {
     title = title,
     origin = "subagent",
     run_id = run_id,
@@ -426,11 +423,11 @@ function M.adopt_run(run_id, opts, hooks)
     end
   end)
 
-  if not ok_reg then
+  if not ok_reg or not th_or_err then
     if created_id then
       hooks.remove_thread(created_id)
     end
-    local reason = bind_err or tostring(th_or_err)
+    local reason = bind_err or (not ok_reg and tostring(th_or_err) or tostring(reg_err))
     rollback_run(run_id, reason)
     return nil, reason
   end

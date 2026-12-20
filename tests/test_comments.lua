@@ -502,6 +502,134 @@ test("multi-workspace restore preserves immutable C-1 IDs and per-workspace sequ
   end)
 end)
 
+test(
+  "comments reject explicit unknown ws_id without fallback to buffer or active workspace",
+  function()
+    with_workspace("cm-unknown-ws", function(ws, repo)
+      local comments = require("pide.comments")
+      vim.cmd("edit " .. vim.fn.fnameescape(repo .. "/app.lua"))
+      local buf = vim.api.nvim_get_current_buf()
+
+      local c, err = comments.create_comment({
+        ws_id = "ws-nonexistent",
+        buf = buf,
+        file = "app.lua",
+        start_line = 1,
+        end_line = 1,
+        text = "must fail",
+      })
+      assert(c == nil and type(err) == "string" and err:find("not found", 1, true))
+      assert(#comments.list(ws.id) == 0)
+
+      local sent, send_err = comments.send_comments({ ws_id = "ws-nonexistent", notify = false })
+      assert(sent == nil and type(send_err) == "string" and send_err:find("not found", 1, true))
+
+      local sub, sub_err = comments.dispatch_subagent("ws-nonexistent", nil, { notify = false })
+      assert(sub == nil and type(sub_err) == "string" and sub_err:find("not found", 1, true))
+    end)
+  end
+)
+
+test("reset_all preserves persisted comments.json", function()
+  with_workspace("cm-reset-preserve", function(ws, repo)
+    local comments = require("pide.comments")
+    assert(comments.index_state(ws.id) == "unloaded")
+    local c1 = assert(comments.create_comment({
+      ws_id = ws.id,
+      file = "app.lua",
+      start_line = 1,
+      end_line = 1,
+      text = "Keep me",
+    }))
+    assert(c1.id == "C-1" and comments.index_state(ws.id) == "loaded")
+    local saved_raw = helpers.read_file(repo .. "/.pide/comments.json")
+
+    pide.reset_all()
+    pide.reset_all()
+    assert(helpers.read_file(repo .. "/.pide/comments.json") == saved_raw)
+  end)
+end)
+
+test("unloaded comments.json blocks writes until restore_workspace succeeds", function()
+  with_workspace("cm-unloaded-guard", function(ws, repo, ctx)
+    local comments = require("pide.comments")
+    local workspace = require("pide.workspace")
+
+    assert(comments.create_comment({
+      ws_id = ws.id,
+      file = "app.lua",
+      start_line = 1,
+      end_line = 1,
+      text = "Keep me",
+    }))
+    local saved_raw = helpers.read_file(repo .. "/.pide/comments.json")
+
+    ctx.restart()
+    local ws2 = assert(workspace.open_default(repo, { silent = true }))
+    assert(comments.index_state(ws2.id) == "unloaded")
+    local blocked, block_err = comments.create_comment({
+      ws_id = ws2.id,
+      file = "app.lua",
+      start_line = 2,
+      end_line = 2,
+      text = "Clobber C-1",
+    })
+    assert(blocked == nil and type(block_err) == "string" and block_err:find("unloaded", 1, true))
+    assert(#comments.list(ws2.id) == 0)
+    assert(helpers.read_file(repo .. "/.pide/comments.json") == saved_raw)
+
+    local restored, rerr = comments.restore_workspace(ws2)
+    assert(rerr == nil and #restored == 1 and comments.index_state(ws2.id) == "loaded")
+    local c2 = assert(comments.create_comment({
+      ws_id = ws2.id,
+      file = "app.lua",
+      start_line = 2,
+      end_line = 2,
+      text = "Second comment",
+    }))
+    assert(c2.id == "C-2")
+  end)
+end)
+
+test("corrupt comments.json blocks writes and preserves disk payload", function()
+  with_workspace("cm-corrupt-guard", function(_, repo, ctx)
+    local comments = require("pide.comments")
+    local workspace = require("pide.workspace")
+
+    for _, bad_payload in ipairs({
+      "{broken",
+      vim.json.encode({ version = 99, next_seq = 1, comments = {} }),
+      vim.json.encode({
+        version = 1,
+        next_seq = 3,
+        comments = {
+          { id = "C-1", file = "app.lua" },
+          { id = "C-1", file = "app.lua" },
+        },
+      }),
+    }) do
+      ctx.restart()
+      vim.fn.mkdir(repo .. "/.pide", "p")
+      vim.fn.writefile({ bad_payload }, repo .. "/.pide/comments.json")
+      local corrupt_raw = helpers.read_file(repo .. "/.pide/comments.json")
+      local ws_bad = assert(workspace.open_default(repo, { silent = true }))
+      local bad_res, bad_err = comments.restore_workspace(ws_bad)
+      assert(#bad_res == 0 and type(bad_err) == "string")
+      assert(comments.index_state(ws_bad.id) == "corrupt")
+
+      local bad_c, bad_c_err = comments.create_comment({
+        ws_id = ws_bad.id,
+        file = "app.lua",
+        start_line = 1,
+        end_line = 1,
+        text = "Blocked",
+      })
+      assert(bad_c == nil and type(bad_c_err) == "string")
+      assert(helpers.read_file(repo .. "/.pide/comments.json") == corrupt_raw)
+    end
+  end)
+end)
+
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)
   if not ok then

@@ -2334,6 +2334,53 @@ test(
   end
 )
 
+test("corrupt reviews.json blocks writes and is preserved across restore_workspace", function()
+  with_workspace("rev-corrupt-index", function(_, repo, ctx)
+    local review = require("pide.review")
+    local workspace = require("pide.workspace")
+    local reviews_path = repo .. "/.pide/reviews.json"
+
+    for _, bad_payload in ipairs({
+      "{broken-json",
+      "[]",
+      vim.json.encode({ version = 1, review_runs = { "bad-array" } }),
+      vim.json.encode({ version = 1, review_runs = { r1 = "not-an-object" } }),
+      vim.json.encode({
+        version = 1,
+        review_runs = {
+          ["revrun-1"] = { review_run_id = "dup" },
+          ["revrun-2"] = { review_run_id = "dup" },
+        },
+      }),
+      vim.json.encode({
+        version = 1,
+        review_runs = vim.empty_dict(),
+        findings = { f1 = "not-an-object" },
+      }),
+    }) do
+      ctx.restart()
+      vim.fn.mkdir(repo .. "/.pide", "p")
+      vim.fn.writefile({ bad_payload }, reviews_path)
+      local corrupt_raw = helpers.read_file(reviews_path)
+
+      local ws = assert(workspace.open_default(repo, { silent = true }))
+      local restored, rest_err = review.restore_workspace(ws)
+      assert(restored == nil and type(rest_err) == "string")
+      assert(#review.list_review_runs(ws.id) == 0)
+      assert(helpers.read_file(reviews_path) == corrupt_raw)
+
+      local created, create_err = review.create_review_run({
+        ws_id = ws.id,
+        thread_id = "th-1",
+        scope = { kind = "uncommitted", base_ref = "HEAD" },
+        axes = { standards = true, spec = false },
+      })
+      assert(created == nil and type(create_err) == "string")
+      assert(helpers.read_file(reviews_path) == corrupt_raw)
+    end
+  end)
+end)
+
 local ok_all = true
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)

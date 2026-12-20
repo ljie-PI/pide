@@ -1,12 +1,71 @@
 --- Thread schema construction and atomic `.pide/threads.json` persistence.
 local thread_attachments = require("pide.thread.attachments")
 local thread_plan = require("pide.thread.plan")
+local util = require("pide.util")
 local workspace = require("pide.workspace")
 
 local M = {}
 
 local THREADS_FILE = "threads.json"
-local wired_stores = setmetatable({}, { __mode = "k" })
+local SCHEMA_VERSION = 1
+local index_guard = workspace.new_index_guard(THREADS_FILE)
+
+local function validate_threads_payload(data)
+  if not util.is_json_object(data) then
+    return false, "corrupt threads.json: root must be a JSON object"
+  end
+  if data.version ~= nil and data.version ~= SCHEMA_VERSION then
+    return false, "unsupported threads.json version: " .. tostring(data.version)
+  end
+  if type(data.threads) ~= "table" or not vim.islist(data.threads) then
+    return false, "corrupt threads.json: threads must be an array"
+  end
+  local seen = {}
+  for i, item in ipairs(data.threads) do
+    if not util.is_json_object(item) then
+      return false, string.format("corrupt threads.json: threads[%d] must be a JSON object", i)
+    end
+    if type(item.id) ~= "string" or vim.trim(item.id) == "" then
+      return false, string.format("corrupt threads.json: threads[%d] missing valid id", i)
+    end
+    if seen[item.id] then
+      return false, string.format("corrupt threads.json: duplicate thread id %q", item.id)
+    end
+    seen[item.id] = true
+  end
+  return true, nil
+end
+
+---@param ws_or_id table|string|nil
+---@return "unloaded"|"empty"|"loaded"|"corrupt", string|nil
+function M.index_state(ws_or_id)
+  local ws = type(ws_or_id) == "string" and workspace.get(ws_or_id) or ws_or_id
+  return index_guard.index_state(ws)
+end
+
+---@param ws_id string
+---@return table|nil, string|nil
+local function resolve_writable_ws(ws_id)
+  local ws, ws_err = workspace.resolve(ws_id, { writable = true, allow_archived = true })
+  if not ws then
+    return nil, ws_err
+  end
+  local ok_idx, idx_err = index_guard.check_writable(ws)
+  if not ok_idx then
+    return nil, idx_err
+  end
+  return ws, nil
+end
+
+---@param ws_id string
+---@return boolean, string|nil
+function M.check_writable(ws_id)
+  local ws, err = resolve_writable_ws(ws_id)
+  if not ws then
+    return false, err
+  end
+  return true, nil
+end
 
 local function clone_user_queue(items)
   local out = {}
@@ -150,13 +209,7 @@ end
 ---@param ws table
 ---@param on_before_close fun(ws_id: string)
 function M.wire_close_hook(ws, on_before_close)
-  if ws and ws.store and not ws.store.read_only and not wired_stores[ws.store] then
-    wired_stores[ws.store] = true
-    local ws_id = ws.id
-    ws.store:on_before_close(function()
-      on_before_close(ws_id)
-    end)
-  end
+  index_guard.wire_close_hook(ws, on_before_close)
 end
 
 local function build_workspace_payload(thread_list)
@@ -169,24 +222,56 @@ end
 
 ---@param ws_id string
 ---@param thread_list table[]
+---@return boolean, string|nil
 function M.save_workspace(ws_id, thread_list)
-  if M.is_workspace_read_only(ws_id) then
-    return
+  local ws, err = resolve_writable_ws(ws_id)
+  if not ws then
+    return false, err
   end
-  local ws = workspace.get(ws_id)
-  ws.store:write_json(THREADS_FILE, build_workspace_payload(thread_list), {
-    sync = true,
-  })
+  local ok_write, write_err =
+    ws.store:write_json(THREADS_FILE, build_workspace_payload(thread_list), {
+      sync = true,
+    })
+  if not ok_write then
+    return false, write_err
+  end
+  index_guard.mark_loaded(ws.store, #thread_list > 0)
+  return true, nil
 end
 
 ---@param ws_id string
 ---@param thread_list table[]
-function M.save_workspace_debounced(ws_id, thread_list)
-  if M.is_workspace_read_only(ws_id) then
-    return
+---@param opts? { delay_ms?: integer, on_error?: fun(err: string, ws: table) }
+---@return boolean, string|nil
+function M.save_workspace_debounced(ws_id, thread_list, opts)
+  local ws, err = resolve_writable_ws(ws_id)
+  if not ws then
+    return false, err
   end
-  local ws = workspace.get(ws_id)
-  ws.store:write_json_debounced(THREADS_FILE, build_workspace_payload(thread_list), 60)
+  opts = opts or {}
+  local user_on_error = opts.on_error
+  return ws.store:write_json_debounced(
+    THREADS_FILE,
+    build_workspace_payload(thread_list),
+    opts.delay_ms or 60,
+    {
+      on_error = function(async_err)
+        util.notify(
+          string.format(
+            "failed to save %s for workspace %s (%s): %s",
+            THREADS_FILE,
+            tostring(ws.name or ws.id),
+            tostring(ws.id),
+            tostring(async_err)
+          ),
+          vim.log.levels.WARN
+        )
+        if type(user_on_error) == "function" then
+          pcall(user_on_error, async_err, ws)
+        end
+      end,
+    }
+  )
 end
 
 ---@param ws table
@@ -195,11 +280,30 @@ function M.load_workspace(ws)
   if not ws or not ws.store then
     return nil, "invalid workspace"
   end
-  return ws.store:read_json(THREADS_FILE, { threads = {} })
+  local data, read_err, status = ws.store:read_json(THREADS_FILE, nil)
+  if read_err then
+    index_guard.mark_corrupt(ws.store, read_err)
+    return nil, read_err
+  end
+  if status == "missing" then
+    index_guard.mark_loaded(ws.store, false)
+    return { threads = {} }, nil
+  end
+  local ok_valid, valid_err = validate_threads_payload(data)
+  if not ok_valid then
+    index_guard.mark_corrupt(ws.store, valid_err)
+    return nil, valid_err
+  end
+  index_guard.mark_loaded(ws.store, #data.threads > 0)
+  return data, nil
+end
+
+function M.flush_all()
+  index_guard.flush_all()
 end
 
 function M.reset()
-  wired_stores = setmetatable({}, { __mode = "k" })
+  index_guard.reset({ cancel_pending = true })
 end
 
 return M

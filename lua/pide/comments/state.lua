@@ -115,6 +115,7 @@ local M = {}
 
 M.copy_range = comment_store.copy_range
 M.relative_path = workspace.relative_path
+M.index_state = comment_store.index_state
 
 local VALID_SOURCE_TYPES = { file = true, diff = true, plan = true }
 local VALID_SIDES = { modified = true, base = true }
@@ -290,10 +291,39 @@ local function parse_comment_seq(id)
   return num and tonumber(num) or nil
 end
 
+local function has_pending_persist(ws_store)
+  if not ws_store then
+    return false
+  end
+  if ws_store.unflushed then
+    return true
+  end
+  for _, cid in ipairs(ws_store.order) do
+    local c = ws_store.by_id[cid]
+    if c and c.pending_persist then
+      return true
+    end
+  end
+  return false
+end
+
+local function clear_pending_persist(ws_store)
+  if not ws_store then
+    return
+  end
+  ws_store.unflushed = false
+  for _, cid in ipairs(ws_store.order) do
+    local c = ws_store.by_id[cid]
+    if c then
+      c.pending_persist = nil
+    end
+  end
+end
+
 local function persist_workspace(ws_id, overrides, next_seq_override, append_comment, opts)
-  local ws = workspace.get(ws_id)
-  if workspace.is_read_only(ws) then
-    return false, "read_only"
+  local ws, ws_err = workspace.resolve(ws_id, { writable = true, allow_archived = true })
+  if not ws then
+    return false, ws_err
   end
   local ws_store = store_by_ws[ws_id]
   local items = {}
@@ -311,9 +341,21 @@ local function persist_workspace(ws_id, overrides, next_seq_override, append_com
   local seq = next_seq_override or (ws_store and ws_store.next_seq) or 1
   local ok_write, write_err = comment_store.save_workspace(ws, seq, items, opts)
   if ok_write and ws_store then
-    ws_store.unflushed = false
+    clear_pending_persist(ws_store)
   end
   return ok_write, write_err
+end
+
+local function flush_workspace_if_dirty(ws_id)
+  local ws_store = store_by_ws[ws_id]
+  if not has_pending_persist(ws_store) then
+    return
+  end
+  persist_workspace(ws_id, nil, nil, nil, { sync = true })
+end
+
+local function wire_ws_close_hook(ws)
+  comment_store.wire_close_hook(ws, flush_workspace_if_dirty)
 end
 
 local function resolve_writable_comment(id, ws_id)
@@ -321,9 +363,9 @@ local function resolve_writable_comment(id, ws_id)
   if not c then
     return nil, nil, "unknown comment: " .. tostring(id)
   end
-  local ws = workspace.get(c.workspace_id)
-  if workspace.is_read_only(ws) then
-    return nil, nil, "read_only"
+  local ws, ws_err = workspace.resolve(c.workspace_id, { writable = true, allow_archived = true })
+  if not ws then
+    return nil, nil, ws_err
   end
   return c, ws, nil
 end
@@ -387,14 +429,13 @@ function M.create_comment(opts)
   local buf = (opts.buf and vim.api.nvim_buf_is_valid(opts.buf)) and opts.buf or nil
   local buf_ctx = buf and workspace.resolve_buffer_context(buf) or nil
 
-  local ws = (opts.ws_id and workspace.get(opts.ws_id))
-    or (buf_ctx and buf_ctx.ws)
-    or workspace.current()
-  if not ws then
-    return nil, "unknown workspace"
+  local target_ws_id = opts.ws_id
+  if target_ws_id == nil and buf_ctx and buf_ctx.ws then
+    target_ws_id = buf_ctx.ws.id
   end
-  if workspace.is_read_only(ws) then
-    return nil, "read_only"
+  local ws, ws_err = workspace.resolve(target_ws_id, { writable = true })
+  if not ws then
+    return nil, ws_err
   end
 
   local trimmed = vim.trim(opts.text or "")
@@ -533,6 +574,7 @@ function M.create_comment(opts)
     return nil, write_err
   end
 
+  wire_ws_close_hook(ws)
   ws_store.by_id[comment.id] = comment
   table.insert(ws_store.order, comment.id)
   ws_store.next_seq = next_seq
@@ -885,9 +927,9 @@ function M.batch_update_relocations(ws_id, patches, opts)
   if type(patches) ~= "table" then
     return nil, "invalid relocation patches"
   end
-  local ws = workspace.get(ws_id)
-  if workspace.is_read_only(ws) then
-    return nil, "read_only"
+  local ws, ws_err = workspace.resolve(ws_id, { writable = true, allow_archived = true })
+  if not ws then
+    return nil, ws_err
   end
 
   opts = opts or {}
@@ -1195,6 +1237,7 @@ function M.restore_workspace(ws)
 
   local saved_next = tonumber(saved.next_seq) or 1
   ws_store.next_seq = math.max(ws_store.next_seq, saved_next, max_seq + 1)
+  wire_ws_close_hook(ws)
   change_emitter.emit({ type = "restored", ws_id = ws.id, count = #restored })
   return restored, nil
 end
@@ -1206,6 +1249,10 @@ function M.on_change(fn)
 end
 
 function M.reset()
+  for _, ws_id in ipairs(ws_store_order) do
+    flush_workspace_if_dirty(ws_id)
+  end
+  comment_store.reset()
   store_by_ws = {}
   ws_store_order = {}
   config = {}

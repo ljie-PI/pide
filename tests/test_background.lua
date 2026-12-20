@@ -1178,6 +1178,45 @@ time.sleep(30)
   end)
 end)
 
+test("background.start rejects unknown ws_id without spawning", function()
+  helpers.with_workspace("bg-unknown-ws", function(ctx)
+    local bad, bad_err = background.start({
+      ws_id = "ws-nonexistent",
+      command = { helpers.PYTHON, "-c", "print('never-run')" },
+      reason = "must reject unknown ws_id",
+    })
+    assert(bad == nil and type(bad_err) == "string" and bad_err:find("not found", 1, true))
+    assert(#background.list(ctx.ws.id) == 0)
+  end)
+end)
+
+test("corrupt background.json blocks writes before spawning and is preserved", function()
+  helpers.with_workspace("bg-corrupt-index", function(ctx)
+    pide.reset_all()
+    vim.fn.mkdir(ctx.repo .. "/.pide", "p")
+    vim.fn.writefile({ "{corrupt-bg" }, ctx.repo .. "/.pide/background.json")
+    local corrupt_raw = helpers.read_file(ctx.repo .. "/.pide/background.json")
+
+    pide.setup({})
+    local ws2 = assert(workspace.open_default(ctx.repo, { silent = true }))
+    local _, rest_err = background.restore_workspace(ws2)
+    assert(type(rest_err) == "string")
+
+    local blocked, block_err = background.start({
+      ws_id = ws2.id,
+      task_id = "bg-blocked-before-spawn",
+      command = { helpers.PYTHON, "-c", "print('blocked')" },
+      reason = "corrupt index guard",
+    })
+    assert(blocked == nil and type(block_err) == "string")
+    assert(vim.fn.filereadable(ctx.repo .. "/.pide/background/bg-blocked-before-spawn.log") == 0)
+    assert(helpers.read_file(ctx.repo .. "/.pide/background.json") == corrupt_raw)
+
+    pide.reset_all()
+    assert(helpers.read_file(ctx.repo .. "/.pide/background.json") == corrupt_raw)
+  end)
+end)
+
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)
   if not ok then

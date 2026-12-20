@@ -27,6 +27,7 @@ local workspace = require("pide.workspace")
 local M = {}
 
 M.THINKING_LEVELS = { "off", "minimal", "low", "medium", "high", "xhigh", "max" }
+M.index_state = thread_store.index_state
 M.resolve_fork_entry_id = thread_fork.resolve_fork_entry_id
 M.run_ephemeral = thread_runtime.run_ephemeral
 M.PLAN_STATUS_MARKS = thread_plan.PLAN_STATUS_MARKS
@@ -71,7 +72,7 @@ local function threads_in_workspace(ws_id)
 end
 
 local function persist_workspace(ws_id)
-  thread_store.save_workspace(ws_id, threads_in_workspace(ws_id))
+  return thread_store.save_workspace(ws_id, threads_in_workspace(ws_id))
 end
 
 local function record_plan_patch_rejection(th, res, opts)
@@ -293,8 +294,12 @@ local function require_writable_thread(thread_id)
   if not th then
     return nil, nil, "unknown thread: " .. tostring(thread_id)
   end
-  if thread_store.is_workspace_read_only(th.ws_id) or th.read_only then
+  if th.read_only then
     return nil, nil, "read_only"
+  end
+  local ws, ws_err = workspace.resolve(th.ws_id, { writable = true, allow_archived = true })
+  if not ws then
+    return nil, nil, ws_err
   end
   return th, runtime_for(th), nil
 end
@@ -332,7 +337,22 @@ local function stop_and_drain(th, rt)
   return rolled
 end
 
+local function drop_thread_record(thread_id)
+  threads[thread_id] = nil
+  for i = #thread_order, 1, -1 do
+    if thread_order[i] == thread_id then
+      table.remove(thread_order, i)
+      break
+    end
+  end
+  thread_runtime.drop(thread_id)
+end
+
 local function register_thread(ws, spec, before_emit)
+  local ok_idx, idx_err = thread_store.check_writable(ws.id)
+  if not ok_idx then
+    return nil, idx_err
+  end
   wire_workspace_hooks(ws)
 
   thread_seq = thread_seq + 1
@@ -353,21 +373,22 @@ local function register_thread(ws, spec, before_emit)
   if type(before_emit) == "function" then
     before_emit(th, rt)
   end
-  persist_workspace(ws.id)
+  local ok_save, save_err = persist_workspace(ws.id)
+  if not ok_save then
+    drop_thread_record(id)
+    return nil, save_err
+  end
   event_emitter.emit({ type = "thread_created", thread_id = th.id })
-  return th
+  return th, nil
 end
 
 ---@param opts? table
 ---@return table|nil, string|nil
 function M.create(opts)
   opts = opts or {}
-  local ws = opts.ws_id and workspace.get(opts.ws_id) or workspace.current()
+  local ws, ws_err = workspace.resolve(opts.ws_id, { writable = true })
   if not ws then
-    return nil, "no active workspace available"
-  end
-  if thread_store.is_workspace_read_only(ws.id) then
-    return nil, "read_only"
+    return nil, ws_err
   end
 
   local cfg = config.get().agent or {}
@@ -383,7 +404,7 @@ function M.create(opts)
   end
   local thinking = util.non_empty(opts.thinking) or util.non_empty(cfg.thinking)
 
-  local th = register_thread(ws, {
+  return register_thread(ws, {
     id = opts.id,
     title = opts.title,
     parent_id = opts.parent_id,
@@ -412,7 +433,6 @@ function M.create(opts)
     session_file = opts.session_file,
     leaf_entry_id = opts.leaf_entry_id,
   })
-  return th, nil
 end
 
 ---@param thread_id string
@@ -511,23 +531,13 @@ function M.binding_for_client(client)
   return thread_run_binding.by_client(client)
 end
 
-local function remove_thread_record(thread_id)
-  threads[thread_id] = nil
-  for i = #thread_order, 1, -1 do
-    if thread_order[i] == thread_id then
-      table.remove(thread_order, i)
-      break
-    end
-  end
-end
-
 local function adopt_hooks()
   return {
     register_thread = register_thread,
     get_thread = function(id)
       return threads[id]
     end,
-    remove_thread = remove_thread_record,
+    remove_thread = drop_thread_record,
     runtime_for = runtime_for,
     persist_workspace = persist_workspace,
     emit_event = event_emitter.emit,
@@ -884,6 +894,8 @@ local function update_config_field(thread_id, gate_cmd, rpc_method, rpc_args, of
   if not th then
     return gate_res ~= nil and gate_res ~= false, err
   end
+  local prev_provider, prev_model, prev_thinking = th.provider, th.model, th.thinking
+  local prev_model_input = rt.model_input
   if rt.client and rt.client:is_alive() then
     local state, rpc_err = rt.client:call_sync(rpc_method, 3000, unpack(rpc_args))
     if not state then
@@ -893,7 +905,12 @@ local function update_config_field(thread_id, gate_cmd, rpc_method, rpc_args, of
   else
     offline_apply(th)
   end
-  persist_workspace(th.ws_id)
+  local ok_save, save_err = persist_workspace(th.ws_id)
+  if not ok_save then
+    th.provider, th.model, th.thinking = prev_provider, prev_model, prev_thinking
+    rt.model_input = prev_model_input
+    return false, save_err
+  end
   return true, nil
 end
 
@@ -1132,7 +1149,7 @@ function M.restore_workspace(ws)
     end
   end
 
-  if not read_only then
+  if not read_only and #restored > 0 then
     persist_workspace(ws.id)
   end
   workspace.refresh_external_changes(ws.root)
@@ -1244,11 +1261,17 @@ local function run_plan_lifecycle_hooks(th, prev_plan, stored, opts)
 end
 
 local function commit_plan(th, stored)
+  local prev_plan = th.plan
   th.plan = stored
+  local ok_save, save_err = persist_workspace(th.ws_id)
+  if not ok_save then
+    th.plan = prev_plan
+    return false, save_err
+  end
   local failed = maybe_resync_running_client(th, { require_user_items = true })
   local rolled_queue = failed ~= nil and #failed > 0
-  persist_workspace(th.ws_id)
   if rolled_queue then
+    persist_workspace(th.ws_id)
     event_emitter.emit({ type = "queue_changed", thread_id = th.id })
   end
   event_emitter.emit({
@@ -1256,6 +1279,7 @@ local function commit_plan(th, stored)
     thread_id = th.id,
     revision = stored.revision,
   })
+  return true, nil
 end
 
 ---@param thread_id string
@@ -1298,7 +1322,10 @@ function M.set_plan(thread_id, input_plan, opts)
     return nil, prep_err
   end
 
-  commit_plan(th, stored)
+  local ok_commit, commit_err = commit_plan(th, stored)
+  if not ok_commit then
+    return nil, commit_err
+  end
   run_plan_lifecycle_hooks(th, prev_plan, stored)
   return thread_plan.clone(th.plan), nil
 end
@@ -1323,7 +1350,10 @@ function M.apply_plan_patch(thread_id, patch, opts)
     return result, result.message
   end
 
-  commit_plan(th, result.plan)
+  local ok_commit, commit_err = commit_plan(th, result.plan)
+  if not ok_commit then
+    return { ok = false, code = "persist_failed", message = commit_err }, commit_err
+  end
 
   local doc_synced = false
   if opts.sync_doc == true or (opts.sync_doc ~= false and has_synced_plan_doc(th)) then
@@ -1358,7 +1388,10 @@ function M.record_plan_step(thread_id, item_id, record, opts)
     return nil, step_err
   end
 
-  commit_plan(th, stored)
+  local ok_commit, commit_err = commit_plan(th, stored)
+  if not ok_commit then
+    return nil, commit_err
+  end
   run_plan_lifecycle_hooks(th, prev_plan, stored, {
     completed_step_id = (step and step.status == "done") and item_id or nil,
   })
@@ -1383,7 +1416,10 @@ function M.reopen_plan_step(thread_id, item_id, opts)
     return nil, step_err
   end
 
-  commit_plan(th, stored)
+  local ok_commit, commit_err = commit_plan(th, stored)
+  if not ok_commit then
+    return nil, commit_err
+  end
   run_plan_lifecycle_hooks(th, prev_plan, stored)
   return step, nil
 end
@@ -1407,7 +1443,10 @@ function M.delegate_plan_item(thread_id, item_id, run_id, child_thread_id, opts)
     return nil, del_err
   end
 
-  commit_plan(th, stored)
+  local ok_commit, commit_err = commit_plan(th, stored)
+  if not ok_commit then
+    return nil, commit_err
+  end
   local should_sync = opts.sync_doc == true
   if not should_sync and opts.sync_doc ~= false then
     local ws = workspace.get(th.ws_id)
@@ -1597,6 +1636,9 @@ function M.update_handoff(thread_id, opts)
     return nil, err
   end
   opts = opts or {}
+  local prev_ctx = th.handoff_context
+  local prev_inj = th.handoff_injected
+  local prev_pkg = th.handoff_package
   if opts.handoff_context ~= nil then
     th.handoff_context = opts.handoff_context
     if opts.handoff_injected ~= nil then
@@ -1612,19 +1654,44 @@ function M.update_handoff(thread_id, opts)
         and vim.deepcopy(opts.handoff_package)
       or nil
   end
-  persist_workspace(th.ws_id)
+  local ok_save, save_err = persist_workspace(th.ws_id)
+  if not ok_save then
+    th.handoff_context = prev_ctx
+    th.handoff_injected = prev_inj
+    th.handoff_package = prev_pkg
+    return nil, save_err
+  end
   return th, nil
 end
 
 ---@param thread_id string
 ---@param draft string
+---@return boolean, string|nil
 function M.update_draft(thread_id, draft)
   local th = threads[thread_id]
-  if not th or thread_store.is_workspace_read_only(th.ws_id) then
-    return
+  if not th then
+    return false, "unknown thread: " .. tostring(thread_id)
   end
+  local ws, ws_err = workspace.resolve(th.ws_id, { writable = true, allow_archived = true })
+  if not ws then
+    return false, ws_err
+  end
+  local prev = th.composer_draft
   th.composer_draft = draft
-  thread_store.save_workspace_debounced(th.ws_id, threads_in_workspace(th.ws_id))
+  local ok, err = thread_store.save_workspace_debounced(th.ws_id, threads_in_workspace(th.ws_id), {
+    on_error = function(async_err, target_ws)
+      event_emitter.emit({
+        type = "persist_failed",
+        thread_id = th.id,
+        ws_id = target_ws.id,
+        error = async_err,
+      })
+    end,
+  })
+  if not ok then
+    th.composer_draft = prev
+  end
+  return ok, err
 end
 
 ---@param thread_id string
@@ -1635,6 +1702,7 @@ function M.attach_image(thread_id, path_or_spec)
   if not th then
     return nil, err
   end
+  local prev = thread_attachments.clone_metadata_list(th.draft_attachments)
   th.draft_attachments = th.draft_attachments or {}
   local ws = workspace.get(th.ws_id)
   local meta, added, attach_err =
@@ -1643,7 +1711,11 @@ function M.attach_image(thread_id, path_or_spec)
     return nil, attach_err
   end
   if added then
-    persist_workspace(th.ws_id)
+    local ok_save, save_err = persist_workspace(th.ws_id)
+    if not ok_save then
+      th.draft_attachments = prev
+      return nil, save_err
+    end
     event_emitter.emit({ type = "attachments_changed", thread_id = th.id })
   end
   return meta, nil
@@ -1657,13 +1729,18 @@ function M.detach_image(thread_id, index_or_path)
   if not th then
     return nil, err
   end
+  local prev = thread_attachments.clone_metadata_list(th.draft_attachments)
   local ws = workspace.get(th.ws_id)
   local removed, detach_err =
     thread_attachments.detach_draft(th.draft_attachments, index_or_path, ws and ws.root or nil)
   if not removed then
     return nil, detach_err
   end
-  persist_workspace(th.ws_id)
+  local ok_save, save_err = persist_workspace(th.ws_id)
+  if not ok_save then
+    th.draft_attachments = prev
+    return nil, save_err
+  end
   event_emitter.emit({ type = "attachments_changed", thread_id = th.id })
   return removed, nil
 end
@@ -1678,7 +1755,11 @@ function M.clear_draft_attachments(thread_id)
   local prev = thread_attachments.clone_metadata_list(th.draft_attachments)
   if #prev > 0 then
     th.draft_attachments = {}
-    persist_workspace(th.ws_id)
+    local ok_save, save_err = persist_workspace(th.ws_id)
+    if not ok_save then
+      th.draft_attachments = prev
+      return nil, save_err
+    end
     event_emitter.emit({ type = "attachments_changed", thread_id = th.id })
   end
   return prev, nil
@@ -1912,13 +1993,15 @@ end
 
 function M.reset()
   listener_disposables.dispose()
+  -- Flush pending debounced drafts and unregister close hooks before clearing memory.
+  thread_store.flush_all()
+  thread_store.reset()
   thread_adopt.reset()
   thread_pi_subagents.reset()
   thread_run_binding.reset()
   thread_runtime.reset()
   thread_step_commit.reset()
   agent.stop_all({ grace_ms = 50, term_ms = 100 })
-  thread_store.reset()
   thread_queue.reset()
   threads = {}
   thread_order = {}

@@ -249,19 +249,7 @@ end
 ---@return table|nil, string|nil
 function M.resolve_source_workspace(opts)
   opts = opts or {}
-  local source_id = util.non_empty(opts.source_workspace_id)
-  if source_id then
-    local ws = workspace.get(source_id)
-    if not ws then
-      return nil, "unknown source workspace: " .. tostring(source_id)
-    end
-    return ws, nil
-  end
-  local ws = workspace.current()
-  if not ws then
-    return nil, "no active workspace"
-  end
-  return ws, nil
+  return workspace.resolve(opts.source_workspace_id)
 end
 
 ---@param task_package table
@@ -463,12 +451,17 @@ function M.resolve(task_package, opts)
     return nil, nil, "invalid workspace mode: " .. tostring(explicit_mode)
   end
 
-  local explicit_exec_id = util.non_empty(task_ws.ws_id)
-    or util.non_empty(opts.execution_workspace_id)
-  if explicit_exec_id then
-    local exec_ws = workspace.get(explicit_exec_id)
+  local has_explicit_exec = task_ws.ws_id ~= nil or opts.execution_workspace_id ~= nil
+  if has_explicit_exec then
+    local explicit_exec_id
+    if task_ws.ws_id ~= nil then
+      explicit_exec_id = task_ws.ws_id
+    else
+      explicit_exec_id = opts.execution_workspace_id
+    end
+    local exec_ws, exec_err = workspace.resolve(explicit_exec_id, { writable = true })
     if not exec_ws then
-      return nil, nil, "unknown execution workspace: " .. tostring(explicit_exec_id)
+      return nil, nil, exec_err
     end
     local same_ws = exec_ws.id == source_ws.id
     if same_ws then
@@ -503,9 +496,6 @@ function M.resolve(task_package, opts)
     end
     if eval.effective_mode == M.WORKSPACE_MODES.CURRENT then
       return finalize_current_workspace(source_ws, eval, opts)
-    end
-    if workspace.is_read_only(exec_ws) then
-      return nil, nil, "read_only"
     end
     eval.source_workspace_id = source_ws.id
     eval.execution_workspace_id = exec_ws.id

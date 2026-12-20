@@ -52,6 +52,7 @@ M.get = comment_state.get
 M.list = comment_state.list
 M.find_at_line = comment_state.find_at_line
 M.restore_workspace = comment_state.restore_workspace
+M.index_state = comment_state.index_state
 M.on_change = comment_state.on_change
 
 M.send_comments = comment_dispatch.send_comments

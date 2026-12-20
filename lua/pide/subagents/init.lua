@@ -73,8 +73,12 @@ local function wire_workspace_close_hook(ws)
   if workspace.is_read_only(ws) or wired_stores[ws.store] then
     return
   end
-  wired_stores[ws.store] = true
-  ws.store:on_before_close(function()
+  local store_ref = ws.store
+  wired_stores[store_ref] = store_ref:on_before_close(function()
+    if not wired_stores[store_ref] then
+      return
+    end
+    wired_stores[store_ref] = nil
     if not leave_autocmd_id then
       return
     end
@@ -686,14 +690,42 @@ function M.format_leave_notice(run_list)
   return table.concat(lines, "\n")
 end
 
+local function flush_and_cancel_runs_index(store_ref)
+  if not store_ref then
+    return
+  end
+  if not store_ref.closed and not store_ref.read_only then
+    pcall(store_ref.flush, store_ref, runs.RUNS_INDEX_FILE)
+  end
+  pcall(store_ref.cancel_pending, store_ref, runs.RUNS_INDEX_FILE)
+end
+
 function M.reset()
+  M.stop_all()
+  local seen_stores = {}
+  for store_ref, unsub in pairs(wired_stores) do
+    seen_stores[store_ref] = true
+    flush_and_cancel_runs_index(store_ref)
+    if type(unsub) == "function" then
+      pcall(unsub)
+    end
+  end
+  for _, list in ipairs({ workspace.list(), workspace.list_archived() }) do
+    for _, ws in ipairs(list) do
+      local store_ref = ws and ws.store
+      if store_ref and not seen_stores[store_ref] then
+        seen_stores[store_ref] = true
+        flush_and_cancel_runs_index(store_ref)
+      end
+    end
+  end
+  wired_stores = setmetatable({}, { __mode = "k" })
   clear_leave_hooks()
   flush_emitter.clear()
   if open_unsub then
     pcall(open_unsub)
     open_unsub = nil
   end
-  M.stop_all()
   limits.reset()
   native.reset()
   budget.reset()
