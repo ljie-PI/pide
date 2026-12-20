@@ -300,6 +300,11 @@ local function ensure_enabled()
             last_file_ws_by_tab[tab] = nil
           end
         end
+      elseif ev and ev.type == "workspace_status_changed" and ev.ws_id then
+        local cur = workspace.current()
+        if not cur or cur.id ~= ev.ws_id then
+          return
+        end
       end
       vim.schedule(function()
         pcall(vim.cmd, "redrawtabline")
@@ -633,13 +638,18 @@ function M.format_workspace_status(ws, st)
   local branch = (st and st.branch) or ws.branch or "HEAD"
   local parts = { util.escape_statusline(ws.name), "·", util.escape_statusline(branch) }
 
-  local base = short_base_label(st and st.base_ref or ws.base_name or ws.base_ref)
+  local base = short_base_label((st and st.base_ref) or ws.base_name or ws.base_ref)
   if base and base ~= branch then
     table.insert(parts, "(" .. util.escape_statusline(base) .. ")")
   end
 
-  local ahead = (st and tonumber(st.ahead)) or 0
-  local behind = (st and tonumber(st.behind)) or 0
+  if st == nil or st.status == "unknown" then
+    table.insert(parts, "?")
+    return table.concat(parts, " ")
+  end
+
+  local ahead = tonumber(st.ahead) or 0
+  local behind = tonumber(st.behind) or 0
   if ahead > 0 and behind > 0 then
     table.insert(parts, string.format("↑%d/↓%d", ahead, behind))
   elseif ahead > 0 then
@@ -648,8 +658,12 @@ function M.format_workspace_status(ws, st)
     table.insert(parts, string.format("↓%d", behind))
   end
 
-  if st and st.dirty then
+  if st.dirty then
     table.insert(parts, "*")
+  end
+
+  if st.status == "stale" or st.stale == true then
+    table.insert(parts, "[stale]")
   end
 
   return table.concat(parts, " ")
@@ -678,7 +692,7 @@ function M.render()
   local tab_indicator = tab_count > 1 and string.format(" [%d/%d]", cur_tab_nr, tab_count) or ""
   local right_label
   if ws then
-    local st = workspace.get_status(ws.id)
+    local st = workspace.get_cached_status(ws.id)
     right_label = M.format_workspace_status(ws, st) .. tab_indicator
   else
     right_label = "pide" .. tab_indicator

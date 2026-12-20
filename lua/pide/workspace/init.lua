@@ -1,5 +1,6 @@
 --- Workspace lifecycle, Tabpage `:tcd` isolation, buffer guard, and source-query facade.
 local buffer_guard = require("pide.workspace.buffer_guard")
+local git_cache = require("pide.workspace.git_cache")
 local index_guard = require("pide.workspace.index_guard")
 local lifecycle = require("pide.workspace.lifecycle")
 local storage = require("pide.workspace.storage")
@@ -34,8 +35,19 @@ local restore_provider = nil
 local thread_status_provider = nil
 local active_tasks_provider = nil
 local tab_augroup_id = nil
+local last_tab_ws_id = nil
+local in_switch = false
+local refresh_hook_attached = false
+local hook_disposables = util.new_disposables()
 local event_emitter = util.new_emitter()
 local open_emitter = util.new_emitter()
+
+git_cache.configure({
+  get_workspace = function(ws_id)
+    return workspaces[ws_id]
+  end,
+  emit = event_emitter.emit,
+})
 
 local function slugify(text)
   local slug = (text or ""):lower():gsub("[^a-z0-9]+", "-"):gsub("^%-+", ""):gsub("%-+$", "")
@@ -160,6 +172,11 @@ end
 local function commit_workspace_record(record, opts)
   workspaces[record.id] = record
   table.insert(workspace_order, record.id)
+  if record.store and type(record.store.on_before_close) == "function" then
+    hook_disposables.add(record.store:on_before_close(function()
+      git_cache.clear(record.id)
+    end))
+  end
   if type(restore_provider) == "function" then
     local ok_call, res = pcall(restore_provider, record)
     if ok_call and type(res) == "table" then
@@ -250,9 +267,55 @@ local function ensure_tab_autocmds()
     return
   end
   tab_augroup_id = vim.api.nvim_create_augroup("PideWorkspaceTabs", { clear = true })
-  vim.api.nvim_create_autocmd({ "TabEnter", "TabClosed" }, {
+  vim.api.nvim_create_autocmd("TabEnter", {
     group = tab_augroup_id,
-    callback = sync_tabpage_state,
+    callback = function()
+      sync_tabpage_state()
+      if in_switch then
+        return
+      end
+      local cur = find_by_tabpage(vim.api.nvim_get_current_tabpage())
+      local next_id = cur and cur.id or nil
+      if next_id ~= last_tab_ws_id then
+        last_tab_ws_id = next_id
+        if next_id then
+          M.refresh_status_async(next_id)
+        end
+      end
+    end,
+  })
+  vim.api.nvim_create_autocmd("TabClosed", {
+    group = tab_augroup_id,
+    callback = function()
+      sync_tabpage_state()
+      local cur = find_by_tabpage(vim.api.nvim_get_current_tabpage())
+      last_tab_ws_id = cur and cur.id or nil
+    end,
+  })
+  vim.api.nvim_create_autocmd("BufWritePost", {
+    group = tab_augroup_id,
+    callback = function(ev)
+      if not vim.api.nvim_buf_is_valid(ev.buf) or vim.bo[ev.buf].buftype ~= "" then
+        return
+      end
+      local name = vim.api.nvim_buf_get_name(ev.buf)
+      if name == "" then
+        return
+      end
+      local ws = M.find_workspace_for_path(name)
+      if ws then
+        M.refresh_status_async(ws.id)
+      end
+    end,
+  })
+  vim.api.nvim_create_autocmd("FocusGained", {
+    group = tab_augroup_id,
+    callback = function()
+      local ws = M.current()
+      if ws then
+        M.refresh_status_async(ws.id)
+      end
+    end,
   })
 end
 
@@ -400,6 +463,28 @@ end
 local function activate_hooks()
   buffer_guard.attach()
   ensure_tab_autocmds()
+  if not refresh_hook_attached then
+    refresh_hook_attached = true
+    hook_disposables.add(buffer_guard.on_refresh(function(target)
+      if type(target) == "string" then
+        local ws = find_by_root(target) or M.find_workspace_for_path(target)
+        if ws and not ws.archived then
+          M.refresh_status_async(ws.id)
+        end
+        return
+      end
+      if type(target) == "table" then
+        local seen = {}
+        for _, p in ipairs(target) do
+          local ws = type(p) == "string" and M.find_workspace_for_path(p) or nil
+          if ws and not ws.archived and not seen[ws.id] then
+            seen[ws.id] = true
+            M.refresh_status_async(ws.id)
+          end
+        end
+      end
+    end))
+  end
 end
 
 ---@param path string
@@ -609,6 +694,7 @@ function M.attach_external(path, opts)
   if opts.switch ~= false then
     return M.switch(ws.id)
   end
+  M.refresh_status_async(ws.id)
   return ws, nil
 end
 
@@ -678,7 +764,7 @@ function M.create_managed(opts)
     )
   end
 
-  return register_workspace({
+  local ws = register_workspace({
     kind = "managed",
     project_id = source_info.project_id,
     root = real_root,
@@ -689,8 +775,9 @@ function M.create_managed(opts)
     initial_prompt = opts.initial_prompt,
     archived = false,
     store = store,
-  }, opts),
-    nil
+  }, opts)
+  M.refresh_status_async(ws.id)
+  return ws, nil
 end
 
 --- Git-only working tree and branch status (no Thread history or activity summary).
@@ -702,6 +789,33 @@ function M.get_status(ws_id)
     return nil, err
   end
   return lifecycle.get_status(ws)
+end
+
+--- Pure cache-only display read. Never runs Git or authorizes commit/push/merge.
+---@param ws_id? string
+---@return PideWorkspaceGitStatus|nil, string|nil
+function M.get_cached_status(ws_id)
+  local ws, err = M.resolve(ws_id, { allow_archived = true })
+  if not ws then
+    return nil, err
+  end
+  return git_cache.get_cached(ws), nil
+end
+
+---@param ws_id? string
+---@param opts? { force?: boolean }
+---@return boolean, string|nil
+function M.refresh_status_async(ws_id, opts)
+  local ws, err = M.resolve(ws_id)
+  if not ws then
+    return false, err
+  end
+  return git_cache.refresh_async(ws, opts)
+end
+
+---@param fn PideGitAsyncRunner|nil
+function M.set_git_status_runner(fn)
+  git_cache.set_runner(fn)
 end
 
 --- Combined Workspace Git status plus Thread activity/history snapshot.
@@ -784,7 +898,14 @@ function M.archive(ws_id, opts)
     return nil, err, nil
   end
   local preview = M.preview_archive(ws_id)
-  return lifecycle.archive(ws, opts, preview, hide_workspace_tab, event_emitter.emit)
+  local archived, arch_err, arch_preview =
+    lifecycle.archive(ws, opts, preview, hide_workspace_tab, event_emitter.emit)
+  if archived then
+    git_cache.clear(ws.id)
+    local cur = find_by_tabpage(vim.api.nvim_get_current_tabpage())
+    last_tab_ws_id = cur and cur.id or nil
+  end
+  return archived, arch_err, arch_preview
 end
 
 ---@param ws_id string
@@ -803,6 +924,7 @@ function M.restore_archived(ws_id, opts)
   if opts.switch ~= false then
     return M.switch(restored.id)
   end
+  M.refresh_status_async(restored.id)
   return restored, nil
 end
 
@@ -819,17 +941,26 @@ function M.switch(ws_id)
 
   ensure_tab_autocmds()
 
-  if ws.tabpage and vim.api.nvim_tabpage_is_valid(ws.tabpage) then
-    vim.api.nvim_set_current_tabpage(ws.tabpage)
-  else
-    if not can_reuse_current_tabpage(ws) then
-      vim.cmd("tabnew")
+  in_switch = true
+  local ok_tab, tab_err = pcall(function()
+    if ws.tabpage and vim.api.nvim_tabpage_is_valid(ws.tabpage) then
+      vim.api.nvim_set_current_tabpage(ws.tabpage)
+    else
+      if not can_reuse_current_tabpage(ws) then
+        vim.cmd("tabnew")
+      end
+      ws.tabpage = vim.api.nvim_get_current_tabpage()
     end
-    ws.tabpage = vim.api.nvim_get_current_tabpage()
+  end)
+  in_switch = false
+  if not ok_tab then
+    return nil, tostring(tab_err)
   end
 
   vim.cmd("tcd " .. vim.fn.fnameescape(ws.root))
   mark_active(ws.id)
+  last_tab_ws_id = ws.id
+  M.refresh_status_async(ws.id)
   return ws, nil
 end
 
@@ -1144,10 +1275,15 @@ function M.resolve_buffer_context(buf)
 end
 
 function M.reset()
+  hook_disposables.dispose()
+  refresh_hook_attached = false
+  git_cache.reset()
   if tab_augroup_id then
     pcall(vim.api.nvim_del_augroup_by_id, tab_augroup_id)
     tab_augroup_id = nil
   end
+  last_tab_ws_id = nil
+  in_switch = false
   for _, ws in pairs(workspaces) do
     if ws.store then
       ws.store:close()

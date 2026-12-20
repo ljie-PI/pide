@@ -1286,12 +1286,42 @@ test("tabline renders workspace status indicators", function()
     helpers.git(repo, "commit", "-m", "base")
     vim.fn.writefile({ "dirty" }, managed.root .. "/dirty.txt")
 
+    assert(workspace.refresh_status_async(managed.id))
+    helpers.wait_for(function()
+      local st = workspace.get_cached_status(managed.id)
+      return st ~= nil
+        and st.status == "ready"
+        and st.ahead == 1
+        and st.behind == 1
+        and st.dirty == true
+    end, 3000)
+
     local line = ui._render_tabline()
     assert(line:find("API Work", 1, true), "missing workspace name: " .. line)
     assert(line:find("feat/api", 1, true), "missing branch: " .. line)
     assert(line:find("(main)", 1, true), "missing base ref: " .. line)
     assert(line:find("↑1/↓1", 1, true), "missing ahead/behind indicator: " .. line)
     assert(line:find("*", 1, true), "missing dirty marker: " .. line)
+    assert(not line:find("?", 1, true) and not line:find("[stale]", 1, true))
+
+    local cold_seg = ui.format_workspace_status(managed, {
+      branch = "feat/api",
+      base_ref = "main",
+      status = "unknown",
+    })
+    assert(cold_seg:find("?", 1, true), "missing unknown indicator: " .. cold_seg)
+
+    local stale_seg = ui.format_workspace_status(managed, {
+      branch = "feat/api",
+      base_ref = "main",
+      ahead = 1,
+      behind = 0,
+      dirty = true,
+      stale = true,
+      status = "stale",
+    })
+    assert(stale_seg:find("↑1", 1, true) and stale_seg:find("*", 1, true))
+    assert(stale_seg:find("[stale]", 1, true), "missing stale indicator: " .. stale_seg)
 
     local clean_seg = ui.format_workspace_status(managed, {
       branch = "feat/api",
@@ -1299,9 +1329,11 @@ test("tabline renders workspace status indicators", function()
       ahead = 0,
       behind = 0,
       dirty = false,
+      status = "ready",
     })
     assert(not clean_seg:find("↑", 1, true) and not clean_seg:find("↓", 1, true))
     assert(not clean_seg:find("*", 1, true))
+    assert(not clean_seg:find("?", 1, true) and not clean_seg:find("[stale]", 1, true))
   end)
 end)
 
@@ -2858,6 +2890,443 @@ test("explicit restore_workspace without setup loads offline and allows new thre
     assert(spawns == 1, "expected 1 Pi spawn only for new thread send, got " .. spawns)
   end)
 end)
+
+local function with_spawn_counter(fn)
+  local orig_system = vim.system
+  local orig_uv_spawn = vim.uv.spawn
+  local count = 0
+  vim.system = function(...)
+    count = count + 1
+    return orig_system(...)
+  end
+  vim.uv.spawn = function(...)
+    count = count + 1
+    return orig_uv_spawn(...)
+  end
+  local ok, err = pcall(fn, function()
+    return count
+  end)
+  vim.system = orig_system
+  vim.uv.spawn = orig_uv_spawn
+  assert(ok, tostring(err))
+end
+
+test("tabline renders 10x cold and 10x warm without spawning any processes", function()
+  with_repo("ws-tabline-zero-spawn", function(repo)
+    local ui = require("pide.ui")
+    local workspace = require("pide.workspace")
+
+    local pending = {}
+    workspace.set_git_status_runner(function(cwd, args, on_done)
+      table.insert(pending, { cwd = cwd, args = args, resolve = on_done })
+    end)
+
+    local ws = assert(workspace.open_default(repo, { silent = true }))
+    assert(#pending == 1)
+    assert(assert(workspace.get_cached_status(ws.id)).status == "unknown")
+
+    with_spawn_counter(function(get_count)
+      for _ = 1, 10 do
+        local line = ui._render_tabline()
+        assert(line:find("?", 1, true), "cold render should display unknown marker: " .. line)
+      end
+      assert(get_count() == 0, "cold tabline render spawned processes: " .. tostring(get_count()))
+    end)
+
+    workspace.set_git_status_runner(nil)
+    assert(workspace.refresh_status_async(ws.id, { force = true }))
+    helpers.wait_for(function()
+      local st = workspace.get_cached_status(ws.id)
+      return st ~= nil and st.status == "ready"
+    end, 3000)
+
+    with_spawn_counter(function(get_count)
+      for _ = 1, 10 do
+        local line = ui._render_tabline()
+        assert(not line:find("?", 1, true), "warm render should not display ?: " .. line)
+        assert(not line:find("[stale]", 1, true), "warm render should not display stale: " .. line)
+      end
+      assert(get_count() == 0, "warm tabline render spawned processes: " .. tostring(get_count()))
+    end)
+  end)
+end)
+
+test("async git cache handles slow out-of-order callbacks and no-upstream repos", function()
+  with_repo("ws-git-cache-ooo", function(repo)
+    local workspace = require("pide.workspace")
+    local pending = {}
+    workspace.set_git_status_runner(function(cwd, args, on_done)
+      table.insert(pending, { cwd = cwd, args = args, resolve = on_done })
+    end)
+
+    local ws = assert(workspace.open_default(repo, { silent = true }))
+    ws.base_name = nil
+    ws.base_ref = nil
+    assert(#pending == 1)
+    local slow_req = pending[1]
+
+    assert(workspace.refresh_status_async(ws.id, { force = true }))
+    assert(#pending == 2)
+    local fast_req = pending[2]
+
+    fast_req.resolve({
+      ok = true,
+      code = 0,
+      stdout = "# branch.oid 1111111\n# branch.head main\n",
+      stderr = "",
+    })
+
+    local ready = assert(workspace.get_cached_status(ws.id))
+    assert(ready.status == "ready" and ready.stale == false and ready.error == nil)
+    assert(ready.branch == "main" and ready.base_ref == nil)
+    assert(ready.ahead == 0 and ready.behind == 0 and ready.dirty == false)
+    assert(type(ready.sampled_at) == "number")
+
+    slow_req.resolve({
+      ok = true,
+      code = 0,
+      stdout = "# branch.oid 0000000\n# branch.head main\n? stale.txt\n",
+      stderr = "",
+    })
+
+    local after_late = assert(workspace.get_cached_status(ws.id))
+    assert(after_late.dirty == false and after_late.untracked == 0)
+  end)
+end)
+
+test("async git cache coalesces burst triggers into one trailing refresh", function()
+  with_repo("ws-git-cache-coalesce", function(repo)
+    local workspace = require("pide.workspace")
+    local pending = {}
+    workspace.set_git_status_runner(function(cwd, args, on_done)
+      table.insert(pending, { cwd = cwd, args = args, resolve = on_done })
+    end)
+
+    local ws = assert(workspace.open_default(repo, { silent = true }))
+    ws.base_name = nil
+    ws.base_ref = nil
+    pending = {}
+    assert(workspace.refresh_status_async(ws.id, { force = true }))
+    assert(#pending == 1)
+
+    for _ = 1, 5 do
+      assert(workspace.refresh_status_async(ws.id))
+    end
+    assert(#pending == 1, "burst triggers must coalesce while in flight")
+
+    pending[1].resolve({
+      ok = true,
+      code = 0,
+      stdout = "# branch.oid 1111111\n# branch.head main\n",
+      stderr = "",
+    })
+    assert(#pending == 2, "expected exactly one trailing refresh")
+
+    pending[2].resolve({
+      ok = true,
+      code = 0,
+      stdout = table.concat({
+        "# branch.oid 2222222",
+        "# branch.head main",
+        "1 .M N... 100644 100644 100644 a b file.lua",
+      }, "\n") .. "\n",
+      stderr = "",
+    })
+    assert(#pending == 2, "no extra refresh should start after trailing completes")
+
+    local st = assert(workspace.get_cached_status(ws.id))
+    assert(st.status == "ready" and st.dirty == true and st.unstaged == 1)
+  end)
+end)
+
+test("async git cache rejects stale callback after branch switch", function()
+  with_repo("ws-git-cache-branch", function(repo)
+    local workspace = require("pide.workspace")
+    local pending = {}
+    workspace.set_git_status_runner(function(cwd, args, on_done)
+      table.insert(pending, { cwd = cwd, args = args, resolve = on_done })
+    end)
+
+    local ws = assert(workspace.open_default(repo, { silent = true }))
+    ws.base_name = nil
+    ws.base_ref = nil
+    assert(ws.branch == "main" and #pending == 1)
+
+    ws.branch = "feat/switched"
+
+    pending[1].resolve({
+      ok = true,
+      code = 0,
+      stdout = "# branch.oid 1111111\n# branch.head main\n? old-branch.txt\n",
+      stderr = "",
+    })
+
+    local ignored = assert(workspace.get_cached_status(ws.id))
+    assert(ws.branch == "feat/switched")
+    assert(ignored.status == "unknown" and ignored.dirty == false)
+
+    assert(workspace.refresh_status_async(ws.id))
+    assert(#pending == 2)
+    pending[2].resolve({
+      ok = true,
+      code = 0,
+      stdout = "# branch.oid 2222222\n# branch.head feat/switched\n",
+      stderr = "",
+    })
+
+    local fresh = assert(workspace.get_cached_status(ws.id))
+    assert(fresh.status == "ready" and fresh.branch == "feat/switched" and fresh.dirty == false)
+  end)
+end)
+
+test("async git cache retains previous values and marks stale on refresh error", function()
+  with_repo("ws-git-cache-error", function(repo)
+    local ui = require("pide.ui")
+    local workspace = require("pide.workspace")
+    local pending = {}
+    workspace.set_git_status_runner(function(cwd, args, on_done)
+      table.insert(pending, { cwd = cwd, args = args, resolve = on_done })
+    end)
+
+    local status_events = 0
+    workspace.on_event(function(ev)
+      if ev and ev.type == "workspace_status_changed" then
+        status_events = status_events + 1
+      end
+    end)
+
+    local ws = assert(workspace.open_default(repo, { silent = true }))
+    ws.base_name = nil
+    ws.base_ref = nil
+    assert(#pending == 1)
+
+    pending[1].resolve({
+      ok = true,
+      code = 0,
+      stdout = table.concat({
+        "# branch.oid 1111111",
+        "# branch.head feat/err",
+        "# branch.upstream origin/feat/err",
+        "# branch.ab +2 -1",
+        "? new.txt",
+      }, "\n") .. "\n",
+      stderr = "",
+    })
+
+    local ready = assert(workspace.get_cached_status(ws.id))
+    assert(ready.status == "ready" and ready.ahead == 2 and ready.behind == 1)
+    assert(ready.dirty == true and ready.untracked == 1 and status_events == 1)
+    local sampled_at = ready.sampled_at
+
+    assert(workspace.refresh_status_async(ws.id))
+    pending[2].resolve({
+      ok = true,
+      code = 0,
+      stdout = table.concat({
+        "# branch.oid 1111111",
+        "# branch.head feat/err",
+        "# branch.upstream origin/feat/err",
+        "# branch.ab +2 -1",
+        "? new.txt",
+      }, "\n") .. "\n",
+      stderr = "",
+    })
+    assert(status_events == 1, "unchanged status must not emit redundant change event")
+
+    assert(workspace.refresh_status_async(ws.id))
+    pending[3].resolve({
+      ok = false,
+      code = 128,
+      stdout = "",
+      stderr = "fatal: Unable to create index.lock",
+    })
+
+    local stale = assert(workspace.get_cached_status(ws.id))
+    assert(stale.status == "stale" and stale.stale == true)
+    assert(type(stale.error) == "string" and stale.error:find("index.lock", 1, true))
+    assert(stale.branch == "feat/err" and stale.base_ref == "origin/feat/err")
+    assert(stale.ahead == 2 and stale.behind == 1 and stale.dirty == true and stale.untracked == 1)
+    assert(stale.sampled_at == sampled_at)
+    assert(status_events == 2)
+
+    local line = ui._render_tabline()
+    assert(line:find("↑2/↓1", 1, true) and line:find("*", 1, true))
+    assert(line:find("[stale]", 1, true), "stale tabline missing [stale]: " .. line)
+  end)
+end)
+
+test(
+  "async git cache cancels in-flight jobs and ignores post-archive and post-reset callbacks",
+  function()
+    with_repo("ws-git-cache-cleanup", function(repo)
+      local workspace = require("pide.workspace")
+      local pending = {}
+      local cancel_count = 0
+      local function mock_runner(cwd, args, on_done)
+        table.insert(pending, { cwd = cwd, args = args, resolve = on_done })
+        return function()
+          cancel_count = cancel_count + 1
+        end
+      end
+
+      workspace.set_git_status_runner(mock_runner)
+      local ws = assert(workspace.open_default(repo, { silent = true }))
+      local status_events = 0
+      workspace.on_event(function(ev)
+        if ev and ev.type == "workspace_status_changed" then
+          status_events = status_events + 1
+        end
+      end)
+
+      assert(#pending == 1)
+      assert(workspace.archive(ws.id, { force = true }))
+      assert(cancel_count == 1, "archive must cancel in-flight git refresh")
+
+      pending[1].resolve({
+        ok = true,
+        code = 0,
+        stdout = "# branch.oid 1111111\n# branch.head main\n? late.txt\n",
+        stderr = "",
+      })
+      assert(status_events == 0)
+      local after_arch = assert(workspace.get_cached_status(ws.id))
+      assert(after_arch.status == "unknown" and after_arch.dirty == false)
+
+      assert(workspace.restore_archived(ws.id))
+      assert(#pending == 2)
+      local old_id = ws.id
+
+      workspace.reset()
+      assert(cancel_count == 2, "reset must cancel in-flight git refresh")
+
+      workspace.set_git_status_runner(mock_runner)
+      local reopened = assert(workspace.open_default(repo, { silent = true }))
+      assert(reopened.id == old_id, "reopened workspace should reuse ws.id")
+
+      pending[2].resolve({
+        ok = true,
+        code = 0,
+        stdout = "# branch.oid 1111111\n# branch.head main\n? from-old-session.txt\n",
+        stderr = "",
+      })
+      local fresh = assert(workspace.get_cached_status(reopened.id))
+      assert(fresh.status == "unknown" and fresh.dirty == false)
+
+      assert(#pending == 3)
+      reopened.store:close()
+      assert(cancel_count == 3, "store:close() must cancel in-flight git refresh")
+    end)
+  end
+)
+
+test(
+  "async git cache blocks late pre-archive callback after archive and restore_archived",
+  function()
+    with_repo("ws-git-cache-restore-gen", function(repo)
+      local workspace = require("pide.workspace")
+      local pending = {}
+      workspace.set_git_status_runner(function(cwd, args, on_done)
+        table.insert(pending, { cwd = cwd, args = args, resolve = on_done })
+      end)
+
+      local ws = assert(workspace.open_default(repo, { silent = true }))
+      ws.base_name = nil
+      ws.base_ref = nil
+      assert(#pending == 1)
+      local pre_archive_req = pending[1]
+
+      local status_events = 0
+      workspace.on_event(function(ev)
+        if ev and ev.type == "workspace_status_changed" then
+          status_events = status_events + 1
+        end
+      end)
+
+      assert(workspace.archive(ws.id, { force = true }))
+      assert(workspace.restore_archived(ws.id))
+      assert(#pending == 2)
+      local restored_req = pending[2]
+
+      restored_req.resolve({
+        ok = true,
+        code = 0,
+        stdout = "# branch.oid 2222222\n# branch.head main\n",
+        stderr = "",
+      })
+      local restored_snap = assert(workspace.get_cached_status(ws.id))
+      assert(restored_snap.status == "ready" and restored_snap.dirty == false)
+      assert(status_events == 1)
+
+      pre_archive_req.resolve({
+        ok = true,
+        code = 0,
+        stdout = "# branch.oid 1111111\n# branch.head main\n? pre-archive-stale.txt\n",
+        stderr = "",
+      })
+      local after_late = assert(workspace.get_cached_status(ws.id))
+      assert(
+        after_late.status == "ready" and after_late.dirty == false and after_late.untracked == 0
+      )
+      assert(status_events == 1)
+    end)
+  end
+)
+
+test(
+  "workspace triggers async refresh on BufWritePost, FocusGained, and external refresh",
+  function()
+    with_repo("ws-git-cache-triggers", function(repo)
+      local workspace = require("pide.workspace")
+      local pending = {}
+      workspace.set_git_status_runner(function(cwd, args, on_done)
+        table.insert(pending, { cwd = cwd, args = args, resolve = on_done })
+      end)
+
+      local ws = assert(workspace.open_default(repo, { silent = true }))
+      ws.base_name = nil
+      ws.base_ref = nil
+      pending = {}
+      assert(workspace.refresh_status_async(ws.id, { force = true }))
+      assert(#pending == 1)
+      pending[1].resolve({
+        ok = true,
+        code = 0,
+        stdout = "# branch.oid 1111111\n# branch.head main\n",
+        stderr = "",
+      })
+
+      local file = repo .. "/trigger.txt"
+      vim.cmd("edit " .. vim.fn.fnameescape(file))
+      vim.api.nvim_buf_set_lines(0, 0, -1, false, { "written" })
+      vim.cmd("silent write")
+      assert(#pending == 2, "BufWritePost must trigger async status refresh")
+      pending[2].resolve({
+        ok = true,
+        code = 0,
+        stdout = "# branch.oid 1111111\n# branch.head main\n? trigger.txt\n",
+        stderr = "",
+      })
+
+      vim.api.nvim_exec_autocmds("FocusGained", {})
+      assert(#pending == 3, "FocusGained must trigger async status refresh")
+      pending[3].resolve({
+        ok = true,
+        code = 0,
+        stdout = "# branch.oid 1111111\n# branch.head main\n? trigger.txt\n",
+        stderr = "",
+      })
+
+      workspace.refresh_external_changes(ws.root, { silent = true })
+      assert(#pending == 4, "refresh_external_changes must trigger async status refresh")
+      pending[4].resolve({
+        ok = true,
+        code = 0,
+        stdout = "# branch.oid 1111111\n# branch.head main\n? trigger.txt\n",
+        stderr = "",
+      })
+    end)
+  end
+)
 
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)

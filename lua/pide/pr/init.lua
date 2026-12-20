@@ -503,6 +503,7 @@ function M.submit(ws_id, opts)
       }, push_res.error)
     end
     pushed = true
+    workspace.refresh_status_async(ws.id)
   end
 
   local remote_head = pr_gh.query_remote_head(ws.root, {
