@@ -5,6 +5,10 @@ local util = require("pide.util")
 
 local M = {}
 
+local uv = vim.uv
+
+local DEFAULT_MAX_UI_HISTORY = 64
+
 local active_clients = {}
 local client_seq = 0
 local leave_autocmd_id = nil
@@ -324,28 +328,31 @@ local function send_message_request(client, cmd_type, message, images_or_cb, cb)
   if type(images) == "table" and #images > 0 then
     payload.images = images
   end
-  client:request(payload, cb)
+  return client:request(payload, cb)
 end
 
 ---@param message string
 ---@param images_or_cb? table[]|fun(ok: boolean, data: any, err: string|nil)
 ---@param cb? fun(ok: boolean, data: any, err: string|nil)
+---@return string|nil, string|nil
 function Client:prompt(message, images_or_cb, cb)
-  send_message_request(self, "prompt", message, images_or_cb, cb)
+  return send_message_request(self, "prompt", message, images_or_cb, cb)
 end
 
 ---@param message string
 ---@param images_or_cb? table[]|fun(ok: boolean, data: any, err: string|nil)
 ---@param cb? fun(ok: boolean, data: any, err: string|nil)
+---@return string|nil, string|nil
 function Client:steer(message, images_or_cb, cb)
-  send_message_request(self, "steer", message, images_or_cb, cb)
+  return send_message_request(self, "steer", message, images_or_cb, cb)
 end
 
 ---@param message string
 ---@param images_or_cb? table[]|fun(ok: boolean, data: any, err: string|nil)
 ---@param cb? fun(ok: boolean, data: any, err: string|nil)
+---@return string|nil, string|nil
 function Client:follow_up(message, images_or_cb, cb)
-  send_message_request(self, "follow_up", message, images_or_cb, cb)
+  return send_message_request(self, "follow_up", message, images_or_cb, cb)
 end
 
 ---@param cb? fun(ok: boolean, data: any, err: string|nil)
@@ -466,30 +473,41 @@ function Client:notify(payload)
   return true, nil
 end
 
+local VALUE_UI_METHODS = {
+  select = true,
+  input = true,
+  editor = true,
+}
+
 ---@param reply { value?: string, confirmed?: boolean, cancelled?: boolean }
+---@param method? string
 ---@return boolean, string|nil
-function M.validate_ui_reply(reply)
+function M.validate_ui_reply(reply, method)
   if type(reply) ~= "table" then
     return false, "extension_ui_response reply must be a table"
   end
 
   local field_count = 0
+  local reply_field = nil
   for key, val in pairs(reply) do
     if key == "value" then
       if type(val) ~= "string" then
         return false, "extension_ui_response reply.value must be a string"
       end
       field_count = field_count + 1
+      reply_field = "value"
     elseif key == "confirmed" then
       if type(val) ~= "boolean" then
         return false, "extension_ui_response reply.confirmed must be a boolean"
       end
       field_count = field_count + 1
+      reply_field = "confirmed"
     elseif key == "cancelled" then
       if val ~= true then
         return false, "extension_ui_response reply.cancelled must be true"
       end
       field_count = field_count + 1
+      reply_field = "cancelled"
     else
       return false, "unknown extension_ui_response reply field: " .. tostring(key)
     end
@@ -498,17 +516,563 @@ function M.validate_ui_reply(reply)
     return false,
       "extension_ui_response reply must specify exactly one of value, confirmed, or cancelled"
   end
+
+  if method ~= nil then
+    if type(method) ~= "string" or method == "" then
+      return false, "extension_ui_response method must be a non-empty string"
+    end
+    if reply_field ~= "cancelled" then
+      if method == "confirm" then
+        if reply_field ~= "confirmed" then
+          return false, "extension_ui_response for confirm requires confirmed or cancelled"
+        end
+      elseif VALUE_UI_METHODS[method] then
+        if reply_field ~= "value" then
+          return false,
+            string.format("extension_ui_response for %s requires value or cancelled", method)
+        end
+      else
+        return false, "unsupported extension_ui_response method: " .. method
+      end
+    end
+  end
+
   return true, nil
+end
+
+---@param client_id string
+---@param owner_kind "thread"|"run"
+---@param owner_id string
+---@param request_id string
+---@return string
+function M.make_ui_request_key(client_id, owner_kind, owner_id, request_id)
+  return string.format(
+    "%s:%s:%s:%s",
+    tostring(client_id),
+    tostring(owner_kind),
+    tostring(owner_id),
+    tostring(request_id)
+  )
+end
+
+---@param raw any
+---@return string|nil
+function M.normalize_ui_request_key(raw)
+  if type(raw) == "string" then
+    local trimmed = vim.trim(raw)
+    return trimmed ~= "" and trimmed or nil
+  end
+  if type(raw) == "table" then
+    local key = raw.request_key or raw.key
+    if type(key) == "string" and vim.trim(key) ~= "" then
+      return vim.trim(key)
+    end
+  end
+  return nil
+end
+
+local function monotonic_ms()
+  return uv.hrtime() / 1e6
+end
+
+local function close_timer(timer)
+  if not timer then
+    return nil
+  end
+  pcall(timer.stop, timer)
+  if not timer:is_closing() then
+    pcall(timer.close, timer)
+  end
+  return nil
+end
+
+local function record_ui_history(map, order, max_keys, key, bare_id)
+  local function add(k)
+    if type(k) ~= "string" or k == "" or map[k] then
+      return
+    end
+    map[k] = true
+    table.insert(order, k)
+    while #order > max_keys do
+      local oldest = table.remove(order, 1)
+      map[oldest] = nil
+    end
+  end
+  add(key)
+  if bare_id then
+    add(bare_id)
+  end
+end
+
+local function is_ui_entry_expired(entry, now_ms)
+  return entry.expires_at_ms ~= nil and now_ms >= entry.expires_at_ms
+end
+
+local UiRequestQueue = {}
+UiRequestQueue.__index = UiRequestQueue
+
+---@return table|nil
+function UiRequestQueue:head()
+  local first = self._entries[1]
+  return first and first.request or nil
+end
+
+---@return integer
+function UiRequestQueue:count()
+  return #self._entries
+end
+
+---@param entry table
+---@return boolean
+function UiRequestQueue.is_entry_expired(_, entry)
+  return is_ui_entry_expired(entry, monotonic_ms())
+end
+
+---@param key string
+---@return boolean
+function UiRequestQueue:is_expired_key(key)
+  return self._expired[key] == true
+end
+
+---@param entry table
+---@return boolean
+function UiRequestQueue:has_entry(entry)
+  for _, item in ipairs(self._entries) do
+    if item == entry then
+      return true
+    end
+  end
+  return false
+end
+
+---@class PideUiRequestEntrySpec
+---@field key string
+---@field request_id string
+---@field method string
+---@field client table|nil
+---@field client_id string
+---@field request table
+---@field timeout_ms? number
+---@field on_timeout? fun()
+
+---@param spec PideUiRequestEntrySpec
+---@return table|nil, boolean
+function UiRequestQueue:enqueue(spec)
+  for _, existing in ipairs(self._entries) do
+    if existing.key == spec.key then
+      return nil, false
+    end
+  end
+
+  local timeout_ms = type(spec.timeout_ms) == "number" and spec.timeout_ms > 0 and spec.timeout_ms
+    or nil
+  local now_ms = monotonic_ms()
+  local entry = {
+    key = spec.key,
+    request_id = spec.request_id,
+    method = spec.method,
+    client = spec.client,
+    client_id = spec.client_id,
+    request = spec.request,
+    expires_at_ms = timeout_ms and (now_ms + timeout_ms) or nil,
+    timer = nil,
+  }
+
+  local on_timeout = spec.on_timeout or self._on_timeout
+  if timeout_ms and type(on_timeout) == "function" then
+    local timer = uv.new_timer()
+    entry.timer = timer
+    timer:start(
+      math.ceil(timeout_ms),
+      0,
+      vim.schedule_wrap(function()
+        if entry.timer ~= timer then
+          return
+        end
+        entry.timer = close_timer(timer)
+        on_timeout()
+      end)
+    )
+  end
+
+  table.insert(self._entries, entry)
+  return entry, true
+end
+
+---@param is_stale_fn? fun(entry: table): boolean
+---@return { entry: table, reason: string }[]
+function UiRequestQueue:prune(is_stale_fn)
+  if #self._entries == 0 then
+    return {}
+  end
+  local now_ms = monotonic_ms()
+  local removed = {}
+  local i = 1
+  while i <= #self._entries do
+    local entry = self._entries[i]
+    if is_ui_entry_expired(entry, now_ms) then
+      table.remove(self._entries, i)
+      entry.timer = close_timer(entry.timer)
+      record_ui_history(
+        self._expired,
+        self._expired_order,
+        self._max_history,
+        entry.key,
+        entry.request_id
+      )
+      table.insert(removed, { entry = entry, reason = "timeout" })
+    elseif is_stale_fn and is_stale_fn(entry) then
+      table.remove(self._entries, i)
+      entry.timer = close_timer(entry.timer)
+      record_ui_history(
+        self._resolved,
+        self._resolved_order,
+        self._max_history,
+        entry.key,
+        entry.request_id
+      )
+      table.insert(removed, { entry = entry, reason = "client_closed" })
+    else
+      i = i + 1
+    end
+  end
+  return removed
+end
+
+---@param request_key any
+---@param active_client table|nil
+---@return table|nil, string|nil
+function UiRequestQueue:lookup(request_key, active_client)
+  if request_key ~= nil then
+    local key_str = M.normalize_ui_request_key(request_key)
+    if not key_str then
+      return nil, "invalid ui request_key"
+    end
+    for _, entry in ipairs(self._entries) do
+      if entry.key == key_str then
+        return entry, nil
+      end
+    end
+    if key_str:find(":", 1, true) == nil then
+      local match = nil
+      for _, entry in ipairs(self._entries) do
+        if entry.request_id == key_str and entry.client == active_client then
+          if match ~= nil then
+            return nil, "ambiguous ui request id; pass request_key"
+          end
+          match = entry
+        end
+      end
+      if match then
+        return match, nil
+      end
+    end
+    if self._expired[key_str] then
+      return nil, "ui request expired: " .. key_str
+    end
+    if self._resolved[key_str] then
+      return nil, "ui request already resolved: " .. key_str
+    end
+    return nil, "unknown or stale ui request: " .. key_str
+  end
+
+  if #self._entries == 0 then
+    return nil, "no pending ui request"
+  end
+  if #self._entries > 1 then
+    return nil, "multiple pending ui requests; request_key required"
+  end
+  return self._entries[1], nil
+end
+
+---@param entry table
+---@return boolean
+function UiRequestQueue:mark_resolved(entry)
+  for idx, item in ipairs(self._entries) do
+    if item == entry then
+      table.remove(self._entries, idx)
+      entry.timer = close_timer(entry.timer)
+      record_ui_history(
+        self._resolved,
+        self._resolved_order,
+        self._max_history,
+        entry.key,
+        entry.request_id
+      )
+      return true
+    end
+  end
+  return false
+end
+
+---@param reason? string
+---@param opts? { cancel_remote?: boolean, active_client?: table }
+---@return { entry: table, reason: string }[]
+function UiRequestQueue:clear(reason, opts)
+  opts = opts or {}
+  if #self._entries == 0 then
+    return {}
+  end
+  local now_ms = monotonic_ms()
+  local cleared = self._entries
+  self._entries = {}
+  local active_client = opts.active_client
+  local removed = {}
+
+  for _, entry in ipairs(cleared) do
+    entry.timer = close_timer(entry.timer)
+    local expired = is_ui_entry_expired(entry, now_ms)
+    if
+      opts.cancel_remote
+      and not expired
+      and active_client
+      and entry.client == active_client
+      and active_client:is_alive()
+    then
+      pcall(
+        active_client.extension_ui_response,
+        active_client,
+        entry.request_id,
+        { cancelled = true },
+        entry.method
+      )
+    end
+    if expired then
+      record_ui_history(
+        self._expired,
+        self._expired_order,
+        self._max_history,
+        entry.key,
+        entry.request_id
+      )
+    else
+      record_ui_history(
+        self._resolved,
+        self._resolved_order,
+        self._max_history,
+        entry.key,
+        entry.request_id
+      )
+    end
+    table.insert(removed, {
+      entry = entry,
+      reason = expired and "timeout" or (reason or "cancelled"),
+    })
+  end
+  return removed
+end
+
+function UiRequestQueue:dispose()
+  for _, entry in ipairs(self._entries) do
+    entry.timer = close_timer(entry.timer)
+  end
+  self._entries = {}
+end
+
+--- Create a bounded ordered `extension_ui_request` queue with expiry timers and history.
+---@param opts? { max_history?: integer, on_timeout?: fun() }
+---@return table
+function M.new_ui_request_queue(opts)
+  opts = opts or {}
+  return setmetatable({
+    _entries = {},
+    _expired = {},
+    _expired_order = {},
+    _resolved = {},
+    _resolved_order = {},
+    _max_history = tonumber(opts.max_history) or DEFAULT_MAX_UI_HISTORY,
+    _on_timeout = opts.on_timeout,
+  }, UiRequestQueue)
+end
+
+---@param data any
+---@return "handled"|"queued"|"started"|nil
+function M.prompt_disposition(data)
+  if type(data) ~= "table" then
+    return nil
+  end
+  local disp = data.disposition
+  if disp == "handled" or disp == "queued" or disp == "started" then
+    return disp
+  end
+  return nil
+end
+
+local SettlementTracker = {}
+SettlementTracker.__index = SettlementTracker
+
+function SettlementTracker:_settle(aborted, err)
+  if self.settled then
+    return { settled = false }
+  end
+  self.settled = true
+  self.active = false
+  self.retrying = false
+  self.awaiting_retry = false
+  self.compacting = false
+  self.aborted = aborted == true
+  return {
+    settled = true,
+    aborted = self.aborted,
+    error = self.aborted and nil or err,
+  }
+end
+
+function SettlementTracker:mark_expects_agent_settled()
+  self.expects_agent_settled = true
+end
+
+function SettlementTracker:mark_settled()
+  self.settled = true
+  self.active = false
+  self.retrying = false
+  self.awaiting_retry = false
+  self.compacting = false
+end
+
+---@param ev table
+---@return table
+function SettlementTracker:observe(ev)
+  if self.settled or type(ev) ~= "table" then
+    return { settled = false }
+  end
+  local t = ev.type
+  if t == "agent_start" then
+    self.active = true
+    self.awaiting_retry = false
+    self.saw_agent_end = false
+    return { settled = false }
+  elseif t == "message_end" then
+    local msg = type(ev.message) == "table" and ev.message or nil
+    if msg and msg.role == "assistant" then
+      if msg.stopReason == "error" then
+        self.pending_error = util.non_empty(msg.errorMessage) or "assistant error"
+      elseif msg.stopReason == "aborted" then
+        self.aborted = true
+      else
+        self.pending_error = nil
+      end
+    end
+    return { settled = false }
+  elseif t == "auto_retry_start" then
+    self.active = true
+    self.retrying = true
+    self.awaiting_retry = false
+    local err_msg = util.non_empty(ev.errorMessage)
+    if err_msg then
+      self.pending_error = err_msg
+    end
+    return { settled = false }
+  elseif t == "auto_retry_end" then
+    self.retrying = false
+    if ev.success == true then
+      self.pending_error = nil
+      return { settled = false }
+    end
+    self.awaiting_retry = false
+    self.pending_error = util.non_empty(ev.finalError) or self.pending_error or "retry exhausted"
+    if
+      self.saw_agent_end
+      and not self.expects_agent_settled
+      and not self.compacting
+      and self.remote_queued == 0
+    then
+      return self:_settle(self.aborted, self.pending_error)
+    end
+    return { settled = false }
+  elseif t == "compaction_start" then
+    self.compacting = true
+    return { settled = false }
+  elseif t == "compaction_end" then
+    self.compacting = false
+    if ev.aborted == true then
+      self.aborted = true
+      self.awaiting_retry = false
+    elseif ev.willRetry == true then
+      self.awaiting_retry = true
+      self.pending_error = nil
+    else
+      self.awaiting_retry = false
+      local err_msg = util.non_empty(ev.errorMessage)
+      if err_msg then
+        self.pending_error = err_msg
+      end
+      if
+        self.saw_agent_end
+        and not self.expects_agent_settled
+        and not self.retrying
+        and self.remote_queued == 0
+      then
+        return self:_settle(self.aborted, self.pending_error)
+      end
+    end
+    return { settled = false }
+  elseif t == "queue_update" then
+    local st = type(ev.steering) == "table" and #ev.steering or 0
+    local fu = type(ev.followUp) == "table" and #ev.followUp or 0
+    self.remote_queued = st + fu
+    return { settled = false }
+  elseif t == "aborted" then
+    self.aborted = true
+    return { settled = false }
+  elseif t == "error" then
+    self.pending_error = util.non_empty(ev.error) or util.non_empty(ev.message) or "pi error"
+    if not self.active then
+      return self:_settle(self.aborted, self.pending_error)
+    end
+    return { settled = false }
+  elseif t == "agent_end" then
+    self.saw_agent_end = true
+    if ev.aborted == true then
+      self.aborted = true
+    end
+    if ev.willRetry == true then
+      self.awaiting_retry = true
+      return { settled = false }
+    end
+    if self.retrying or self.compacting or self.awaiting_retry or self.remote_queued > 0 then
+      return { settled = false }
+    end
+    if self.expects_agent_settled then
+      return { settled = false }
+    end
+    return self:_settle(self.aborted, self.pending_error)
+  elseif t == "agent_settled" then
+    self.expects_agent_settled = true
+    local aborted = ev.aborted == true or self.aborted
+    return self:_settle(aborted, aborted and nil or self.pending_error)
+  end
+  return { settled = false }
+end
+
+--- Create a pure Pi 1.10.0 session run settlement tracker.
+---@param opts? { expects_agent_settled?: boolean, active?: boolean }
+---@return table
+function M.new_settlement_tracker(opts)
+  opts = opts or {}
+  return setmetatable({
+    active = opts.active == true,
+    settled = false,
+    expects_agent_settled = opts.expects_agent_settled == true,
+    retrying = false,
+    awaiting_retry = false,
+    compacting = false,
+    remote_queued = 0,
+    saw_agent_end = false,
+    aborted = false,
+    pending_error = nil,
+  }, SettlementTracker)
 end
 
 ---@param id string
 ---@param reply { value?: string, confirmed?: boolean, cancelled?: boolean }
+---@param method? string
 ---@return boolean, string|nil
-function Client:extension_ui_response(id, reply)
+function Client:extension_ui_response(id, reply, method)
   if type(id) ~= "string" or id == "" then
     return false, "extension_ui_response id must be a non-empty string"
   end
-  local valid, err = M.validate_ui_reply(reply)
+  local valid, err = M.validate_ui_reply(reply, method)
   if not valid then
     return false, err
   end

@@ -697,11 +697,23 @@ class MockPi:
         self._emit_events(step.get("after_events"))
         return True
 
+    def _emit_agent_end(self, aborted=False, will_retry=None):
+        payload = {"type": "agent_end"}
+        if aborted:
+            payload["aborted"] = True
+        if will_retry is not None:
+            payload["willRetry"] = bool(will_retry)
+        else:
+            spec = self._load_reply_rules_spec()
+            if isinstance(spec, dict) and spec.get("emit_agent_settled"):
+                payload["willRetry"] = False
+        self.emit(payload)
+
     def _finish_aborted(self):
         with self.lock:
             self.is_streaming = False
         self.emit({"type": "aborted"})
-        self.emit({"type": "agent_end"})
+        self._emit_agent_end()
         self._emit_agent_settled_if_enabled(True)
 
     def _finish_or_drain_queue(self):
@@ -717,7 +729,7 @@ class MockPi:
             self._emit_queue_update_if_enabled()
             self._run_turn(next_item["message"], next_item.get("images"))
         else:
-            self.emit({"type": "agent_end"})
+            self._emit_agent_end()
             self._emit_agent_settled_if_enabled(self.abort_event.is_set())
 
     @staticmethod
@@ -747,19 +759,82 @@ class MockPi:
         return stripped
 
     def _await_ui_request(self, req):
-        ui_id = req["id"]
-        wait_ev = threading.Event()
-        slot = {"response": None}
-        with self.lock:
-            self.ui_waiters[ui_id] = (wait_ev, slot)
-        self.emit(req)
-        while not self.abort_event.is_set() and not wait_ev.is_set():
-            time.sleep(0.02)
-        with self.lock:
-            self.ui_waiters.pop(ui_id, None)
-        if self.abort_event.is_set() or slot["response"] is None:
+        results = self._await_ui_requests([req])
+        if not results:
             return None
-        return slot["response"]
+        _, resp, expired = results[0]
+        if expired or resp is None:
+            return None
+        return resp
+
+    def _await_ui_requests(self, reqs):
+        entries = []
+        now = time.monotonic()
+        with self.lock:
+            for raw in reqs:
+                req = dict(raw)
+                req.setdefault("type", "extension_ui_request")
+                ui_id = req["id"]
+                wait_ev = threading.Event()
+                slot = {"response": None}
+                timeout_ms = req.get("timeout")
+                deadline = (
+                    now + (float(timeout_ms) / 1000.0)
+                    if isinstance(timeout_ms, (int, float)) and timeout_ms > 0
+                    else None
+                )
+                self.ui_waiters[ui_id] = (wait_ev, slot)
+                entries.append(
+                    {
+                        "req": req,
+                        "id": ui_id,
+                        "wait_ev": wait_ev,
+                        "slot": slot,
+                        "deadline": deadline,
+                        "done": False,
+                        "expired": False,
+                    }
+                )
+        for item in entries:
+            self.emit(item["req"])
+
+        while not self.abort_event.is_set():
+            now = time.monotonic()
+            all_done = True
+            for item in entries:
+                if item["done"]:
+                    continue
+                if item["wait_ev"].is_set():
+                    item["done"] = True
+                    with self.lock:
+                        self.ui_waiters.pop(item["id"], None)
+                elif item["deadline"] is not None and now >= item["deadline"]:
+                    item["done"] = True
+                    item["expired"] = True
+                    with self.lock:
+                        self.ui_waiters.pop(item["id"], None)
+                else:
+                    all_done = False
+            if all_done:
+                break
+            time.sleep(0.01)
+
+        with self.lock:
+            for item in entries:
+                self.ui_waiters.pop(item["id"], None)
+
+        if self.abort_event.is_set():
+            return []
+        return [(item["req"], item["slot"]["response"], item["expired"]) for item in entries]
+
+    def _format_concurrent_ui_summary(self, results):
+        parts = []
+        for req, resp, expired in results:
+            if expired or resp is None:
+                parts.append(f"{req['id']}=expired")
+            else:
+                parts.append(f"{req['id']}={self._format_ui_reply(resp, 'ui')}")
+        return "concurrent:" + ",".join(parts)
 
     @staticmethod
     def _format_ui_reply(resp, prefix="ui"):
@@ -1342,30 +1417,94 @@ class MockPi:
             )
         else:
             rule = self._resolve_scripted_rule(message)
-            steps = rule.get("turns")
-            if isinstance(steps, list) and len(steps) > 0:
-                for idx, step in enumerate(steps):
-                    if self.abort_event.is_set() or not self._emit_scripted_step(
-                        step, emit_turn_start=(idx > 0)
-                    ):
+            attempts = rule.get("attempts")
+            if isinstance(attempts, list) and len(attempts) > 0:
+                for idx, attempt in enumerate(attempts):
+                    if self.abort_event.is_set():
                         self._finish_aborted()
                         return
-                    next_steer = None
-                    with self.lock:
-                        if self.queue_steering:
-                            next_steer = self.queue_steering.pop(0)
-                    if next_steer is not None and not self.abort_event.is_set():
-                        self._emit_queue_update_if_enabled()
-                        self._run_turn(next_steer["message"], next_steer.get("images"))
-                        return
-                self._finish_or_drain_queue()
+                    if idx > 0:
+                        self.emit({"type": "agent_start"})
+                        self.emit({"type": "turn_start"})
+                    self._emit_events(attempt.get("before_events"))
+                    if attempt.get("error"):
+                        delay_ms = attempt.get("delay_ms")
+                        if delay_ms:
+                            self.abort_event.wait(delay_ms / 1000.0)
+                            if self.abort_event.is_set():
+                                self._finish_aborted()
+                                return
+                        self.emit(
+                            {"type": "message_start", "message": {"role": "assistant", "content": []}}
+                        )
+                        self.emit(
+                            {
+                                "type": "message_end",
+                                "message": {
+                                    "role": "assistant",
+                                    "content": [{"type": "text", "text": ""}],
+                                    "stopReason": "error",
+                                    "errorMessage": attempt["error"],
+                                },
+                            }
+                        )
+                        self.emit({"type": "turn_end"})
+                        self._emit_events(attempt.get("mid_events"))
+                        self._emit_agent_end(will_retry=attempt.get("will_retry", False))
+                    else:
+                        if not self._emit_scripted_step(attempt, emit_turn_start=False):
+                            self._finish_aborted()
+                            return
+                        self._emit_events(attempt.get("mid_events"))
+                        self._emit_agent_end(will_retry=attempt.get("will_retry", False))
+                    self._emit_events(attempt.get("after_events"))
+                with self.lock:
+                    self.is_streaming = False
+                self._emit_agent_settled_if_enabled(self.abort_event.is_set())
                 return
 
-            if not self._emit_scripted_step(rule, emit_turn_start=False):
-                self._finish_aborted()
+            concurrent_reqs = rule.get("concurrent_ui_requests")
+            if isinstance(concurrent_reqs, list) and len(concurrent_reqs) > 0:
+                results = self._await_ui_requests(concurrent_reqs)
+                if not results:
+                    self._finish_aborted()
+                    return
+                reply_text = self._format_concurrent_ui_summary(results)
+                self.emit(
+                    {"type": "message_start", "message": {"role": "assistant", "content": []}}
+                )
+                self.emit(
+                    {
+                        "type": "message_update",
+                        "assistantMessageEvent": {"type": "text_delta", "delta": reply_text},
+                    }
+                )
+            else:
+                steps = rule.get("turns")
+                if isinstance(steps, list) and len(steps) > 0:
+                    for idx, step in enumerate(steps):
+                        if self.abort_event.is_set() or not self._emit_scripted_step(
+                            step, emit_turn_start=(idx > 0)
+                        ):
+                            self._finish_aborted()
+                            return
+                        next_steer = None
+                        with self.lock:
+                            if self.queue_steering:
+                                next_steer = self.queue_steering.pop(0)
+                        if next_steer is not None and not self.abort_event.is_set():
+                            self._emit_queue_update_if_enabled()
+                            self._run_turn(next_steer["message"], next_steer.get("images"))
+                            return
+                    self._finish_or_drain_queue()
+                    return
+
+                if not self._emit_scripted_step(rule, emit_turn_start=False):
+                    self._finish_aborted()
+                    return
+                self._finish_or_drain_queue()
+                self._emit_events(rule.get("after_settled_events"))
                 return
-            self._finish_or_drain_queue()
-            return
 
         with self.lock:
             self._append_entry("assistant", reply_text, usage=turn_usage)
@@ -1394,6 +1533,9 @@ class MockPi:
             id=req_id,
             type=cmd,
             message=req.get("message"),
+            value=req.get("value") if cmd == "extension_ui_response" else None,
+            confirmed=req.get("confirmed") if cmd == "extension_ui_response" else None,
+            cancelled=req.get("cancelled") if cmd == "extension_ui_response" else None,
             fault=fault_action if fault else None,
         )
         if fault:
@@ -1445,11 +1587,75 @@ class MockPi:
             if msg is None:
                 return
             rule = self._resolve_scripted_rule(msg)
+            spec = self._load_reply_rules_spec()
+            emit_settled = bool(isinstance(spec, dict) and spec.get("emit_agent_settled"))
+            prompt_dialogs = rule.get("prompt_dialogs")
+            if isinstance(prompt_dialogs, list) and len(prompt_dialogs) > 0:
+                self.abort_event.clear()
+
+                def _run_prompt_dialogs():
+                    results = self._await_ui_requests(prompt_dialogs)
+                    if self.abort_event.is_set():
+                        return
+                    reject_err = rule.get("reject_after_dialogs")
+                    if reject_err:
+                        self.respond(req_id, cmd, False, error=reject_err)
+                        return
+                    disp = rule.get("disposition", "started")
+                    self.respond(req_id, cmd, True, {"disposition": disp})
+                    if disp == "handled":
+                        return
+                    summary = self._format_concurrent_ui_summary(results)
+                    with self.lock:
+                        self.is_streaming = True
+                        self._append_entry("user", msg, images=images)
+                    self.emit({"type": "agent_start"})
+                    self.emit({"type": "turn_start"})
+                    self.emit({"type": "message_start", "message": {"role": "user", "content": msg}})
+                    self.emit({"type": "message_end", "message": {"role": "user", "content": msg}})
+                    self.emit(
+                        {"type": "message_start", "message": {"role": "assistant", "content": []}}
+                    )
+                    self.emit(
+                        {
+                            "type": "message_update",
+                            "assistantMessageEvent": {"type": "text_delta", "delta": summary},
+                        }
+                    )
+                    with self.lock:
+                        self._append_entry("assistant", summary)
+                    self.emit(
+                        {
+                            "type": "message_end",
+                            "message": {
+                                "role": "assistant",
+                                "content": [{"type": "text", "text": summary}],
+                                "usage": {"input": 10, "output": 5},
+                            },
+                        }
+                    )
+                    self.emit({"type": "turn_end"})
+                    self._finish_or_drain_queue()
+
+                threading.Thread(target=_run_prompt_dialogs, daemon=True).start()
+                return
             if rule.get("disposition") == "handled":
                 self.respond(req_id, cmd, True, {"disposition": "handled"})
                 return
+            if rule.get("disposition") == "queued":
+                self.respond(req_id, cmd, True, {"disposition": "queued"})
+                if rule.get("run_turn"):
+                    self.abort_event.clear()
+                    t = threading.Thread(target=self._run_turn, args=(msg, images), daemon=True)
+                    t.start()
+                return
             self.abort_event.clear()
-            self.respond(req_id, cmd, True)
+            if emit_settled or rule.get("disposition"):
+                self.respond(
+                    req_id, cmd, True, {"disposition": rule.get("disposition", "started")}
+                )
+            else:
+                self.respond(req_id, cmd, True)
             t = threading.Thread(target=self._run_turn, args=(msg, images), daemon=True)
             t.start()
         elif cmd == "steer":

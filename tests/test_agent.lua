@@ -993,6 +993,164 @@ test("agent is_transport_error distinguishes transport errors from RPC rejection
   assert(not agent.is_transport_error("queue locked"))
 end)
 
+test("agent validate_ui_reply enforces method-specific reply fields", function()
+  local agent = require("pide.transport_pi")
+  assert(agent.validate_ui_reply({ confirmed = true }, "confirm"))
+  assert(agent.validate_ui_reply({ cancelled = true }, "confirm"))
+  local ok_bad_confirm, err_bad_confirm = agent.validate_ui_reply({ value = "yes" }, "confirm")
+  assert(not ok_bad_confirm and err_bad_confirm:find("confirm", 1, true))
+
+  for _, method in ipairs({ "select", "input", "editor" }) do
+    assert(agent.validate_ui_reply({ value = "ok" }, method))
+    assert(agent.validate_ui_reply({ cancelled = true }, method))
+    local ok_bad, err_bad = agent.validate_ui_reply({ confirmed = true }, method)
+    assert(not ok_bad and err_bad:find(method, 1, true))
+  end
+
+  local ok_unk, err_unk = agent.validate_ui_reply({ value = "x" }, "notify")
+  assert(not ok_unk and err_unk:find("unsupported", 1, true))
+end)
+
+test("settlement tracker defers across auto-retry and settles once on agent_settled", function()
+  local agent = require("pide.transport_pi")
+
+  local t_ok = agent.new_settlement_tracker({ expects_agent_settled = true, active = true })
+  assert(not t_ok:observe({ type = "agent_start" }).settled)
+  assert(not t_ok:observe({
+    type = "message_end",
+    message = { role = "assistant", stopReason = "error", errorMessage = "529 overloaded" },
+  }).settled)
+  assert(not t_ok:observe({ type = "agent_end", willRetry = true }).settled)
+  assert(not t_ok:observe({ type = "auto_retry_start", attempt = 1 }).settled)
+  assert(not t_ok:observe({ type = "agent_start" }).settled)
+  assert(not t_ok:observe({
+    type = "message_end",
+    message = { role = "assistant", stopReason = "stop" },
+  }).settled)
+  assert(not t_ok:observe({ type = "auto_retry_end", success = true, attempt = 1 }).settled)
+  assert(not t_ok:observe({ type = "agent_end", willRetry = false }).settled)
+  local res_ok = t_ok:observe({ type = "agent_settled", aborted = false })
+  assert(res_ok.settled == true and res_ok.aborted == false and res_ok.error == nil)
+  assert(t_ok:observe({ type = "agent_settled", aborted = false }).settled == false)
+
+  local t_fail = agent.new_settlement_tracker({ expects_agent_settled = true, active = true })
+  assert(not t_fail:observe({ type = "agent_start" }).settled)
+  assert(not t_fail:observe({
+    type = "message_end",
+    message = { role = "assistant", stopReason = "error", errorMessage = "529 overloaded" },
+  }).settled)
+  assert(not t_fail:observe({ type = "agent_end", willRetry = true }).settled)
+  assert(not t_fail:observe({ type = "auto_retry_start", attempt = 1 }).settled)
+  assert(not t_fail:observe({ type = "agent_end", willRetry = false }).settled)
+  assert(not t_fail:observe({
+    type = "auto_retry_end",
+    success = false,
+    attempt = 1,
+    finalError = "quota exhausted",
+  }).settled)
+  local res_fail = t_fail:observe({ type = "agent_settled", aborted = false })
+  assert(res_fail.settled == true and res_fail.error == "quota exhausted")
+end)
+
+test("settlement tracker defers across overflow compaction recovery", function()
+  local agent = require("pide.transport_pi")
+
+  local t_compact = agent.new_settlement_tracker({ expects_agent_settled = true, active = true })
+  assert(not t_compact:observe({ type = "agent_start" }).settled)
+  assert(not t_compact:observe({
+    type = "message_end",
+    message = { role = "assistant", stopReason = "error", errorMessage = "context overflow" },
+  }).settled)
+  assert(not t_compact:observe({ type = "agent_end", willRetry = false }).settled)
+  assert(not t_compact:observe({ type = "compaction_start", reason = "overflow" }).settled)
+  assert(not t_compact:observe({
+    type = "compaction_end",
+    reason = "overflow",
+    aborted = false,
+    willRetry = true,
+  }).settled)
+  assert(not t_compact:observe({ type = "agent_start" }).settled)
+  assert(not t_compact:observe({
+    type = "message_end",
+    message = { role = "assistant", stopReason = "stop" },
+  }).settled)
+  assert(not t_compact:observe({ type = "agent_end", willRetry = false }).settled)
+  local res = t_compact:observe({ type = "agent_settled", aborted = false })
+  assert(res.settled == true and res.aborted == false and res.error == nil)
+end)
+
+test("settlement tracker handles legacy agent_end queue deferral and inactive errors", function()
+  local agent = require("pide.transport_pi")
+
+  local t_legacy = agent.new_settlement_tracker({ active = true })
+  assert(not t_legacy:observe({ type = "agent_start" }).settled)
+  assert(
+    not t_legacy:observe({ type = "queue_update", steering = {}, followUp = { "next" } }).settled
+  )
+  assert(not t_legacy:observe({ type = "agent_end" }).settled)
+  assert(not t_legacy:observe({ type = "queue_update", steering = {}, followUp = {} }).settled)
+  local res = t_legacy:observe({ type = "agent_end" })
+  assert(res.settled == true and res.error == nil)
+  assert(t_legacy:observe({ type = "agent_end" }).settled == false)
+
+  local t_inactive = agent.new_settlement_tracker({ active = false })
+  local err_res = t_inactive:observe({ type = "error", error = "pre-start failure" })
+  assert(
+    err_res.settled == true and err_res.aborted == false and err_res.error == "pre-start failure"
+  )
+end)
+
+test("agent ui_request_queue orders entries, resolves by key, and tracks expiry history", function()
+  local agent = require("pide.transport_pi")
+  local fake_client = {
+    id = "c1",
+    is_alive = function()
+      return true
+    end,
+  }
+  local q = agent.new_ui_request_queue({ max_history = 2 })
+  local key_a = agent.make_ui_request_key("c1", "thread", "t1", "req-a")
+  local key_b = agent.make_ui_request_key("c1", "thread", "t1", "req-b")
+  local e_a, added_a = q:enqueue({
+    key = key_a,
+    request_id = "req-a",
+    method = "confirm",
+    client = fake_client,
+    client_id = "c1",
+    request = { id = "req-a", request_key = key_a },
+  })
+  assert(added_a and e_a and q:head().id == "req-a")
+  local _, dup_a = q:enqueue({
+    key = key_a,
+    request_id = "req-a",
+    method = "confirm",
+    client = fake_client,
+    client_id = "c1",
+    request = { id = "req-a", request_key = key_a },
+  })
+  assert(not dup_a)
+  local e_b, added_b = q:enqueue({
+    key = key_b,
+    request_id = "req-b",
+    method = "select",
+    client = fake_client,
+    client_id = "c1",
+    request = { id = "req-b", request_key = key_b },
+  })
+  assert(added_b and e_b and q:count() == 2)
+
+  local amb_entry, amb_err = q:lookup(nil, fake_client)
+  assert(amb_entry == nil and amb_err:find("multiple", 1, true))
+  local found_b = assert(q:lookup(key_b, fake_client))
+  assert(found_b == e_b)
+  assert(q:mark_resolved(e_b))
+  local _, resolved_err = q:lookup(key_b, fake_client)
+  assert(resolved_err:find("already resolved", 1, true))
+  assert(q:lookup(nil, fake_client) == e_a)
+  q:dispose()
+  assert(q:count() == 0)
+end)
+
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)
   if not ok then

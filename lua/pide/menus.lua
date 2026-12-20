@@ -34,6 +34,20 @@ local GROUP_ORDER = {
 local items_by_id = {}
 local item_seq = 0
 
+local function watch_late_rejection(tid, delivery_id, label, queued)
+  thread.watch_delivery(tid, delivery_id, {
+    queued = queued == true,
+    on_accepted = function()
+      ui.refresh_winbars()
+    end,
+    on_rejected = function(ev)
+      util.notify(label .. " failed: " .. tostring(ev.error), vim.log.levels.WARN)
+      ui.sync_composer(tid)
+      ui.refresh_winbars()
+    end,
+  })
+end
+
 ---@param thread_id? string
 ---@return table|nil, string|nil
 function M.open_model_picker(thread_id)
@@ -99,6 +113,14 @@ local function run_prompt_action(tid, label, fn)
       if not res then
         util.notify(label .. " failed: " .. tostring(err), vim.log.levels.WARN)
         return
+      end
+      local delivery_id = res.delivery_id or (type(res.sent) == "table" and res.sent.delivery_id)
+      local accepted = res.accepted == true
+        or (type(res.sent) == "table" and res.sent.accepted == true)
+      local is_queued = res.queued == true
+        or (type(res.sent) == "table" and res.sent.queued == true)
+      if delivery_id and not accepted then
+        watch_late_rejection(tid, delivery_id, label, is_queued)
       end
       ui.sync_composer(tid)
       ui.refresh_winbars()
@@ -385,6 +407,24 @@ function M.worktree_handoff(branch, opts)
     if not res then
       util.notify("Worktree handoff failed: " .. tostring(err), vim.log.levels.WARN)
       return nil, err
+    end
+    if res.start_pending and res.send_result and res.send_result.delivery_id then
+      watch_late_rejection(
+        res.thread.id,
+        res.send_result.delivery_id,
+        "Worktree handoff",
+        res.send_result.queued == true
+      )
+      util.notify(
+        string.format(
+          "Created Managed worktree %s (%s) with Thread %s (awaiting prompt confirmation)",
+          res.workspace.name,
+          res.worktree.branch or "HEAD",
+          res.thread.title
+        ),
+        vim.log.levels.INFO
+      )
+      return res, nil
     end
     util.notify(
       string.format(

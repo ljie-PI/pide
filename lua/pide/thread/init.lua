@@ -58,8 +58,24 @@ local event_emitter = util.new_emitter()
 local turn_complete_emitter = util.new_emitter()
 local comment_rollback_emitter = util.new_emitter()
 local listener_disposables = util.new_disposables()
+local delivery_watchers = {}
 local provider_wired = false
 local resume_resync_in_flight = {}
+
+local function clear_delivery_watchers(thread_id, settle_ev)
+  local list = {}
+  for w in pairs(delivery_watchers) do
+    if thread_id == nil or w.thread_id == thread_id then
+      table.insert(list, w)
+    end
+  end
+  for _, w in ipairs(list) do
+    w.dispose()
+    if settle_ev ~= nil and type(w.on_settled) == "function" then
+      pcall(w.on_settled, settle_ev)
+    end
+  end
+end
 
 local function threads_in_workspace(ws_id)
   local list = {}
@@ -284,7 +300,15 @@ end
 local runtime_hooks = {
   on_event = handle_runtime_event,
   on_turn_complete = handle_turn_complete,
+  on_comment_rollback = comment_rollback_emitter.emit,
   on_persist = persist_workspace,
+  on_client_exit = function(th, res)
+    clear_delivery_watchers(th.id, {
+      type = "client_exit",
+      thread_id = th.id,
+      code = res and res.code or nil,
+    })
+  end,
   on_needs_input_resumed = function(th)
     local clear_err = resync_unmounted_on_resume(th)
     if clear_err then
@@ -352,8 +376,7 @@ local function rollback_queued_items(th, items)
 end
 
 local function stop_and_drain(th, rt)
-  th.pending_ui_request = nil
-  local clear_res = rt:abort(true)
+  local clear_res = rt:abort(true, { cancel_pending_ui = true, cancel_reason = "stopped" })
   local rolled
   if clear_res.ok then
     local drained = thread_queue.drain_user_queues(th)
@@ -378,6 +401,7 @@ local function stop_and_drain(th, rt)
 end
 
 local function drop_thread_record(thread_id)
+  clear_delivery_watchers(thread_id, nil)
   threads[thread_id] = nil
   for i = #thread_order, 1, -1 do
     if thread_order[i] == thread_id then
@@ -678,6 +702,9 @@ function M.send(thread_id, input, opts)
 
   local had_queued_on_override = false
   if th.status == "needs_input" then
+    thread_ui_requests.prune(th, rt, { resume_if_empty = true, run_resume_hook = true })
+  end
+  if th.status == "needs_input" then
     had_queued_on_override = #th.queue.steering > 0 or #th.queue.follow_up > 0
     if had_queued_on_override and rt.client then
       local clear_res = thread_queue.clear_remote_queue(rt.client, { require_client = true })
@@ -685,11 +712,10 @@ function M.send(thread_id, input, opts)
         return nil, clear_res.message
       end
     end
-    th.pending_ui_request = nil
     if had_queued_on_override then
       thread_queue.strip_system_folds(th)
     end
-    rt:abort(false)
+    rt:abort(false, { cancel_pending_ui = true, cancel_reason = "override" })
     rt:set_status("idle")
     if had_queued_on_override then
       persist_workspace(th.ws_id)
@@ -726,29 +752,139 @@ function M.send(thread_id, input, opts)
       excluded_system_ids = excluded,
       skip_system_fold = should_resync,
     })
+    local delivery_id = "d-" .. util.unique_token()
+    item.delivery_id = delivery_id
+    local q_delivery = {
+      state = "submitted",
+      disposition = nil,
+      error = nil,
+      returned = false,
+    }
     if rt.client and rt.client:is_alive() then
       if should_resync then
         thread_queue.replay_client(th, rt, comment_rollback_emitter.emit)
+        q_delivery.state = "accepted"
+        q_delivery.disposition = "queued"
       else
+        local send_client = rt.client
+        local send_gen = rt.run_gen
         local wire = item.wire_text or item.text
-        if lane == "steering" then
-          rt.client:steer(wire, images)
-        else
-          rt.client:follow_up(wire, images)
+        local send_fn = lane == "steering" and send_client.steer or send_client.follow_up
+        local req_id, write_err = send_fn(send_client, wire, images, function(ok, data, rpc_err)
+          if rt.client ~= send_client or rt.run_gen ~= send_gen then
+            return
+          end
+          if not ok then
+            q_delivery.state = "rejected"
+            q_delivery.error = rpc_err or (lane .. " rejected")
+            local removed = thread_queue.remove_item(th, lane, item.id)
+            if removed then
+              if
+                q_delivery.returned
+                and type(removed.comment_dispatches) == "table"
+                and #removed.comment_dispatches > 0
+              then
+                comment_rollback_emitter.emit(th, removed.comment_dispatches)
+              end
+              persist_workspace(th.ws_id)
+              event_emitter.emit({ type = "queue_changed", thread_id = th.id })
+            end
+            event_emitter.emit({
+              type = "prompt_rejected",
+              thread_id = th.id,
+              delivery_id = delivery_id,
+              lane = lane,
+              error = q_delivery.error,
+            })
+            return
+          end
+
+          local disp = agent.prompt_disposition(data)
+          q_delivery.disposition = disp or "queued"
+          if disp == "handled" then
+            q_delivery.state = "handled"
+            if thread_queue.remove_item(th, lane, item.id) then
+              persist_workspace(th.ws_id)
+              event_emitter.emit({ type = "queue_changed", thread_id = th.id })
+            end
+            event_emitter.emit({
+              type = "prompt_accepted",
+              thread_id = th.id,
+              delivery_id = delivery_id,
+              lane = lane,
+              disposition = "handled",
+            })
+            return
+          end
+          q_delivery.state = "accepted"
+          item.accepted = true
+          if disp == "started" or disp == "queued" then
+            rt.client_expects_settled = true
+            if rt.tracker then
+              rt.tracker:mark_expects_agent_settled()
+            end
+          end
+          event_emitter.emit({
+            type = "prompt_accepted",
+            thread_id = th.id,
+            delivery_id = delivery_id,
+            lane = lane,
+            disposition = q_delivery.disposition,
+          })
+        end)
+        if not req_id then
+          thread_queue.remove_item(th, lane, item.id)
+          return nil, write_err
+        end
+        local ack_ms = tonumber(opts.ack_timeout_ms) or 150
+        if ack_ms > 0 and q_delivery.state == "submitted" then
+          vim.wait(ack_ms, function()
+            return q_delivery.state ~= "submitted"
+              or rt.run_gen ~= send_gen
+              or rt.client ~= send_client
+          end, 5)
         end
       end
     end
+    q_delivery.returned = true
+    if q_delivery.state == "rejected" then
+      return nil, q_delivery.error
+    end
+    if q_delivery.state == "handled" then
+      return {
+        queued = false,
+        lane = lane,
+        item = item,
+        delivery_id = delivery_id,
+        submitted = true,
+        accepted = true,
+        status = "handled",
+        disposition = "handled",
+      },
+        nil
+    end
     persist_workspace(th.ws_id)
     event_emitter.emit({ type = "queue_changed", thread_id = th.id })
-    return { queued = true, lane = lane, item = item }, nil
+    local accepted = q_delivery.state == "accepted"
+    return {
+      queued = true,
+      lane = lane,
+      item = item,
+      delivery_id = delivery_id,
+      submitted = true,
+      accepted = accepted,
+      status = accepted and "queued" or "submitted",
+      disposition = q_delivery.disposition,
+    },
+      nil
   end
 
   -- Idle/unread/interrupted/failed: always use `prompt`, never idle `steer`/`follow_up`.
-  local ok_p, p_err = rt:start_prompt(payload)
-  if not ok_p then
+  local send_res, p_err = rt:start_prompt(payload, opts)
+  if not send_res then
     return nil, p_err
   end
-  if had_queued_on_override then
+  if had_queued_on_override and send_res.disposition ~= "handled" then
     local _, resync_err = maybe_resync_running_client(th, { persist = true })
     if resync_err then
       util.notify(
@@ -757,7 +893,7 @@ function M.send(thread_id, input, opts)
       )
     end
   end
-  return { queued = false, immediate = true }, nil
+  return send_res, nil
 end
 
 ---@param thread_id string
@@ -796,42 +932,44 @@ function M.enqueue_system(thread_id, payload)
 end
 
 ---@param thread_id string
----@param reply { value?: string, confirmed?: boolean, cancelled?: boolean }
----@return boolean, PideRunGateError|string|nil
-function M.extension_ui_response(thread_id, reply)
-  local th, rt, gate_res, err = gate_writable_thread(thread_id, "extension_ui_response", reply)
+---@return table|nil
+function M.pending_ui_request(thread_id)
+  local th = threads[thread_id]
   if not th then
-    return gate_res ~= nil and gate_res ~= false, err
+    return nil
   end
-  local req = th.pending_ui_request
-  if th.status ~= "needs_input" or type(req) ~= "table" or not util.non_empty(req.id) then
-    return false, "no pending ui request"
+  local run_id = thread_run_binding.by_thread(thread_id)
+  if run_id then
+    local req = subagents.pending_ui_request(run_id)
+    th.pending_ui_request = req and vim.deepcopy(req) or nil
+    return th.pending_ui_request
   end
-  if not rt.client or not rt.client:is_alive() then
-    return false, "agent process is not running"
+  return thread_ui_requests.first_pending(th, thread_runtime.get(thread_id))
+end
+
+local function respond_ui_request(thread_id, command, reply, request_key)
+  local gate_opts = request_key ~= nil and { request_key = request_key } or nil
+  local th, rt, gate_res, err = gate_writable_thread(thread_id, command, reply, gate_opts)
+  if not th then
+    return gate_res == true, err
   end
-  local valid, val_err = agent.validate_ui_reply(reply)
-  if not valid then
-    return false, val_err
-  end
-  local gen = rt.run_gen
-  local resync_err = resync_unmounted_on_resume(th, { allow_needs_input = true })
-  if resync_err then
-    return false, resync_err.message
-  end
-  if rt.run_gen ~= gen or th.status ~= "needs_input" or th.pending_ui_request ~= req then
-    return false, "no pending ui request"
-  end
-  if not rt.client or not rt.client:is_alive() then
-    return false, "agent process is not running"
-  end
-  local ok, ui_err = rt.client:extension_ui_response(req.id, reply)
-  if not ok then
-    return false, ui_err
-  end
-  th.pending_ui_request = nil
-  rt:set_status("running")
-  return true, nil
+  return thread_ui_requests.respond(th, rt, reply, request_key, {
+    before_send = function()
+      local resync_err = resync_unmounted_on_resume(th, { allow_needs_input = true })
+      if resync_err then
+        return resync_err.message
+      end
+      return nil
+    end,
+  })
+end
+
+---@param thread_id string
+---@param reply { value?: string, confirmed?: boolean, cancelled?: boolean }
+---@param request_key? string|table
+---@return boolean, PideRunGateError|string|nil
+function M.extension_ui_response(thread_id, reply, request_key)
+  return respond_ui_request(thread_id, "extension_ui_response", reply, request_key)
 end
 
 ---@param thread_id string
@@ -883,13 +1021,10 @@ end
 
 ---@param thread_id string
 ---@param reply { value?: string, confirmed?: boolean, cancelled?: boolean }
+---@param request_key? string|table
 ---@return boolean, PideRunGateError|string|nil
-function M.respond_ui(thread_id, reply)
-  local th, rt, gate_res, err = gate_writable_thread(thread_id, "respond_ui", reply)
-  if not th then
-    return gate_res == true, err
-  end
-  return thread_ui_requests.respond(th, rt, reply)
+function M.respond_ui(thread_id, reply, request_key)
+  return respond_ui_request(thread_id, "respond_ui", reply, request_key)
 end
 
 ---@param thread_id string
@@ -899,8 +1034,7 @@ function M.abort(thread_id)
   if not th then
     return gate_res, err
   end
-  th.pending_ui_request = nil
-  rt:abort(false)
+  rt:abort(false, { cancel_pending_ui = false, cancel_reason = "aborted" })
   if th.status == "running" or th.status == "needs_input" then
     rt:set_status("idle")
   end
@@ -949,8 +1083,7 @@ function M.interrupt(thread_id, new_input)
       return nil, clear_res.message
     end
   end
-  th.pending_ui_request = nil
-  rt:abort(false)
+  rt:abort(false, { cancel_pending_ui = true, cancel_reason = "interrupt" })
   local drained = thread_queue.drain_user_queues(th)
   local rolled = rollback_queued_items(th, drained)
   if #drained > 0 then
@@ -962,7 +1095,15 @@ function M.interrupt(thread_id, new_input)
   if not sent then
     return nil, send_err
   end
-  return { rolled = rolled, sent = sent }, nil
+  return {
+    rolled = rolled,
+    sent = sent,
+    delivery_id = sent.delivery_id,
+    submitted = sent.submitted,
+    accepted = sent.accepted,
+    status = sent.status,
+  },
+    nil
 end
 
 ---@param thread_id string
@@ -983,7 +1124,6 @@ function M.compact(thread_id)
     end
   end
 
-  th.pending_ui_request = nil
   local drained = thread_queue.drain_user_queues(th)
   local rolled = rollback_queued_items(th, drained)
   if #drained > 0 then
@@ -992,6 +1132,7 @@ function M.compact(thread_id)
 
   -- Preserve lazy backend_session_id materialization on empty threads.
   if not th.backend_session_id and not th.session_file then
+    thread_ui_requests.clear_thread(th, rt, "compact")
     return { rolled = rolled, compacted = false }, nil
   end
 
@@ -2006,6 +2147,73 @@ function M.on_event(fn)
   return event_emitter.on(fn)
 end
 
+---@class PideDeliveryWatchCallbacks
+---@field queued? boolean
+---@field on_accepted? fun(ev: table)
+---@field on_rejected? fun(ev: table)
+---@field on_settled? fun(ev: table)
+
+--- Watch an in-flight prompt/steer/follow_up delivery until accepted, rejected, or settled.
+--- Queued deliveries stay subscribed across normal idle/unread transitions until ack or exit.
+---@param thread_id string
+---@param delivery_id string
+---@param callbacks PideDeliveryWatchCallbacks
+---@return fun() unsubscribe
+function M.watch_delivery(thread_id, delivery_id, callbacks)
+  if
+    type(thread_id) ~= "string"
+    or thread_id == ""
+    or type(delivery_id) ~= "string"
+    or delivery_id == ""
+    or type(callbacks) ~= "table"
+  then
+    return function() end
+  end
+  local queued = callbacks.queued == true
+  local unsub = nil
+  local watcher = {
+    thread_id = thread_id,
+    on_settled = callbacks.on_settled,
+  }
+  local function cleanup()
+    if unsub then
+      local fn = unsub
+      unsub = nil
+      delivery_watchers[watcher] = nil
+      pcall(fn)
+    end
+  end
+  watcher.dispose = cleanup
+  unsub = event_emitter.on(function(ev)
+    if type(ev) ~= "table" or ev.thread_id ~= thread_id then
+      return
+    end
+    if ev.type == "prompt_accepted" and ev.delivery_id == delivery_id then
+      cleanup()
+      if type(callbacks.on_accepted) == "function" then
+        callbacks.on_accepted(ev)
+      end
+    elseif ev.type == "prompt_rejected" and ev.delivery_id == delivery_id then
+      cleanup()
+      if type(callbacks.on_rejected) == "function" then
+        callbacks.on_rejected(ev)
+      end
+    elseif
+      not queued
+      and ev.type == "status_changed"
+      and ev.status ~= "running"
+      and ev.status ~= "needs_input"
+    then
+      cleanup()
+      if type(callbacks.on_settled) == "function" then
+        callbacks.on_settled(ev)
+      end
+    end
+  end)
+  delivery_watchers[watcher] = true
+  return cleanup
+end
+
 ---@param fn fun(th: table, turn_info: table)
 ---@return fun() unsubscribe
 function M.on_turn_complete(fn)
@@ -2113,6 +2321,7 @@ end
 
 function M.reset()
   listener_disposables.dispose()
+  clear_delivery_watchers(nil, nil)
   -- Flush pending debounced drafts and unregister close hooks before clearing memory.
   thread_store.flush_all()
   thread_store.reset()

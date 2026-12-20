@@ -479,9 +479,23 @@ function M.steer(run_id, text)
 end
 
 ---@param run_id string|nil
+---@return table|nil
+function M.pending_ui_request(run_id)
+  local run, impl = resolve_run_provider(run_id)
+  if not run then
+    return nil
+  end
+  if impl and type(impl.pending_ui_request) == "function" then
+    return impl.pending_ui_request(run.run_id)
+  end
+  return run.pending_ui_request
+end
+
+---@param run_id string|nil
 ---@param reply { value?: string, confirmed?: boolean, cancelled?: boolean }
+---@param request_key? string|table
 ---@return boolean, string|nil
-function M.respond_ui(run_id, reply)
+function M.respond_ui(run_id, reply, request_key)
   local run, impl, err = resolve_run_provider(run_id)
   if not impl then
     return false, err
@@ -489,7 +503,7 @@ function M.respond_ui(run_id, reply)
   if type(impl.respond_ui) ~= "function" then
     return false, "respond_ui_not_supported"
   end
-  return impl.respond_ui(run.run_id, reply)
+  return impl.respond_ui(run.run_id, reply, request_key)
 end
 
 ---@param req table|string|nil

@@ -85,6 +85,18 @@ function M.open(opts)
         util.notify("Selection ask failed: " .. tostring(send_err), vim.log.levels.WARN)
         return
       end
+      if res.delivery_id and res.accepted ~= true then
+        thread.watch_delivery(th.id, res.delivery_id, {
+          queued = res.queued == true,
+          on_accepted = function()
+            views.refresh_winbars()
+          end,
+          on_rejected = function(ev)
+            util.notify("Selection ask failed: " .. tostring(ev.error), vim.log.levels.WARN)
+            views.refresh_winbars()
+          end,
+        })
+      end
       views.refresh_winbars()
       if origin_win and vim.api.nvim_win_is_valid(origin_win) then
         pcall(vim.api.nvim_set_current_win, origin_win)

@@ -18,6 +18,7 @@ local M = {}
 local uv = vim.uv
 
 local DEFAULT_EPHEMERAL_TIMEOUT_MS = 15000
+local DEFAULT_PROMPT_ACK_MS = 150
 
 local runtimes = {}
 local running_count = 0
@@ -43,6 +44,7 @@ function M.for_thread(th, hooks)
       hooks = hooks,
       client = nil,
       client_unsub = nil,
+      client_expects_settled = false,
       seen_entries = {},
       stream_text = "",
       stream_thinking = "",
@@ -50,11 +52,14 @@ function M.for_thread(th, hooks)
       last_stop_reason = nil,
       model_input = nil,
       active_turn = nil,
+      in_flight_prompt = nil,
       in_flight_prompt_text = nil,
       in_flight_system_ids = nil,
+      tracker = nil,
       run_gen = 0,
       pi_streaming = false,
       ignoring_aborted_turn = false,
+      ignoring_expects_settled = false,
       abort_settled = true,
       reconciling = false,
       reconcile_waiters = {},
@@ -150,7 +155,8 @@ function Runtime:refresh_workspace_files(rel_path)
 end
 
 function Runtime:reconcile_async(on_done)
-  if not self.client or not self.client:is_alive() then
+  local client = self.client
+  if not client or not client:is_alive() then
     if on_done then
       on_done()
     end
@@ -159,13 +165,16 @@ function Runtime:reconcile_async(on_done)
   if on_done then
     table.insert(self.reconcile_waiters, on_done)
   end
-  -- Serialize overlapping turn_end/agent_end reconciliations into one in-flight get_entries RPC.
+  -- Serialize overlapping turn_end/settlement reconciliations into one in-flight get_entries RPC.
   if self.reconciling then
     return
   end
   self.reconciling = true
   local th = self.thread
-  self.client:get_entries(th.leaf_entry_id, function(ok, data)
+  client:get_entries(th.leaf_entry_id, function(ok, data)
+    if self.client ~= client then
+      return
+    end
     self.reconciling = false
     if ok and type(data) == "table" then
       transcript.apply_entries(th, self.seen_entries, data.entries, data.leafId)
@@ -187,18 +196,24 @@ function Runtime:finish_turn()
   local th = self.thread
   local gen = self.run_gen
   local client = self.client
+  local stop_reason = self.last_stop_reason
+  local is_transient_error = stop_reason == "error"
   local turn_meta = self.active_turn or {}
   local final_text = self.stream_text
   local usage = self.last_usage
-  local stop_reason = self.last_stop_reason
-  self.active_turn = nil
+  if not is_transient_error then
+    self.active_turn = nil
+  end
   self.stream_text = ""
   self.stream_thinking = ""
   self.last_usage = nil
   self.last_stop_reason = nil
 
   self:reconcile_async(function()
-    if self.run_gen ~= gen then
+    if self.run_gen ~= gen or self.client ~= client then
+      return
+    end
+    if is_transient_error then
       return
     end
     local last_msg = th.messages[#th.messages]
@@ -278,22 +293,75 @@ function Runtime:handle_message_event(ev)
         usage = ev.message.usage,
         stop_reason = ev.message.stopReason,
       })
-      if ev.message.stopReason == "error" then
-        th.pending_ui_request = nil
-        self:set_status("failed")
-        self.hooks.on_event({
-          type = "error",
-          thread_id = th.id,
-          error = ev.message.errorMessage or "assistant error",
-        })
-      end
     end
   end
 end
 
-function Runtime:handle_event(ev)
+function Runtime:settle_run(outcome, client)
+  local th = self.thread
+  thread_ui_requests.clear_thread(th, self, outcome.aborted and "aborted" or "settled")
+  self.pi_streaming = false
+  self.in_flight_prompt = nil
+  self.in_flight_prompt_text = nil
+  self.in_flight_system_ids = nil
+  self.active_turn = nil
+
+  local gen = self.run_gen
+  self:reconcile_async(function()
+    self.abort_settled = true
+    if self.run_gen ~= gen or (client ~= nil and self.client ~= client) then
+      return
+    end
+    if outcome.error ~= nil then
+      self:set_status("failed")
+      self.hooks.on_event({
+        type = "error",
+        thread_id = th.id,
+        error = outcome.error,
+      })
+    elseif th.status == "running" or th.status == "needs_input" then
+      local next_st = outcome.aborted and "idle" or (self.viewed and "idle" or "unread")
+      self:set_status(next_st)
+    end
+    self.hooks.on_event({
+      type = "agent_end",
+      thread_id = th.id,
+      aborted = outcome.aborted == true,
+    })
+    self.hooks.on_event({
+      type = "agent_settled",
+      thread_id = th.id,
+      aborted = outcome.aborted == true,
+      error = outcome.error,
+    })
+  end)
+end
+
+function Runtime:handle_event(ev, client)
+  if type(ev) ~= "table" then
+    return
+  end
+  if client ~= nil and self.client ~= client then
+    return
+  end
+
   local th = self.thread
   local ev_type = ev.type
+
+  if ev_type == "agent_settled" then
+    self.client_expects_settled = true
+  end
+
+  if self.ignoring_aborted_turn then
+    if
+      ev_type == "agent_settled" or (ev_type == "agent_end" and not self.ignoring_expects_settled)
+    then
+      self.ignoring_aborted_turn = false
+      self.ignoring_expects_settled = false
+      self.abort_settled = true
+    end
+    return
+  end
 
   if
     th.status == "needs_input"
@@ -304,7 +372,7 @@ function Runtime:handle_event(ev)
       or ev_type == "tool_execution_start"
     )
   then
-    th.pending_ui_request = nil
+    thread_ui_requests.clear_thread(th, self, "resumed")
     self:set_status("running")
     if self.hooks.on_needs_input_resumed then
       self.hooks.on_needs_input_resumed(th, self)
@@ -312,6 +380,13 @@ function Runtime:handle_event(ev)
   end
 
   if ev_type == "agent_start" then
+    if not self.tracker or self.tracker.settled then
+      self.tracker = agent.new_settlement_tracker({
+        expects_agent_settled = self.client_expects_settled,
+        active = true,
+      })
+    end
+    self.tracker:observe(ev)
     self.pi_streaming = true
     self.stream_text = ""
     self.stream_thinking = ""
@@ -321,7 +396,15 @@ function Runtime:handle_event(ev)
       self:set_status("running")
     end
     self.hooks.on_event({ type = "agent_start", thread_id = th.id })
-  elseif ev_type == "message_update" or ev_type == "message_end" then
+    return
+  end
+
+  if ev_type == "extension_ui_request" then
+    thread_ui_requests.handle_event(self, ev, client)
+    return
+  end
+
+  if ev_type == "message_update" or ev_type == "message_end" then
     self:handle_message_event(ev)
   elseif ev_type == "turn_end" then
     self:finish_turn()
@@ -348,55 +431,53 @@ function Runtime:handle_event(ev)
       is_error = ev.isError == true,
       external_delegation = thread_pi_subagents.is_external_delegation_tool(ev.toolName) or nil,
     })
-  elseif ev_type == "extension_ui_request" then
-    thread_ui_requests.handle_event(self, ev)
   elseif ev_type == "aborted" then
-    th.pending_ui_request = nil
+    thread_ui_requests.clear_thread(th, self, "aborted")
     self.pi_streaming = false
+    self.in_flight_prompt = nil
     self.in_flight_prompt_text = nil
     self.in_flight_system_ids = nil
     self.hooks.on_event({ type = "aborted", thread_id = th.id })
-  elseif ev_type == "agent_end" then
-    th.pending_ui_request = nil
-    -- Pi is already idle on agent_end; prevent concurrent send() from issuing idle steer/follow_up.
-    self.pi_streaming = false
-    self.in_flight_prompt_text = nil
-    self.in_flight_system_ids = nil
-    if self.ignoring_aborted_turn then
-      self.ignoring_aborted_turn = false
-      self.abort_settled = true
-      return
+  elseif ev_type == "auto_retry_start" or ev_type == "auto_retry_end" then
+    self.hooks.on_event(vim.tbl_extend("force", {}, ev, { thread_id = th.id }))
+  elseif ev_type == "compaction_start" or ev_type == "compaction_end" then
+    self.hooks.on_event(vim.tbl_extend("force", {}, ev, { thread_id = th.id }))
+  elseif ev_type == "queue_update" then
+    self.hooks.on_event(vim.tbl_extend("force", {}, ev, { thread_id = th.id }))
+  end
+
+  if not self.tracker then
+    if
+      ev_type == "error"
+      and (th.status == "running" or th.status == "needs_input" or self.pi_streaming)
+    then
+      local err_msg = util.non_empty(ev.error) or util.non_empty(ev.message) or "pi error"
+      self:settle_run({ settled = true, aborted = false, error = err_msg }, client)
     end
-    local gen = self.run_gen
-    local was_aborted = ev.aborted == true or self.last_stop_reason == "aborted"
-    self:reconcile_async(function()
-      self.abort_settled = true
-      if self.run_gen ~= gen then
-        return
-      end
-      if th.status == "running" or th.status == "needs_input" then
-        local next_st = was_aborted and "idle" or (self.viewed and "idle" or "unread")
-        self:set_status(next_st)
-      end
-      self.hooks.on_event({ type = "agent_end", thread_id = th.id })
-    end)
-  elseif ev_type == "error" then
-    th.pending_ui_request = nil
-    self.pi_streaming = false
-    self.in_flight_prompt_text = nil
-    self.in_flight_system_ids = nil
-    self:set_status("failed")
-    self.hooks.on_event({ type = "error", thread_id = th.id, error = ev.error or ev.message })
+    return
+  end
+
+  local obs = self.tracker:observe(ev)
+  if obs.settled then
+    self:settle_run(obs, client)
   end
 end
 
 function Runtime:detach_client()
+  local had_client = self.client ~= nil
   if self.client_unsub then
     local unsub = self.client_unsub
     self.client_unsub = nil
     pcall(unsub)
   end
+  if had_client then
+    thread_ui_requests.clear_thread(self.thread, self, "restart")
+  end
   self.client = nil
+  self.client_expects_settled = false
+  self.in_flight_prompt = nil
+  self.reconciling = false
+  self.reconcile_waiters = {}
 end
 
 ---@param client table
@@ -409,22 +490,38 @@ function Runtime:attach_client(client)
   self.client = client
   self.client_unsub = client:subscribe({
     on_event = function(ev)
-      self:handle_event(ev)
+      if self.client ~= client then
+        return
+      end
+      self:handle_event(ev, client)
     end,
     on_error = function(msg)
+      if self.client ~= client then
+        return
+      end
       self.hooks.on_event({ type = "transport_error", thread_id = th.id, message = msg })
     end,
     on_exit = function(res)
-      if self.client == client then
-        self:detach_client()
+      if self.client ~= client then
+        return
       end
+      if self.tracker then
+        self.tracker:mark_settled()
+      end
+      thread_ui_requests.clear_thread(th, self, "exit")
+      self:detach_client()
       self.pi_streaming = false
       self.in_flight_prompt_text = nil
       self.in_flight_system_ids = nil
+      self.active_turn = nil
+      self.ignoring_aborted_turn = false
+      self.ignoring_expects_settled = false
       self.abort_settled = true
-      th.pending_ui_request = nil
       if th.status == "running" or th.status == "needs_input" then
         self:set_status(res.code == 0 and "interrupted" or "failed")
+      end
+      if self.hooks and type(self.hooks.on_client_exit) == "function" then
+        self.hooks.on_client_exit(th, res)
       end
     end,
   })
@@ -484,17 +581,19 @@ function Runtime:wait_for_reconcile()
 end
 
 ---@param payload table
----@return boolean, string|nil
-function Runtime:start_prompt(payload)
+---@param opts? table
+---@return table|nil, string|nil
+function Runtime:start_prompt(payload, opts)
+  opts = opts or {}
   local client, client_err = self:ensure_client()
   if not client then
     self:set_status("failed")
-    return false, client_err
+    return nil, client_err
   end
 
   local images, att_err = thread_attachments.prepare_send(payload.attachments, self.model_input)
   if att_err then
-    return false, att_err
+    return nil, att_err
   end
 
   local th = self.thread
@@ -509,69 +608,237 @@ function Runtime:start_prompt(payload)
     system_delivery.fold_message(th, payload.text, base_text, nil)
 
   self.run_gen = self.run_gen + 1
+  local gen = self.run_gen
   self.pi_streaming = true
   self.ignoring_aborted_turn = false
+  self.ignoring_expects_settled = false
   self.in_flight_prompt_text = prompt_text
   self.in_flight_system_ids = folded_system_ids
   self.active_turn = {
     comment_ids = payload.comment_ids,
     comment_dispatches = payload.comment_dispatches,
   }
+  self.tracker = agent.new_settlement_tracker({
+    expects_agent_settled = self.client_expects_settled,
+    active = true,
+  })
+
+  local delivery = {
+    id = "d-" .. util.unique_token(),
+    client = client,
+    gen = gen,
+    state = "submitted",
+    disposition = nil,
+    error = nil,
+    returned = false,
+    injecting_handoff = injecting_handoff,
+    comment_dispatches = payload.comment_dispatches,
+  }
+  self.in_flight_prompt = delivery
   self:set_status("running")
 
-  local ok_p, p_err = client:call_sync("prompt", 5000, prompt_text, images)
-  if not ok_p then
+  local req_id, write_err = client:prompt(prompt_text, images, function(ok, data, rpc_err)
+    if self.client ~= client or self.run_gen ~= gen or self.in_flight_prompt ~= delivery then
+      return
+    end
+    if not ok then
+      delivery.state = "rejected"
+      delivery.error = rpc_err or "prompt failed"
+      self.pi_streaming = false
+      self.in_flight_prompt = nil
+      self.in_flight_prompt_text = nil
+      self.in_flight_system_ids = nil
+      self.active_turn = nil
+      if self.tracker then
+        self.tracker:mark_settled()
+      end
+      thread_ui_requests.clear_thread(th, self, "prompt_rejected")
+      if
+        delivery.returned
+        and type(delivery.comment_dispatches) == "table"
+        and #delivery.comment_dispatches > 0
+        and type(self.hooks.on_comment_rollback) == "function"
+      then
+        self.hooks.on_comment_rollback(th, delivery.comment_dispatches)
+      end
+      self.hooks.on_event({
+        type = "prompt_rejected",
+        thread_id = th.id,
+        delivery_id = delivery.id,
+        error = delivery.error,
+      })
+      self:set_status("failed")
+      self.hooks.on_event({
+        type = "error",
+        thread_id = th.id,
+        delivery_id = delivery.id,
+        error = delivery.error,
+      })
+      return
+    end
+
+    local disp = agent.prompt_disposition(data)
+    delivery.disposition = disp or "started"
+    if disp == "handled" then
+      delivery.state = "handled"
+      self.pi_streaming = false
+      self.in_flight_prompt = nil
+      self.in_flight_prompt_text = nil
+      self.in_flight_system_ids = nil
+      self.active_turn = nil
+      if self.tracker then
+        self.tracker:mark_settled()
+      end
+      thread_ui_requests.clear_thread(th, self, "handled")
+      self.hooks.on_event({
+        type = "prompt_accepted",
+        thread_id = th.id,
+        delivery_id = delivery.id,
+        disposition = "handled",
+      })
+      if th.status == "running" or th.status == "needs_input" then
+        self:set_status("idle")
+      end
+      return
+    end
+
+    delivery.state = "accepted"
+    self.in_flight_prompt = nil
+    if disp == "started" or disp == "queued" then
+      self.client_expects_settled = true
+      if self.tracker then
+        self.tracker:mark_expects_agent_settled()
+      end
+    end
+    if delivery.injecting_handoff then
+      th.handoff_injected = true
+      self.hooks.on_persist(th.ws_id)
+    end
+    self.hooks.on_event({
+      type = "prompt_accepted",
+      thread_id = th.id,
+      delivery_id = delivery.id,
+      disposition = delivery.disposition,
+    })
+  end)
+
+  if not req_id then
     self.pi_streaming = false
+    self.in_flight_prompt = nil
     self.in_flight_prompt_text = nil
     self.in_flight_system_ids = nil
     self.active_turn = nil
+    if self.tracker then
+      self.tracker:mark_settled()
+    end
     self:set_status("failed")
-    return false, p_err
+    return nil, write_err
   end
-  if type(ok_p) == "table" and ok_p.disposition == "handled" then
-    self.pi_streaming = false
-    self.in_flight_prompt_text = nil
-    self.in_flight_system_ids = nil
-    self.active_turn = nil
-    self:set_status("idle")
-    return true, nil
+
+  local ack_ms = tonumber(opts.ack_timeout_ms) or DEFAULT_PROMPT_ACK_MS
+  if ack_ms > 0 and delivery.state == "submitted" then
+    vim.wait(ack_ms, function()
+      return delivery.state ~= "submitted"
+        or self.run_gen ~= gen
+        or self.client ~= client
+        or th.status == "needs_input"
+        or thread_ui_requests.has_pending(th, self)
+    end, 5)
   end
-  if injecting_handoff then
-    th.handoff_injected = true
-    self.hooks.on_persist(th.ws_id)
+  delivery.returned = true
+
+  if delivery.state == "rejected" then
+    return nil, delivery.error
   end
-  return true, nil
+  if delivery.state == "handled" then
+    return {
+      queued = false,
+      immediate = true,
+      delivery_id = delivery.id,
+      submitted = true,
+      accepted = true,
+      status = "handled",
+      disposition = "handled",
+    },
+      nil
+  end
+  if delivery.state == "accepted" then
+    local is_queued = delivery.disposition == "queued"
+    return {
+      queued = is_queued,
+      immediate = not is_queued,
+      delivery_id = delivery.id,
+      submitted = true,
+      accepted = true,
+      status = is_queued and "queued" or "accepted",
+      disposition = delivery.disposition,
+    },
+      nil
+  end
+
+  local awaiting = th.status == "needs_input" or thread_ui_requests.has_pending(th, self)
+  return {
+    queued = false,
+    immediate = true,
+    delivery_id = delivery.id,
+    submitted = true,
+    accepted = false,
+    status = awaiting and "awaiting_input" or "submitted",
+    awaiting_input = awaiting or nil,
+  },
+    nil
 end
 
 ---@param clear_pi_queue boolean
+---@param opts? { cancel_pending_ui?: boolean, cancel_reason?: string }
 ---@return PideClearQueueResult
-function Runtime:abort(clear_pi_queue)
+function Runtime:abort(clear_pi_queue, opts)
+  opts = opts or {}
   local th = self.thread
   local client = self.client
   local was_active = th.status == "running" or th.status == "needs_input"
+  local expects_settled = self.tracker ~= nil and self.tracker.expects_agent_settled == true
   local clear_res = clear_pi_queue
       and thread_queue.clear_remote_queue(client, {
         require_client = (was_active or self.pi_streaming) and client ~= nil,
       })
     or { ok = true, status = "cleared" }
   if not client or not client:is_alive() then
+    thread_ui_requests.clear_thread(th, self, opts.cancel_reason or "aborted")
     return clear_res
   end
   self.run_gen = self.run_gen + 1
   self.pi_streaming = false
+  self.in_flight_prompt = nil
   self.in_flight_prompt_text = nil
   self.in_flight_system_ids = nil
   self.active_turn = nil
+  if self.tracker then
+    self.tracker:mark_settled()
+  end
   self.ignoring_aborted_turn = was_active
+  self.ignoring_expects_settled = was_active and expects_settled
   self.abort_settled = not was_active
-  client:call_sync("abort", 1000)
+
+  local abort_done = false
+  client:abort(function()
+    abort_done = true
+  end)
+  -- Send cancel replies after abort so dialogs without an AbortSignal unblock cleanly.
+  thread_ui_requests.clear_thread(th, self, opts.cancel_reason or "aborted", {
+    cancel_remote = opts.cancel_pending_ui == true,
+  })
+  vim.wait(1000, function()
+    return abort_done
+  end, 10)
   if was_active then
-    -- Wait for the aborted turn's trailing agent_end so a following prompt cannot race it.
+    -- Wait for the aborted turn's trailing settlement so a following prompt cannot race it.
     vim.wait(500, function()
       return self.abort_settled
     end, 10)
   end
   self.ignoring_aborted_turn = false
+  self.ignoring_expects_settled = false
   return clear_res
 end
 
@@ -584,7 +851,7 @@ function Runtime:compact()
   end
   if th.status == "running" or th.status == "needs_input" then
     -- Abort and settle the active run before compact so failed compact never leaks busy/running.
-    self:abort(false)
+    self:abort(false, { cancel_pending_ui = true, cancel_reason = "compact" })
     self:set_status("idle")
   end
   local ok_c, c_err = client:call_sync("compact", 5000)
@@ -610,6 +877,7 @@ end
 ---@field reason? "spawn_error"|"rpc_error"|"exit_error"|"empty_output"|"timeout"|"cancelled"
 ---@field error? string
 ---@field cancelled? boolean
+---@field handled? boolean
 
 local function ephemeral_cancelled()
   return { ok = false, reason = "cancelled", cancelled = true, error = "cancelled" }
@@ -622,41 +890,46 @@ end
 local function create_ephemeral_collector()
   local collector = {
     done = false,
+    handled = false,
     stream_text = "",
     final_text = "",
     event_err = nil,
     event_reason = nil,
+    prompt_err = nil,
     exited = false,
     exit_code = nil,
+    tracker = agent.new_settlement_tracker({ active = true }),
   }
 
   function collector.on_event(ev)
-    if type(ev) ~= "table" then
+    if type(ev) ~= "table" or collector.done then
       return
     end
-    if ev.type == "message_update" and type(ev.assistantMessageEvent) == "table" then
+    if ev.type == "agent_start" then
+      collector.stream_text = ""
+    elseif ev.type == "message_update" and type(ev.assistantMessageEvent) == "table" then
       local sub = ev.assistantMessageEvent
       if sub.type == "text_delta" and type(sub.delta) == "string" then
         collector.stream_text = collector.stream_text .. sub.delta
       end
     elseif ev.type == "message_end" and type(ev.message) == "table" then
-      if ev.message.role == "assistant" then
-        if ev.message.stopReason == "error" then
-          collector.event_err = ev.message.errorMessage or "assistant error"
-          collector.event_reason = "rpc_error"
-          collector.done = true
-        else
-          local text = transcript.extract_text(ev.message.content)
-          if text ~= "" then
-            collector.final_text = text
-          end
+      if ev.message.role == "assistant" and ev.message.stopReason ~= "error" then
+        local text = transcript.extract_text(ev.message.content)
+        if text ~= "" then
+          collector.final_text = text
         end
       end
-    elseif ev.type == "agent_end" then
-      collector.done = true
-    elseif ev.type == "error" then
-      collector.event_err = ev.error or ev.message or "pi error"
-      collector.event_reason = "rpc_error"
+    end
+
+    local obs = collector.tracker:observe(ev)
+    if obs.settled then
+      if obs.error ~= nil then
+        collector.event_err = obs.error
+        collector.event_reason = "rpc_error"
+      elseif obs.aborted then
+        collector.event_err = "aborted"
+        collector.event_reason = "cancelled"
+      end
       collector.done = true
     end
   end
@@ -665,6 +938,7 @@ local function create_ephemeral_collector()
     collector.exited = true
     collector.exit_code = res and res.code or nil
     if not collector.done then
+      collector.tracker:mark_settled()
       collector.event_err = collector.event_err
         or string.format("agent exited (code=%s)", tostring(collector.exit_code))
       collector.event_reason = collector.event_reason or "exit_error"
@@ -735,9 +1009,30 @@ local function run_ephemeral_turn(client, collector, prompt, target, remaining_m
     end
   end
 
-  local ok_p, p_err = call_with_budget(client, "prompt", remaining_ms, prompt)
-  if not ok_p then
-    return map_rpc_failure(collector, p_err, "prompt failed")
+  if remaining_ms() <= 0 then
+    return ephemeral_timeout()
+  end
+  local req_id, write_err = client:prompt(prompt, function(ok, data, rpc_err)
+    if collector.done then
+      return
+    end
+    if not ok then
+      collector.prompt_err = rpc_err or "prompt failed"
+      collector.tracker:mark_settled()
+      collector.done = true
+      return
+    end
+    local disp = agent.prompt_disposition(data)
+    if disp == "handled" then
+      collector.handled = true
+      collector.tracker:mark_settled()
+      collector.done = true
+    elseif disp == "started" or disp == "queued" then
+      collector.tracker:mark_expects_agent_settled()
+    end
+  end)
+  if not req_id then
+    return map_rpc_failure(collector, write_err, "prompt failed")
   end
 
   local ok_wait, wait_reason = true, nil
@@ -757,12 +1052,21 @@ local function run_ephemeral_turn(client, collector, prompt, target, remaining_m
   if not collector.done or not ok_wait then
     return ephemeral_timeout()
   end
+  if collector.prompt_err then
+    return map_rpc_failure(collector, collector.prompt_err, "prompt failed")
+  end
   if collector.event_err then
+    if collector.event_reason == "cancelled" then
+      return ephemeral_cancelled()
+    end
     return {
       ok = false,
       reason = collector.event_reason or (collector.exited and "exit_error" or "rpc_error"),
       error = collector.event_err,
     }
+  end
+  if collector.handled then
+    return { ok = true, text = "", handled = true }
   end
 
   local reply =
@@ -833,6 +1137,7 @@ end
 
 ---@param thread_id string
 function M.drop(thread_id)
+  thread_ui_requests.drop_thread(thread_id)
   local rt = runtimes[thread_id]
   if rt then
     rt:detach_client()
@@ -841,6 +1146,7 @@ function M.drop(thread_id)
 end
 
 function M.reset()
+  thread_ui_requests.reset()
   for _, rt in pairs(runtimes) do
     local client = rt.client
     rt:detach_client()

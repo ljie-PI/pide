@@ -260,6 +260,30 @@ function M.send_command(cmd_opts)
     return nil, err
   end
 
+  local delivery_id = res.delivery_id or (type(res.sent) == "table" and res.sent.delivery_id)
+  local accepted = res.accepted == true or (type(res.sent) == "table" and res.sent.accepted == true)
+  local is_queued = res.queued == true or (type(res.sent) == "table" and res.sent.queued == true)
+  if delivery_id and not accepted then
+    thread.watch_delivery(tid, delivery_id, {
+      queued = is_queued,
+      on_accepted = function()
+        views.refresh_winbars()
+      end,
+      on_rejected = function(ev)
+        local cur_th = thread.get(tid)
+        if from_composer and cur_th and (cur_th.composer_draft or "") == "" then
+          thread.update_draft(tid, prev_draft)
+          for _, att in ipairs(prev_attachments) do
+            thread.attach_image(tid, att)
+          end
+        end
+        util.notify("Send failed: " .. tostring(ev.error), vim.log.levels.WARN)
+        buffers.sync_composer_from_thread(tid)
+        views.refresh_winbars()
+      end,
+    })
+  end
+
   buffers.sync_composer_from_thread(tid)
   views.refresh_winbars()
   return res, nil
