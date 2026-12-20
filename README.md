@@ -52,7 +52,9 @@ Run `:checkhealth pide` to verify your setup.
 
 ## Quick Start
 
-Commands and keymaps operate on the active Workspace. Open one after `setup()`:
+After calling `require("pide").setup()`, press `<leader>aa` or run `:PideThread` to open the active Thread. If no Workspace is active yet, an interactive picker lets you choose a Workspace mode (`Default` in place, `Managed` in a new isolated Git worktree, `External` for an existing Git worktree) or `Cancel`.
+
+You can also open or switch Workspaces programmatically:
 
 ```lua
 require("pide").setup()
@@ -89,9 +91,10 @@ workspace.switch(ws.id)
 | `:PidePrCreate [base_ref]` | Run PR preflight, compose a draft, open the PR preview editor (with workspace image media selection and draft/ready toggle), and push/create via `gh` after explicit confirmation (defaults to Cancel; keeps the draft open and falls back to a GitHub compare URL on failure). |
 | `:PideSubagent` | Open the subagent task creation float. |
 | `:PideBackground` | Open the bottom Shelf directly on the Background tasks page (`pide://background/<tab>`). |
-| `:PideTabNext` | Switch to the next peer tab in the active Workspace. |
-| `:PideTabPrev` | Switch to the previous peer tab in the active Workspace. |
-| `:PideTab <n>` | Switch to peer tab `<n>` in the active Workspace. |
+| `:PideThread` | Open or switch to the active Thread (opens the Workspace binding picker if no Workspace is active). |
+| `:PideTabNext` | Switch to the next peer tab (code, Diff, Thread) in the active Workspace. |
+| `:PideTabPrev` | Switch to the previous peer tab (code, Diff, Thread) in the active Workspace. |
+| `:PideTab <n>` | Switch to peer tab `<n>` in the active Workspace (e.g., `:PideTab 1` to return to code). |
 | `:PideWorkspaceAttach [path]` | Attach an existing Git worktree or repository as an External Workspace (prompts for `[path]` when omitted). |
 | `:PideWorkspaceRename [name]` | Rename the active Workspace display name without moving its directory (prompts when `[name]` is omitted). |
 | `:PideWorkspaceArchive[!]` | Archive the active Workspace and hide its tab; displays active tasks for confirmation unless `!` is passed. |
@@ -106,7 +109,7 @@ Pressing `<leader>a` in Normal or Visual mode opens a floating action guide.
 
 | Key | Action |
 | --- | --- |
-| `<leader>aa` | Open or switch to the active Thread |
+| `<leader>aa` | Open or switch to the active Thread (opens Workspace picker if unbound) |
 | `<leader>ac` | Add or inspect a comment at cursor / Visual selection |
 | `<leader>as` / `<leader>aS` | Selection quick-ask (Follow-up / Steer) without leaving the editor |
 | `<leader>ar` | Toggle Comment Dock |
@@ -131,7 +134,7 @@ Insert-mode `<CR>` stays a normal newline by default.
 
 | View | Keys |
 | --- | --- |
-| **Thread transcript** | `i` focus composer · `<Tab>`/`<S-Tab>` switch Thread · `n` new Thread · `a` attach/manage images · `r` withdraw queued prompt · `f` fork · `s` split skill into subagent · `P` open Plan view · `X` stop subagent run · `.` actions menu · `<CR>`/`gf` jump to `file:line` |
+| **Thread transcript** | `i` focus composer · `<Tab>`/`<S-Tab>` switch Thread within Workspace · `n`/`N` native Vim search · `a` attach/manage images · `r` withdraw queued prompt · `f` fork · `s` split skill into subagent · `P` open Plan view · `X` stop subagent run · `.` actions menu (`n` new Thread, `:PideTabPrev`/`:PideTabNext`/`:PideTab 1` back to code/Diff) · `<CR>`/`gf` jump to `file:line` |
 | **Plan view (`pide://plan/<id>`)** | `j`/`k` move · `g` edit goal · `a`/`A` add item/loose item · `e` edit item · `c` edit completion · `x` set status · `b` edit `blocked_by` · `m` move item/loose · `d` remove item · `s` dispatch item to subagent · `S` dispatch all unblocked items · `q`/`<Esc>` back |
 | **Thread Nav (`pide://nav/<tab>`)** | `j`/`k` move · `<CR>` open · `X` stop subagent run · `q`/`<Esc>` close |
 | **Bottom Shelf (`pide://queue/<tab>` ⇄ `pide://background/<tab>`)** | `j`/`k` move · `<Tab>`/`1`/`2` switch Queue ⇄ Background · `r` withdraw / `y` copy (Queue) · `<CR>` view bounded log / `X` stop task (Background) · `q`/`<Esc>` close |

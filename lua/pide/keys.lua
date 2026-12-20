@@ -21,8 +21,8 @@ M.LEADER_ITEMS = {
   {
     key = "a",
     label = "Open / switch active Thread",
-    run = function()
-      ui.open_thread()
+    run = function(ctx)
+      menus.open_thread_interactive(ctx)
     end,
   },
   {

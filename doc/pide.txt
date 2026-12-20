@@ -34,9 +34,13 @@ Requirements & platform support:
 ==============================================================================
 QUICK START                                                 *pide-quickstart*
 
-Commands and keymaps (`<leader>aa`, `<leader>ac`, `:PideReview`, etc.)
-operate on the active Workspace. After `require("pide").setup(...)`, open a
-Workspace for your Git repository: >lua
+After `require("pide").setup(...)`, press `<leader>aa` or run `:PideThread`.
+If no Workspace is active yet, an interactive picker explains the valid
+Workspace modes for the current path (`Default` in place, `Managed` in a new
+isolated Git worktree, `External` for an existing Git worktree) alongside
+`Cancel`.
+
+You can also open a Workspace programmatically: >lua
 
     require("pide").setup()
 
@@ -119,14 +123,22 @@ COMMANDS                                                      *pide-commands*
     Open the bottom Shelf on the Background tasks page
     (`pide://background/<tab>`).
 
+:PideThread                                                     *:PideThread*
+    Open or switch to the active Thread. When no Workspace is active, opens
+    the interactive Workspace binding picker (`Default`, `Managed`,
+    `External`, or `Cancel`).
+
 :PideTabNext                                                   *:PideTabNext*
-    Switch to the next peer tab in the current Workspace.
+    Switch to the next peer tab (code, Diff, or Thread) in the current
+    Workspace.
 
 :PideTabPrev                                                   *:PideTabPrev*
-    Switch to the previous peer tab in the current Workspace.
+    Switch to the previous peer tab (code, Diff, or Thread) in the current
+    Workspace.
 
 :PideTab {n}                                                       *:PideTab*
-    Switch to peer tab {n} (1-based) in the current Workspace.
+    Switch to peer tab {n} (1-based) in the current Workspace (for example,
+    `:PideTab 1` returns to the first code buffer tab).
 
 :PideWorkspaceAttach [path]                            *:PideWorkspaceAttach*
     Attach an existing Git worktree or repository as an External Workspace
@@ -161,7 +173,8 @@ Pressing `<leader>a` (Normal or Visual mode) opens a no-timeout floating
 guide. Native Vim keys (`c`, `C`, `r`, `gd`, `gt`, `gT`, `gq`, `gw`,
 `<C-w>h/j/k/l`) are never overridden in code buffers.
 
-    <leader>aa      Open or switch to active Thread
+    <leader>aa      Open or switch to active Thread (guides Workspace
+                    binding if unbound)
     <leader>ac      Add or inspect `[C-<id>]` Comment at cursor/selection
     <leader>as      Selection quick-ask (Follow-up, keeps editor focus)
     <leader>aS      Selection quick-ask (Steer, keeps editor focus)
@@ -185,17 +198,19 @@ work out of the box:
 
 LOCAL BUFFER KEYMAPS ~
 
-Thread transcript (`pide://thread/<id>`, does not bind `q`):
+Thread transcript (`pide://thread/<id>`, does not bind `q`; `n`/`N` remain
+native Vim search; use `:PideTabPrev`, `:PideTabNext`, `:PideTab 1`, or the
+`.` menu to return to code/Diff tabs):
     i               Focus Composer and enter Insert mode
-    <Tab>/<S-Tab>   Cycle next / previous Thread in Workspace
-    n               Create new Thread
+    <Tab>/<S-Tab>   Cycle next / previous Thread within the Workspace only
     a               Attach or manage prompt image attachments
     r               Withdraw head queued user prompt into Composer
     f               Fork from current node
     s               Split skill into a subagent Thread
     P               Open editable Plan view (`pide://plan/<id>`)
     X               Stop bound subagent run
-    .               Open Thread Actions (`⋯`) menu (`s` splits skill)
+    .               Open Thread Actions (`⋯`) menu (`n` new Thread, `s` splits
+                    skill, plus `:PideTabPrev`/`:PideTabNext`/`:PideTab 1`)
     <CR> / gf       Jump to `file:line` citation under cursor
 
 Left Thread Nav (`pide://nav/<tab>`):

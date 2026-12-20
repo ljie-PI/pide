@@ -108,13 +108,6 @@ function M.attach(thread_id, nav)
       cycle_workspace_thread(thread_id, -1)
     end, vim.tbl_extend("force", t_opts, { desc = "Previous Pide Thread" }))
 
-    vim.keymap.set("n", "n", function()
-      local current_nav = nav_by_thread[thread_id]
-      if current_nav then
-        current_nav.open_thread(nil, { create_new = true })
-      end
-    end, vim.tbl_extend("force", t_opts, { desc = "New Pide Thread" }))
-
     vim.keymap.set("n", "f", function()
       local current_nav = nav_by_thread[thread_id]
       if current_nav and current_nav.fork_and_open then

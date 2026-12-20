@@ -486,8 +486,8 @@ Merge 后仍可对任意来源再次 fork，形成可追踪的工作图。
 #### 主区域：平级 buffer 页签与双 Buffer Thread
 
 - 文件、Diff、Plan、Thread、Thread Tree、Merge 都是平级 buffer 页签；通过 `:PideReview` 加载 Diff（Base 侧评论定位时自动进入），通过 `<Space>ap` / `:PidePlanReview` 加载 plan doc；`<Space>ac` 留评论。
-- 按 `<Space>aa` 打开当前活跃 Thread Buffer（尚无 Thread 时自动新建；已打开过则切到其既有页签）：
-  - **上方会话窗（`pide://thread/<id>`）**：只读 Markdown buffer，复用原生 Treesitter 高亮与折叠，内嵌可选 `## Plan`、消息流与文件行号引用；具备与普通文件 buffer 一致的行号、cursorline、块状光标及 `j/k` 移动、`v` Visual、Esc；winbar 的 `#1/#2` 或 `Tab` 切换不同 Thread（同一窗口换 buffer），右侧仅保留 `评论(n)` 与 `⋯` 菜单（新建/Fork/拆分/Merge），不设“返回代码”段。
+- 按 `<Space>aa`（或 `:PideThread`）打开当前活跃 Thread Buffer：当前尚无绑定 Workspace 时弹出引导选择器，说明并按当前路径提供有效的 `Default`（原目录）、`Managed`（新建独立 worktree）、`External`（挂载已有 worktree）及默认 `Cancel`；绑定后优先打开已有恢复 Thread，仅在空且可写时新建；已打开过则切到其既有页签：
+  - **上方会话窗（`pide://thread/<id>`）**：只读 Markdown buffer，复用原生 Treesitter 高亮与折叠，内嵌可选 `## Plan`、消息流与文件行号引用；具备与普通文件 buffer 一致的行号、cursorline、块状光标及 `j/k` 移动、`n`/`N` 原生搜索、`v` Visual、Esc；winbar 的 `#1/#2` 或 `Tab`/`S-Tab` 仅切换同一 Workspace 内的 Thread，返回代码或 Diff 通过同区 `:PideTabPrev`、`:PideTabNext`、`:PideTab 1` 或 `.`（`⋯`）菜单完成；新建 Thread 收纳在 `⋯` 菜单中，右侧仅保留 `评论(n)` 与 `⋯` 菜单（新建/Fork/拆分/Merge/页签切换），不设“返回代码”段。
   - **下方输入窗（`pide://composer/<id>`）**：固定高度普通可编辑 buffer，行号 gutter 随草稿行数，天然支持多行粘贴、编辑与补全；winbar 显示当前模型、未消费队列摘要及 `r` 撤回、`Stop`、发送模式（`^Enter` 发送，发送键可配置；Ctrl+Enter 依赖终端增强键盘协议，不支持时用其他键位或 Ex 命令兜底）。
 - 切换页签只换窗口显示的 buffer，不重写内容；原文件与 Thread 的内容、草稿、光标位置原样保留。
 

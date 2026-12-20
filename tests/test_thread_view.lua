@@ -853,6 +853,153 @@ test(
   end
 )
 
+test("Thread transcript preserves native n/N search without creating Threads", function()
+  with_workspace("tv-search-n", function(ws)
+    local thread = require("pide.thread")
+    local ui = require("pide.ui")
+
+    local th = assert(thread.create({
+      ws_id = ws.id,
+      title = "Searchable",
+      messages = {
+        {
+          role = "assistant",
+          text = "alpha needle one\nmiddle line\nbeta needle two\ngamma needle three",
+        },
+      },
+    }))
+    assert(ui.open_thread(th.id))
+    local layout = assert(ui.current_thread_windows())
+    local tbuf = assert(ui.buffers.get_buffers(th.id)).tbuf
+    assert(next(vim.fn.maparg("n", "n", false, true)) == nil, "transcript buffer must not map n")
+
+    vim.api.nvim_set_current_win(layout.twin)
+    vim.api.nvim_win_set_cursor(layout.twin, { 1, 0 })
+    local cr = vim.api.nvim_replace_termcodes("<CR>", true, false, true)
+    vim.api.nvim_feedkeys("/needle" .. cr, "tx", false)
+    local first_row = vim.api.nvim_win_get_cursor(layout.twin)[1]
+    assert(
+      vim.api.nvim_buf_get_lines(tbuf, first_row - 1, first_row, false)[1]:find("one", 1, true)
+    )
+
+    vim.api.nvim_feedkeys("n", "tx", false)
+    local second_row = vim.api.nvim_win_get_cursor(layout.twin)[1]
+    assert(second_row > first_row, "n must advance to next search match")
+    assert(
+      vim.api.nvim_buf_get_lines(tbuf, second_row - 1, second_row, false)[1]:find("two", 1, true)
+    )
+    assert(#thread.list(ws.id) == 1, "n must not create a new Thread")
+
+    vim.api.nvim_feedkeys("N", "tx", false)
+    assert(vim.api.nvim_win_get_cursor(layout.twin)[1] == first_row, "N must jump back")
+  end)
+end)
+
+test("Thread dot menu exposes tab actions and creates a new Thread via n", function()
+  with_workspace("tv-dot-menu-new", function(ws)
+    local menus = require("pide.menus")
+    local thread = require("pide.thread")
+    local ui = require("pide.ui")
+
+    ui.configure_actions({
+      open_more_menu = function(thread_id)
+        return menus.open_more_menu(thread_id)
+      end,
+    })
+
+    local th = assert(thread.create({ ws_id = ws.id, title = "MenuSource" }))
+    assert(ui.open_thread(th.id))
+    local layout = assert(ui.current_thread_windows())
+    vim.api.nvim_set_current_win(layout.twin)
+
+    vim.api.nvim_feedkeys(".", "x", false)
+    local menu = assert(ui.floats.active_floats()[1])
+    local menu_text = helpers.buf_text(menu.buf)
+    assert(menu_text:find("New Thread", 1, true))
+    assert(menu_text:find(":PideTabPrev", 1, true))
+    assert(menu_text:find(":PideTabNext", 1, true))
+    assert(menu_text:find(":PideTab 1", 1, true))
+    vim.api.nvim_feedkeys("n", "x", false)
+    assert(#thread.list(ws.id) == 2, ". menu must create a new Thread")
+  end)
+end)
+
+test(
+  "Code <-> Thread <-> Diff round-trip and :PideTab* / <Tab> keep edits, drafts, and cursors",
+  function()
+    with_workspace("tv-roundtrip-nav", function(ws, repo)
+      local review = require("pide.review")
+      local thread = require("pide.thread")
+      local ui = require("pide.ui")
+
+      vim.cmd("edit " .. vim.fn.fnameescape(repo .. "/app.lua"))
+      local code_buf = vim.api.nvim_get_current_buf()
+      vim.api.nvim_buf_set_lines(code_buf, 0, 1, false, { "local a = 100 -- dirty" })
+      vim.api.nvim_win_set_cursor(0, { 3, 2 })
+      vim.fn.writefile({ "local x = 10", "local y = 20", "return x + y" }, repo .. "/other.lua")
+
+      local th1 = assert(thread.create({
+        ws_id = ws.id,
+        title = "First",
+        messages = { { role = "assistant", text = "line 1\nline 2\nline 3\nline 4" } },
+      }))
+      local th2 = assert(thread.create({
+        ws_id = ws.id,
+        title = "Second",
+        messages = { { role = "assistant", text = "second thread body" } },
+      }))
+
+      assert(ui.open_thread(th1.id))
+      ui.buffers.set_composer_text(th1.id, "draft in first thread")
+      local layout1 = assert(ui.current_thread_windows())
+      vim.api.nvim_set_current_win(layout1.twin)
+      local t1_line =
+        math.min(4, vim.api.nvim_buf_line_count(assert(ui.buffers.get_buffers(th1.id)).tbuf))
+      vim.api.nvim_win_set_cursor(layout1.twin, { t1_line, 0 })
+
+      vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Tab>", true, false, true), "x", false)
+      assert(ui.active_thread_id() == th2.id)
+      ui.buffers.set_composer_text(th2.id, "draft in second thread")
+      vim.api.nvim_feedkeys(
+        vim.api.nvim_replace_termcodes("<S-Tab>", true, false, true),
+        "x",
+        false
+      )
+      assert(ui.active_thread_id() == th1.id)
+      assert(ui.buffers.composer_text(th1.id) == "draft in first thread")
+      assert(vim.api.nvim_win_get_cursor(assert(ui.current_thread_windows()).twin)[1] == t1_line)
+
+      assert(review.open())
+      assert(review.current() ~= nil)
+
+      vim.cmd("PideTab 1")
+      assert(review.current() == nil)
+      assert(vim.api.nvim_get_current_buf() == code_buf)
+      assert(vim.bo[code_buf].modified == true)
+      assert(vim.api.nvim_buf_get_lines(code_buf, 0, 1, false)[1] == "local a = 100 -- dirty")
+      assert(vim.api.nvim_win_get_cursor(0)[1] == 3)
+
+      vim.cmd("PideTabNext")
+      assert(ui.active_thread_id() == th1.id)
+      assert(ui.buffers.composer_text(th1.id) == "draft in first thread")
+      assert(vim.api.nvim_win_get_cursor(assert(ui.current_thread_windows()).twin)[1] == t1_line)
+
+      vim.cmd("PideTabNext")
+      assert(ui.active_thread_id() == th2.id)
+      assert(ui.buffers.composer_text(th2.id) == "draft in second thread")
+
+      vim.cmd("PideTabNext")
+      assert(review.current() ~= nil, ":PideTabNext must re-enter Diff tab cleanly")
+
+      vim.cmd("PideTabPrev")
+      assert(review.current() == nil and ui.active_thread_id() == th2.id)
+      vim.cmd("PideTab 1")
+      assert(vim.api.nvim_get_current_buf() == code_buf and vim.bo[code_buf].modified == true)
+      assert(vim.api.nvim_win_get_cursor(0)[1] == 3)
+    end)
+  end
+)
+
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)
   if not ok then

@@ -453,15 +453,244 @@ function M.worktree_handoff(branch, opts)
     nil
 end
 
+local function resolve_onboarding_path(opts)
+  opts = type(opts) == "table" and opts or {}
+  if util.non_empty(opts.path) then
+    return util.normalize_path(opts.path)
+  end
+  local buf = (opts.buf and vim.api.nvim_buf_is_valid(opts.buf)) and opts.buf
+    or vim.api.nvim_get_current_buf()
+  if vim.api.nvim_buf_is_valid(buf) and vim.bo[buf].buftype == "" then
+    local name = vim.api.nvim_buf_get_name(buf)
+    if name ~= "" then
+      local dir = vim.fn.fnamemodify(name, ":p:h")
+      if vim.fn.isdirectory(dir) == 1 then
+        return util.normalize_path(dir)
+      end
+    end
+  end
+  return util.normalize_path(vim.fn.getcwd())
+end
+
+local function open_thread_for_workspace(ws)
+  local th_st = thread.workspace_status(ws.id)
+  local restore_thread = type(ws.restore_result) == "table"
+      and type(ws.restore_result.domains) == "table"
+      and ws.restore_result.domains.thread
+    or nil
+  if th_st.state == "load_failed" or (restore_thread and restore_thread.ok == false) then
+    local reason =
+      tostring(th_st.error or (restore_thread and restore_thread.error) or "corrupt index")
+    util.notify(
+      string.format(
+        "Cannot open Thread in %s: Thread history failed to load (%s). "
+          .. "Inspect or fix .pide/threads.json before creating a new Thread.",
+        ws.name,
+        reason
+      ),
+      vim.log.levels.WARN
+    )
+    return nil, reason
+  end
+
+  local existing = thread.list(ws.id)
+  if #existing == 0 and workspace.is_read_only(ws) then
+    util.notify(
+      string.format(
+        "Workspace %s is read-only and has no existing Threads. "
+          .. "Close the other Neovim session owning .pide/lock "
+          .. "(or inspect .pide/lock.reclaim) to create a new Thread.",
+        ws.name
+      ),
+      vim.log.levels.WARN
+    )
+    return nil, "read_only"
+  end
+
+  local th, err = ui.open_thread()
+  if not th then
+    local msg = err == "read_only"
+        and string.format("Workspace %s is read-only; cannot create a new Thread.", ws.name)
+      or ("Failed to open Thread: " .. tostring(err))
+    util.notify(msg, vim.log.levels.WARN)
+    return nil, err
+  end
+  return th, nil
+end
+
+local function build_onboarding_items(info)
+  local items = {}
+  if info.is_git then
+    table.insert(items, {
+      header = true,
+      label = string.format(
+        "Bind Workspace · %s (%s)",
+        vim.fn.fnamemodify(info.root, ":t"),
+        info.branch or "HEAD"
+      ),
+    })
+  else
+    table.insert(items, {
+      header = true,
+      label = "Not a Git repository: " .. info.path,
+    })
+  end
+  table.insert(items, {
+    header = true,
+    label = "Default: current dir · Managed: new worktree · External: existing",
+  })
+  if info.meta_error then
+    table.insert(items, {
+      header = true,
+      label = "Metadata error: " .. tostring(info.meta_error),
+    })
+  end
+
+  table.insert(items, {
+    action = "cancel",
+    label = "Cancel (keep current window & disk untouched)",
+  })
+  if info.is_git and not info.is_linked_worktree then
+    table.insert(items, {
+      action = "default",
+      label = "Default — use current directory in place",
+    })
+  end
+  if
+    info.is_git
+    and info.is_linked_worktree
+    and info.meta_kind == "managed"
+    and not info.meta_error
+  then
+    table.insert(items, {
+      action = "open_managed",
+      label = "Managed — open this Managed worktree",
+    })
+  end
+  if info.is_git and info.head_sha ~= nil then
+    table.insert(items, {
+      action = "create_managed",
+      label = "Managed — create an isolated new Git worktree",
+    })
+  end
+  if
+    info.is_git
+    and info.is_linked_worktree
+    and info.meta_kind ~= "managed"
+    and not info.meta_error
+  then
+    table.insert(items, {
+      action = "external_here",
+      label = "External — attach this Git worktree",
+    })
+  end
+  table.insert(items, {
+    action = "external_path",
+    label = "External — attach an existing Git worktree (path)",
+  })
+  return items
+end
+
+local function bind_and_open(label, ws, err)
+  if not ws then
+    util.notify(label .. " workspace failed: " .. tostring(err), vim.log.levels.WARN)
+    return
+  end
+  open_thread_for_workspace(ws)
+end
+
+--- Interactive entry point for `<leader>aa` and `:PideThread`.
+--- Guides workspace binding when unbound while keeping `ui.open_thread()` programmatic.
+---@param opts? { buf?: integer, path?: string, worktree_base?: string }
+---@return table|nil, string|nil
+function M.open_thread_interactive(opts)
+  opts = type(opts) == "table" and opts or {}
+  local cur_ws = workspace.current()
+  if cur_ws then
+    return open_thread_for_workspace(cur_ws)
+  end
+
+  local target_path = resolve_onboarding_path(opts)
+  local info = workspace.inspect_path(target_path)
+  if not info.is_git then
+    util.notify(
+      string.format(
+        "Current path is not a Git repository (%s). "
+          .. "Open a Git repo, run 'git init', or attach an External worktree.",
+        info.path
+      ),
+      vim.log.levels.WARN
+    )
+  end
+
+  local width = math.min(math.max(40, vim.o.columns - 6), 72)
+  return ui.floats.open_picker({
+    title = "Open Pide Thread · Bind Workspace",
+    footer = "j/k move · Enter confirm · Esc cancel",
+    width = width,
+    items = build_onboarding_items(info),
+    on_select = function(item)
+      if item.action == "cancel" then
+        return
+      elseif item.action == "default" then
+        bind_and_open("Open Default", workspace.open_default(info.root))
+      elseif item.action == "open_managed" then
+        bind_and_open("Open Managed", workspace.open_managed(info.root))
+      elseif item.action == "create_managed" then
+        ui.floats.open_input({
+          relative = "editor",
+          title = "Create Managed Worktree (branch)",
+          footer = "Enter create · Esc cancel",
+          initial = "pide/work",
+          on_submit = function(branch)
+            local ws, err = workspace.create_managed({
+              source_root = info.root,
+              branch = branch,
+              name = branch,
+              worktree_base = opts.worktree_base,
+            })
+            if not ws then
+              util.notify("Create Managed workspace failed: " .. tostring(err), vim.log.levels.WARN)
+              return
+            end
+            bind_and_open("Switch Managed", workspace.switch(ws.id))
+          end,
+        })
+      elseif item.action == "external_here" then
+        bind_and_open("Attach External", workspace.attach_external(info.root))
+      elseif item.action == "external_path" then
+        ui.floats.open_input({
+          relative = "editor",
+          title = "Attach External Workspace (path)",
+          footer = "Enter attach · Esc cancel",
+          initial = info.path,
+          on_submit = function(path)
+            bind_and_open("Attach External", workspace.attach_external(path))
+          end,
+        })
+      end
+    end,
+  }),
+    nil
+end
+
 local function register_default_items()
   local defaults = {
     {
       id = "new_thread",
+      key = "n",
       label = "New Thread",
       group = "thread",
       order = 10,
       handler = function()
-        ui.open_thread(nil, { create_new = true })
+        local _, err = ui.open_thread(nil, { create_new = true })
+        if err == "no active workspace" then
+          M.open_thread_interactive()
+        elseif err then
+          local msg = err == "read_only" and "Workspace is read-only"
+            or ("New Thread failed: " .. tostring(err))
+          util.notify(msg, vim.log.levels.WARN)
+        end
       end,
     },
     {
@@ -558,6 +787,42 @@ local function register_default_items()
       order = 40,
       handler = function(ctx)
         ui.open_plan_view({ thread_id = ctx.thread_id })
+      end,
+    },
+    {
+      id = "tab_prev",
+      label = "Previous workspace tab (:PideTabPrev)",
+      group = "view",
+      order = 50,
+      handler = function()
+        local _, err = ui.cycle_tab(-1)
+        if err then
+          util.notify("PideTabPrev: " .. tostring(err), vim.log.levels.WARN)
+        end
+      end,
+    },
+    {
+      id = "tab_next",
+      label = "Next workspace tab (:PideTabNext)",
+      group = "view",
+      order = 60,
+      handler = function()
+        local _, err = ui.cycle_tab(1)
+        if err then
+          util.notify("PideTabNext: " .. tostring(err), vim.log.levels.WARN)
+        end
+      end,
+    },
+    {
+      id = "tab_first",
+      label = "Back to first tab / code (:PideTab 1)",
+      group = "view",
+      order = 70,
+      handler = function()
+        local _, err = ui.activate_tab(1)
+        if err then
+          util.notify("PideTab 1: " .. tostring(err), vim.log.levels.WARN)
+        end
       end,
     },
     {
@@ -726,7 +991,7 @@ function M.open_more_menu(thread_id)
 
   return ui.floats.open_picker({
     title = "Thread Actions (⋯)",
-    footer = "j/k move · Enter run · Esc close",
+    footer = "j/k move · Enter run · <Tab> Threads · :PideTab* code/tabs",
     items = picker_items,
     on_select = function(item)
       item._entry.handler(ctx)
