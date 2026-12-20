@@ -86,7 +86,7 @@ workspace.switch(ws.id)
 | `:PideReviewClose` | Close `:PideReview` and restore the previous view. |
 | `:PidePlan` | Open editable Plan view (`pide://plan/<id>`) for the active Thread. |
 | `:PidePlanReview [thread_id]` | Load a generated Plan doc (`.pide/plans/<thread_id>.md`) into the main workspace for review and Plan comments. |
-| `:PidePrCreate [base_ref]` | Run PR preflight, compose a draft, open the PR preview editor (with workspace image media selection and draft/ready toggle), and push/create via `gh` after explicit confirmation (falls back to a GitHub compare URL on failure). |
+| `:PidePrCreate [base_ref]` | Run PR preflight, compose a draft, open the PR preview editor (with workspace image media selection and draft/ready toggle), and push/create via `gh` after explicit confirmation (defaults to Cancel; keeps the draft open and falls back to a GitHub compare URL on failure). |
 | `:PideSubagent` | Open the subagent task creation float. |
 | `:PideBackground` | Open the bottom Shelf directly on the Background tasks page (`pide://background/<tab>`). |
 | `:PideTabNext` | Switch to the next peer tab in the active Workspace. |

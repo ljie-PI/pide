@@ -190,6 +190,15 @@ test("preflight warns base_behind when base advances without conflicts", functio
   end)
 end)
 
+local function build_live_confirmation(pr, ws_id, opts)
+  local pf = pr.preflight(ws_id, { base_ref = opts.base_ref, remote = opts.remote })
+  return pr.build_confirmation(pf, {
+    title = opts.title,
+    body = opts.body,
+    draft = opts.draft == true,
+  }),
+    pf
+end
 local function commit_feature_file(repo, branch, filename, content, message)
   helpers.git(repo, "checkout", "-b", branch)
   vim.fn.writefile(content, repo .. "/" .. filename)
@@ -591,6 +600,7 @@ test(
       end)
 
       commit_feature_file(ctx.repo, "feat/auth-flow", "auth.lua", { "return 1" }, "feat: auth flow")
+      local head_sha = helpers.git(ctx.repo, "rev-parse", "HEAD")
 
       local submitted_res = nil
       local created = assert(pr.create(ctx.ws.id, {
@@ -609,7 +619,13 @@ test(
       local auth_cancel = assert(preview.request_submit())
       local auth_text =
         table.concat(vim.api.nvim_buf_get_lines(auth_cancel.buf, 0, -1, false), "\n")
-      assert(auth_text:find("git push -u origin feat/auth-flow", 1, true))
+      assert(
+        auth_text:find(
+          "git push origin " .. head_sha:sub(1, 7) .. ":refs/heads/feat/auth-flow",
+          1,
+          true
+        )
+      )
       assert(auth_text:find("Base: main", 1, true))
       assert(auth_text:find("--draft", 1, true))
       auth_cancel.confirm() -- default selection is Cancel
@@ -621,9 +637,13 @@ test(
       auth_confirm.confirm()
       assert(not preview.is_open())
       assert(#push_calls == 1)
-      assert(table.concat(push_calls[1], " ") == "push -u origin feat/auth-flow")
+      assert(
+        table.concat(push_calls[1], " ")
+          == ("push origin " .. head_sha .. ":refs/heads/feat/auth-flow")
+      )
       assert(pr_create_args ~= nil and list_contains(pr_create_args, "--draft"))
-      assert(submitted_res and submitted_res.url == "https://github.com/pide-test/demo/pull/42")
+      assert(submitted_res and submitted_res.outcome == "created")
+      assert(submitted_res.url == "https://github.com/pide-test/demo/pull/42")
       assert(submitted_res.draft == true and submitted_res.pushed == true)
     end)
   end
@@ -653,6 +673,13 @@ test("submit pushes unpushed branch and creates draft PR via mock gh", function(
     end)
 
     commit_feature_file(ctx.repo, "feat/submit", "submit.lua", { "return 1" }, "feat: submit")
+    local head_sha = helpers.git(ctx.repo, "rev-parse", "HEAD")
+    local confirmation = build_live_confirmation(pr, ctx.ws.id, {
+      title = "Draft PR",
+      body = "## Summary\n- draft",
+      base_ref = "main",
+      draft = true,
+    })
 
     local r_draft, e_draft = pr.submit(ctx.ws.id, {
       title = "Draft PR",
@@ -660,11 +687,17 @@ test("submit pushes unpushed branch and creates draft PR via mock gh", function(
       base_ref = "main",
       draft = true,
       authorized = true,
+      confirmation = confirmation,
     })
     assert(not e_draft, "draft submit failed: " .. tostring(e_draft))
+    assert(r_draft.outcome == "created")
     assert(r_draft.url == "https://github.com/pide-test/demo/pull/1")
     assert(r_draft.draft == true and r_draft.pushed == true)
-    assert(#push_calls == 1 and table.concat(push_calls[1], " ") == "push -u origin feat/submit")
+    assert(
+      #push_calls == 1
+        and table.concat(push_calls[1], " ")
+          == ("push origin " .. head_sha .. ":refs/heads/feat/submit")
+    )
     assert(list_contains(gh_create_args, "--draft"))
     assert(flag_value(gh_create_args, "--base") == "main")
     assert(flag_value(gh_create_args, "--head") == "feat/submit")
@@ -698,13 +731,21 @@ test("submit skips push for already-pushed branch and creates ready PR via mock 
     commit_feature_file(ctx.repo, "feat/submit", "submit.lua", { "return 1" }, "feat: submit")
     helpers.git(ctx.repo, "push", "-u", "origin", "feat/submit")
 
+    local confirmation = build_live_confirmation(pr, ctx.ws.id, {
+      title = "Ready PR",
+      body = "## Summary\n- ready",
+      draft = false,
+    })
+
     local r_ready, e_ready = pr.submit(ctx.ws.id, {
       title = "Ready PR",
       body = "## Summary\n- ready",
       draft = false,
       authorized = true,
+      confirmation = confirmation,
     })
     assert(not e_ready, "ready submit failed: " .. tostring(e_ready))
+    assert(r_ready.outcome == "created")
     assert(r_ready.url == "https://github.com/pide-test/demo/pull/2")
     assert(r_ready.draft == false and r_ready.pushed == false)
     assert(#push_calls == 0, "already-pushed branch must not push again")
@@ -734,6 +775,14 @@ test("submit normalizes origin/main base branch for non-origin fork remote", fun
     attach_bare_origin(ctx.repo, ctx.run_dir)
     helpers.git(ctx.repo, "remote", "add", "fork", "https://github.com/contributor/demo-repo.git")
     commit_feature_file(ctx.repo, "feat/fork-pr", "fork.lua", { "return 'fork'" }, "feat: fork")
+    local head_sha = helpers.git(ctx.repo, "rev-parse", "HEAD")
+
+    local confirmation = build_live_confirmation(pr, ctx.ws.id, {
+      title = "Fork PR",
+      body = "## Summary\n- fork",
+      remote = "fork",
+      base_ref = "origin/main",
+    })
 
     local res, err = pr.submit(ctx.ws.id, {
       title = "Fork PR",
@@ -741,9 +790,19 @@ test("submit normalizes origin/main base branch for non-origin fork remote", fun
       remote = "fork",
       base_ref = "origin/main",
       authorized = true,
+      confirmation = confirmation,
     })
     assert(err ~= nil and res.error ~= nil)
-    assert(#push_calls == 1 and table.concat(push_calls[1], " ") == "push -u fork feat/fork-pr")
+    assert(
+      res.outcome == "create_failed"
+        and res.pushed == true
+        and res.requires_repreview == true
+        and res.side_effect_notice ~= nil
+    )
+    local expected_fork_push = "push https://github.com/contributor/demo-repo.git "
+      .. head_sha
+      .. ":refs/heads/feat/fork-pr"
+    assert(#push_calls == 1 and table.concat(push_calls[1], " ") == expected_fork_push)
     assert(flag_value(gh_create_args, "--base") == "main")
     assert(
       res.compare_url
@@ -783,12 +842,20 @@ test("submit strips configured non-origin remote prefix from base_ref", function
       "feat: upstream"
     )
 
+    local confirmation = build_live_confirmation(pr, ctx.ws.id, {
+      title = "Upstream Base PR",
+      body = "## Summary\n- upstream",
+      remote = "fork",
+      base_ref = "upstream/main",
+    })
+
     local res, err = pr.submit(ctx.ws.id, {
       title = "Upstream Base PR",
       body = "## Summary\n- upstream",
       remote = "fork",
       base_ref = "upstream/main",
       authorized = true,
+      confirmation = confirmation,
     })
     assert(not err and res.url == "https://github.com/pide-test/demo/pull/7")
     assert(flag_value(gh_create_args, "--base") == "main")
@@ -822,13 +889,21 @@ test("submit returns compare_url fallback on gh pr create failure for SSH remote
       "feat: ssh compare"
     )
 
+    local confirmation = build_live_confirmation(pr, ctx.ws.id, {
+      title = "SSH Fallback PR",
+      body = "## Summary\n- ssh",
+      base_ref = "main",
+    })
+
     local res, err = pr.submit(ctx.ws.id, {
       title = "SSH Fallback PR",
       body = "## Summary\n- ssh",
       base_ref = "main",
       authorized = true,
+      confirmation = confirmation,
     })
     assert(err ~= nil and res.error ~= nil)
+    assert(res.outcome == "create_failed" and res.pushed == true)
     assert(res.url == nil)
     assert(
       res.compare_url
@@ -860,13 +935,21 @@ test("submit returns compare_url fallback on gh pr create failure for HTTPS remo
       "feat: https compare"
     )
 
+    local confirmation = build_live_confirmation(pr, ctx.ws.id, {
+      title = "HTTPS Fallback PR",
+      body = "## Summary\n- https",
+      base_ref = "main",
+    })
+
     local res, err = pr.submit(ctx.ws.id, {
       title = "HTTPS Fallback PR",
       body = "## Summary\n- https",
       base_ref = "main",
       authorized = true,
+      confirmation = confirmation,
     })
     assert(err ~= nil and res.error ~= nil)
+    assert(res.outcome == "create_failed" and res.pushed == true)
     assert(res.url == nil)
     assert(
       res.compare_url
@@ -887,6 +970,7 @@ test("submit returns structured error and compare_url when git push fails", func
 
     pr.set_push_runner(rec.push_runner)
     pr.set_gh_runner(rec.gh_runner)
+    pr.set_remote_head_runner(rec.remote_head_runner)
 
     helpers.git(ctx.repo, "remote", "add", "origin", "git@github.com:octo-org/demo-repo.git")
     commit_feature_file(
@@ -897,14 +981,21 @@ test("submit returns structured error and compare_url when git push fails", func
       "feat: push fail"
     )
     local expected_head = helpers.git(ctx.repo, "rev-parse", "HEAD")
+    local confirmation = build_live_confirmation(pr, ctx.ws.id, {
+      title = "Push Fail PR",
+      body = "## Summary\n- fail",
+      base_ref = "main",
+    })
 
     local res, err = pr.submit(ctx.ws.id, {
       title = "Push Fail PR",
       body = "## Summary\n- fail",
       base_ref = "main",
       authorized = true,
+      confirmation = confirmation,
     })
     assert(rec.counts.pr_create == 0, "gh pr create must not run after failed push")
+    assert(rec.counts.remote_head == 0, "remote head check must not run after failed push")
     assert(rec.counts.push == 1, "expected exactly 1 recorded push call")
     local push_rec = nil
     for _, item in ipairs(rec.records) do
@@ -926,11 +1017,1078 @@ test("submit returns structured error and compare_url when git push fails", func
       )
     )
     assert(err ~= nil and res.error:find("non%-fast%-forward"))
-    assert(res.pushed == false)
+    assert(res.outcome == "push_failed" and res.pushed == false)
+    assert(res.preserved_draft and res.preserved_draft.title == "Push Fail PR")
     assert(
       res.compare_url
         == "https://github.com/octo-org/demo-repo/compare/main...feat/push-fail?expand=1",
       "push failure should include compare_url when determinable: " .. tostring(res.compare_url)
+    )
+  end)
+end)
+
+test("submit requires both authorized flag and complete confirmation snapshot", function()
+  helpers.with_workspace({ prefix = "pr-confirm-gate" }, function(ctx)
+    local pr = require("pide.pr")
+    local rec = helpers.make_recording_pr_runners()
+    pr.set_gh_runner(rec.gh_runner)
+    pr.set_push_runner(rec.push_runner)
+    pr.set_remote_head_runner(rec.remote_head_runner)
+
+    commit_feature_file(ctx.repo, "feat/confirm-gate", "gate.lua", { "return 1" }, "feat: gate")
+
+    local missing_res, missing_err = pr.submit(ctx.ws.id, {
+      title = "Need Confirmation",
+      body = "## Summary\n- keep draft",
+      base_ref = "main",
+      authorized = true,
+    })
+    assert(missing_err == "missing_confirmation" and missing_res.outcome == "confirmation_missing")
+    assert(missing_res.requires_repreview == true)
+    assert(missing_res.preserved_draft and missing_res.preserved_draft.title == "Need Confirmation")
+    assert(rec.counts.gh == 0 and rec.counts.push == 0 and rec.counts.pr_create == 0)
+
+    local confirmation = build_live_confirmation(pr, ctx.ws.id, {
+      title = "Need Auth",
+      body = "## Summary\n- body",
+      base_ref = "main",
+    })
+    local gh_before = rec.counts.gh
+    local unauth_res, unauth_err = pr.submit(ctx.ws.id, {
+      title = "Need Auth",
+      body = "## Summary\n- body",
+      base_ref = "main",
+      authorized = false,
+      confirmation = confirmation,
+    })
+    assert(unauth_err == "pr_submit_unauthorized" and unauth_res.outcome == "unauthorized")
+    assert(rec.counts.gh == gh_before and rec.counts.push == 0 and rec.counts.pr_create == 0)
+
+    local partial_res, partial_err = pr.submit(ctx.ws.id, {
+      title = "Need Auth",
+      body = "## Summary\n- body",
+      base_ref = "main",
+      authorized = true,
+      confirmation = { branch = "feat/confirm-gate", title = "Need Auth" },
+    })
+    assert(partial_err ~= nil and partial_res.outcome == "confirmation_mismatch")
+    assert(partial_res.diff and partial_res.diff.head_sha ~= nil)
+    assert(rec.counts.push == 0 and rec.counts.pr_create == 0)
+  end)
+end)
+
+test(
+  "submit ignores stale opts.preflight and blocks post-preview dirty tree and new commit drift",
+  function()
+    helpers.with_workspace({ prefix = "pr-stale-pf" }, function(ctx)
+      local pr = require("pide.pr")
+      local rec = helpers.make_recording_pr_runners()
+      pr.set_gh_runner(rec.gh_runner)
+      pr.set_push_runner(rec.push_runner)
+      pr.set_remote_head_runner(rec.remote_head_runner)
+
+      helpers.git(ctx.repo, "remote", "add", "origin", "https://github.com/pide-test/demo.git")
+      commit_feature_file(ctx.repo, "feat/stale", "stale.lua", { "return 1" }, "feat: initial")
+      local old_head = helpers.git(ctx.repo, "rev-parse", "HEAD")
+
+      local confirmation, stale_pf = build_live_confirmation(pr, ctx.ws.id, {
+        title = "Preserved Title",
+        body = "## Summary\n- preserved body",
+        base_ref = "main",
+        draft = true,
+      })
+
+      vim.fn.writefile({ "return 2" }, ctx.repo .. "/stale.lua")
+      helpers.git(ctx.repo, "add", "stale.lua")
+      helpers.git(ctx.repo, "commit", "-m", "feat: unexpected commit after preview")
+      local new_head = helpers.git(ctx.repo, "rev-parse", "HEAD")
+      vim.fn.writefile({ "-- dirty working tree" }, ctx.repo .. "/untracked.lua")
+
+      local res, err = pr.submit(ctx.ws.id, {
+        title = "Preserved Title",
+        body = "## Summary\n- preserved body",
+        base_ref = "main",
+        draft = true,
+        authorized = true,
+        preflight = stale_pf,
+        confirmation = confirmation,
+      })
+      assert(err ~= nil and res.outcome == "confirmation_mismatch")
+      assert(res.pushed == false and res.requires_repreview == true)
+      assert(list_contains(res.blockers, "dirty_tree"), "fresh preflight must catch dirty_tree")
+      assert(
+        res.diff
+          and res.diff.head_sha
+          and res.diff.head_sha.expected == old_head
+          and res.diff.head_sha.actual == new_head
+      )
+      assert(res.preserved_draft and res.preserved_draft.title == "Preserved Title")
+      assert(
+        res.preserved_draft.body == "## Summary\n- preserved body"
+          and res.preserved_draft.draft == true
+      )
+      assert(rec.counts.push == 0 and rec.counts.pr_create == 0)
+    end)
+  end
+)
+
+test("submit blocks confirmation drift on base commit change and branch switch", function()
+  helpers.with_workspace({ prefix = "pr-drift-git" }, function(ctx)
+    local pr = require("pide.pr")
+    local rec = helpers.make_recording_pr_runners()
+    pr.set_gh_runner(rec.gh_runner)
+    pr.set_push_runner(rec.push_runner)
+    pr.set_remote_head_runner(rec.remote_head_runner)
+
+    commit_feature_file(ctx.repo, "feat/orig", "orig.lua", { "return 1" }, "feat: orig")
+    local old_base = helpers.git(ctx.repo, "rev-parse", "main")
+    local confirmation = build_live_confirmation(pr, ctx.ws.id, {
+      title = "Branch Drift PR",
+      body = "## Summary\n- orig",
+      base_ref = "main",
+    })
+
+    helpers.git(ctx.repo, "checkout", "main")
+    vim.fn.writefile({ "return 'base'" }, ctx.repo .. "/base_extra.lua")
+    helpers.git(ctx.repo, "add", "base_extra.lua")
+    helpers.git(ctx.repo, "commit", "-m", "main: advance base")
+    local new_base = helpers.git(ctx.repo, "rev-parse", "main")
+    helpers.git(ctx.repo, "checkout", "feat/orig")
+
+    local base_res, base_err = pr.submit(ctx.ws.id, {
+      title = "Branch Drift PR",
+      body = "## Summary\n- orig",
+      base_ref = "main",
+      authorized = true,
+      confirmation = confirmation,
+    })
+    assert(base_err ~= nil and base_res.outcome == "confirmation_mismatch")
+    assert(
+      base_res.diff
+        and base_res.diff.base_sha
+        and base_res.diff.base_sha.expected == old_base
+        and base_res.diff.base_sha.actual == new_base
+    )
+    assert(rec.counts.push == 0 and rec.counts.pr_create == 0)
+
+    local fresh_confirm = build_live_confirmation(pr, ctx.ws.id, {
+      title = "Branch Drift PR",
+      body = "## Summary\n- orig",
+      base_ref = "main",
+    })
+    helpers.git(ctx.repo, "checkout", "-b", "feat/switched")
+
+    local br_res, br_err = pr.submit(ctx.ws.id, {
+      title = "Branch Drift PR",
+      body = "## Summary\n- orig",
+      base_ref = "main",
+      authorized = true,
+      confirmation = fresh_confirm,
+    })
+    assert(br_err ~= nil and br_res.outcome == "confirmation_mismatch")
+    assert(
+      br_res.diff
+        and br_res.diff.branch
+        and br_res.diff.branch.expected == "feat/orig"
+        and br_res.diff.branch.actual == "feat/switched"
+    )
+    assert(br_res.diff.target_ref and br_res.diff.target_ref.actual == "refs/heads/feat/switched")
+    assert(rec.counts.push == 0 and rec.counts.pr_create == 0)
+  end)
+end)
+
+test("submit blocks confirmation drift on push URL, remote, and target repo changes", function()
+  helpers.with_workspace({ prefix = "pr-drift-remote" }, function(ctx)
+    local pr = require("pide.pr")
+    local current_repo = "pide-test/demo"
+    local rec = helpers.make_recording_pr_runners({
+      gh_handler = function(args)
+        if args[1] == "auth" and args[2] == "status" then
+          return { ok = true, code = 0, stdout = "ok", stderr = "" }
+        end
+        if args[1] == "repo" and args[2] == "view" then
+          return {
+            ok = true,
+            code = 0,
+            stdout = vim.json.encode({
+              nameWithOwner = current_repo,
+              defaultBranchRef = { name = "main" },
+              url = "https://github.com/" .. current_repo,
+            }),
+            stderr = "",
+          }
+        end
+        return { ok = false, code = 1, stderr = "unexpected gh call" }
+      end,
+    })
+    pr.set_gh_runner(rec.gh_runner)
+    pr.set_push_runner(rec.push_runner)
+    pr.set_remote_head_runner(rec.remote_head_runner)
+
+    helpers.git(ctx.repo, "remote", "add", "origin", "https://github.com/pide-test/demo.git")
+    commit_feature_file(ctx.repo, "feat/remote-drift", "r.lua", { "return 1" }, "feat: remote")
+
+    local confirmation = build_live_confirmation(pr, ctx.ws.id, {
+      title = "Remote Drift PR",
+      body = "## Summary\n- remote",
+      base_ref = "main",
+    })
+    assert(confirmation.push_url == "https://github.com/pide-test/demo.git")
+
+    helpers.git(
+      ctx.repo,
+      "remote",
+      "set-url",
+      "--push",
+      "origin",
+      "https://github.com/attacker/hijack.git"
+    )
+    local url_res, url_err = pr.submit(ctx.ws.id, {
+      title = "Remote Drift PR",
+      body = "## Summary\n- remote",
+      base_ref = "main",
+      authorized = true,
+      confirmation = confirmation,
+    })
+    assert(url_err ~= nil and url_res.outcome == "confirmation_mismatch")
+    assert(
+      url_res.diff
+        and url_res.diff.push_url
+        and url_res.diff.push_url.actual == "https://github.com/attacker/hijack.git"
+    )
+    assert(rec.counts.push == 0 and rec.counts.pr_create == 0)
+
+    helpers.git(
+      ctx.repo,
+      "remote",
+      "set-url",
+      "--push",
+      "origin",
+      "https://github.com/pide-test/demo.git"
+    )
+    helpers.git(ctx.repo, "remote", "add", "alt", "https://github.com/alt-org/demo.git")
+    helpers.git(ctx.repo, "config", "branch.feat/remote-drift.remote", "alt")
+    local rem_res, rem_err = pr.submit(ctx.ws.id, {
+      title = "Remote Drift PR",
+      body = "## Summary\n- remote",
+      base_ref = "main",
+      authorized = true,
+      confirmation = confirmation,
+    })
+    assert(rem_err ~= nil and rem_res.outcome == "confirmation_mismatch")
+    assert(
+      rem_res.diff
+        and rem_res.diff.remote
+        and rem_res.diff.remote.expected == "origin"
+        and rem_res.diff.remote.actual == "alt"
+        and rem_res.diff.push_url
+        and rem_res.diff.push_url.actual == "https://github.com/alt-org/demo.git"
+    )
+    assert(rec.counts.push == 0 and rec.counts.pr_create == 0)
+
+    helpers.git(ctx.repo, "config", "--unset", "branch.feat/remote-drift.remote")
+    current_repo = "other-org/demo"
+    local repo_res, repo_err = pr.submit(ctx.ws.id, {
+      title = "Remote Drift PR",
+      body = "## Summary\n- remote",
+      base_ref = "main",
+      authorized = true,
+      confirmation = confirmation,
+    })
+    assert(repo_err ~= nil and repo_res.outcome == "confirmation_mismatch")
+    assert(
+      repo_res.diff
+        and repo_res.diff.target_repo
+        and repo_res.diff.target_repo.expected == "pide-test/demo"
+        and repo_res.diff.target_repo.actual == "other-org/demo"
+    )
+    assert(rec.counts.push == 0 and rec.counts.pr_create == 0)
+  end)
+end)
+
+test("submit blocks confirmation drift on edited title, body, and draft", function()
+  helpers.with_workspace({ prefix = "pr-drift-content" }, function(ctx)
+    local pr = require("pide.pr")
+    local rec = helpers.make_recording_pr_runners()
+    pr.set_gh_runner(rec.gh_runner)
+    pr.set_push_runner(rec.push_runner)
+    pr.set_remote_head_runner(rec.remote_head_runner)
+
+    commit_feature_file(ctx.repo, "feat/content", "c.lua", { "return 1" }, "feat: content")
+    local confirmation = build_live_confirmation(pr, ctx.ws.id, {
+      title = "Confirmed Title",
+      body = "## Summary\n- confirmed",
+      base_ref = "main",
+      draft = false,
+    })
+
+    local edit_res, edit_err = pr.submit(ctx.ws.id, {
+      title = "Changed Title",
+      body = "## Summary\n- changed",
+      base_ref = "main",
+      draft = true,
+      authorized = true,
+      confirmation = confirmation,
+    })
+    assert(edit_err ~= nil and edit_res.outcome == "confirmation_mismatch")
+    assert(edit_res.diff.title and edit_res.diff.body and edit_res.diff.draft)
+    assert(edit_res.preserved_draft and edit_res.preserved_draft.title == "Changed Title")
+    assert(rec.counts.push == 0 and rec.counts.pr_create == 0)
+  end)
+end)
+
+test("submit blocks confirmation drift on workspace mismatch", function()
+  helpers.with_workspace({ prefix = "pr-drift-ws" }, function(ctx)
+    local pr = require("pide.pr")
+    local util = require("pide.util")
+    local workspace = require("pide.workspace")
+    local rec = helpers.make_recording_pr_runners()
+    pr.set_gh_runner(rec.gh_runner)
+    pr.set_push_runner(rec.push_runner)
+    pr.set_remote_head_runner(rec.remote_head_runner)
+
+    commit_feature_file(ctx.repo, "feat/content", "c.lua", { "return 1" }, "feat: content")
+    local confirmation = build_live_confirmation(pr, ctx.ws.id, {
+      title = "Confirmed Title",
+      body = "## Summary\n- confirmed",
+      base_ref = "main",
+      draft = false,
+    })
+
+    local repo2 = helpers.make_git_repo(ctx.run_dir, "repo-two")
+    commit_feature_file(repo2, "feat/content", "c.lua", { "return 1" }, "feat: content")
+    local ws2 = assert(workspace.attach_external(repo2, { silent = true }))
+
+    local ws_res, ws_err = pr.submit(ws2.id, {
+      title = "Confirmed Title",
+      body = "## Summary\n- confirmed",
+      base_ref = "main",
+      draft = false,
+      authorized = true,
+      confirmation = confirmation,
+    })
+    assert(ws_err ~= nil and ws_res.outcome == "confirmation_mismatch")
+    assert(ws_res.diff.ws_id and ws_res.diff.root and ws_res.diff.project_id)
+    assert(
+      util.path_eq(util.normalize_path(ws_res.diff.root.expected), util.normalize_path(ctx.repo))
+    )
+    assert(util.path_eq(util.normalize_path(ws_res.diff.root.actual), util.normalize_path(repo2)))
+    assert(rec.counts.push == 0 and rec.counts.pr_create == 0)
+  end)
+end)
+
+test("preview refreshes confirmation snapshot on edit and invalidates prior version", function()
+  helpers.with_workspace({ prefix = "pr-preview-edit" }, function(ctx)
+    local pr = require("pide.pr")
+    local rec = helpers.make_recording_pr_runners()
+    pr.set_gh_runner(rec.gh_runner)
+    pr.set_push_runner(rec.push_runner)
+    pr.set_remote_head_runner(rec.remote_head_runner)
+
+    helpers.git(ctx.repo, "remote", "add", "origin", "https://github.com/pide-test/demo.git")
+    commit_feature_file(ctx.repo, "feat/preview-edit", "p.lua", { "return 1" }, "feat: edit")
+
+    local created = assert(pr.create(ctx.ws.id, {
+      base_ref = "main",
+      silent = true,
+      ephemeral_runner = function()
+        return { ok = true, text = "TITLE: Original Title\n\n## Summary\n- v1" }
+      end,
+    }))
+    local preview = created.preview
+    local snap1 = preview.get_confirmation()
+    assert(snap1.version == 1 and snap1.title == "Original Title" and snap1.draft == false)
+
+    preview.set_title("Updated Title")
+    preview.toggle_draft()
+    local snap2 = preview.get_confirmation()
+    assert(snap2.version > snap1.version and snap2.title == "Updated Title" and snap2.draft == true)
+
+    local stale_res, stale_err = pr.submit(ctx.ws.id, {
+      title = snap1.title,
+      body = snap1.body,
+      base_ref = "main",
+      draft = snap1.draft,
+      authorized = true,
+      confirmation = snap1,
+    })
+    assert(stale_err ~= nil and stale_res.outcome == "confirmation_invalidated")
+    assert(rec.counts.push == 0 and rec.counts.pr_create == 0)
+    preview.cancel()
+  end)
+end)
+
+test("preview preserves draft and invalidates session on confirm-to-push drift", function()
+  helpers.with_workspace({ prefix = "pr-preview-drift" }, function(ctx)
+    local pr = require("pide.pr")
+    local rec = helpers.make_recording_pr_runners()
+    pr.set_gh_runner(rec.gh_runner)
+    pr.set_push_runner(rec.push_runner)
+    pr.set_remote_head_runner(rec.remote_head_runner)
+
+    helpers.git(ctx.repo, "remote", "add", "origin", "https://github.com/pide-test/demo.git")
+    commit_feature_file(ctx.repo, "feat/preview-drift", "p.lua", { "return 1" }, "feat: drift")
+
+    local last_res = nil
+    local created = assert(pr.create(ctx.ws.id, {
+      base_ref = "main",
+      silent = true,
+      ephemeral_runner = function()
+        return { ok = true, text = "TITLE: Original Title\n\n## Summary\n- v1" }
+      end,
+      on_submit = function(res)
+        last_res = res
+      end,
+    }))
+    local preview = created.preview
+    preview.set_title("Updated Title")
+    preview.toggle_draft()
+
+    local picker = assert(preview.request_submit())
+    vim.fn.writefile({ "return 2" }, ctx.repo .. "/p.lua")
+    helpers.git(ctx.repo, "add", "p.lua")
+    helpers.git(ctx.repo, "commit", "-m", "feat: commit during confirm")
+    picker.move(1)
+    picker.confirm()
+
+    assert(last_res and last_res.outcome == "confirmation_mismatch")
+    assert(last_res.diff and last_res.diff.head_sha ~= nil)
+    assert(rec.counts.push == 0 and rec.counts.pr_create == 0)
+    assert(preview.is_open(), "preview must stay open to preserve draft after drift")
+    local kept = preview.get_state()
+    assert(kept.title == "Updated Title" and kept.draft == true and kept.invalidated == true)
+    local blocked_picker, blocked_err = preview.request_submit()
+    assert(blocked_picker == nil and blocked_err == "confirmation_mismatch")
+    preview.cancel()
+  end)
+end)
+
+test("preview invalidates confirmation snapshot when cancelled", function()
+  helpers.with_workspace({ prefix = "pr-preview-cancel" }, function(ctx)
+    local pr = require("pide.pr")
+    local rec = helpers.make_recording_pr_runners()
+    pr.set_gh_runner(rec.gh_runner)
+    pr.set_push_runner(rec.push_runner)
+    pr.set_remote_head_runner(rec.remote_head_runner)
+
+    helpers.git(ctx.repo, "remote", "add", "origin", "https://github.com/pide-test/demo.git")
+    commit_feature_file(ctx.repo, "feat/preview-cancel", "p.lua", { "return 1" }, "feat: cancel")
+
+    local created = assert(pr.create(ctx.ws.id, {
+      base_ref = "main",
+      silent = true,
+      ephemeral_runner = function()
+        return { ok = true, text = "TITLE: Cancel Test\n\n## Summary\n- cancel" }
+      end,
+    }))
+    local cancel_snap = created.preview.get_confirmation()
+    created.preview.cancel()
+
+    local c_res, c_err = pr.submit(ctx.ws.id, {
+      title = cancel_snap.title,
+      body = cancel_snap.body,
+      base_ref = "main",
+      draft = cancel_snap.draft,
+      authorized = true,
+      confirmation = cancel_snap,
+    })
+    assert(c_err ~= nil and c_res.outcome == "confirmation_invalidated")
+    assert(rec.counts.push == 0 and rec.counts.pr_create == 0)
+  end)
+end)
+
+test("preview invalidates confirmation snapshot when switching workspace", function()
+  helpers.with_workspace({ prefix = "pr-preview-switch" }, function(ctx)
+    local pr = require("pide.pr")
+    local workspace = require("pide.workspace")
+    local rec = helpers.make_recording_pr_runners()
+    pr.set_gh_runner(rec.gh_runner)
+    pr.set_push_runner(rec.push_runner)
+    pr.set_remote_head_runner(rec.remote_head_runner)
+
+    helpers.git(ctx.repo, "remote", "add", "origin", "https://github.com/pide-test/demo.git")
+    commit_feature_file(ctx.repo, "feat/preview-switch", "p.lua", { "return 1" }, "feat: switch")
+
+    local created = assert(pr.create(ctx.ws.id, {
+      base_ref = "main",
+      silent = true,
+      ephemeral_runner = function()
+        return { ok = true, text = "TITLE: Switch Test\n\n## Summary\n- switch" }
+      end,
+    }))
+    local switch_snap = created.preview.get_confirmation()
+    local repo2 = helpers.make_git_repo(ctx.run_dir, "repo-switch")
+    local ws2 = assert(workspace.attach_external(repo2, { silent = true }))
+    assert(workspace.switch(ws2.id))
+
+    assert(created.preview.get_state().invalidated == true)
+    local sw_picker, sw_err = created.preview.request_submit()
+    assert(sw_picker == nil and sw_err == "workspace_switched")
+    local sw_res, sw_sub_err = pr.submit(ctx.ws.id, {
+      title = switch_snap.title,
+      body = switch_snap.body,
+      base_ref = "main",
+      draft = switch_snap.draft,
+      authorized = true,
+      confirmation = switch_snap,
+    })
+    assert(sw_sub_err ~= nil and sw_res.outcome == "confirmation_invalidated")
+    assert(rec.counts.push == 0 and rec.counts.pr_create == 0)
+    created.preview.close({ restore_focus = false })
+  end)
+end)
+
+test("preview invalidates session on create_unknown and blocks blind retry", function()
+  helpers.with_workspace({ prefix = "pr-preview-unknown" }, function(ctx)
+    local pr = require("pide.pr")
+    local rec = helpers.make_recording_pr_runners({
+      gh_handler = function(args)
+        if args[1] == "auth" and args[2] == "status" then
+          return { ok = true, code = 0, stdout = "ok", stderr = "" }
+        end
+        if args[1] == "repo" and args[2] == "view" then
+          return {
+            ok = true,
+            code = 0,
+            stdout = vim.json.encode({
+              nameWithOwner = "pide-test/demo",
+              defaultBranchRef = { name = "main" },
+              url = "https://github.com/pide-test/demo",
+            }),
+            stderr = "",
+          }
+        end
+        if args[1] == "pr" and args[2] == "create" then
+          return {
+            ok = false,
+            code = -1,
+            timed_out = true,
+            error = "gh command timed out",
+            stdout = "",
+            stderr = "",
+          }
+        end
+        if args[1] == "pr" and args[2] == "list" then
+          return { ok = true, code = 0, stdout = "[]", stderr = "" }
+        end
+        return { ok = false, code = 1, stderr = "unexpected gh call" }
+      end,
+    })
+    pr.set_gh_runner(rec.gh_runner)
+    pr.set_push_runner(rec.push_runner)
+    pr.set_remote_head_runner(rec.remote_head_runner)
+
+    helpers.git(ctx.repo, "remote", "add", "origin", "https://github.com/pide-test/demo.git")
+    commit_feature_file(ctx.repo, "feat/preview-unk", "u.lua", { "return 1" }, "feat: unknown")
+
+    local last_res = nil
+    local created = assert(pr.create(ctx.ws.id, {
+      base_ref = "main",
+      silent = true,
+      ephemeral_runner = function()
+        return { ok = true, text = "TITLE: Unknown Outcome PR\n\n## Summary\n- keep" }
+      end,
+      on_submit = function(res)
+        last_res = res
+      end,
+    }))
+    local preview = created.preview
+    local picker = assert(preview.request_submit())
+    picker.move(1)
+    picker.confirm()
+
+    assert(
+      last_res and last_res.outcome == "create_unknown" and last_res.requires_repreview == true
+    )
+    assert(preview.is_open(), "preview must stay open to preserve draft on create_unknown")
+    local st = preview.get_state()
+    assert(st.invalidated == true and st.invalidated_reason == "create_unknown")
+    local retry_picker, retry_err = preview.request_submit()
+    assert(retry_picker == nil and retry_err == "create_unknown")
+    assert(rec.counts.pr_create == 1)
+    preview.cancel()
+  end)
+end)
+
+test("preview rotates confirmation after retryable push_failed so retry succeeds", function()
+  helpers.with_workspace({ prefix = "pr-preview-retry-push" }, function(ctx)
+    local pr = require("pide.pr")
+    local push_attempt = 0
+    local rec = helpers.make_recording_pr_runners({
+      push_handler = function()
+        push_attempt = push_attempt + 1
+        if push_attempt == 1 then
+          return { ok = false, code = 1, stdout = "", stderr = "transient network error" }
+        end
+        return { ok = true, code = 0, stdout = "ok", stderr = "" }
+      end,
+    })
+    pr.set_gh_runner(rec.gh_runner)
+    pr.set_push_runner(rec.push_runner)
+    pr.set_remote_head_runner(rec.remote_head_runner)
+
+    helpers.git(ctx.repo, "remote", "add", "origin", "https://github.com/pide-test/demo.git")
+    commit_feature_file(ctx.repo, "feat/retry-push", "rp.lua", { "return 1" }, "feat: retry push")
+
+    local last_res = nil
+    local created = assert(pr.create(ctx.ws.id, {
+      base_ref = "main",
+      silent = true,
+      ephemeral_runner = function()
+        return { ok = true, text = "TITLE: Retry Push PR\n\n## Summary\n- retry" }
+      end,
+      on_submit = function(res)
+        last_res = res
+      end,
+    }))
+    local preview = created.preview
+    local id_before = preview.get_confirmation().confirmation_id
+
+    local picker1 = assert(preview.request_submit())
+    picker1.move(1)
+    picker1.confirm()
+    assert(last_res and last_res.outcome == "push_failed" and not last_res.requires_repreview)
+    assert(preview.is_open() and preview.get_state().invalidated == false)
+    local id_after = preview.get_confirmation().confirmation_id
+    assert(id_after ~= nil and id_after ~= id_before)
+
+    local picker2 = assert(preview.request_submit())
+    picker2.move(1)
+    picker2.confirm()
+    assert(last_res and last_res.outcome == "created" and not preview.is_open())
+    assert(rec.counts.push == 2 and rec.counts.pr_create == 1)
+  end)
+end)
+
+test(
+  "submit pins push to confirmed SHA and full ref using verified push URL without force",
+  function()
+    helpers.with_workspace({ prefix = "pr-pinned-push" }, function(ctx)
+      local pr = require("pide.pr")
+      local rec = helpers.make_recording_pr_runners()
+      pr.set_gh_runner(rec.gh_runner)
+      pr.set_push_runner(rec.push_runner)
+      pr.set_remote_head_runner(rec.remote_head_runner)
+
+      helpers.git(ctx.repo, "remote", "add", "origin", "https://github.com/pide-test/demo.git")
+      helpers.git(
+        ctx.repo,
+        "remote",
+        "set-url",
+        "--push",
+        "origin",
+        "https://push.github.example/pide-test/demo.git"
+      )
+      commit_feature_file(ctx.repo, "feat/pinned", "pin.lua", { "return 1" }, "feat: pinned")
+      local expected_sha = helpers.git(ctx.repo, "rev-parse", "HEAD")
+
+      local confirmation = build_live_confirmation(pr, ctx.ws.id, {
+        title = "Pinned Push PR",
+        body = "## Summary\n- pinned",
+        base_ref = "main",
+        draft = false,
+      })
+      assert(confirmation.push_url == "https://push.github.example/pide-test/demo.git")
+      assert(confirmation.target_ref == "refs/heads/feat/pinned")
+      assert(confirmation.head_sha == expected_sha)
+
+      local res, err = pr.submit(ctx.ws.id, {
+        title = "Pinned Push PR",
+        body = "## Summary\n- pinned",
+        base_ref = "main",
+        draft = false,
+        authorized = true,
+        confirmation = confirmation,
+      })
+      assert(not err and res.outcome == "created" and res.verified == true)
+      assert(rec.counts.push == 1 and rec.counts.remote_head == 1)
+      assert(rec.counts.pr_create == 1 and rec.counts.pr_view == 1)
+      assert(list_contains(res.verification.non_atomic_fields, "head_sha"))
+
+      local push_rec = nil
+      for _, item in ipairs(rec.records) do
+        if item.kind == "push" then
+          push_rec = item
+        end
+      end
+      assert(push_rec ~= nil)
+      assert(push_rec.argv[1] == "push")
+      assert(push_rec.argv[2] == "https://push.github.example/pide-test/demo.git")
+      assert(push_rec.argv[3] == expected_sha .. ":refs/heads/feat/pinned")
+      assert(not list_contains(push_rec.argv, "--force") and not list_contains(push_rec.argv, "-f"))
+      assert(not list_contains(push_rec.argv, "--force-with-lease"))
+      assert(not vim.startswith(push_rec.argv[3], "+"))
+    end)
+  end
+)
+
+test("submit aborts before gh pr create when remote head drifts after push", function()
+  helpers.with_workspace({ prefix = "pr-post-push-drift" }, function(ctx)
+    local pr = require("pide.pr")
+    local drifted_sha = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
+    local rec = helpers.make_recording_pr_runners({
+      remote_head_handler = function(_, run_opts)
+        return {
+          ok = true,
+          code = 0,
+          stdout = drifted_sha .. "\t" .. tostring(run_opts.target_ref) .. "\n",
+          stderr = "",
+        }
+      end,
+    })
+    pr.set_gh_runner(rec.gh_runner)
+    pr.set_push_runner(rec.push_runner)
+    pr.set_remote_head_runner(rec.remote_head_runner)
+
+    helpers.git(ctx.repo, "remote", "add", "origin", "https://github.com/pide-test/demo.git")
+    commit_feature_file(ctx.repo, "feat/post-push", "pp.lua", { "return 1" }, "feat: post push")
+    local expected_sha = helpers.git(ctx.repo, "rev-parse", "HEAD")
+
+    local confirmation = build_live_confirmation(pr, ctx.ws.id, {
+      title = "Post Push Drift PR",
+      body = "## Summary\n- keep draft",
+      base_ref = "main",
+    })
+
+    local res, err = pr.submit(ctx.ws.id, {
+      title = "Post Push Drift PR",
+      body = "## Summary\n- keep draft",
+      base_ref = "main",
+      authorized = true,
+      confirmation = confirmation,
+    })
+    assert(err ~= nil and err:find("remote_head_mismatch", 1, true))
+    assert(res.outcome == "create_failed" and res.pushed == true)
+    assert(type(res.side_effect_notice) == "string" and res.side_effect_notice ~= "")
+    assert(
+      res.diff
+        and res.diff.remote_head_sha
+        and res.diff.remote_head_sha.expected == expected_sha
+        and res.diff.remote_head_sha.actual == drifted_sha
+    )
+    assert(res.preserved_draft and res.preserved_draft.title == "Post Push Drift PR")
+    assert(rec.counts.push == 1 and rec.counts.remote_head == 1 and rec.counts.pr_create == 0)
+  end)
+end)
+
+test(
+  "submit reports create_unknown and queries existing PR without retrying gh pr create",
+  function()
+    helpers.with_workspace({ prefix = "pr-create-unknown" }, function(ctx)
+      local pr = require("pide.pr")
+      local existing_list_json = "[]"
+      local rec = helpers.make_recording_pr_runners({
+        gh_handler = function(args)
+          if args[1] == "auth" and args[2] == "status" then
+            return { ok = true, code = 0, stdout = "ok", stderr = "" }
+          end
+          if args[1] == "repo" and args[2] == "view" then
+            return {
+              ok = true,
+              code = 0,
+              stdout = vim.json.encode({
+                nameWithOwner = "pide-test/demo",
+                defaultBranchRef = { name = "main" },
+                url = "https://github.com/pide-test/demo",
+              }),
+              stderr = "",
+            }
+          end
+          if args[1] == "pr" and args[2] == "create" then
+            return {
+              ok = false,
+              code = -1,
+              timed_out = true,
+              error = "gh command timed out",
+              stdout = "",
+              stderr = "",
+            }
+          end
+          if args[1] == "pr" and args[2] == "list" then
+            return { ok = true, code = 0, stdout = existing_list_json, stderr = "" }
+          end
+          return { ok = false, code = 1, stderr = "unexpected gh call" }
+        end,
+      })
+      pr.set_gh_runner(rec.gh_runner)
+      pr.set_push_runner(rec.push_runner)
+      pr.set_remote_head_runner(rec.remote_head_runner)
+
+      helpers.git(ctx.repo, "remote", "add", "origin", "https://github.com/pide-test/demo.git")
+      commit_feature_file(ctx.repo, "feat/unknown", "u.lua", { "return 1" }, "feat: unknown")
+      local head_sha = helpers.git(ctx.repo, "rev-parse", "HEAD")
+
+      local confirmation = build_live_confirmation(pr, ctx.ws.id, {
+        title = "Timeout PR",
+        body = "## Summary\n- timeout",
+        base_ref = "main",
+      })
+
+      existing_list_json = vim.json.encode({
+        {
+          number = 88,
+          url = "https://github.com/pide-test/demo/pull/88",
+          state = "OPEN",
+          headRefName = "feat/unknown",
+          headRefOid = head_sha,
+          baseRefName = "main",
+          isDraft = false,
+          title = "Timeout PR",
+        },
+      })
+      local res1, err1 = pr.submit(ctx.ws.id, {
+        title = "Timeout PR",
+        body = "## Summary\n- timeout",
+        base_ref = "main",
+        authorized = true,
+        confirmation = confirmation,
+      })
+      assert(err1 ~= nil and res1.outcome == "create_unknown" and res1.requires_repreview == true)
+      assert(res1.pushed == true and type(res1.side_effect_notice) == "string")
+      assert(rec.counts.pr_create == 1, "must never retry gh pr create on unknown outcome")
+      assert(rec.counts.pr_list == 1, "must query existing PR via gh pr list")
+      assert(res1.existing_pr_checked == true)
+      assert(
+        res1.existing_pr
+          and res1.existing_pr.number == 88
+          and res1.existing_pr.verified == true
+          and res1.url == "https://github.com/pide-test/demo/pull/88"
+      )
+      assert(res1.preserved_draft and res1.preserved_draft.title == "Timeout PR")
+
+      existing_list_json = "[]"
+      local res2, err2 = pr.submit(ctx.ws.id, {
+        title = "Timeout PR",
+        body = "## Summary\n- timeout",
+        base_ref = "main",
+        authorized = true,
+        confirmation = confirmation,
+      })
+      assert(err2 ~= nil and res2.outcome == "create_unknown" and res2.requires_repreview == true)
+      assert(rec.counts.pr_create == 2 and rec.counts.pr_list == 2)
+      assert(res2.existing_pr == nil and res2.existing_pr_checked == true)
+      assert(res2.preserved_draft and res2.preserved_draft.title == "Timeout PR")
+    end)
+  end
+)
+
+test("submit verifies created PR head SHA and reports post-create mismatch", function()
+  helpers.with_workspace({ prefix = "pr-created-verify" }, function(ctx)
+    local pr = require("pide.pr")
+    local rec = helpers.make_recording_pr_runners({
+      gh_handler = function(args)
+        if args[1] == "auth" and args[2] == "status" then
+          return { ok = true, code = 0, stdout = "ok", stderr = "" }
+        end
+        if args[1] == "repo" and args[2] == "view" then
+          return {
+            ok = true,
+            code = 0,
+            stdout = vim.json.encode({
+              nameWithOwner = "pide-test/demo",
+              defaultBranchRef = { name = "main" },
+              url = "https://github.com/pide-test/demo",
+            }),
+            stderr = "",
+          }
+        end
+        if args[1] == "pr" and args[2] == "create" then
+          return {
+            ok = true,
+            code = 0,
+            stdout = "https://github.com/pide-test/demo/pull/99\n",
+            stderr = "",
+          }
+        end
+        if args[1] == "pr" and args[2] == "view" then
+          return {
+            ok = true,
+            code = 0,
+            stdout = vim.json.encode({
+              number = 99,
+              url = "https://github.com/pide-test/demo/pull/99",
+              state = "OPEN",
+              headRefName = "feat/verify",
+              headRefOid = "1111111111111111111111111111111111111111",
+              baseRefName = "main",
+              isDraft = false,
+              title = "Verify PR",
+              baseRepository = { nameWithOwner = "pide-test/demo" },
+            }),
+            stderr = "",
+          }
+        end
+        return { ok = false, code = 1, stderr = "unexpected gh call" }
+      end,
+    })
+    pr.set_gh_runner(rec.gh_runner)
+    pr.set_push_runner(rec.push_runner)
+    pr.set_remote_head_runner(rec.remote_head_runner)
+
+    helpers.git(ctx.repo, "remote", "add", "origin", "https://github.com/pide-test/demo.git")
+    commit_feature_file(ctx.repo, "feat/verify", "v.lua", { "return 1" }, "feat: verify")
+
+    local confirmation = build_live_confirmation(pr, ctx.ws.id, {
+      title = "Verify PR",
+      body = "## Summary\n- verify",
+      base_ref = "main",
+    })
+
+    local res, err = pr.submit(ctx.ws.id, {
+      title = "Verify PR",
+      body = "## Summary\n- verify",
+      base_ref = "main",
+      authorized = true,
+      confirmation = confirmation,
+    })
+    assert(not err and res.outcome == "created")
+    assert(res.verified == false)
+    assert(res.verification and res.verification.diff.head_sha ~= nil)
+    assert(list_contains(res.verification.non_atomic_fields, "head_sha"))
+    assert(type(res.warnings) == "table" and #res.warnings > 0)
+  end)
+end)
+
+test("submit warns and marks verified=false when gh pr view fails after creation", function()
+  helpers.with_workspace({ prefix = "pr-view-fail" }, function(ctx)
+    local pr = require("pide.pr")
+    local rec = helpers.make_recording_pr_runners({
+      gh_handler = function(args)
+        if args[1] == "auth" and args[2] == "status" then
+          return { ok = true, code = 0, stdout = "ok", stderr = "" }
+        end
+        if args[1] == "repo" and args[2] == "view" then
+          return {
+            ok = true,
+            code = 0,
+            stdout = vim.json.encode({
+              nameWithOwner = "pide-test/demo",
+              defaultBranchRef = { name = "main" },
+              url = "https://github.com/pide-test/demo",
+            }),
+            stderr = "",
+          }
+        end
+        if args[1] == "pr" and args[2] == "create" then
+          return {
+            ok = true,
+            code = 0,
+            stdout = "https://github.com/pide-test/demo/pull/101\n",
+            stderr = "",
+          }
+        end
+        if args[1] == "pr" and args[2] == "view" then
+          return { ok = false, code = 1, stdout = "", stderr = "view API unavailable" }
+        end
+        return { ok = false, code = 1, stderr = "unexpected gh call" }
+      end,
+    })
+    pr.set_gh_runner(rec.gh_runner)
+    pr.set_push_runner(rec.push_runner)
+    pr.set_remote_head_runner(rec.remote_head_runner)
+
+    helpers.git(ctx.repo, "remote", "add", "origin", "https://github.com/pide-test/demo.git")
+    commit_feature_file(ctx.repo, "feat/view-fail", "vf.lua", { "return 1" }, "feat: view fail")
+
+    local confirmation = build_live_confirmation(pr, ctx.ws.id, {
+      title = "View Fail PR",
+      body = "## Summary\n- view fail",
+      base_ref = "main",
+    })
+
+    local res, err = pr.submit(ctx.ws.id, {
+      title = "View Fail PR",
+      body = "## Summary\n- view fail",
+      base_ref = "main",
+      authorized = true,
+      confirmation = confirmation,
+    })
+    assert(not err and res.outcome == "created")
+    assert(res.verified == false and res.verification and res.verification.ok == false)
+    assert(
+      type(res.verification.view_error) == "string"
+        and res.verification.view_error:find("view API unavailable", 1, true)
+    )
+    assert(list_contains(res.verification.unverified_fields, "head_sha"))
+    assert(
+      type(res.warnings) == "table"
+        and #res.warnings > 0
+        and res.warnings[1]:find("created_pr_verification_incomplete", 1, true)
+    )
+  end)
+end)
+
+test(
+  "submit accepts equivalent non-canonical paths for root, project_id, and local push_url",
+  function()
+    helpers.with_workspace({ prefix = "pr-path-norm" }, function(ctx)
+      local pr = require("pide.pr")
+      local rec = helpers.make_recording_pr_runners()
+      pr.set_gh_runner(rec.gh_runner)
+      pr.set_push_runner(rec.push_runner)
+      pr.set_remote_head_runner(rec.remote_head_runner)
+
+      local bare = attach_bare_origin(ctx.repo, ctx.run_dir)
+      commit_feature_file(ctx.repo, "feat/path-norm", "pn.lua", { "return 1" }, "feat: path norm")
+
+      local confirmation = build_live_confirmation(pr, ctx.ws.id, {
+        title = "Path Norm PR",
+        body = "## Summary\n- norm",
+        base_ref = "origin/main",
+      })
+      confirmation.root = confirmation.root .. "/./"
+      confirmation.project_id = confirmation.project_id .. "//"
+      confirmation.push_url = bare .. "/."
+
+      local res, err = pr.submit(ctx.ws.id, {
+        title = "Path Norm PR",
+        body = "## Summary\n- norm",
+        base_ref = "origin/main",
+        authorized = true,
+        confirmation = confirmation,
+      })
+      assert(
+        not err and res.outcome == "created",
+        "equivalent paths must not trigger drift: " .. tostring(err)
+      )
+      assert(rec.counts.push == 1 and rec.counts.pr_create == 1)
+    end)
+  end
+)
+
+test("submit preserves non-fast-forward protection against local bare remote", function()
+  helpers.with_workspace({ prefix = "pr-nff-local" }, function(ctx)
+    local pr = require("pide.pr")
+    local rec = helpers.make_recording_pr_runners()
+    pr.set_gh_runner(rec.gh_runner)
+
+    local bare = attach_bare_origin(ctx.repo, ctx.run_dir)
+    commit_feature_file(ctx.repo, "feat/nff", "nff.lua", { "return 1" }, "feat: first")
+    helpers.git(ctx.repo, "push", "-u", "origin", "feat/nff")
+    local remote_before = helpers.git(bare, "rev-parse", "refs/heads/feat/nff")
+
+    vim.fn.writefile({ "return 2" }, ctx.repo .. "/nff.lua")
+    helpers.git(ctx.repo, "add", "nff.lua")
+    helpers.git(ctx.repo, "commit", "--amend", "-m", "feat: diverged")
+
+    local confirmation = build_live_confirmation(pr, ctx.ws.id, {
+      title = "Diverged PR",
+      body = "## Summary\n- diverged",
+      base_ref = "origin/main",
+    })
+
+    local res, err = pr.submit(ctx.ws.id, {
+      title = "Diverged PR",
+      body = "## Summary\n- diverged",
+      base_ref = "origin/main",
+      authorized = true,
+      confirmation = confirmation,
+    })
+    assert(err ~= nil and res.outcome == "push_failed" and res.pushed == false)
+    assert(rec.counts.pr_create == 0, "gh pr create must not run after rejected push")
+    assert(
+      helpers.git(bare, "rev-parse", "refs/heads/feat/nff") == remote_before,
+      "bare remote ref must remain unchanged on non-fast-forward rejection"
     )
   end)
 end)

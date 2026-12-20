@@ -320,15 +320,18 @@ end
 ---@class PideTestRecordingPrOpts
 ---@field gh_handler? fun(args: string[], run_opts: table): table
 ---@field push_handler? fun(args: string[], run_opts: table): table
+---@field remote_head_handler? fun(args: string[], run_opts: table): table
 
---- Create recording `gh` and `git push` runners that capture cwd, argv, HEAD SHA, and call counts.
+--- Create recording `gh`, `git push`, and remote head runners capturing cwd, argv, SHA, and counts.
 ---@param opts? PideTestRecordingPrOpts
 ---@return table
 function M.make_recording_pr_runners(opts)
   opts = opts or {}
   local records = {}
-  local counts = { gh = 0, push = 0, pr_create = 0 }
+  local counts = { gh = 0, push = 0, pr_create = 0, pr_list = 0, pr_view = 0, remote_head = 0 }
   local seq = 0
+  local last_pushed_sha = nil
+  local last_created = nil
 
   local function resolve_commit(cwd, ref)
     if type(cwd) ~= "string" or cwd == "" then
@@ -384,13 +387,18 @@ function M.make_recording_pr_runners(opts)
     if args[1] == "pr" and args[2] == "create" then
       counts.pr_create = counts.pr_create + 1
       head_ref = extract_flag_value(args, "--head")
+    elseif args[1] == "pr" and args[2] == "list" then
+      counts.pr_list = counts.pr_list + 1
+    elseif args[1] == "pr" and args[2] == "view" then
+      counts.pr_view = counts.pr_view + 1
     end
+    local resolved_head = resolve_commit(run_opts.cwd, head_ref)
     table.insert(records, {
       seq = seq,
       kind = "gh",
       cwd = run_opts.cwd,
       argv = vim.list_slice(args),
-      head_sha = resolve_commit(run_opts.cwd, head_ref),
+      head_sha = resolved_head,
     })
     if opts.gh_handler then
       return opts.gh_handler(args, run_opts)
@@ -411,12 +419,55 @@ function M.make_recording_pr_runners(opts)
       }
     end
     if args[1] == "pr" and args[2] == "create" then
+      local repo = extract_flag_value(args, "--repo") or "pide-test/demo"
+      last_created = {
+        number = 1,
+        url = "https://github.com/" .. repo .. "/pull/1",
+        repo = repo,
+        headRefName = extract_flag_value(args, "--head"),
+        headRefOid = last_pushed_sha or resolved_head,
+        baseRefName = extract_flag_value(args, "--base"),
+        isDraft = vim.tbl_contains(args, "--draft"),
+        title = extract_flag_value(args, "--title"),
+      }
       return {
         ok = true,
         code = 0,
-        stdout = "https://github.com/pide-test/demo/pull/1\n",
+        stdout = last_created.url .. "\n",
         stderr = "",
       }
+    end
+    if args[1] == "pr" and args[2] == "view" then
+      local rec_pr = last_created
+        or {
+          number = 1,
+          url = tostring(args[3] or "https://github.com/pide-test/demo/pull/1"),
+          repo = "pide-test/demo",
+          headRefName = "HEAD",
+          headRefOid = last_pushed_sha or resolved_head,
+          baseRefName = "main",
+          isDraft = false,
+          title = "PR",
+        }
+      return {
+        ok = true,
+        code = 0,
+        stdout = vim.json.encode({
+          number = rec_pr.number,
+          url = rec_pr.url,
+          state = "OPEN",
+          headRefName = rec_pr.headRefName,
+          headRefOid = rec_pr.headRefOid,
+          baseRefName = rec_pr.baseRefName,
+          isDraft = rec_pr.isDraft,
+          title = rec_pr.title,
+          baseRepository = { nameWithOwner = rec_pr.repo },
+        }),
+        stderr = "",
+      }
+    end
+    if args[1] == "pr" and args[2] == "list" then
+      return { ok = true, code = 0, stdout = "[]", stderr = "" }
     end
     return { ok = false, code = 1, stdout = "", stderr = "unexpected gh call" }
   end
@@ -425,24 +476,62 @@ function M.make_recording_pr_runners(opts)
     run_opts = run_opts or {}
     seq = seq + 1
     counts.push = counts.push + 1
+    local resolved = resolve_commit(run_opts.cwd, extract_push_src_ref(args, run_opts))
     table.insert(records, {
       seq = seq,
       kind = "push",
       cwd = run_opts.cwd,
       argv = vim.list_slice(args),
-      head_sha = resolve_commit(run_opts.cwd, extract_push_src_ref(args, run_opts)),
+      head_sha = resolved,
       remote = run_opts.remote,
+      push_url = run_opts.push_url,
+      target = run_opts.target,
       branch = run_opts.branch,
+      target_ref = run_opts.target_ref,
+      refspec = run_opts.refspec,
     })
+    local res
     if opts.push_handler then
-      return opts.push_handler(args, run_opts)
+      res = opts.push_handler(args, run_opts)
+    else
+      res = { ok = true, code = 0, stdout = "", stderr = "" }
     end
-    return { ok = true, code = 0, stdout = "", stderr = "" }
+    if type(res) == "table" and (res.ok == true or (res.ok == nil and tonumber(res.code) == 0)) then
+      last_pushed_sha = resolved
+    end
+    return res
+  end
+
+  local function remote_head_runner(args, run_opts)
+    run_opts = run_opts or {}
+    seq = seq + 1
+    counts.remote_head = counts.remote_head + 1
+    local sha = last_pushed_sha or resolve_commit(run_opts.cwd, "HEAD")
+    table.insert(records, {
+      seq = seq,
+      kind = "remote_head",
+      cwd = run_opts.cwd,
+      argv = vim.list_slice(args),
+      target = run_opts.target,
+      target_ref = run_opts.target_ref,
+      head_sha = sha,
+    })
+    if opts.remote_head_handler then
+      return opts.remote_head_handler(args, run_opts)
+    end
+    local ref = run_opts.target_ref or (args and args[4]) or "refs/heads/main"
+    return {
+      ok = true,
+      code = 0,
+      stdout = sha and string.format("%s\t%s\n", sha, ref) or "",
+      stderr = "",
+    }
   end
 
   return {
     gh_runner = gh_runner,
     push_runner = push_runner,
+    remote_head_runner = remote_head_runner,
     records = records,
     counts = counts,
   }

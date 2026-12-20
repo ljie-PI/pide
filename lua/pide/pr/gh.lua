@@ -18,12 +18,57 @@ local DEFAULT_TIMEOUT_MS = 15000
 ---@field stderr string
 ---@field error string|nil
 ---@field not_found boolean
+---@field timed_out boolean
+---@field unknown_outcome boolean
 
 ---@type (fun(args: string[], opts: PideGhRunOpts): table)|nil
 local custom_runner = nil
 
 ---@type (fun(args: string[], opts: PideGitPushOpts): table)|nil
 local custom_push_runner = nil
+
+---@type (fun(args: string[], opts: PideGitRemoteHeadOpts): table)|nil
+local custom_remote_head_runner = nil
+
+local UNKNOWN_TRANSPORT_PATTERNS = {
+  "timed out",
+  "timeout",
+  "deadline exceeded",
+  "unexpected eof",
+  "connection reset",
+  "broken pipe",
+  "connection closed",
+  "tls handshake",
+  "502 bad gateway",
+  "503 service unavailable",
+  "504 gateway timeout",
+  "transport error",
+  "network error",
+}
+
+---@param res table|nil
+---@return boolean
+function M.is_unknown_transport_error(res)
+  if type(res) ~= "table" or res.ok == true then
+    return false
+  end
+  if res.timed_out == true or res.unknown_outcome == true then
+    return true
+  end
+  local combined = string.lower(
+    tostring(res.error or "")
+      .. "\n"
+      .. tostring(res.stderr or "")
+      .. "\n"
+      .. tostring(res.stdout or "")
+  )
+  for _, pat in ipairs(UNKNOWN_TRANSPORT_PATTERNS) do
+    if combined:find(pat, 1, true) then
+      return true
+    end
+  end
+  return false
+end
 
 ---@param raw any
 ---@return PideGhResult
@@ -36,6 +81,8 @@ local function normalize_result(raw)
       stderr = "",
       error = tostring(raw or "gh runner returned invalid result"),
       not_found = false,
+      timed_out = false,
+      unknown_outcome = false,
     }
   end
   local code = tonumber(raw.code)
@@ -57,14 +104,21 @@ local function normalize_result(raw)
       or ("gh exited with code " .. tostring(code))
   end
   local not_found = raw.not_found == true or code == 127
-  return {
+  local timed_out = raw.timed_out == true
+  local normalized = {
     ok = ok,
     code = code,
     stdout = stdout,
     stderr = stderr,
     error = err,
     not_found = not_found,
+    timed_out = timed_out,
+    unknown_outcome = raw.unknown_outcome == true or timed_out,
   }
+  if not ok and not normalized.unknown_outcome then
+    normalized.unknown_outcome = M.is_unknown_transport_error(normalized)
+  end
+  return normalized
 end
 
 ---@param fn (fun(args: string[], opts: PideGhRunOpts): table)|nil
@@ -76,7 +130,24 @@ end
 ---@class PideGitPushOpts
 ---@field cwd? string
 ---@field remote? string
+---@field push_url? string
+---@field target? string
 ---@field branch? string
+---@field head_sha? string
+---@field target_ref? string
+---@field refspec? string
+---@field push_runner? fun(args: string[], opts: PideGitPushOpts): table
+---@field timeout_ms? integer
+
+---@class PideGitRemoteHeadOpts
+---@field cwd? string
+---@field remote? string
+---@field push_url? string
+---@field target? string
+---@field branch? string
+---@field target_ref? string
+---@field push_was_mocked? boolean
+---@field remote_head_runner? fun(args: string[], opts: PideGitRemoteHeadOpts): table
 ---@field timeout_ms? integer
 
 ---@param fn (fun(args: string[], opts: PideGitPushOpts): table)|nil
@@ -85,9 +156,21 @@ function M.set_push_runner(fn)
   custom_push_runner = fn
 end
 
+---@param fn (fun(args: string[], opts: PideGitRemoteHeadOpts): table)|nil
+function M.set_remote_head_runner(fn)
+  assert(fn == nil or type(fn) == "function", "remote head runner must be a function or nil")
+  custom_remote_head_runner = fn
+end
+
+---@return boolean
+function M.has_custom_push_runner()
+  return custom_push_runner ~= nil
+end
+
 function M.reset()
   custom_runner = nil
   custom_push_runner = nil
+  custom_remote_head_runner = nil
 end
 
 ---@param args string[]
@@ -123,6 +206,8 @@ function M.run(args, opts)
       stderr = "",
       error = resolve_err or "gh executable not found",
       not_found = true,
+      timed_out = false,
+      unknown_outcome = false,
     }
   end
 
@@ -159,6 +244,8 @@ function M.run(args, opts)
       stderr = "",
       error = spawn_err or "failed to spawn gh",
       not_found = false,
+      timed_out = false,
+      unknown_outcome = false,
     }
   end
 
@@ -174,6 +261,8 @@ function M.run(args, opts)
       stderr = table.concat(stderr_chunks),
       error = "gh command timed out",
       not_found = false,
+      timed_out = true,
+      unknown_outcome = true,
     }
   end
 
@@ -259,6 +348,7 @@ local function extract_url(text)
 end
 
 ---@class PideGhPrCreateOpts
+---@field repo? string
 ---@field base string
 ---@field head string
 ---@field title string
@@ -274,6 +364,8 @@ end
 ---@field stderr string
 ---@field error string|nil
 ---@field not_found boolean
+---@field timed_out boolean
+---@field unknown_outcome boolean
 
 ---@param cwd string
 ---@param opts PideGhPrCreateOpts
@@ -283,6 +375,12 @@ function M.pr_create(cwd, opts)
   local args = {
     "pr",
     "create",
+  }
+  if util.non_empty(opts.repo) then
+    table.insert(args, "--repo")
+    table.insert(args, tostring(opts.repo))
+  end
+  for _, item in ipairs({
     "--base",
     tostring(opts.base),
     "--head",
@@ -291,7 +389,9 @@ function M.pr_create(cwd, opts)
     tostring(opts.title),
     "--body",
     tostring(opts.body or ""),
-  }
+  }) do
+    table.insert(args, item)
+  end
   if opts.draft == true then
     table.insert(args, "--draft")
   end
@@ -308,24 +408,225 @@ function M.pr_create(cwd, opts)
     stderr = res.stderr,
     error = res.error,
     not_found = res.not_found,
+    timed_out = res.timed_out,
+    unknown_outcome = res.unknown_outcome,
   }
 end
 
+---@param url string|nil
+---@return { repo: string, number: integer, host: string }|nil
+function M.parse_pr_url(url)
+  local trimmed = util.non_empty(url and vim.trim(url) or nil)
+  if not trimmed then
+    return nil
+  end
+  local host, owner, name, num = trimmed:match("^https?://([^/%s]+)/([^/%s]+)/([^/%s]+)/pull/(%d+)")
+  if not host or not owner or not name or not num then
+    return nil
+  end
+  return {
+    host = host,
+    repo = owner .. "/" .. name,
+    number = tonumber(num),
+  }
+end
+
+---@param item table
+---@return table
+local function normalize_pr_record(item)
+  local url = util.non_empty(item.url)
+  local parsed = M.parse_pr_url(url)
+  local repo = nil
+  if type(item.baseRepository) == "table" then
+    repo = util.non_empty(item.baseRepository.nameWithOwner)
+  end
+  if not repo and parsed then
+    repo = parsed.repo
+  end
+  local draft = nil
+  if item.isDraft ~= nil then
+    draft = item.isDraft == true
+  end
+  return {
+    number = tonumber(item.number) or (parsed and parsed.number) or nil,
+    url = url,
+    state = util.non_empty(item.state),
+    head_ref = util.non_empty(item.headRefName),
+    head_sha = util.non_empty(item.headRefOid),
+    base_ref = util.non_empty(item.baseRefName),
+    draft = draft,
+    title = util.non_empty(item.title),
+    repo = repo,
+  }
+end
+
+---@class PideGhPrListOpts
+---@field repo? string
+---@field head? string
+---@field base? string
+---@field state? string
+---@field timeout_ms? integer
+
 ---@param cwd string
----@param remote string
----@param branch string
----@param override_runner? fun(args: string[], opts: PideGitPushOpts): table
+---@param opts? PideGhPrListOpts
+---@return { ok: boolean, prs: table[], error: string|nil, not_found: boolean }
+function M.pr_list(cwd, opts)
+  opts = opts or {}
+  local args = { "pr", "list" }
+  if util.non_empty(opts.repo) then
+    table.insert(args, "--repo")
+    table.insert(args, tostring(opts.repo))
+  end
+  if util.non_empty(opts.head) then
+    table.insert(args, "--head")
+    table.insert(args, tostring(opts.head))
+  end
+  if util.non_empty(opts.base) then
+    table.insert(args, "--base")
+    table.insert(args, tostring(opts.base))
+  end
+  table.insert(args, "--state")
+  table.insert(args, util.non_empty(opts.state) or "all")
+  table.insert(args, "--json")
+  table.insert(args, "number,url,state,headRefName,headRefOid,baseRefName,isDraft,title")
+
+  local res = M.run(args, { cwd = cwd, timeout_ms = opts.timeout_ms })
+  if not res.ok then
+    return { ok = false, prs = {}, error = res.error, not_found = res.not_found }
+  end
+  local trimmed = vim.trim(res.stdout or "")
+  if trimmed == "" then
+    return { ok = true, prs = {}, error = nil, not_found = false }
+  end
+  local ok_json, decoded = pcall(vim.json.decode, trimmed)
+  if not ok_json or type(decoded) ~= "table" then
+    return {
+      ok = false,
+      prs = {},
+      error = "failed to decode gh pr list JSON",
+      not_found = false,
+    }
+  end
+  local prs = {}
+  for _, item in ipairs(decoded) do
+    if type(item) == "table" then
+      table.insert(prs, normalize_pr_record(item))
+    end
+  end
+  return { ok = true, prs = prs, error = nil, not_found = false }
+end
+
+---@param cwd string
+---@param ref_or_url string
+---@param opts? { repo?: string, timeout_ms?: integer }
+---@return { ok: boolean, pr: table|nil, error: string|nil, not_found: boolean }
+function M.pr_view(cwd, ref_or_url, opts)
+  opts = opts or {}
+  local args = { "pr", "view", tostring(ref_or_url) }
+  if util.non_empty(opts.repo) and not tostring(ref_or_url):match("^https?://") then
+    table.insert(args, "--repo")
+    table.insert(args, tostring(opts.repo))
+  end
+  table.insert(args, "--json")
+  table.insert(
+    args,
+    "number,url,state,headRefName,headRefOid,baseRefName,isDraft,title,baseRepository"
+  )
+
+  local res = M.run(args, { cwd = cwd, timeout_ms = opts.timeout_ms })
+  if not res.ok then
+    return { ok = false, pr = nil, error = res.error, not_found = res.not_found }
+  end
+  local trimmed = vim.trim(res.stdout or "")
+  if trimmed == "" then
+    return { ok = false, pr = nil, error = "empty gh pr view output", not_found = false }
+  end
+  local ok_json, decoded = pcall(vim.json.decode, trimmed)
+  if not ok_json or type(decoded) ~= "table" then
+    return {
+      ok = false,
+      pr = nil,
+      error = "failed to decode gh pr view JSON",
+      not_found = false,
+    }
+  end
+  return { ok = true, pr = normalize_pr_record(decoded), error = nil, not_found = false }
+end
+
+---@param cwd string
+---@param remote string|nil
+---@return string|nil
+function M.resolve_push_url(cwd, remote)
+  local name = util.non_empty(remote and vim.trim(remote) or nil)
+  if not name then
+    return nil
+  end
+  local out = util.run_git(cwd, { "remote", "get-url", "--push", name })
+  if type(out) ~= "string" then
+    return nil
+  end
+  return util.non_empty(vim.trim(out))
+end
+
+---@param stdout string|nil
+---@param target_ref string
+---@return string|nil
+local function parse_ls_remote_sha(stdout, target_ref)
+  if type(stdout) ~= "string" then
+    return nil
+  end
+  for line in stdout:gmatch("[^\r\n]+") do
+    local sha, ref = line:match("^([0-9a-fA-F]+)%s+(%S+)$")
+    if sha and ref == target_ref then
+      return sha:lower()
+    end
+  end
+  return nil
+end
+
+--- Push a pinned commit SHA to a full remote branch ref without force.
+---@param cwd string
+---@param opts PideGitPushOpts
 ---@return PideGhResult
-function M.git_push(cwd, remote, branch, override_runner)
-  local args = { "push", "-u", remote, branch }
+function M.git_push(cwd, opts)
+  assert(type(opts) == "table", "git_push opts must be a table")
+  local head_sha = util.non_empty(opts.head_sha and vim.trim(opts.head_sha) or nil)
+  local branch = util.non_empty(opts.branch and vim.trim(opts.branch) or nil)
+  local target_ref = util.non_empty(opts.target_ref and vim.trim(opts.target_ref) or nil)
+    or (branch and ("refs/heads/" .. branch) or nil)
+  local remote = util.non_empty(opts.remote and vim.trim(opts.remote) or nil)
+  local push_url = util.non_empty(opts.push_url and vim.trim(opts.push_url) or nil)
+  local target = push_url or remote
+
+  if not target then
+    return normalize_result({ ok = false, code = -1, error = "missing_push_target" })
+  end
+  if not head_sha or head_sha:find("[%s:+]") then
+    return normalize_result({ ok = false, code = -1, error = "invalid_push_head_sha" })
+  end
+  if
+    not target_ref
+    or not vim.startswith(target_ref, "refs/heads/")
+    or target_ref:find("[%s:+]")
+  then
+    return normalize_result({ ok = false, code = -1, error = "invalid_push_target_ref" })
+  end
+
+  local refspec = string.format("%s:%s", head_sha, target_ref)
+  local args = { "push", target, refspec }
   local run_opts = {
     cwd = util.non_empty(cwd) or vim.fn.getcwd(),
     remote = remote,
+    push_url = push_url,
+    target = target,
     branch = branch,
-    timeout_ms = DEFAULT_TIMEOUT_MS,
+    head_sha = head_sha,
+    target_ref = target_ref,
+    refspec = refspec,
+    timeout_ms = tonumber(opts.timeout_ms) or DEFAULT_TIMEOUT_MS,
   }
 
-  local runner = type(override_runner) == "function" and override_runner or custom_push_runner
+  local runner = type(opts.push_runner) == "function" and opts.push_runner or custom_push_runner
   if runner then
     local ok_call, res = pcall(runner, vim.list_slice(args), run_opts)
     if not ok_call then
@@ -345,6 +646,129 @@ function M.git_push(cwd, remote, branch, override_runner)
     stdout = res.stdout or "",
     stderr = res.stderr or "",
   })
+end
+
+---@class PideGitRemoteHeadResult
+---@field ok boolean
+---@field sha string|nil
+---@field verified boolean
+---@field skipped boolean
+---@field reason? string
+---@field error string|nil
+
+--- Re-check remote branch head SHA against the verified push target.
+---@param cwd string
+---@param opts PideGitRemoteHeadOpts
+---@return PideGitRemoteHeadResult
+function M.query_remote_head(cwd, opts)
+  assert(type(opts) == "table", "query_remote_head opts must be a table")
+  local branch = util.non_empty(opts.branch and vim.trim(opts.branch) or nil)
+  local target_ref = util.non_empty(opts.target_ref and vim.trim(opts.target_ref) or nil)
+    or (branch and ("refs/heads/" .. branch) or nil)
+  local remote = util.non_empty(opts.remote and vim.trim(opts.remote) or nil)
+  local push_url = util.non_empty(opts.push_url and vim.trim(opts.push_url) or nil)
+  local target = util.non_empty(opts.target and vim.trim(opts.target) or nil) or push_url or remote
+
+  if not target or not target_ref then
+    return {
+      ok = false,
+      sha = nil,
+      verified = false,
+      skipped = false,
+      error = "missing_remote_head_target",
+    }
+  end
+
+  local args = { "ls-remote", "--heads", target, target_ref }
+  local run_opts = {
+    cwd = util.non_empty(cwd) or vim.fn.getcwd(),
+    remote = remote,
+    push_url = push_url,
+    target = target,
+    branch = branch,
+    target_ref = target_ref,
+    timeout_ms = tonumber(opts.timeout_ms) or DEFAULT_TIMEOUT_MS,
+  }
+
+  local runner = type(opts.remote_head_runner) == "function" and opts.remote_head_runner
+    or custom_remote_head_runner
+  if runner then
+    local ok_call, raw = pcall(runner, vim.list_slice(args), run_opts)
+    if not ok_call then
+      return {
+        ok = false,
+        sha = nil,
+        verified = false,
+        skipped = false,
+        error = tostring(raw),
+      }
+    end
+    local norm = normalize_result(raw)
+    if not norm.ok then
+      return {
+        ok = false,
+        sha = nil,
+        verified = false,
+        skipped = false,
+        error = norm.error,
+      }
+    end
+    local explicit_sha = type(raw) == "table" and util.non_empty(raw.sha) or nil
+    local sha = explicit_sha and vim.trim(explicit_sha):lower()
+      or parse_ls_remote_sha(norm.stdout, target_ref)
+    return {
+      ok = true,
+      sha = sha,
+      verified = sha ~= nil,
+      skipped = false,
+      error = nil,
+    }
+  end
+
+  local is_local_dir = vim.fn.isdirectory(target) == 1
+  local in_mock_mode = custom_runner ~= nil
+    or custom_push_runner ~= nil
+    or opts.push_was_mocked == true
+  -- Never issue real network ls-remote calls while test doubles are active.
+  if in_mock_mode and (not is_local_dir or opts.push_was_mocked == true) then
+    return {
+      ok = true,
+      sha = nil,
+      verified = false,
+      skipped = true,
+      reason = "mock_mode_without_remote_head_runner",
+      error = nil,
+    }
+  end
+
+  local cmd = { "git", "-C", run_opts.cwd }
+  for _, arg in ipairs(args) do
+    table.insert(cmd, arg)
+  end
+  local res = vim.system(cmd, { text = true }):wait(run_opts.timeout_ms)
+  local norm = normalize_result({
+    ok = res.code == 0,
+    code = res.code or -1,
+    stdout = res.stdout or "",
+    stderr = res.stderr or "",
+  })
+  if not norm.ok then
+    return {
+      ok = false,
+      sha = nil,
+      verified = false,
+      skipped = false,
+      error = norm.error,
+    }
+  end
+  local sha = parse_ls_remote_sha(norm.stdout, target_ref)
+  return {
+    ok = true,
+    sha = sha,
+    verified = sha ~= nil,
+    skipped = false,
+    error = nil,
+  }
 end
 
 ---@param cwd string
