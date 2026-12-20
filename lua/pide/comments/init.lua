@@ -15,6 +15,8 @@ M.protocol = {
   build_dedupe_key = protocol.build_dedupe_key,
   format_batch_prompt = protocol.format_batch_prompt,
   parse_comment_replies = protocol.parse_comment_replies,
+  parse_turn_comment_refs = protocol.parse_turn_comment_refs,
+  split_batches_by_origin = protocol.split_batches_by_origin,
 }
 
 M.fanout = {
@@ -49,6 +51,7 @@ M.dismiss = comment_state.dismiss
 M.batch_update_relocations = comment_state.batch_update_relocations
 M.update_relocation = comment_state.update_relocation
 M.get = comment_state.get
+M.get_by_origin = comment_state.get_by_origin
 M.list = comment_state.list
 M.find_at_line = comment_state.find_at_line
 M.restore_workspace = comment_state.restore_workspace

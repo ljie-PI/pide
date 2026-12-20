@@ -158,6 +158,7 @@ function M.create_review_run(opts)
   local record = {
     review_run_id = review_run_id,
     ws_id = ws.id,
+    source_origin = workspace.origin_of(ws),
     thread_id = thread_id,
     target_thread_id = target_thread_id,
     run_id = run_id,
@@ -375,6 +376,20 @@ function M.update_review_run(review_run_id, patch, ws_id)
         return nil, "rework_finding_ids: " .. fid_err
       end
       next_run.rework_finding_ids = (fids and #fids > 0) and fids or nil
+    end
+  end
+
+  if patch.rework_target_origin ~= nil then
+    if patch.rework_target_origin == false then
+      next_run.rework_target_origin = nil
+      next_run.rework_target_unverified = nil
+    else
+      local origin = workspace.origin_of(patch.rework_target_origin)
+      if not origin then
+        return nil, "invalid rework_target_origin"
+      end
+      next_run.rework_target_origin = origin
+      next_run.rework_target_unverified = nil
     end
   end
 
@@ -649,6 +664,7 @@ function M.record_finding_dispatch(ws_id, review_run_id, finding_id, dispatch)
         thread_id = entry.thread_id or prev.thread_id,
         role = entry.role or prev.role,
         created_at = prev.created_at or entry.created_at,
+        execution_origin = entry.execution_origin or prev.execution_origin,
       }
       entry = runs[i]
       replaced = true

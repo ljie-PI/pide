@@ -2408,6 +2408,48 @@ test("index_guard clears wired_stores on store close so closed stores can be col
   end)
 end)
 
+test("workspace origin facade matches only normalized project_id and root", function()
+  with_repo("ws-origin-facade", function(_, track)
+    local workspace = require("pide.workspace")
+
+    local run_dir = helpers.make_external_temp_dir("ws-origin-twin")
+    track(run_dir)
+    local repo_a, repo_b = helpers.make_twin_repos(run_dir, "repo")
+
+    local ws_a = assert(workspace.open_default(repo_a, { silent = true }))
+    local ws_b = assert(workspace.open_default(repo_b, { silent = true }))
+    local origin_a = assert(workspace.origin_of(ws_a))
+    local origin_b = assert(workspace.origin_of(ws_b.id))
+    assert(util.path_eq(origin_a.root, util.normalize_path(repo_a)))
+    assert(util.path_eq(origin_b.root, util.normalize_path(repo_b)))
+    assert(workspace.same_origin(ws_a, origin_a))
+    assert(
+      workspace.same_origin(ws_a.id, { project_id = origin_a.project_id, root = repo_a .. "/" })
+    )
+    assert(not workspace.same_origin(origin_a, origin_b))
+    assert(workspace.origin_of({ project_id = "relative/.git", root = repo_a }) == nil)
+    assert(workspace.origin_of({ project_id = origin_a.project_id }) == nil)
+
+    assert(workspace.rename(ws_a.id, ws_b.name))
+    assert(workspace.resolve_origin(origin_a) == ws_a)
+    assert(workspace.resolve_origin(origin_b) == ws_b)
+    assert(
+      workspace.resolve_origin({ project_id = origin_a.project_id, root = origin_b.root }) == nil
+    )
+
+    local old_a_id = ws_a.id
+    workspace.reset()
+    local ws_b2 = assert(workspace.open_default(repo_b, { silent = true }))
+    assert(ws_b2.id == old_a_id, "reverse reopen must reuse old workspace id")
+    assert(workspace.resolve_origin(origin_b) == ws_b2)
+    assert(workspace.resolve_origin(origin_a) == nil, "unopened origin must not match reused ws.id")
+
+    assert(workspace.archive(ws_b2.id, { force = true }))
+    assert(workspace.resolve_origin(origin_b) == nil)
+    assert(workspace.resolve_origin(origin_b, { allow_archived = true }) == ws_b2)
+  end)
+end)
+
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)
   if not ok then

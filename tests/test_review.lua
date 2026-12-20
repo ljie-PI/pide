@@ -2381,6 +2381,117 @@ test("corrupt reviews.json blocks writes and is preserved across restore_workspa
   end)
 end)
 
+test(
+  "review run persists source_origin, validates rework origin, and records dispatch origin",
+  function()
+    with_workspace("rev-origin-restore", function(ws, repo, ctx)
+      local review = require("pide.review")
+      local util = require("pide.util")
+      local workspace = require("pide.workspace")
+
+      local ws_origin = assert(workspace.origin_of(ws))
+      local run = assert(review.create_review_run({
+        ws_id = ws.id,
+        thread_id = "th-1",
+        scope = { kind = "uncommitted", base_ref = "HEAD" },
+        axes = { standards = true, spec = false },
+      }))
+      assert(workspace.same_origin(run.source_origin, ws_origin))
+
+      local finding = assert(review.add_finding(run.review_run_id, {
+        file = "app.lua",
+        side = "modified",
+        range = { start_line = 1, end_line = 1 },
+        severity = "must_fix",
+        summary = "Check dispatch origin",
+        evidence = { kind = "file_line", ref = "app.lua:1" },
+      }, ws.id))
+
+      local create_opts =
+        assert(review.build_finding_subagent_opts(ws.id, run.review_run_id, finding.finding_id, {
+          silent = true,
+        }))
+      local spawn_res = {
+        run = { run_id = "run-exec-1", role = "worker" },
+        thread = { id = "th-exec-1", ws_id = ws.id },
+        task_package = { role = "worker" },
+      }
+      create_opts.on_spawn(spawn_res)
+      local dispatches = review.get_finding_dispatches(ws.id, run.review_run_id, finding.finding_id)
+      assert(#dispatches == 1 and workspace.same_origin(dispatches[1].execution_origin, ws_origin))
+
+      local saved = assert(vim.json.decode(helpers.read_file(repo .. "/.pide/reviews.json")))
+      saved.review_runs["revrun-follow-ok"] = {
+        review_run_id = "revrun-follow-ok",
+        ws_id = "ws-old-1",
+        source_origin = ws_origin,
+        thread_id = "th-1",
+        scope = { kind = "uncommitted", base_ref = "HEAD" },
+        axes = { standards = true, spec = false },
+        rework_route = "follow_up",
+        rework_thread_id = "th-1",
+        status = "completed",
+        created_at = 100,
+        updated_at = 100,
+      }
+      saved.review_runs["revrun-follow-moved"] = {
+        review_run_id = "revrun-follow-moved",
+        ws_id = "ws-old-1",
+        source_origin = {
+          project_id = ws_origin.project_id,
+          root = util.normalize_path(ctx.run_dir .. "/moved-elsewhere"),
+        },
+        thread_id = "th-1",
+        scope = { kind = "uncommitted", base_ref = "HEAD" },
+        axes = { standards = true, spec = false },
+        rework_route = "follow_up",
+        rework_thread_id = "th-1",
+        status = "completed",
+        created_at = 101,
+        updated_at = 101,
+      }
+      saved.review_runs["revrun-subagent-legacy"] = {
+        review_run_id = "revrun-subagent-legacy",
+        ws_id = "ws-old-1",
+        source_origin = ws_origin,
+        thread_id = "th-1",
+        scope = { kind = "uncommitted", base_ref = "HEAD" },
+        axes = { standards = true, spec = false },
+        rework_route = "subagent",
+        rework_run_id = "run-old-1",
+        status = "completed",
+        created_at = 102,
+        updated_at = 102,
+      }
+      assert(ws.store:write_json("reviews.json", saved))
+
+      ctx.restart()
+      local ws2 = assert(workspace.open_default(repo, { silent = true }))
+      assert(review.restore_workspace(ws2))
+
+      local r_ok = assert(review.get_review_run("revrun-follow-ok", ws2.id))
+      assert(workspace.same_origin(r_ok.source_origin, ws2))
+      assert(r_ok.source_origin_unverified == nil)
+      assert(workspace.same_origin(r_ok.rework_target_origin, ws2))
+      assert(r_ok.rework_target_unverified == nil)
+
+      local r_moved = assert(review.get_review_run("revrun-follow-moved", ws2.id))
+      assert(r_moved.source_origin_unverified == true)
+      assert(r_moved.rework_target_origin == nil and r_moved.rework_target_unverified == true)
+
+      local r_sub = assert(review.get_review_run("revrun-subagent-legacy", ws2.id))
+      assert(r_sub.rework_target_origin == nil and r_sub.rework_target_unverified == true)
+
+      local restored_dispatches =
+        review.get_finding_dispatches(ws2.id, run.review_run_id, finding.finding_id)
+      assert(
+        #restored_dispatches == 1
+          and workspace.same_origin(restored_dispatches[1].execution_origin, ws2)
+      )
+    end)
+  end
+)
+
 local ok_all = true
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)

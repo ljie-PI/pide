@@ -4,11 +4,66 @@ local thread_attachments = require("pide.thread.attachments")
 local thread_plan = require("pide.thread.plan")
 local transport_pi = require("pide.transport_pi")
 local util = require("pide.util")
+local workspace = require("pide.workspace")
 
 local M = {}
 
 local queue_seq = 0
 local system_seq = 0
+
+---@param item any
+---@return boolean
+function M.is_historical(item)
+  return type(item) == "table" and item.historical == true
+end
+
+---@param th table
+---@return boolean
+function M.has_active_user_items(th)
+  if type(th) ~= "table" or type(th.queue) ~= "table" then
+    return false
+  end
+  for _, lane in ipairs({ "steering", "follow_up" }) do
+    for _, item in ipairs(th.queue[lane] or {}) do
+      if not M.is_historical(item) then
+        return true
+      end
+    end
+  end
+  return false
+end
+
+local function scan_user_queue_seq(list, max_n)
+  if type(list) ~= "table" then
+    return max_n
+  end
+  for _, item in ipairs(list) do
+    local raw_id = type(item) == "table" and item.id or item
+    local n = type(raw_id) == "string" and tonumber(raw_id:match("^q(%d+)$")) or nil
+    if n and n > max_n then
+      max_n = n
+    end
+  end
+  return max_n
+end
+
+local function next_user_queue_id(th)
+  local max_n = queue_seq
+  if type(th) == "table" then
+    if type(th.queue) == "table" then
+      max_n = scan_user_queue_seq(th.queue.steering, max_n)
+      max_n = scan_user_queue_seq(th.queue.follow_up, max_n)
+    end
+    if type(th.last_queue_seq) == "number" and th.last_queue_seq > max_n then
+      max_n = math.floor(th.last_queue_seq)
+    end
+  end
+  queue_seq = max_n + 1
+  if type(th) == "table" then
+    th.last_queue_seq = queue_seq
+  end
+  return "q" .. tostring(queue_seq)
+end
 
 local VALID_SYSTEM_KINDS = {
   run_result = true,
@@ -55,7 +110,7 @@ function M.has_dedupe_key(th, key)
   end
   for _, lane in ipairs({ "steering", "follow_up" }) do
     for _, item in ipairs(th.queue[lane]) do
-      if item.dedupe_key == key then
+      if not M.is_historical(item) and item.dedupe_key == key then
         return true
       end
     end
@@ -184,9 +239,11 @@ function M.collect_mounted_system_ids(th, in_flight_system_ids)
   end
   for _, lane in ipairs({ "steering", "follow_up" }) do
     for _, item in ipairs(th.queue[lane] or {}) do
-      for _, id in ipairs(item.folded_system_ids or {}) do
-        if type(id) == "string" and id ~= "" then
-          mounted[id] = true
+      if not M.is_historical(item) then
+        for _, id in ipairs(item.folded_system_ids or {}) do
+          if type(id) == "string" and id ~= "" then
+            mounted[id] = true
+          end
         end
       end
     end
@@ -199,7 +256,11 @@ end
 ---@return boolean
 function M.lane_has_folded_system(th, lane)
   for _, item in ipairs(th.queue[lane] or {}) do
-    if type(item.folded_system_ids) == "table" and #item.folded_system_ids > 0 then
+    if
+      not M.is_historical(item)
+      and type(item.folded_system_ids) == "table"
+      and #item.folded_system_ids > 0
+    then
       return true
     end
   end
@@ -211,7 +272,7 @@ end
 function M.has_non_slash_user_items(th)
   for _, lane in ipairs({ "steering", "follow_up" }) do
     for _, item in ipairs(th.queue[lane] or {}) do
-      if not system_delivery.is_slash_command(item.text) then
+      if not M.is_historical(item) and not system_delivery.is_slash_command(item.text) then
         return true
       end
     end
@@ -223,8 +284,10 @@ end
 function M.strip_system_folds(th)
   for _, lane in ipairs({ "steering", "follow_up" }) do
     for _, item in ipairs(th.queue[lane] or {}) do
-      item.folded_system_ids = nil
-      item.wire_text = thread_plan.attach_snapshot(th.plan, item.text)
+      if not M.is_historical(item) then
+        item.folded_system_ids = nil
+        item.wire_text = thread_plan.attach_snapshot(th.plan, item.text)
+      end
     end
   end
 end
@@ -236,7 +299,7 @@ end
 ---@return table
 function M.enqueue(th, lane, payload, opts)
   opts = opts or {}
-  queue_seq = queue_seq + 1
+  local id = next_user_queue_id(th)
   local base_wire = thread_plan.attach_snapshot(th.plan, payload.text)
   local wire_text, folded_ids = base_wire, nil
   if not opts.skip_system_fold then
@@ -244,7 +307,7 @@ function M.enqueue(th, lane, payload, opts)
       system_delivery.fold_message(th, payload.text, base_wire, opts.excluded_system_ids)
   end
   local item = {
-    id = "q" .. tostring(queue_seq),
+    id = id,
     lane = lane,
     text = payload.text,
     wire_text = wire_text,
@@ -262,8 +325,9 @@ end
 ---@param th table
 ---@param lane "steering"|"follow_up"
 ---@param index_or_id integer|string
+---@param opts? { active_only?: boolean }
 ---@return table|nil item, integer|nil idx, string|nil err
-function M.find_item(th, lane, index_or_id)
+function M.find_item(th, lane, index_or_id, opts)
   if lane ~= "steering" and lane ~= "follow_up" then
     return nil, nil, "cannot withdraw from lane: " .. tostring(lane)
   end
@@ -271,26 +335,39 @@ function M.find_item(th, lane, index_or_id)
   local idx = nil
   if type(index_or_id) == "number" then
     idx = index_or_id
-  else
-    for i, item in ipairs(list) do
-      if item.id == index_or_id then
-        idx = i
-        break
+  elseif type(index_or_id) == "string" then
+    local total_matches = 0
+    for _, scan_lane in ipairs({ "steering", "follow_up" }) do
+      for i, item in ipairs(th.queue[scan_lane] or {}) do
+        if type(item) == "table" and item.id == index_or_id then
+          total_matches = total_matches + 1
+          if scan_lane == lane and idx == nil then
+            idx = i
+          end
+        end
       end
     end
+    if total_matches > 1 then
+      return nil, nil, "ambiguous duplicate queue item id: " .. tostring(index_or_id)
+    end
   end
-  if not idx or not list[idx] then
+  local item = idx and list[idx] or nil
+  if not item then
     return nil, nil, "queue item not found"
   end
-  return list[idx], idx, nil
+  if opts and opts.active_only and M.is_historical(item) then
+    return nil, nil, "cannot withdraw historical queue item: " .. tostring(item.id)
+  end
+  return item, idx, nil
 end
 
 ---@param th table
 ---@param lane "steering"|"follow_up"
 ---@param index_or_id integer|string
+---@param opts? { active_only?: boolean }
 ---@return table|nil, string|nil
-function M.remove_item(th, lane, index_or_id)
-  local _, idx, err = M.find_item(th, lane, index_or_id)
+function M.remove_item(th, lane, index_or_id, opts)
+  local _, idx, err = M.find_item(th, lane, index_or_id, opts)
   if not idx then
     return nil, err
   end
@@ -303,8 +380,13 @@ end
 function M.pop_matching(th, text)
   for _, lane in ipairs({ "steering", "follow_up" }) do
     local list = th.queue[lane]
-    if #list > 0 and (list[1].wire_text == text or list[1].text == text) then
-      return table.remove(list, 1)
+    for i, item in ipairs(list) do
+      if not M.is_historical(item) then
+        if item.wire_text == text or item.text == text then
+          return table.remove(list, i)
+        end
+        break
+      end
     end
   end
   return nil
@@ -315,10 +397,15 @@ end
 function M.drain_user_queues(th)
   local drained = {}
   for _, lane in ipairs({ "steering", "follow_up" }) do
+    local kept = {}
     for _, item in ipairs(th.queue[lane]) do
-      table.insert(drained, item)
+      if M.is_historical(item) then
+        table.insert(kept, item)
+      else
+        table.insert(drained, item)
+      end
     end
-    th.queue[lane] = {}
+    th.queue[lane] = kept
   end
   -- `th.queue.system` is intentionally untouched.
   return drained
@@ -370,8 +457,15 @@ function M.rollback_items(th, items, emit_rollback)
     local dispatches = item.comment_dispatches
     if type(dispatches) ~= "table" or #dispatches == 0 then
       dispatches = {}
+      local fallback_origin = (not M.is_historical(item)) and workspace.origin_of(th.ws_id) or nil
       for _, cid in ipairs(item.comment_ids or {}) do
-        table.insert(dispatches, { id = cid, mode = "initial", prev_text = "" })
+        table.insert(dispatches, {
+          id = cid,
+          source_origin = fallback_origin,
+          origin_unverified = fallback_origin == nil or nil,
+          mode = "initial",
+          prev_text = "",
+        })
       end
     end
     for _, d in ipairs(dispatches) do
@@ -481,26 +575,30 @@ function M.replay_client(th, rt, emit_rollback)
   local function replay_lane(lane, send_fn)
     local kept = {}
     for _, item in ipairs(th.queue[lane]) do
-      local images, err = encode_item_images(item)
-      if err then
-        table.insert(failed, item)
-        util.notify(
-          "Queued prompt rolled back (attachment unavailable): " .. tostring(err),
-          vim.log.levels.WARN
-        )
-      else
-        local base_wire = thread_plan.attach_snapshot(th.plan, item.text)
-        local wire_text, folded_ids =
-          system_delivery.fold_message(th, item.text, base_wire, excluded)
-        item.wire_text = wire_text
-        item.folded_system_ids = folded_ids
-        if folded_ids then
-          for _, id in ipairs(folded_ids) do
-            excluded[id] = true
-          end
-        end
+      if M.is_historical(item) then
         table.insert(kept, item)
-        send_fn(client, item.wire_text, images)
+      else
+        local images, err = encode_item_images(item)
+        if err then
+          table.insert(failed, item)
+          util.notify(
+            "Queued prompt rolled back (attachment unavailable): " .. tostring(err),
+            vim.log.levels.WARN
+          )
+        else
+          local base_wire = thread_plan.attach_snapshot(th.plan, item.text)
+          local wire_text, folded_ids =
+            system_delivery.fold_message(th, item.text, base_wire, excluded)
+          item.wire_text = wire_text
+          item.folded_system_ids = folded_ids
+          if folded_ids then
+            for _, id in ipairs(folded_ids) do
+              excluded[id] = true
+            end
+          end
+          table.insert(kept, item)
+          send_fn(client, item.wire_text, images)
+        end
       end
     end
     th.queue[lane] = kept

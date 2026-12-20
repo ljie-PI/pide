@@ -630,6 +630,594 @@ test("corrupt comments.json blocks writes and preserves disk payload", function(
   end)
 end)
 
+test(
+  "twin repos reopened in reverse order isolate live withdraws and refuse stale withdraw",
+  function()
+    helpers.with_workspace({
+      prefix = "cm-twin-reverse",
+      open_default = false,
+      reply_rules = {
+        rules = {
+          { contains = "B_INITIAL_TEXT", reply = "[C-1] Replied in repo B." },
+        },
+      },
+    }, function(ctx)
+      local comments = require("pide.comments")
+      local thread = require("pide.thread")
+      local workspace = require("pide.workspace")
+
+      local repo_a, repo_b = helpers.make_twin_repos(ctx.run_dir, "repo")
+      local ws_a = assert(workspace.open_default(repo_a, { silent = true }))
+      local ws_b = assert(workspace.open_default(repo_b, { silent = true }))
+      local old_a_id = ws_a.id
+      local origin_a = assert(workspace.origin_of(ws_a))
+      local origin_b = assert(workspace.origin_of(ws_b))
+
+      local ca1 = assert(comments.create_comment({
+        ws_id = ws_a.id,
+        file = "app.lua",
+        start_line = 1,
+        end_line = 1,
+        text = "A_INITIAL_TEXT",
+      }))
+      local cb1 = assert(comments.create_comment({
+        ws_id = ws_b.id,
+        file = "app.lua",
+        start_line = 1,
+        end_line = 1,
+        text = "B_INITIAL_TEXT",
+      }))
+      assert(ca1.id == "C-1" and cb1.id == "C-1")
+
+      local tb = assert(thread.create({ ws_id = ws_b.id, title = "ThreadB" }))
+      assert(comments.send_comments({
+        ws_id = ws_b.id,
+        comment_ids = { cb1.id },
+        target_thread_id = tb.id,
+        notify = false,
+      }))
+      helpers.wait_for(function()
+        return cb1.persisted == "sent" and cb1.confirmation == "pending" and #cb1.messages == 2
+      end, 8000, "waiting for repo B reply")
+
+      local ta = assert(thread.create({ ws_id = ws_a.id, title = "ThreadA" }))
+      assert(thread.send(ta.id, "HOLD:twin-a"))
+      local send_a = assert(comments.send_comments({
+        ws_id = ws_a.id,
+        comment_ids = { ca1.id },
+        target_thread_id = ta.id,
+        notify = false,
+      }))
+      assert(send_a.queued == true and #ta.queue.follow_up == 1)
+      local stale_qid = ta.queue.follow_up[1].id
+
+      ws_a.store:close()
+      ws_b.store:close()
+      helpers.reset_all_modules()
+      pide.setup({ agent = { command = ctx.cmd } })
+
+      -- Reopen in reverse order so repo B reuses repo A's previous ws.id.
+      local ws_b2 = assert(workspace.open_default(repo_b, { silent = true }))
+      local ws_a2 = assert(workspace.open_default(repo_a, { silent = true }))
+      assert(ws_b2.id == old_a_id, "repo B must reuse repo A's old ws.id")
+
+      assert(comments.restore_workspace(ws_b2))
+      assert(comments.restore_workspace(ws_a2))
+      local tb2_list = assert(thread.restore_workspace(ws_b2))
+      local ta2_list = assert(thread.restore_workspace(ws_a2))
+      local tb2 = assert(tb2_list[1])
+      local ta2 = assert(ta2_list[1])
+
+      local raw_a_comments = helpers.read_file(repo_a .. "/.pide/comments.json")
+      local raw_b_comments = helpers.read_file(repo_b .. "/.pide/comments.json")
+      local raw_a_threads = helpers.read_file(repo_a .. "/.pide/threads.json")
+      local raw_b_threads = helpers.read_file(repo_b .. "/.pide/threads.json")
+
+      -- Post-restart withdraw of old queued ID refuses with zero disk writes to either repo.
+      local stale_w, stale_err = thread.withdraw_queue_item(ta2.id, "follow_up", stale_qid)
+      assert(stale_w == nil and type(stale_err) == "string")
+      assert(helpers.read_file(repo_a .. "/.pide/comments.json") == raw_a_comments)
+      assert(helpers.read_file(repo_b .. "/.pide/comments.json") == raw_b_comments)
+      assert(helpers.read_file(repo_a .. "/.pide/threads.json") == raw_a_threads)
+      assert(helpers.read_file(repo_b .. "/.pide/threads.json") == raw_b_threads)
+
+      local cb1_r = assert(comments.get_by_origin(origin_b, "C-1"))
+      local ca1_r = assert(comments.get_by_origin(origin_a, "C-1"))
+      assert(cb1_r.persisted == "sent" and cb1_r.confirmation == "pending" and #cb1_r.messages == 2)
+      assert(ca1_r.persisted == "sent")
+
+      -- Live initial withdraw in repo A after reverse reopen touches only repo A.
+      local ca2 = assert(comments.create_comment({
+        ws_id = ws_a2.id,
+        file = "app.lua",
+        start_line = 2,
+        end_line = 2,
+        text = "A_LIVE_INITIAL",
+      }))
+      assert(thread.send(ta2.id, "HOLD:live-a"))
+      local send_a2 = assert(comments.send_comments({
+        ws_id = ws_a2.id,
+        comment_ids = { ca2.id },
+        target_thread_id = ta2.id,
+        notify = false,
+      }))
+      assert(send_a2.queued == true)
+      local live_a_qid = ta2.queue.follow_up[#ta2.queue.follow_up].id
+      assert(live_a_qid ~= stale_qid)
+      assert(thread.withdraw_queue_item(ta2.id, "follow_up", live_a_qid))
+      assert(ca2.persisted == "draft" and ca2.selected == true)
+      assert(ca2.messages[1].text == "A_LIVE_INITIAL")
+      assert(ca2.target_thread_id == nil and ca2.target_origin == nil and ca2.review_closure == nil)
+      assert(helpers.read_file(repo_b .. "/.pide/comments.json") == raw_b_comments)
+      assert(thread.stop(ta2.id))
+
+      -- Live follow-up withdraw in repo B restores prior fields and leaves repo A untouched.
+      local raw_a_comments_before_b = helpers.read_file(repo_a .. "/.pide/comments.json")
+      local prev_b_target = cb1_r.target_thread_id
+      local prev_b_label = cb1_r.target_label
+      local prev_b_origin = vim.deepcopy(cb1_r.target_origin)
+      assert(comments.set_follow_up(cb1_r.id, "B_LIVE_FOLLOWUP", ws_b2.id))
+      assert(thread.send(tb2.id, "HOLD:live-b"))
+      local send_b_fu = assert(comments.send_comments({
+        ws_id = ws_b2.id,
+        comment_ids = { cb1_r.id },
+        target_thread_id = tb2.id,
+        notify = false,
+      }))
+      assert(send_b_fu.queued == true)
+      local live_b_qid = tb2.queue.follow_up[#tb2.queue.follow_up].id
+      assert(thread.withdraw_queue_item(tb2.id, "follow_up", live_b_qid))
+      assert(cb1_r.persisted == "sent" and cb1_r.confirmation == "pending")
+      assert(cb1_r.draft_follow_up == "B_LIVE_FOLLOWUP" and cb1_r.selected == true)
+      assert(#cb1_r.messages == 2)
+      assert(cb1_r.target_thread_id == prev_b_target and cb1_r.target_label == prev_b_label)
+      assert(workspace.same_origin(cb1_r.target_origin, prev_b_origin))
+      assert(helpers.read_file(repo_a .. "/.pide/comments.json") == raw_a_comments_before_b)
+      assert(thread.stop(tb2.id))
+    end)
+  end
+)
+
+test("renamed workspace keeps comment origin lookup intact", function()
+  helpers.with_workspace({ prefix = "cm-origin-rename", open_default = false }, function(ctx)
+    local comments = require("pide.comments")
+    local workspace = require("pide.workspace")
+
+    local repo_a, repo_b = helpers.make_twin_repos(ctx.run_dir, "repo")
+    local ws_a = assert(workspace.open_default(repo_a, { silent = true }))
+    local ws_b = assert(workspace.open_default(repo_b, { silent = true }))
+    local origin_a = assert(workspace.origin_of(ws_a))
+    local origin_b = assert(workspace.origin_of(ws_b))
+
+    local ca1 = assert(comments.create_comment({
+      ws_id = ws_a.id,
+      file = "app.lua",
+      start_line = 1,
+      end_line = 1,
+      text = "Comment in A",
+    }))
+    local cb1 = assert(comments.create_comment({
+      ws_id = ws_b.id,
+      file = "app.lua",
+      start_line = 1,
+      end_line = 1,
+      text = "Comment in B",
+    }))
+
+    assert(workspace.rename(ws_a.id, "Renamed-A"))
+    assert(comments.get_by_origin(origin_a, "C-1") == ca1)
+    assert(comments.get_by_origin(origin_b, "C-1") == cb1)
+  end)
+end)
+
+test("dedupe keys and split_batches_by_origin distinguish colliding IDs across origins", function()
+  helpers.with_workspace({ prefix = "cm-origin-split", open_default = false }, function(ctx)
+    local comments = require("pide.comments")
+    local workspace = require("pide.workspace")
+
+    local repo_a, repo_b = helpers.make_twin_repos(ctx.run_dir, "repo")
+    local ws_a = assert(workspace.open_default(repo_a, { silent = true }))
+    local ws_b = assert(workspace.open_default(repo_b, { silent = true }))
+    local origin_a = assert(workspace.origin_of(ws_a))
+    local origin_b = assert(workspace.origin_of(ws_b))
+
+    local ca1 = assert(comments.create_comment({
+      ws_id = ws_a.id,
+      file = "app.lua",
+      start_line = 1,
+      end_line = 1,
+      text = "Same text in both repos",
+    }))
+    local cb1 = assert(comments.create_comment({
+      ws_id = ws_b.id,
+      file = "app.lua",
+      start_line = 1,
+      end_line = 1,
+      text = "Same text in both repos",
+    }))
+    local ca2 = assert(comments.create_comment({
+      ws_id = ws_a.id,
+      file = "app.lua",
+      start_line = 2,
+      end_line = 2,
+      text = "Second in A",
+    }))
+
+    local dk_a = comments.protocol.build_dedupe_key("t-shared", { ca1 })
+    local dk_b = comments.protocol.build_dedupe_key("t-shared", { cb1 })
+    assert(dk_a ~= dk_b, "dedupe keys must include source_origin")
+
+    local split = comments.protocol.split_batches_by_origin({ ca1, cb1 })
+    assert(#split == 2 and #split[1] == 1 and #split[2] == 1)
+    assert(workspace.same_origin(split[1][1].source_origin, origin_a))
+    assert(workspace.same_origin(split[2][1].source_origin, origin_b))
+
+    local unsplit = comments.protocol.split_batches_by_origin({ ca1, ca2 })
+    assert(#unsplit == 1 and #unsplit[1] == 2)
+  end)
+end)
+
+test(
+  "rollback_dispatch refuses unopened origin and unverified origin without disk writes",
+  function()
+    helpers.with_workspace({ prefix = "cm-origin-rollback", open_default = false }, function(ctx)
+      local comments = require("pide.comments")
+      local workspace = require("pide.workspace")
+
+      local repo_a, repo_b = helpers.make_twin_repos(ctx.run_dir, "repo")
+      local ws_a = assert(workspace.open_default(repo_a, { silent = true }))
+      local ws_b = assert(workspace.open_default(repo_b, { silent = true }))
+      local old_a_id = ws_a.id
+      local origin_a = assert(workspace.origin_of(ws_a))
+      local origin_b = assert(workspace.origin_of(ws_b))
+
+      assert(comments.create_comment({
+        ws_id = ws_a.id,
+        file = "app.lua",
+        start_line = 1,
+        end_line = 1,
+        text = "Repo A comment",
+      }))
+      local cb1 = assert(comments.create_comment({
+        ws_id = ws_b.id,
+        file = "app.lua",
+        start_line = 1,
+        end_line = 1,
+        text = "Repo B comment",
+      }))
+      assert(comments.mark_sent(cb1.id, { ws_id = ws_b.id }, ws_b.id))
+
+      ws_a.store:close()
+      ws_b.store:close()
+      helpers.reset_all_modules()
+      pide.setup({ agent = { command = ctx.cmd } })
+
+      -- Reopen ONLY repo B (reusing A's old ws.id); repo A remains unopened.
+      local ws_b2 = assert(workspace.open_default(repo_b, { silent = true }))
+      assert(ws_b2.id == old_a_id)
+      assert(comments.restore_workspace(ws_b2))
+
+      local raw_a_before = helpers.read_file(repo_a .. "/.pide/comments.json")
+      local raw_b_before = helpers.read_file(repo_b .. "/.pide/comments.json")
+
+      local r1, e1 = comments.rollback_dispatch({
+        id = "C-1",
+        ws_id = old_a_id,
+        source_origin = origin_a,
+        mode = "initial",
+        prev_text = "Repo A comment",
+      })
+      assert(r1 == nil and type(e1) == "string")
+
+      local r2, e2 = comments.rollback_dispatch({
+        id = "C-1",
+        ws_id = ws_b2.id,
+        origin_unverified = true,
+        mode = "initial",
+      })
+      assert(r2 == nil and type(e2) == "string")
+
+      assert(helpers.read_file(repo_a .. "/.pide/comments.json") == raw_a_before)
+      assert(helpers.read_file(repo_b .. "/.pide/comments.json") == raw_b_before)
+      assert(comments.get_by_origin(origin_b, "C-1").persisted == "sent")
+    end)
+  end
+)
+
+test(
+  "send_comments splits colliding multi-origin C-1 batch and routes replies to each origin",
+  function()
+    helpers.with_workspace({
+      prefix = "cm-multi-origin-send",
+      open_default = false,
+      reply_rules = {
+        rules = {
+          { contains = "MULTI_ORIGIN_A", reply = "[C-1] Reply for origin A." },
+          { contains = "MULTI_ORIGIN_B", reply = "[C-1] Reply for origin B." },
+        },
+      },
+    }, function(ctx)
+      local comments = require("pide.comments")
+      local thread = require("pide.thread")
+      local workspace = require("pide.workspace")
+
+      local repo_a, repo_b = helpers.make_twin_repos(ctx.run_dir, "repo")
+      local ws_a = assert(workspace.open_default(repo_a, { silent = true }))
+      local ws_b = assert(workspace.open_default(repo_b, { silent = true }))
+      local origin_a = assert(workspace.origin_of(ws_a))
+      local origin_b = assert(workspace.origin_of(ws_b))
+
+      local ca1 = assert(comments.create_comment({
+        ws_id = ws_a.id,
+        file = "app.lua",
+        start_line = 1,
+        end_line = 1,
+        text = "MULTI_ORIGIN_A",
+      }))
+      local cb1 = assert(comments.create_comment({
+        ws_id = ws_b.id,
+        file = "app.lua",
+        start_line = 1,
+        end_line = 1,
+        text = "MULTI_ORIGIN_B",
+      }))
+      assert(ca1.id == "C-1" and cb1.id == "C-1")
+
+      local ta = assert(thread.create({ ws_id = ws_a.id, title = "MultiOriginThread" }))
+      local res, send_err = comments.send_comments({
+        ws_id = ws_a.id,
+        target_thread_id = ta.id,
+        comment_ids = {
+          { id = "C-1", source_origin = origin_a },
+          { id = "C-1", source_origin = origin_b },
+        },
+        notify = false,
+      })
+      assert(res ~= nil, tostring(send_err))
+      assert(type(res.batches) == "table" and #res.batches == 2)
+
+      helpers.wait_for(function()
+        return #ca1.messages == 2 and #cb1.messages == 2 and ta.status ~= "running"
+      end, 8000, "waiting for split multi-origin replies")
+
+      assert(#ca1.messages == 2 and ca1.messages[2].text == "Reply for origin A.")
+      assert(#cb1.messages == 2 and cb1.messages[2].text == "Reply for origin B.")
+      assert(ca1.confirmation == "pending" and cb1.confirmation == "pending")
+    end)
+  end
+)
+
+test(
+  "parse_turn_comment_refs and reply ingestion refuse unverified and cross-origin phantom refs",
+  function()
+    helpers.with_workspace({
+      prefix = "cm-unverified-reply",
+      open_default = false,
+      reply_rules = {
+        rules = {
+          { contains = "UNVERIFIED_TURN", reply = "[C-1] Should never write back." },
+        },
+      },
+    }, function(ctx)
+      local comments = require("pide.comments")
+      local thread = require("pide.thread")
+      local workspace = require("pide.workspace")
+
+      local repo_a, repo_b = helpers.make_twin_repos(ctx.run_dir, "repo")
+      local ws_a = assert(workspace.open_default(repo_a, { silent = true }))
+      local ws_b = assert(workspace.open_default(repo_b, { silent = true }))
+      local origin_b = assert(workspace.origin_of(ws_b))
+
+      local ca1 = assert(comments.create_comment({
+        ws_id = ws_a.id,
+        file = "app.lua",
+        start_line = 1,
+        end_line = 1,
+        text = "Guarded comment in A",
+      }))
+      assert(comments.mark_sent(ca1.id, { ws_id = ws_a.id }, ws_a.id))
+
+      -- Cross-origin dispatch with bare comment_ids must not synthesize a phantom fallback ref.
+      local cross_refs = comments.protocol.parse_turn_comment_refs({
+        comment_ids = { "C-1" },
+        comment_dispatches = { { id = "C-1", source_origin = origin_b } },
+      }, ws_a.id)
+      assert(#cross_refs == 1 and workspace.same_origin(cross_refs[1].source_origin, origin_b))
+
+      -- Unverified dispatch with bare comment_ids must not synthesize a verified fallback ref.
+      local unverified_refs = comments.protocol.parse_turn_comment_refs({
+        comment_ids = { "C-1" },
+        comment_dispatches = { { id = "C-1", origin_unverified = true } },
+      }, ws_a.id)
+      assert(
+        #unverified_refs == 1
+          and unverified_refs[1].source_origin == nil
+          and unverified_refs[1].origin_unverified == true
+      )
+
+      -- End-to-end turn completion with an unverified dispatch refuses write-back to repo A.
+      comments.enable()
+      local ta = assert(thread.create({ ws_id = ws_a.id, title = "UnverifiedTurn" }))
+      local raw_a_before = helpers.read_file(repo_a .. "/.pide/comments.json")
+      assert(thread.send(ta.id, {
+        text = "UNVERIFIED_TURN",
+        comment_ids = { "C-1" },
+        comment_dispatches = { { id = "C-1", origin_unverified = true } },
+      }))
+      helpers.wait_for(function()
+        return ta.status ~= "running" and #ta.messages >= 2
+      end, 8000, "waiting for unverified turn completion")
+
+      assert(#ca1.messages == 1)
+      assert(helpers.read_file(repo_a .. "/.pide/comments.json") == raw_a_before)
+    end)
+  end
+)
+
+test(
+  "legacy v1 comments.json restores without rewriting on open and round-trips cleanly",
+  function()
+    with_workspace("cm-legacy-v1", function(ws, repo, ctx)
+      local comments = require("pide.comments")
+      local util = require("pide.util")
+      local workspace = require("pide.workspace")
+
+      local norm_repo = util.normalize_path(repo)
+      local legacy_payload = {
+        version = 1,
+        next_seq = 3,
+        comments = {
+          {
+            id = "C-1",
+            workspace_id = "ws-default-legacy-99",
+            file = "app.lua",
+            source_type = "file",
+            side = "modified",
+            range = { start_line = 1, end_line = 1 },
+            orig_range = { start_line = 1, end_line = 1 },
+            quote = "local a = 1",
+            anchor = "anchored",
+            persisted = "sent",
+            confirmation = "pending",
+            messages = {
+              { role = "user", text = "Legacy comment 1", ts = 100 },
+              { role = "agent", text = "Legacy reply 1", ts = 101 },
+            },
+            selected = false,
+            target_thread_id = "t-legacy-1",
+            target_label = "Legacy Thread",
+            review_closure = {
+              execution_workspace_id = "ws-default-legacy-99",
+              execution_workspace_root = norm_repo,
+              execution_file = "app.lua",
+              execution_range = { start_line = 1, end_line = 1 },
+              cross_workspace = false,
+            },
+          },
+          {
+            id = "C-2",
+            workspace_id = "ws-default-legacy-99",
+            file = "helper.lua",
+            source_type = "file",
+            side = "modified",
+            range = { start_line = 2, end_line = 2 },
+            orig_range = { start_line = 2, end_line = 2 },
+            quote = "function M.double(x)",
+            anchor = "anchored",
+            persisted = "sent",
+            confirmation = "pending",
+            messages = { { role = "user", text = "Legacy comment 2", ts = 102 } },
+            selected = false,
+            review_closure = {
+              execution_workspace_id = "ws-managed-old-7",
+              execution_workspace_root = util.normalize_path(ctx.run_dir .. "/other-worktree"),
+              execution_workspace_name = "Old Display Name",
+              execution_file = "helper.lua",
+              execution_range = { start_line = 2, end_line = 2 },
+              cross_workspace = true,
+            },
+          },
+        },
+      }
+      assert(ws.store:write_json("comments.json", legacy_payload))
+      local raw_v1 = helpers.read_file(repo .. "/.pide/comments.json")
+
+      ctx.restart()
+      local ws2 = assert(workspace.open_default(repo, { silent = true }))
+      local restored, rerr = comments.restore_workspace(ws2)
+      assert(rerr == nil and #restored == 2)
+      assert(
+        helpers.read_file(repo .. "/.pide/comments.json") == raw_v1,
+        "opening v1 comments.json must not rewrite disk file"
+      )
+
+      local c1 = assert(comments.get("C-1", ws2.id))
+      local c2 = assert(comments.get("C-2", ws2.id))
+      assert(workspace.same_origin(c1.source_origin, ws2))
+      assert(workspace.same_origin(c1.target_origin, ws2))
+      assert(workspace.same_origin(c1.review_closure.execution_origin, ws2))
+      assert(c2.review_closure.execution_origin == nil)
+      assert(c2.review_closure.execution_origin_unverified == true)
+
+      -- Closing without mutation still must not rewrite v1 file.
+      ws2.store:close()
+      assert(helpers.read_file(repo .. "/.pide/comments.json") == raw_v1)
+
+      -- Explicit mutation writes normalized origin fields and round-trips cleanly.
+      ctx.restart()
+      local ws3 = assert(workspace.open_default(repo, { silent = true }))
+      assert(comments.restore_workspace(ws3))
+      assert(comments.set_follow_up("C-1", "Follow-up after v1 restore", ws3.id))
+      local serialized = assert(vim.json.decode(helpers.read_file(repo .. "/.pide/comments.json")))
+      assert(serialized.version == 1 and #serialized.comments == 2)
+      assert(workspace.same_origin(serialized.comments[1].source_origin, ws3))
+      assert(workspace.same_origin(serialized.comments[1].target_origin, ws3))
+      assert(serialized.comments[2].review_closure.execution_origin_unverified == true)
+
+      ctx.restart()
+      local ws4 = assert(workspace.open_default(repo, { silent = true }))
+      local roundtrip = assert(comments.restore_workspace(ws4))
+      assert(#roundtrip == 2 and roundtrip[1].draft_follow_up == "Follow-up after v1 restore")
+      assert(workspace.same_origin(roundtrip[1].source_origin, ws4))
+    end)
+  end
+)
+
+test(
+  "unverified comments stay unverified and non-sendable across unrelated save and restart",
+  function()
+    with_workspace("cm-unverified-roundtrip", function(ws, repo, ctx)
+      local comments = require("pide.comments")
+      local workspace = require("pide.workspace")
+
+      assert(ws.store:write_json("comments.json", {
+        version = 1,
+        next_seq = 2,
+        comments = {
+          {
+            id = "C-1",
+            workspace_id = "ws-old-1",
+            source_origin = { invalid = true },
+            origin_unverified = true,
+            file = "app.lua",
+            source_type = "file",
+            side = "modified",
+            range = { start_line = 1, end_line = 1 },
+            orig_range = { start_line = 1, end_line = 1 },
+            quote = "local a = 1",
+            anchor = "anchored",
+            persisted = "draft",
+            messages = { { role = "user", text = "Unverified draft", ts = 100 } },
+            selected = true,
+          },
+        },
+      }))
+
+      ctx.restart()
+      local ws2 = assert(workspace.open_default(repo, { silent = true }))
+      assert(comments.restore_workspace(ws2))
+      local c1 = assert(comments.get("C-1", ws2.id))
+      assert(c1.origin_unverified == true and c1.source_origin == nil)
+      assert(comments.is_sendable(c1) == false)
+
+      assert(comments.create_comment({
+        ws_id = ws2.id,
+        file = "app.lua",
+        start_line = 2,
+        end_line = 2,
+        text = "Valid new comment",
+      }))
+
+      ctx.restart()
+      local ws3 = assert(workspace.open_default(repo, { silent = true }))
+      assert(comments.restore_workspace(ws3))
+      local c1_after = assert(comments.get("C-1", ws3.id))
+      assert(c1_after.origin_unverified == true and c1_after.source_origin == nil)
+      assert(comments.is_sendable(c1_after) == false)
+    end)
+  end
+)
+
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)
   if not ok then

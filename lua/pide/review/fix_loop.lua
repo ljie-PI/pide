@@ -492,6 +492,7 @@ function M.route_rework(ws_id, review_run_id, opts)
       rework_thread_id = decision.thread_id,
       rework_run_id = false,
       rework_finding_ids = finding_ids,
+      rework_target_origin = workspace.origin_of(ws),
     }
     local updated_run = rev_run
     if send_res.accepted == true then
@@ -569,6 +570,7 @@ function M.route_rework(ws_id, review_run_id, opts)
     return nil, adopt_err
   end
 
+  local exec_origin = workspace.origin_of(child_thread.ws_id)
   local now = os.time()
   for _, f in ipairs(findings) do
     local _, rec_err =
@@ -577,6 +579,7 @@ function M.route_rework(ws_id, review_run_id, opts)
         thread_id = child_thread.id,
         role = task_package.role or "worker",
         created_at = now,
+        execution_origin = exec_origin,
       })
     if rec_err then
       return nil, rec_err
@@ -589,6 +592,7 @@ function M.route_rework(ws_id, review_run_id, opts)
     rework_thread_id = child_thread.id,
     rework_run_id = run.run_id,
     rework_finding_ids = finding_ids,
+    rework_target_origin = exec_origin,
   }, ws.id)
   if not updated_run then
     return nil, upd_err

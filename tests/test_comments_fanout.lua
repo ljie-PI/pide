@@ -1162,6 +1162,107 @@ test(
   end
 )
 
+test(
+  "cross-workspace review_closure resolves by origin after reverse reopen and rejects id-only",
+  function()
+    helpers.with_workspace({
+      prefix = "fanout-origin-reverse",
+      open_default = false,
+      reply_rules = {
+        rules = {
+          {
+            contains = "ORIGIN_CLOSURE_VERIFY",
+            reply = "[C-1] Updated line 2 in worktree.",
+          },
+        },
+      },
+    }, function(ctx)
+      local pide = require("pide")
+      local repo_a, repo_b = helpers.make_twin_repos(ctx.run_dir, "repo")
+      local wt_base = ctx.run_dir .. "/worktrees"
+      vim.fn.mkdir(wt_base, "p")
+
+      local ws_a = assert(workspace.open_default(repo_a, { silent = true }))
+      local origin_a = assert(workspace.origin_of(ws_a))
+
+      local c1 = assert(comments.create_comment({
+        ws_id = ws_a.id,
+        file = "app.lua",
+        start_line = 2,
+        end_line = 2,
+        text = "ORIGIN_CLOSURE_VERIFY rename b",
+      }))
+
+      local res, err = comments.dispatch_subagent(ws_a.id, { c1.id }, {
+        mode = "combined",
+        worktree_base = wt_base,
+        silent = true,
+      })
+      assert(res ~= nil and err == nil, tostring(err))
+
+      wait_for(function()
+        return c1.confirmation == "pending" and #c1.messages == 2
+      end, 8000, "waiting for subagent reply")
+
+      local exec_ws = assert(workspace.get(res.run.execution_workspace_id))
+      local exec_origin = assert(workspace.origin_of(exec_ws))
+      local exec_root = exec_ws.root
+      assert(type(c1.review_closure) == "table")
+      assert(workspace.same_origin(c1.review_closure.execution_origin, exec_origin))
+      assert(workspace.same_origin(c1.source_origin, origin_a))
+
+      ws_a.store:close()
+      exec_ws.store:close()
+      helpers.reset_all_modules()
+      pide.setup({ agent = { command = ctx.cmd } })
+
+      -- Reopen A and B (exec worktree stays closed); B takes the second ws sequence slot.
+      local ws_a2 = assert(workspace.open_default(repo_a, { silent = true }))
+      local ws_b2 = assert(workspace.open_default(repo_b, { silent = true }))
+      assert(comments.restore_workspace(ws_a2))
+      assert(comments.restore_workspace(ws_b2))
+
+      local raw_b_before = vim.fn.filereadable(repo_b .. "/.pide/comments.json") == 1
+          and helpers.read_file(repo_b .. "/.pide/comments.json")
+        or nil
+
+      local unavail = assert(comments.get_review_closure(ws_a2.id, "C-1"))
+      assert(
+        unavail.primary_jump == "source_file",
+        "unopened execution origin must not match unrelated repo B"
+      )
+      assert(unavail.notice and unavail.notice.code == "execution_workspace_unavailable")
+
+      -- Opening the real execution worktree resolves it via execution_origin.
+      local ws_exec2 = assert(workspace.open_managed(exec_root, { silent = true }))
+      local avail = assert(comments.get_review_closure(ws_a2.id, "C-1"))
+      assert(avail.primary_jump == "execution_file")
+      assert(avail.jump_targets.execution_file.workspace_id == ws_exec2.id)
+      assert(
+        util.path_eq(
+          util.normalize_path(avail.jump_targets.execution_file.abs_path),
+          util.normalize_path(exec_root .. "/app.lua")
+        )
+      )
+
+      -- Legacy id-only/name-only closure (no execution_origin, no root) stays unverified.
+      local c_restored = assert(comments.get_by_origin(origin_a, "C-1"))
+      c_restored.review_closure.execution_origin = nil
+      c_restored.review_closure.execution_workspace_root = nil
+      c_restored.review_closure.execution_workspace_id = ws_b2.id
+      c_restored.review_closure.execution_origin_unverified = true
+      local unverified = assert(comments.get_review_closure(ws_a2.id, "C-1"))
+      assert(unverified.primary_jump == "source_file")
+      assert(unverified.notice and unverified.notice.code == "execution_workspace_unavailable")
+
+      local raw_b_after = vim.fn.filereadable(repo_b .. "/.pide/comments.json") == 1
+          and helpers.read_file(repo_b .. "/.pide/comments.json")
+        or nil
+      assert(raw_b_after == raw_b_before)
+    end)
+  end
+)
+
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)
   if not ok then

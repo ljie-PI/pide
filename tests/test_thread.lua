@@ -3076,6 +3076,110 @@ test(
   end
 )
 
+test(
+  "user queue IDs stay collision-free across two restarts alternating steer and follow-up",
+  function()
+    helpers.with_workspace({ prefix = "th-queue-restarts" }, function(ctx)
+      local pide = require("pide")
+      local thread = require("pide.thread")
+      local workspace = require("pide.workspace")
+
+      local function restart()
+        local cur = workspace.current()
+        if cur and cur.store then
+          cur.store:close()
+        end
+        helpers.reset_all_modules()
+        pide.setup({ agent = { command = ctx.cmd } })
+        local ws_next = assert(workspace.open_default(ctx.repo, { silent = true }))
+        local restored = assert(thread.restore_workspace(ws_next))
+        assert(#restored == 1)
+        return ws_next, restored[1]
+      end
+
+      -- Session 1: enqueue steer (q1), follow_up (q2), and system (s1).
+      local th1 = assert(thread.create({ ws_id = ctx.ws.id, title = "AltRestarts" }))
+      assert(thread.send(th1.id, "HOLD:r0"))
+      local q1 =
+        assert(thread.send(th1.id, { text = "s1-steer", refs = { "r1" } }, { steer = true }))
+      local q2 = assert(thread.send(th1.id, { text = "s1-follow", refs = { "r2" } }))
+      local sys1 = assert(thread.enqueue_system(th1.id, {
+        kind = "notice",
+        text = "sys-1",
+        source = { domain = "thread", thread_id = th1.id },
+        dedupe_key = "sys-restart-1",
+      }))
+      assert(q1.item.id == "q1" and q2.item.id == "q2" and sys1.id == "s1")
+
+      -- Restart 1: q1/q2 become historical and cannot be withdrawn; new follow_up/steer get q3/q4.
+      local _, th2 = restart()
+      assert(#th2.queue.steering == 1 and th2.queue.steering[1].historical == true)
+      assert(#th2.queue.follow_up == 1 and th2.queue.follow_up[1].historical == true)
+
+      local raw_after_r1 = helpers.read_file(ctx.repo .. "/.pide/threads.json")
+      local hw1, he1 = thread.withdraw_queue_item(th2.id, "steering", "q1")
+      local hw2, he2 = thread.withdraw_queue_item(th2.id, "follow_up", "q2")
+      assert(hw1 == nil and type(he1) == "string")
+      assert(hw2 == nil and type(he2) == "string")
+      assert(helpers.read_file(ctx.repo .. "/.pide/threads.json") == raw_after_r1)
+
+      assert(thread.send(th2.id, "HOLD:r1"))
+      local q3 = assert(thread.send(th2.id, { text = "s2-follow", refs = { "r3" } }))
+      local q4 =
+        assert(thread.send(th2.id, { text = "s2-steer", refs = { "r4" } }, { steer = true }))
+      local sys2 = assert(thread.enqueue_system(th2.id, {
+        kind = "notice",
+        text = "sys-2",
+        source = { domain = "thread", thread_id = th2.id },
+        dedupe_key = "sys-restart-2",
+      }))
+      assert(q3.item.id == "q3" and q4.item.id == "q4" and sys2.id == "s2")
+
+      local w3 = assert(thread.withdraw_queue_item(th2.id, "follow_up", q3.item.id))
+      assert(w3.count == 1)
+      assert(#th2.queue.follow_up == 1 and th2.queue.follow_up[1].id == "q2")
+      assert(th2.queue.follow_up[1].text == "s1-follow" and th2.queue.follow_up[1].refs[1] == "r2")
+      assert(
+        #th2.queue.steering == 2
+          and th2.queue.steering[1].id == "q1"
+          and th2.queue.steering[2].id == "q4"
+      )
+      assert(th2.composer_draft:find("s2-follow", 1, true) ~= nil)
+      assert(#th2.queue.system == 2)
+
+      -- Restart 2: q1, q2, q4 are all historical; new steer/follow_up get q5/q6.
+      local _, th3 = restart()
+      assert(
+        #th3.queue.steering == 2
+          and th3.queue.steering[1].historical
+          and th3.queue.steering[2].historical
+      )
+      assert(#th3.queue.follow_up == 1 and th3.queue.follow_up[1].historical)
+
+      assert(thread.send(th3.id, "HOLD:r2"))
+      local q5 =
+        assert(thread.send(th3.id, { text = "s3-steer", refs = { "r5" } }, { steer = true }))
+      local q6 = assert(thread.send(th3.id, { text = "s3-follow", refs = { "r6" } }))
+      assert(q5.item.id == "q5" and q6.item.id == "q6")
+
+      local w5 = assert(thread.withdraw_queue_item(th3.id, "steering", q5.item.id))
+      assert(w5.count == 1)
+      assert(
+        #th3.queue.steering == 2
+          and th3.queue.steering[1].id == "q1"
+          and th3.queue.steering[2].id == "q4"
+      )
+      assert(
+        #th3.queue.follow_up == 2
+          and th3.queue.follow_up[1].id == "q2"
+          and th3.queue.follow_up[2].id == "q6"
+      )
+      assert(th3.queue.steering[1].text == "s1-steer" and th3.queue.steering[2].text == "s2-steer")
+      assert(thread.stop(th3.id))
+    end)
+  end
+)
+
 test("thread disposition=queued settles via agent_settled and returns queued status", function()
   helpers.with_workspace({
     prefix = "th-queued-disp",
@@ -3315,6 +3419,309 @@ test("expired concurrent UI request rejects late replies without affecting peers
     assert(#ui_frames == 1, "expected exactly 1 extension_ui_response frame, got " .. #ui_frames)
     assert(ui_frames[1].id == "ui-keep-b" and ui_frames[1].confirmed == true)
     unsub()
+  end)
+end)
+
+test(
+  "duplicate queue item IDs refuse ID-based withdraw without mutating queue or comments",
+  function()
+    helpers.with_workspace({ prefix = "th-dup-qid" }, function(ctx)
+      local comments = require("pide.comments")
+      local thread = require("pide.thread")
+
+      local c1 = assert(comments.create_comment({
+        ws_id = ctx.ws.id,
+        file = "app.lua",
+        start_line = 1,
+        end_line = 1,
+        text = "Comment linked to duplicate queue id",
+      }))
+      assert(comments.mark_sent(c1.id, { ws_id = ctx.ws.id }, ctx.ws.id))
+
+      local th = assert(thread.create({ ws_id = ctx.ws.id, title = "DupQID" }))
+      th.composer_draft = "keep-draft"
+      th.queue.follow_up = {
+        {
+          id = "q1",
+          lane = "follow_up",
+          text = "first-q1",
+          comment_ids = { c1.id },
+          comment_dispatches = {
+            { id = c1.id, ws_id = ctx.ws.id, mode = "initial", prev_text = "Comment linked" },
+          },
+        },
+        {
+          id = "q1",
+          lane = "follow_up",
+          text = "second-q1",
+          comment_ids = { c1.id },
+          comment_dispatches = {
+            { id = c1.id, ws_id = ctx.ws.id, mode = "initial", prev_text = "Comment linked" },
+          },
+        },
+      }
+
+      local raw_comments = helpers.read_file(ctx.repo .. "/.pide/comments.json")
+      local raw_threads = helpers.read_file(ctx.repo .. "/.pide/threads.json")
+
+      local w_res, w_err = thread.withdraw_queue_item(th.id, "follow_up", "q1")
+      assert(w_res == nil and type(w_err) == "string" and w_err:find("duplicate", 1, true) ~= nil)
+      assert(#th.queue.follow_up == 2)
+      assert(th.composer_draft == "keep-draft")
+      assert(c1.persisted == "sent")
+      assert(helpers.read_file(ctx.repo .. "/.pide/comments.json") == raw_comments)
+      assert(helpers.read_file(ctx.repo .. "/.pide/threads.json") == raw_threads)
+
+      -- Cross-lane duplicate ID must also be refused without mutating either lane.
+      th.queue.steering = { { id = "q9", lane = "steering", text = "steer-q9", historical = true } }
+      th.queue.follow_up = { { id = "q9", lane = "follow_up", text = "follow-q9" } }
+      local cw_res, cw_err = thread.withdraw_queue_item(th.id, "follow_up", "q9")
+      assert(
+        cw_res == nil and type(cw_err) == "string" and cw_err:find("duplicate", 1, true) ~= nil
+      )
+      assert(#th.queue.steering == 1 and #th.queue.follow_up == 1)
+      assert(helpers.read_file(ctx.repo .. "/.pide/comments.json") == raw_comments)
+      assert(helpers.read_file(ctx.repo .. "/.pide/threads.json") == raw_threads)
+    end)
+  end
+)
+
+test("legacy threads.json normalizes nested refs without rewriting on open", function()
+  helpers.with_workspace({ prefix = "th-legacy-refs" }, function(ctx)
+    local pide = require("pide")
+    local thread = require("pide.thread")
+    local workspace = require("pide.workspace")
+
+    local legacy_payload = {
+      threads = {
+        {
+          id = "t-legacy-same",
+          ws_id = "ws-default-old-1",
+          title = "Legacy Same",
+          status = "idle",
+          target_workspace_id = "ws-default-old-1",
+          messages = {},
+          queue = {
+            steering = {},
+            follow_up = {
+              {
+                id = "q1",
+                lane = "follow_up",
+                text = "legacy queued batch",
+                comment_ids = { "C-1", "C-2" },
+                comment_dispatches = {
+                  {
+                    id = "C-1",
+                    ws_id = "ws-default-old-1",
+                    mode = "initial",
+                    prev_text = "same",
+                  },
+                  {
+                    id = "C-2",
+                    ws_id = "ws-default-old-2",
+                    mode = "initial",
+                    prev_text = "cross",
+                  },
+                },
+              },
+            },
+            system = {},
+          },
+        },
+        {
+          id = "t-legacy-cross",
+          ws_id = "ws-default-old-1",
+          title = "Legacy Cross Target",
+          status = "idle",
+          target_workspace_id = "ws-default-old-2",
+          messages = {},
+        },
+      },
+    }
+    assert(ctx.ws.store:write_json("threads.json", legacy_payload))
+    local raw_legacy = helpers.read_file(ctx.repo .. "/.pide/threads.json")
+
+    ctx.ws.store:close()
+    helpers.reset_all_modules()
+    pide.setup({ agent = { command = ctx.cmd } })
+
+    local ws2 = assert(workspace.open_default(ctx.repo, { silent = true }))
+    local restored, rerr = thread.restore_workspace(ws2)
+    assert(rerr == nil and #restored == 2)
+    assert(
+      helpers.read_file(ctx.repo .. "/.pide/threads.json") == raw_legacy,
+      "restore_workspace must not rewrite legacy threads.json on open"
+    )
+
+    local t_same = assert(thread.get("t-legacy-same"))
+    local t_cross = assert(thread.get("t-legacy-cross"))
+    assert(t_same.target_workspace_id == ws2.id)
+    assert(workspace.same_origin(t_same.target_workspace_origin, ws2))
+    assert(t_cross.target_workspace_id == nil and t_cross.target_workspace_unverified == true)
+
+    local q1 = t_same.queue.follow_up[1]
+    assert(q1.historical == true)
+    local d_same = q1.comment_dispatches[1]
+    local d_cross = q1.comment_dispatches[2]
+    assert(workspace.same_origin(d_same.source_origin, ws2) and d_same.ws_id == ws2.id)
+    assert(d_same.origin_unverified == nil)
+    assert(d_cross.source_origin == nil and d_cross.ws_id == nil)
+    assert(d_cross.origin_unverified == true and d_cross.legacy_ws_id == "ws-default-old-2")
+
+    -- Closing without any live mutation must still preserve the legacy file byte-for-byte.
+    ws2.store:close()
+    assert(helpers.read_file(ctx.repo .. "/.pide/threads.json") == raw_legacy)
+  end)
+end)
+
+test("unknown future threads.json version fails closed without overwriting", function()
+  helpers.with_workspace({ prefix = "th-future-ver" }, function(ctx)
+    local pide = require("pide")
+    local thread = require("pide.thread")
+    local workspace = require("pide.workspace")
+
+    ctx.ws.store:close()
+    helpers.reset_all_modules()
+    pide.setup({ agent = { command = ctx.cmd } })
+
+    local future_raw = vim.json.encode({ version = 2, threads = {} }) .. "\n"
+    vim.fn.writefile({ vim.trim(future_raw) }, ctx.repo .. "/.pide/threads.json")
+    local saved_future = helpers.read_file(ctx.repo .. "/.pide/threads.json")
+    local ws2 = assert(workspace.open_default(ctx.repo, { silent = true }))
+    local bad_res, bad_err = thread.restore_workspace(ws2)
+    assert(#bad_res == 0 and type(bad_err) == "string")
+    local created, c_err = thread.create({ ws_id = ws2.id, title = "Blocked" })
+    assert(created == nil and type(c_err) == "string")
+    assert(helpers.read_file(ctx.repo .. "/.pide/threads.json") == saved_future)
+  end)
+end)
+
+test(
+  "moved directory restore keeps thread origin unverified and refuses legacy rebinding",
+  function()
+    helpers.with_workspace({ prefix = "th-moved-dir" }, function(ctx)
+      local pide = require("pide")
+      local thread = require("pide.thread")
+      local workspace = require("pide.workspace")
+
+      local old_ws_id = ctx.ws.id
+      local old_origin = assert(workspace.origin_of(ctx.ws))
+      local opaque_closure = {
+        execution_workspace_id = "ws-opaque-9",
+        execution_file = "app.lua",
+        execution_range = { start_line = 1, end_line = 1 },
+        cross_workspace = true,
+      }
+      assert(ctx.ws.store:write_json("threads.json", {
+        threads = {
+          {
+            id = "t-moved-1",
+            ws_id = old_ws_id,
+            project_id = old_origin.project_id,
+            workspace_origin = old_origin,
+            title = "Moved Thread",
+            status = "idle",
+            target_workspace_id = old_ws_id,
+            messages = {},
+            queue = {
+              steering = {},
+              follow_up = {
+                {
+                  id = "q1",
+                  lane = "follow_up",
+                  text = "moved queued batch",
+                  comment_ids = { "C-1" },
+                  comment_dispatches = {
+                    {
+                      id = "C-1",
+                      ws_id = old_ws_id,
+                      mode = "initial",
+                      prev_text = "moved",
+                      prev_review_closure = opaque_closure,
+                    },
+                  },
+                },
+              },
+              system = {},
+            },
+          },
+        },
+      }))
+
+      ctx.ws.store:close()
+      helpers.reset_all_modules()
+      vim.cmd("silent! cd " .. vim.fn.fnameescape(ctx.run_dir))
+      vim.cmd("silent! tcd " .. vim.fn.fnameescape(ctx.run_dir))
+      local moved_repo = ctx.run_dir .. "/repo-moved"
+      assert(os.rename(ctx.repo, moved_repo))
+
+      pide.setup({ agent = { command = ctx.cmd } })
+
+      local ws2 = assert(workspace.open_default(moved_repo, { silent = true }))
+      local restored, rerr = thread.restore_workspace(ws2)
+      assert(rerr == nil and #restored == 1)
+
+      local th = assert(thread.get("t-moved-1"))
+      assert(th.workspace_origin_unverified == true)
+      assert(workspace.same_origin(th.workspace_origin, old_origin))
+      assert(th.target_workspace_id == nil and th.target_workspace_origin == nil)
+      assert(th.target_workspace_unverified == true and th.legacy_target_workspace_id == old_ws_id)
+
+      local d = assert(th.queue.follow_up[1].comment_dispatches[1])
+      assert(d.source_origin == nil and d.ws_id == nil)
+      assert(d.origin_unverified == true and d.legacy_ws_id == old_ws_id)
+      assert(vim.deep_equal(d.prev_review_closure, opaque_closure))
+    end)
+  end
+)
+
+test("withdraw_head_queue_item and user_queue_count skip historical queue items", function()
+  helpers.with_workspace({ prefix = "th-head-hist" }, function(ctx)
+    local pide = require("pide")
+    local thread = require("pide.thread")
+    local workspace = require("pide.workspace")
+
+    local th = assert(thread.create({ ws_id = ctx.ws.id, title = "HistHead" }))
+    assert(thread.send(th.id, "HOLD:hist-seed"))
+    assert(thread.send(th.id, "hist-steer", { steer = true }))
+    assert(thread.send(th.id, "hist-follow"))
+    assert(thread.user_queue_count(th.id) == 2)
+
+    ctx.ws.store:close()
+    helpers.reset_all_modules()
+    pide.setup({ agent = { command = ctx.cmd } })
+
+    local ws2 = assert(workspace.open_default(ctx.repo, { silent = true }))
+    local restored = assert(thread.restore_workspace(ws2))
+    local th2 = assert(restored[1])
+    assert(#th2.queue.steering == 1 and th2.queue.steering[1].historical == true)
+    assert(#th2.queue.follow_up == 1 and th2.queue.follow_up[1].historical == true)
+
+    assert(thread.user_queue_count(th2.id) == 0)
+    local empty_w, empty_err = thread.withdraw_head_queue_item(th2.id)
+    assert(empty_w == nil and empty_err == "queue empty")
+
+    assert(thread.send(th2.id, "HOLD:hist-live"))
+    assert(thread.send(th2.id, "live-follow"))
+    assert(thread.user_queue_count(th2.id) == 1)
+    assert(thread.send(th2.id, "live-steer", { steer = true }))
+    assert(thread.user_queue_count(th2.id) == 2)
+
+    local w1, w1_err = thread.withdraw_head_queue_item(th2.id)
+    assert(w1 ~= nil and w1.count == 1, tostring(w1_err))
+    assert(th2.composer_draft == "live-steer")
+    assert(thread.user_queue_count(th2.id) == 1)
+
+    local w2, w2_err = thread.withdraw_head_queue_item(th2.id)
+    assert(w2 ~= nil and w2.count == 1, tostring(w2_err))
+    assert(th2.composer_draft == "live-steer\nlive-follow")
+    assert(thread.user_queue_count(th2.id) == 0)
+
+    local w3, w3_err = thread.withdraw_head_queue_item(th2.id)
+    assert(w3 == nil and w3_err == "queue empty")
+    assert(#th2.queue.steering == 1 and th2.queue.steering[1].historical == true)
+    assert(#th2.queue.follow_up == 1 and th2.queue.follow_up[1].historical == true)
+    assert(thread.stop(th2.id))
   end)
 end)
 

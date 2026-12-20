@@ -284,6 +284,7 @@ function M.build_finding_subagent_opts(ws_id, review_run_id, finding_id, opts)
               or (spawned_run and util.non_empty(spawned_run.role))
               or "worker",
             created_at = os.time(),
+            execution_origin = workspace.origin_of(spawned_thread and spawned_thread.ws_id or nil),
           })
         if type(result) == "table" then
           result.finding = updated
