@@ -5,13 +5,14 @@ local helpers = dofile(tests_dir .. "/helpers.lua")
 
 local uv = vim.uv
 
-local function with_mock_client(prefix, fn)
+local function with_mock_client(prefix_or_opts, fn)
   local agent = require("pide.transport_pi")
-  helpers.with_workspace({
-    prefix = prefix or "agent",
-    create_repo = false,
-    setup = false,
-  }, function(ctx)
+  local ws_opts = type(prefix_or_opts) == "table" and vim.deepcopy(prefix_or_opts)
+    or { prefix = prefix_or_opts or "agent" }
+  ws_opts.prefix = ws_opts.prefix or "agent"
+  ws_opts.create_repo = false
+  ws_opts.setup = false
+  helpers.with_workspace(ws_opts, function(ctx)
     local client, spawn_err = agent.spawn({
       command = ctx.cmd,
       cwd = ctx.run_dir,
@@ -816,6 +817,171 @@ test("agent prompt, steer, and follow_up send images[] and store image blocks", 
     local after = assert(client:call_sync("get_entries", 3000, nil))
     local last_user = after.entries[#after.entries - 1].message.content
     assert(#last_user == 1 and last_user[1].type == "text")
+  end)
+end)
+
+test("mock_pi injects command faults with interleaved events and records trace log", function()
+  with_mock_client({
+    prefix = "agent-faults",
+    trace_log = true,
+    reply_rules = {
+      command_faults = {
+        clear_queue = {
+          {
+            action = "reject",
+            error = "queue locked",
+            delay_ms = 20,
+            before_events = {
+              {
+                type = "extension_ui_request",
+                id = "ui-w1",
+                method = "setWidget",
+                widgetKey = "fault-test",
+                widgetLines = { "pending clear" },
+              },
+            },
+          },
+          {
+            action = "drop_response",
+            after_events = {
+              {
+                type = "extension_ui_request",
+                id = "ui-n1",
+                method = "notify",
+                message = "dropped receipt",
+                notifyType = "warning",
+              },
+            },
+          },
+          { action = "accept" },
+        },
+      },
+    },
+  }, function(client, _, ctx)
+    local seen_events = {}
+    client:subscribe(function(ev)
+      table.insert(seen_events, ev)
+    end)
+
+    assert(client:call_sync("prompt", 3000, "HOLD:fault"))
+    assert(client:call_sync("follow_up", 3000, "queued-a"))
+    assert(client:call_sync("follow_up", 3000, "queued-b"))
+
+    local rej_res, rej_err = client:call_sync("clear_queue", 3000)
+    assert(rej_res == nil and rej_err == "queue locked")
+    local st_after_rej = assert(client:call_sync("get_state", 3000))
+    assert(st_after_rej.pendingMessageCount == 2, "rejected clear_queue must leave queue intact")
+
+    local drop_res, drop_err = client:call_sync("clear_queue", 200)
+    assert(drop_res == nil and drop_err == "rpc timeout")
+    local st_after_drop = assert(client:call_sync("get_state", 3000))
+    assert(
+      st_after_drop.pendingMessageCount == 0,
+      "drop_response must execute command before dropping receipt"
+    )
+
+    local acc_res = assert(client:call_sync("clear_queue", 3000))
+    assert(#acc_res.steering == 0 and #acc_res.followUp == 0)
+    assert(client:call_sync("abort", 3000))
+
+    local has_widget, has_notify = false, false
+    for _, ev in ipairs(seen_events) do
+      if ev.type == "extension_ui_request" and ev.method == "setWidget" then
+        has_widget = true
+      elseif ev.type == "extension_ui_request" and ev.method == "notify" then
+        has_notify = true
+      end
+    end
+    assert(has_widget and has_notify)
+
+    local trace = helpers.read_jsonl(ctx.trace_log)
+    local has_spawn, has_dropped, clear_cmds = false, false, 0
+    for _, rec in ipairs(trace) do
+      if rec.kind == "spawn" then
+        has_spawn = true
+      elseif rec.kind == "response_dropped" and rec.command == "clear_queue" then
+        has_dropped = true
+      elseif rec.kind == "command" and rec.type == "clear_queue" then
+        clear_cmds = clear_cmds + 1
+      end
+    end
+    assert(has_spawn and has_dropped and clear_cmds == 3)
+  end)
+end)
+
+test("mock_pi emits Pi 1.10 queue_update and agent_settled events when enabled", function()
+  with_mock_client({
+    prefix = "agent-pi110-events",
+    reply_rules = {
+      emit_queue_update = true,
+      emit_agent_settled = true,
+    },
+  }, function(client)
+    local seen_events = {}
+    client:subscribe(function(ev)
+      table.insert(seen_events, ev)
+    end)
+
+    assert(client:call_sync("prompt", 3000, "HOLD:events"))
+    assert(client:call_sync("follow_up", 3000, "queued-a"))
+    assert(client:call_sync("abort", 3000))
+
+    helpers.wait_for(function()
+      for _, ev in ipairs(seen_events) do
+        if ev.type == "agent_settled" and ev.aborted == true then
+          return true
+        end
+      end
+      return false
+    end, 3000, "expected agent_settled event after abort")
+
+    local has_queue_update = false
+    for _, ev in ipairs(seen_events) do
+      if ev.type == "queue_update" and ev.followUp and ev.followUp[1] == "queued-a" then
+        has_queue_update = true
+      end
+    end
+    assert(has_queue_update)
+  end)
+end)
+
+test("agent fork branches from a user message into a new session file", function()
+  with_mock_client("agent-fork", function(client)
+    local done = false
+    client:subscribe(function(ev)
+      if ev.type == "agent_end" then
+        done = true
+      end
+    end)
+
+    assert(client:call_sync("prompt", 3000, "first question"))
+    assert(vim.wait(3000, function()
+      return done
+    end))
+    done = false
+    assert(client:call_sync("prompt", 3000, "second question"))
+    assert(vim.wait(3000, function()
+      return done
+    end))
+
+    local before_state = assert(client:call_sync("get_state", 3000))
+    local before_entries = assert(client:call_sync("get_entries", 3000, nil))
+    assert(#before_entries.entries == 4)
+    local second_user_id = before_entries.entries[3].id
+
+    local bad_res, bad_err = client:call_sync("fork", 3000, before_entries.entries[2].id)
+    assert(bad_res == nil and type(bad_err) == "string")
+
+    local forked = assert(client:call_sync("fork", 3000, second_user_id))
+    assert(forked.fork.text == "second question" and forked.fork.cancelled == false)
+    assert(forked.state.sessionId ~= before_state.sessionId)
+    assert(forked.state.sessionFile ~= before_state.sessionFile)
+
+    local after_entries = assert(client:call_sync("get_entries", 3000, nil))
+    assert(#after_entries.entries == 2)
+    assert(after_entries.leafId == before_entries.entries[2].id)
+    local header = vim.json.decode(vim.fn.readfile(forked.state.sessionFile)[1])
+    assert(header.parentSession == before_state.sessionFile)
   end)
 end)
 

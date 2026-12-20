@@ -154,17 +154,45 @@ function M.make_git_repo(parent_or_dir, name_or_opts, maybe_opts)
   return uv.fs_realpath(dir) or dir
 end
 
+--- Create two independent git repositories that share the same leaf directory name.
+---@param parent_dir string
+---@param name? string
+---@param opts? PideTestGitRepoOpts
+---@return string repo_a
+---@return string repo_b
+function M.make_twin_repos(parent_dir, name, opts)
+  local leaf = name or "repo"
+  local left = M.make_git_repo(parent_dir .. "/left", leaf, opts)
+  local right = M.make_git_repo(parent_dir .. "/right", leaf, opts)
+  return left, right
+end
+
+--- Create a linked git worktree attached to `repo`.
+---@param repo string
+---@param wt_dir string
+---@param branch string
+---@return string
+function M.make_linked_worktree(repo, wt_dir, branch)
+  assert(
+    vim.fn.mkdir(vim.fn.fnamemodify(wt_dir, ":h"), "p") == 1,
+    "failed to create parent dir for worktree: " .. wt_dir
+  )
+  M.git(repo, "worktree", "add", "-b", branch, wt_dir)
+  return uv.fs_realpath(wt_dir) or wt_dir
+end
+
+---@class PideTestChildHandle
+---@field proc vim.SystemObj
+---@field script_dir string
+
+--- Start a headless child Neovim running `code` without blocking.
 ---@param code string
----@param timeout_ms? integer
----@return vim.SystemCompleted
-function M.run_child_nvim(code, timeout_ms)
+---@return PideTestChildHandle
+function M.start_child_nvim(code)
   local script_dir = M.make_temp_dir("child-nvim")
   local script_path = script_dir .. "/script.lua"
-  local res = nil
-
-  local ok, err = pcall(function()
-    local wrapped = string.format(
-      [[
+  local wrapped = string.format(
+    [[
 local ok_run, run_err = pcall(function()
 %s
 end)
@@ -174,22 +202,32 @@ if not ok_run then
 end
 vim.cmd("qall!")
 ]],
-      code
-    )
-    assert(
-      vim.fn.writefile(vim.split(wrapped, "\n", { plain = true }), script_path) == 0,
-      "failed to write child nvim script: " .. script_path
-    )
-    res = vim
-      .system({
-        "nvim",
-        "--headless",
-        "-u",
-        M.REPO_ROOT .. "/tests/minimal_init.lua",
-        "-l",
-        script_path,
-      }, { cwd = M.REPO_ROOT, text = true })
-      :wait(timeout_ms or 15000)
+    code
+  )
+  local ok_write = vim.fn.writefile(vim.split(wrapped, "\n", { plain = true }), script_path) == 0
+  if not ok_write then
+    M.rm_rf(script_dir)
+    error("failed to write child nvim script: " .. script_path, 0)
+  end
+  local proc = vim.system({
+    "nvim",
+    "--headless",
+    "-u",
+    M.REPO_ROOT .. "/tests/minimal_init.lua",
+    "-l",
+    script_path,
+  }, { cwd = M.REPO_ROOT, text = true })
+  return { proc = proc, script_dir = script_dir }
+end
+
+--- Wait for a started child Neovim handle and clean up its temporary script directory.
+---@param handle PideTestChildHandle
+---@param timeout_ms? integer
+---@return vim.SystemCompleted
+function M.wait_child_nvim(handle, timeout_ms)
+  local res = nil
+  local ok, err = pcall(function()
+    res = handle.proc:wait(timeout_ms or 15000)
     assert(
       res.code == 0,
       string.format(
@@ -200,16 +238,22 @@ vim.cmd("qall!")
       )
     )
   end)
-
   M.finalize(ok, err, {
     {
       label = "remove child nvim script",
       fn = function()
-        M.rm_rf(script_dir)
+        M.rm_rf(handle.script_dir)
       end,
     },
   })
   return res
+end
+
+---@param code string
+---@param timeout_ms? integer
+---@return vim.SystemCompleted
+function M.run_child_nvim(code, timeout_ms)
+  return M.wait_child_nvim(M.start_child_nvim(code), timeout_ms)
 end
 
 ---@param path string
@@ -219,6 +263,189 @@ function M.read_file(path)
   local data = f:read("*a")
   f:close()
   return data
+end
+
+--- Parse a JSONL file (e.g. mock_pi --trace-log) into a list of decoded tables.
+---@param path string
+---@return table[]
+function M.read_jsonl(path)
+  if vim.fn.filereadable(path) ~= 1 then
+    return {}
+  end
+  local entries = {}
+  for _, line in ipairs(vim.fn.readfile(path)) do
+    local trimmed = vim.trim(line)
+    if trimmed ~= "" then
+      table.insert(entries, vim.json.decode(trimmed))
+    end
+  end
+  return entries
+end
+
+--- Capture .pide JSON files, git HEAD, working-tree status, and index entries for a repo.
+---@param repo string
+---@return table
+function M.snapshot_repo_state(repo)
+  local pide_dir = repo .. "/.pide"
+  local pide_json = {}
+  if vim.fn.isdirectory(pide_dir) == 1 then
+    local found = vim.fn.globpath(pide_dir, "**/*.json", false, true)
+    table.sort(found)
+    local norm_prefix = util.normalize_path(pide_dir) .. "/"
+    for _, full in ipairs(found) do
+      local norm_full = util.normalize_path(full)
+      local rel = vim.startswith(norm_full, norm_prefix) and norm_full:sub(#norm_prefix + 1)
+        or vim.fn.fnamemodify(full, ":t")
+      local raw = M.read_file(full)
+      local ok_dec, decoded = pcall(vim.json.decode, raw)
+      local entry = { raw = raw }
+      if ok_dec then
+        entry.decoded = decoded
+      else
+        entry.decode_err = tostring(decoded)
+      end
+      pide_json[rel] = entry
+    end
+  end
+  local status_out, status_err = util.run_git(repo, { "status", "--porcelain" })
+  assert(status_out ~= nil, "git status failed: " .. tostring(status_err))
+  return {
+    head = M.git(repo, "rev-parse", "HEAD"),
+    status = (status_out:gsub("[\r\n]+$", "")),
+    index = M.git(repo, "ls-files", "--stage"),
+    pide_json = pide_json,
+  }
+end
+
+---@class PideTestRecordingPrOpts
+---@field gh_handler? fun(args: string[], run_opts: table): table
+---@field push_handler? fun(args: string[], run_opts: table): table
+
+--- Create recording `gh` and `git push` runners that capture cwd, argv, HEAD SHA, and call counts.
+---@param opts? PideTestRecordingPrOpts
+---@return table
+function M.make_recording_pr_runners(opts)
+  opts = opts or {}
+  local records = {}
+  local counts = { gh = 0, push = 0, pr_create = 0 }
+  local seq = 0
+
+  local function resolve_commit(cwd, ref)
+    if type(cwd) ~= "string" or cwd == "" then
+      return nil
+    end
+    local target = (type(ref) == "string" and ref ~= "") and ref or "HEAD"
+    local out = util.run_git(cwd, { "rev-parse", "--verify", target .. "^{commit}" })
+    if not out and target ~= "HEAD" then
+      out = util.run_git(cwd, { "rev-parse", "HEAD" })
+    end
+    return out and vim.trim(out) or nil
+  end
+
+  local function extract_flag_value(args, flag)
+    for i = 1, #(args or {}) - 1 do
+      if args[i] == flag then
+        return args[i + 1]
+      end
+    end
+    return nil
+  end
+
+  local function extract_push_src_ref(args, run_opts)
+    local refspec = nil
+    local positional = {}
+    for i = 2, #(args or {}) do
+      local arg = args[i]
+      if type(arg) == "string" and not vim.startswith(arg, "-") then
+        table.insert(positional, arg)
+      end
+    end
+    if #positional >= 2 then
+      refspec = positional[2]
+    elseif type(run_opts.branch) == "string" and run_opts.branch ~= "" then
+      refspec = run_opts.branch
+    end
+    if type(refspec) == "string" and refspec ~= "" then
+      local colon = refspec:find(":", 1, true)
+      local src = colon and refspec:sub(1, colon - 1) or refspec
+      src = src:gsub("^%+", "")
+      if src ~= "" then
+        return src
+      end
+    end
+    return "HEAD"
+  end
+
+  local function gh_runner(args, run_opts)
+    run_opts = run_opts or {}
+    seq = seq + 1
+    counts.gh = counts.gh + 1
+    local head_ref = nil
+    if args[1] == "pr" and args[2] == "create" then
+      counts.pr_create = counts.pr_create + 1
+      head_ref = extract_flag_value(args, "--head")
+    end
+    table.insert(records, {
+      seq = seq,
+      kind = "gh",
+      cwd = run_opts.cwd,
+      argv = vim.list_slice(args),
+      head_sha = resolve_commit(run_opts.cwd, head_ref),
+    })
+    if opts.gh_handler then
+      return opts.gh_handler(args, run_opts)
+    end
+    if args[1] == "auth" and args[2] == "status" then
+      return { ok = true, code = 0, stdout = "Logged in to github.com", stderr = "" }
+    end
+    if args[1] == "repo" and args[2] == "view" then
+      return {
+        ok = true,
+        code = 0,
+        stdout = vim.json.encode({
+          nameWithOwner = "pide-test/demo",
+          defaultBranchRef = { name = "main" },
+          url = "https://github.com/pide-test/demo",
+        }),
+        stderr = "",
+      }
+    end
+    if args[1] == "pr" and args[2] == "create" then
+      return {
+        ok = true,
+        code = 0,
+        stdout = "https://github.com/pide-test/demo/pull/1\n",
+        stderr = "",
+      }
+    end
+    return { ok = false, code = 1, stdout = "", stderr = "unexpected gh call" }
+  end
+
+  local function push_runner(args, run_opts)
+    run_opts = run_opts or {}
+    seq = seq + 1
+    counts.push = counts.push + 1
+    table.insert(records, {
+      seq = seq,
+      kind = "push",
+      cwd = run_opts.cwd,
+      argv = vim.list_slice(args),
+      head_sha = resolve_commit(run_opts.cwd, extract_push_src_ref(args, run_opts)),
+      remote = run_opts.remote,
+      branch = run_opts.branch,
+    })
+    if opts.push_handler then
+      return opts.push_handler(args, run_opts)
+    end
+    return { ok = true, code = 0, stdout = "", stderr = "" }
+  end
+
+  return {
+    gh_runner = gh_runner,
+    push_runner = push_runner,
+    records = records,
+    counts = counts,
+  }
 end
 
 ---@param buf integer
@@ -282,6 +509,7 @@ end
 ---@field prefix? string
 ---@field repo_name? string
 ---@field reply_rules? table
+---@field trace_log? boolean|string
 ---@field open_default? boolean
 ---@field external_temp? boolean
 ---@field create_repo? boolean
@@ -295,6 +523,7 @@ end
 ---@field repo string|nil
 ---@field ws table|nil
 ---@field cmd string[]
+---@field trace_log string|nil
 ---@field on_cleanup fun(label: string|fun(), cleanup_fn?: fun())
 ---@field track_path fun(path: string): string
 
@@ -350,6 +579,13 @@ function M.with_workspace(opts, fn)
       table.insert(cmd, "--reply-rules")
       table.insert(cmd, rules_path)
     end
+    local trace_log = nil
+    if opts.trace_log then
+      trace_log = type(opts.trace_log) == "string" and opts.trace_log
+        or (run_dir .. "/.mock-pi-trace.jsonl")
+      table.insert(cmd, "--trace-log")
+      table.insert(cmd, trace_log)
+    end
 
     if opts.setup ~= false then
       vim.g.mapleader = opts.mapleader ~= nil and opts.mapleader or " "
@@ -376,6 +612,7 @@ function M.with_workspace(opts, fn)
       repo = repo,
       ws = ws,
       cmd = cmd,
+      trace_log = trace_log,
       on_cleanup = on_cleanup,
       track_path = track_path,
     })

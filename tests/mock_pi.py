@@ -31,6 +31,7 @@ def parse_args(argv):
         "provider": "mock-provider",
         "thinking": "high",
         "reply_rules": None,
+        "trace_log": None,
         "raw_argv": list(argv),
         "with_subagents_cmd": False,
         "with_subagents_tools": False,
@@ -46,6 +47,9 @@ def parse_args(argv):
             i += 2
         elif arg == "--reply-rules" and i + 1 < len(argv):
             opts["reply_rules"] = argv[i + 1]
+            i += 2
+        elif arg == "--trace-log" and i + 1 < len(argv):
+            opts["trace_log"] = argv[i + 1]
             i += 2
         elif arg == "--fork" and i + 1 < len(argv):
             opts["fork"] = argv[i + 1]
@@ -141,6 +145,10 @@ class MockPi:
                 }
             )
         self.reply_rules = opts["reply_rules"]
+        self.trace_log = opts["trace_log"]
+        self.trace_seq = 0
+        self.fault_counts = {}
+        self.dropped_req_ids = set()
 
         fork_arg = opts["fork"]
         session_arg = opts["session"]
@@ -186,6 +194,12 @@ class MockPi:
             }
             self.entries.append(sys_entry)
             self._persist_entry(sys_entry)
+        self._record_trace(
+            "spawn",
+            pid=os.getpid(),
+            cwd=os.getcwd(),
+            session_file=self.session_file,
+        )
 
     def _resolve_session_ref(self, session_ref):
         if not session_ref:
@@ -253,9 +267,27 @@ class MockPi:
     def _available_thinking_levels(self):
         return list(self.MODEL_THINKING_LEVELS.get(self.model_id, self.THINKING_LEVELS))
 
+    def _current_leaf_id(self):
+        for entry in reversed(self.entries):
+            eid = entry.get("id")
+            if eid is not None and entry.get("type") != "label":
+                return eid
+        return None
+
+    def _rotate_session(self, entries):
+        old_session_file = self.session_file
+        self.session_id = str(uuid.uuid4())
+        self.session_file = os.path.join(
+            self.session_dir, f"mock_{self.session_id}.jsonl"
+        )
+        self.entries = list(entries)
+        self._write_header(parent_session=old_session_file)
+        for entry in self.entries:
+            self._persist_entry(entry)
+
     def _append_entry(self, role, text, persist=True, images=None, usage=None):
         self.entry_seq += 1
-        parent_id = self.entries[-1]["id"] if self.entries else None
+        parent_id = self._current_leaf_id()
         eid = f"e{self.entry_seq}"
         content = [{"type": "text", "text": text}]
         if images:
@@ -290,7 +322,7 @@ class MockPi:
     def _build_tree(self):
         with self.lock:
             entries = list(self.entries)
-        leaf_id = entries[-1]["id"] if entries else None
+            leaf_id = self._current_leaf_id()
         nodes_by_id = {}
         labels = {}
         for entry in entries:
@@ -460,6 +492,77 @@ class MockPi:
             sys.stdout.write(raw)
             sys.stdout.flush()
 
+    def _record_trace(self, kind, **fields):
+        if not self.trace_log:
+            return
+        with self.write_lock:
+            self.trace_seq += 1
+            record = {"seq": self.trace_seq, "pid": os.getpid(), "kind": kind}
+            for key, value in fields.items():
+                if value is not None:
+                    record[key] = value
+            os.makedirs(os.path.dirname(os.path.abspath(self.trace_log)), exist_ok=True)
+            with open(self.trace_log, "a", encoding="utf-8") as f:
+                f.write(json.dumps(record) + "\n")
+
+    def _emit_events(self, events):
+        if not isinstance(events, list):
+            return
+        for item in events:
+            if not isinstance(item, dict):
+                continue
+            delay_ms = item.get("delay_ms")
+            if delay_ms:
+                time.sleep(delay_ms / 1000.0)
+            payload = {k: v for k, v in item.items() if k != "delay_ms"}
+            if payload:
+                self.emit(payload)
+
+    def _next_command_fault(self, cmd):
+        spec = self._load_reply_rules_spec()
+        if not isinstance(spec, dict):
+            return None
+        faults = spec.get("command_faults")
+        if not isinstance(faults, dict) or cmd not in faults:
+            return None
+        entry = faults[cmd]
+        if isinstance(entry, dict):
+            return entry
+        if isinstance(entry, list):
+            idx = self.fault_counts.get(cmd, 0)
+            self.fault_counts[cmd] = idx + 1
+            if idx < len(entry) and isinstance(entry[idx], dict):
+                return entry[idx]
+        return None
+
+    def _emit_queue_update_if_enabled(self):
+        spec = self._load_reply_rules_spec()
+        if not (isinstance(spec, dict) and spec.get("emit_queue_update")):
+            return
+        with self.lock:
+            steering = [item["message"] for item in self.queue_steering]
+            follow_up = [item["message"] for item in self.queue_follow_up]
+        self.emit({"type": "queue_update", "steering": steering, "followUp": follow_up})
+
+    def _emit_agent_settled_if_enabled(self, aborted):
+        spec = self._load_reply_rules_spec()
+        if isinstance(spec, dict) and spec.get("emit_agent_settled"):
+            self.emit({"type": "agent_settled", "aborted": bool(aborted)})
+
+    @staticmethod
+    def _extract_message_text(entry):
+        content = (entry.get("message") or {}).get("content")
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            parts = [
+                block.get("text", "")
+                for block in content
+                if isinstance(block, dict) and block.get("type") == "text"
+            ]
+            return "".join(parts)
+        return ""
+
     def state_data(self):
         model_input = ["text"] if "text-only" in self.model_id else ["text", "image"]
         data = {
@@ -482,6 +585,9 @@ class MockPi:
         return data
 
     def respond(self, req_id, cmd, success=True, data=None, error=None):
+        if req_id is not None and req_id in self.dropped_req_ids:
+            self._record_trace("response_dropped", id=req_id, command=cmd, success=success)
+            return
         payload = {
             "id": req_id,
             "type": "response",
@@ -536,6 +642,7 @@ class MockPi:
     def _emit_scripted_step(self, step, emit_turn_start=False):
         if emit_turn_start:
             self.emit({"type": "turn_start"})
+        self._emit_events(step.get("before_events"))
         delay_ms = step.get("delay_ms")
         if delay_ms:
             self.abort_event.wait(delay_ms / 1000.0)
@@ -587,6 +694,7 @@ class MockPi:
             }
         )
         self.emit({"type": "turn_end"})
+        self._emit_events(step.get("after_events"))
         return True
 
     def _finish_aborted(self):
@@ -594,6 +702,7 @@ class MockPi:
             self.is_streaming = False
         self.emit({"type": "aborted"})
         self.emit({"type": "agent_end"})
+        self._emit_agent_settled_if_enabled(True)
 
     def _finish_or_drain_queue(self):
         next_item = None
@@ -605,9 +714,11 @@ class MockPi:
             else:
                 self.is_streaming = False
         if next_item is not None and not self.abort_event.is_set():
+            self._emit_queue_update_if_enabled()
             self._run_turn(next_item["message"], next_item.get("images"))
         else:
             self.emit({"type": "agent_end"})
+            self._emit_agent_settled_if_enabled(self.abort_event.is_set())
 
     @staticmethod
     def _strip_system_envelope(message):
@@ -661,6 +772,7 @@ class MockPi:
         return f"{prefix}:unknown"
 
     def _run_turn(self, message, images=None):
+        self._record_trace("turn", message=message)
         directive = self._directive_text(message)
         turn_usage = None
         with self.lock:
@@ -738,12 +850,14 @@ class MockPi:
             )
             self.emit({"type": "turn_end"})
             self.emit({"type": "agent_end"})
+            self._emit_agent_settled_if_enabled(True)
             return
 
         if directive.startswith("ABORT_END:"):
             with self.lock:
                 self.is_streaming = False
             self.emit({"type": "agent_end", "aborted": True})
+            self._emit_agent_settled_if_enabled(True)
             return
 
         if directive.startswith("RPC_ERROR:"):
@@ -752,6 +866,7 @@ class MockPi:
                 self.is_streaming = False
             self.emit({"type": "error", "error": err_msg})
             self.emit({"type": "agent_end"})
+            self._emit_agent_settled_if_enabled(False)
             return
 
         if directive.startswith("ERROR:"):
@@ -771,6 +886,7 @@ class MockPi:
             )
             self.emit({"type": "turn_end"})
             self.emit({"type": "agent_end"})
+            self._emit_agent_settled_if_enabled(False)
             return
 
         if directive.startswith("NEEDS_INPUT:"):
@@ -954,7 +1070,7 @@ class MockPi:
         elif directive.startswith("BASH:"):
             cmd_str = directive.split(":", 1)[1] or "echo ok"
             self.entry_seq += 1
-            parent_id = self.entries[-1]["id"] if self.entries else None
+            parent_id = self._current_leaf_id()
             bash_entry = {
                 "type": "message",
                 "id": f"e{self.entry_seq}",
@@ -973,7 +1089,7 @@ class MockPi:
             reply_text = "bash done"
         elif directive.startswith("TOOL:"):
             self.entry_seq += 1
-            parent_id = self.entries[-1]["id"] if self.entries else None
+            parent_id = self._current_leaf_id()
             tc_entry = {
                 "type": "message",
                 "id": f"e{self.entry_seq}",
@@ -1089,7 +1205,7 @@ class MockPi:
                 }
             )
             self.entry_seq += 1
-            parent_id = self.entries[-1]["id"] if self.entries else None
+            parent_id = self._current_leaf_id()
             tc_entry = {
                 "type": "message",
                 "id": f"e{self.entry_seq}",
@@ -1239,6 +1355,7 @@ class MockPi:
                         if self.queue_steering:
                             next_steer = self.queue_steering.pop(0)
                     if next_steer is not None and not self.abort_event.is_set():
+                        self._emit_queue_update_if_enabled()
                         self._run_turn(next_steer["message"], next_steer.get("images"))
                         return
                 self._finish_or_drain_queue()
@@ -1270,7 +1387,41 @@ class MockPi:
     def handle(self, req):
         req_id = req.get("id")
         cmd = req.get("type")
+        fault = self._next_command_fault(cmd)
+        fault_action = fault.get("action", "accept") if fault else "accept"
+        self._record_trace(
+            "command",
+            id=req_id,
+            type=cmd,
+            message=req.get("message"),
+            fault=fault_action if fault else None,
+        )
+        if fault:
+            self._emit_events(fault.get("before_events"))
+            delay_ms = fault.get("delay_ms")
+            if delay_ms:
+                time.sleep(delay_ms / 1000.0)
+            if fault_action == "reject":
+                self.respond(
+                    req_id,
+                    cmd,
+                    False,
+                    error=fault.get("error", f"{cmd} rejected"),
+                )
+                self._emit_events(fault.get("after_events"))
+                return
+            if fault_action == "drop_response" and req_id is not None:
+                self.dropped_req_ids.add(req_id)
 
+        try:
+            self._dispatch_command(req_id, cmd, req)
+        finally:
+            if req_id is not None:
+                self.dropped_req_ids.discard(req_id)
+            if fault:
+                self._emit_events(fault.get("after_events"))
+
+    def _dispatch_command(self, req_id, cmd, req):
         if cmd == "get_state":
             self.respond(req_id, cmd, True, self.state_data())
         elif cmd == "get_entries":
@@ -1287,7 +1438,7 @@ class MockPi:
                     self.respond(req_id, cmd, False, error=f"Entry not found: {since}")
                     return
                 entries = entries[idx + 1 :]
-            leaf = self.entries[-1]["id"] if self.entries else None
+            leaf = self._current_leaf_id()
             self.respond(req_id, cmd, True, {"entries": entries, "leafId": leaf})
         elif cmd == "prompt":
             msg, images = self._parse_message_request(req_id, cmd, req)
@@ -1317,6 +1468,7 @@ class MockPi:
             if not (spec and spec.get("ignore_steer")):
                 with self.lock:
                     self.queue_steering.append({"message": msg, "images": images})
+                self._emit_queue_update_if_enabled()
             self.respond(req_id, cmd, True)
         elif cmd == "follow_up":
             msg, images = self._parse_message_request(req_id, cmd, req)
@@ -1324,6 +1476,7 @@ class MockPi:
                 return
             with self.lock:
                 self.queue_follow_up.append({"message": msg, "images": images})
+            self._emit_queue_update_if_enabled()
             self.respond(req_id, cmd, True)
         elif cmd == "abort":
             self.abort_event.set()
@@ -1336,6 +1489,7 @@ class MockPi:
                 fu = [item["message"] for item in self.queue_follow_up]
                 self.queue_steering.clear()
                 self.queue_follow_up.clear()
+            self._emit_queue_update_if_enabled()
             self.respond(req_id, cmd, True, {"steering": st, "followUp": fu})
         elif cmd == "compact":
             # Matches real Pi: compact aborts active run and does NOT drain queues.
@@ -1349,6 +1503,43 @@ class MockPi:
                 self.post_compaction_pending = True
             self.emit({"type": "compaction_end"})
             self.respond(req_id, cmd, True, {"summary": "compacted"})
+        elif cmd == "fork":
+            entry_id = req.get("entryId")
+            with self.lock:
+                if self.no_session or not self.session_file or not self.entries:
+                    self.respond(
+                        req_id,
+                        cmd,
+                        False,
+                        error="This session has not been saved yet. Send a message first.",
+                    )
+                    return
+                by_id = {e.get("id"): e for e in self.entries if e.get("id") is not None}
+                target = by_id.get(entry_id)
+                if (
+                    not target
+                    or target.get("type") != "message"
+                    or (target.get("message") or {}).get("role") != "user"
+                ):
+                    self.respond(
+                        req_id,
+                        cmd,
+                        False,
+                        error=f"Fork target must be a user message entry: {entry_id}",
+                    )
+                    return
+                prefix = []
+                cur = target.get("parentId")
+                seen = set()
+                while cur and cur in by_id and cur not in seen:
+                    seen.add(cur)
+                    node = by_id[cur]
+                    prefix.append(node)
+                    cur = node.get("parentId")
+                prefix.reverse()
+                text = self._extract_message_text(target)
+                self._rotate_session(prefix)
+            self.respond(req_id, cmd, True, {"text": text, "cancelled": False})
         elif cmd == "clone":
             with self.lock:
                 if self.no_session or not self.session_file or not self.entries:
@@ -1359,14 +1550,7 @@ class MockPi:
                         error="This session has not been saved yet. Send a message first.",
                     )
                     return
-                old_session_file = self.session_file
-                self.session_id = str(uuid.uuid4())
-                self.session_file = os.path.join(
-                    self.session_dir, f"mock_{self.session_id}.jsonl"
-                )
-                self._write_header(parent_session=old_session_file)
-                for entry in self.entries:
-                    self._persist_entry(entry)
+                self._rotate_session(self.entries)
             self.respond(req_id, cmd, True, {"cancelled": False})
         elif cmd == "get_tree":
             self.respond(req_id, cmd, True, self._build_tree())
