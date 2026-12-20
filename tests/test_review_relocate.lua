@@ -925,6 +925,203 @@ test("background-tab buffer_guard refresh never steals Tab 1 focus", function()
   end)
 end)
 
+test(
+  "verified finding shares frozen anchor across Finding, comment, jump, and task package",
+  function()
+    with_workspace("review-verified-anchor", function(ws, repo)
+      local review = require("pide.review")
+      local thread = require("pide.thread")
+
+      local sha_a = git(repo, "rev-parse", "HEAD")
+      vim.fn.writefile(
+        { "local a = 1", "local b = 42 -- bug_in_B", "local c = 3", "return a + b + c" },
+        repo .. "/app.lua"
+      )
+      git(repo, "add", "app.lua")
+      git(repo, "commit", "-m", "commit B")
+      local sha_b = git(repo, "rev-parse", "HEAD")
+
+      vim.fn.writefile({
+        "local a = 1",
+        "local b = 2 -- fixed_in_C",
+        "local c = 3",
+        "return a + b + c",
+      }, repo .. "/app.lua")
+      git(repo, "add", "app.lua")
+      git(repo, "commit", "-m", "commit C")
+
+      local th = assert(thread.create({ ws_id = ws.id, title = "AnchorThread" }))
+      local rev_run = assert(review.create_review_run({
+        ws_id = ws.id,
+        thread_id = th.id,
+        axes = { standards = true, spec = false },
+        scope = { kind = "refs", base_ref = sha_a, head_ref = sha_b },
+      }))
+
+      local landed = assert(review.land_findings(rev_run.review_run_id, {
+        {
+          axis = "standards",
+          severity = "must_fix",
+          file = "app.lua",
+          side = "modified",
+          range = { start_line = 2, end_line = 2 },
+          summary = "Bug in frozen B",
+          evidence = { kind = "file_line", ref = "app.lua:2", text = "local b = 42 -- bug_in_B" },
+        },
+      }, { ws_id = ws.id }))
+      local finding = assert(landed.findings[1])
+      local c_finding = assert(landed.comments[1])
+
+      assert(finding.file == "app.lua" and c_finding.file == "app.lua")
+      assert(finding.side == "modified" and c_finding.side == "modified")
+      assert(vim.deep_equal(finding.range, { start_line = 2, end_line = 2 }))
+      assert(vim.deep_equal(c_finding.range, finding.range))
+      assert(finding.base_ref == sha_a and c_finding.base_ref == sha_a)
+      assert(finding.target_ref == sha_b and c_finding.target_ref == sha_b)
+      assert(finding.head_ref == sha_b and c_finding.head_ref == sha_b)
+      assert(c_finding.quote == "local b = 42 -- bug_in_B")
+
+      review.set_columns_override(140)
+      local jumped, jump_err = review.open_for_comment(c_finding)
+      assert(jumped ~= nil, tostring(jump_err))
+      local snap = assert(review.current())
+      assert(snap.base_ref == sha_a and snap.head_ref == sha_b)
+      assert(jumped.win == snap.mod_win and jumped.buf == snap.mod_buf)
+      assert(vim.api.nvim_win_get_cursor(jumped.win)[1] == 2)
+      assert(vim.api.nvim_buf_get_lines(snap.base_buf, 1, 2, false)[1] == "local b = 2")
+      assert(vim.api.nvim_buf_get_lines(snap.mod_buf, 1, 2, false)[1] == "local b = 42 -- bug_in_B")
+      review.close()
+
+      local sub_opts =
+        assert(review.build_finding_subagent_opts(ws.id, rev_run.review_run_id, finding.finding_id))
+      assert(sub_opts.source.file == finding.file and sub_opts.source.side == finding.side)
+      assert(vim.deep_equal(sub_opts.source.range, finding.range))
+      assert(sub_opts.source.base_ref == sha_a and sub_opts.source.target_ref == sha_b)
+      assert(sub_opts.source.head_ref == sha_b)
+      assert(sub_opts.task.instructions:find("Location: app.lua:2 (side=modified)", 1, true))
+      assert(sub_opts.task.instructions:find(sha_b, 1, true))
+    end)
+  end
+)
+
+test("verified finding stays anchored on frozen ref while live user comment relocates", function()
+  with_workspace("review-verified-relocate", function(ws, repo)
+    local comments = require("pide.comments")
+    local review = require("pide.review")
+    local thread = require("pide.thread")
+
+    local sha_a = git(repo, "rev-parse", "HEAD")
+    vim.fn.writefile(
+      { "local a = 1", "local b = 42 -- bug_in_B", "local c = 3", "return a + b + c" },
+      repo .. "/app.lua"
+    )
+    git(repo, "add", "app.lua")
+    git(repo, "commit", "-m", "commit B")
+    local sha_b = git(repo, "rev-parse", "HEAD")
+
+    vim.fn.writefile({
+      "local a = 1",
+      "local b = 2 -- fixed_in_C",
+      "local c = 3",
+      "return a + b + c",
+    }, repo .. "/app.lua")
+    git(repo, "add", "app.lua")
+    git(repo, "commit", "-m", "commit C")
+
+    local th = assert(thread.create({ ws_id = ws.id, title = "RelocateThread" }))
+    local rev_run = assert(review.create_review_run({
+      ws_id = ws.id,
+      thread_id = th.id,
+      axes = { standards = true, spec = false },
+      scope = { kind = "refs", base_ref = sha_a, head_ref = sha_b },
+    }))
+
+    local landed = assert(review.land_findings(rev_run.review_run_id, {
+      {
+        axis = "standards",
+        severity = "must_fix",
+        file = "app.lua",
+        side = "modified",
+        range = { start_line = 2, end_line = 2 },
+        summary = "Bug in frozen B",
+        evidence = { kind = "file_line", ref = "app.lua:2", text = "local b = 42 -- bug_in_B" },
+      },
+    }, { ws_id = ws.id }))
+    local c_finding = assert(landed.comments[1])
+
+    local c_user = assert(comments.create_comment({
+      ws_id = ws.id,
+      file = "app.lua",
+      start_line = 2,
+      end_line = 2,
+      text = "Normal live user comment",
+    }))
+    assert(c_user.quote == "local b = 2 -- fixed_in_C")
+
+    vim.fn.writefile({
+      "-- shifted header 1",
+      "-- shifted header 2",
+      "local a = 1",
+      "local b = 2 -- fixed_in_C",
+      "local c = 3",
+      "return a + b + c",
+    }, repo .. "/app.lua")
+    comments.relocate_workspace(ws.id)
+
+    assert(c_user.anchor == "moved" and c_user.range.start_line == 4)
+    assert(c_finding.anchor == "anchored" and c_finding.range.start_line == 2)
+  end)
+end)
+
+test("uncommitted finding pins target_ref to frozen snapshot across post-snapshot edits", function()
+  with_workspace("review-wip-anchor", function(ws, repo)
+    local review = require("pide.review")
+    local thread = require("pide.thread")
+
+    vim.fn.writefile({
+      "-- shifted header 1",
+      "-- shifted header 2",
+      "local a = 1",
+      "local b = 2 -- wip_snap_line",
+      "local c = 3",
+      "return a + b + c",
+    }, repo .. "/app.lua")
+
+    local th = assert(thread.create({ ws_id = ws.id, title = "WipAnchorThread" }))
+    local wip_run = assert(review.create_review_run({
+      ws_id = ws.id,
+      thread_id = th.id,
+      axes = { standards = true, spec = false },
+      scope = { kind = "uncommitted" },
+    }))
+    local wip_snap = assert(wip_run.snapshot_sha)
+
+    vim.fn.writefile({ "-- completely rewritten WIP after snapshot" }, repo .. "/app.lua")
+
+    local wip_landed = assert(review.land_findings(wip_run.review_run_id, {
+      {
+        axis = "standards",
+        severity = "should_fix",
+        file = "app.lua",
+        side = "modified",
+        range = { start_line = 4, end_line = 4 },
+        summary = "Frozen WIP finding",
+        evidence = { kind = "file_line", ref = "app.lua:4", text = "local b = 2 -- wip_snap_line" },
+      },
+    }, { ws_id = ws.id }))
+    local wip_c = assert(wip_landed.comments[1])
+    assert(wip_c.target_ref == wip_snap and wip_c.head_ref == wip_snap)
+    assert(wip_c.quote == "local b = 2 -- wip_snap_line")
+
+    review.set_columns_override(140)
+    local wip_jump = assert(review.open_for_comment(wip_c))
+    assert(
+      vim.api.nvim_buf_get_lines(wip_jump.buf, 3, 4, false)[1] == "local b = 2 -- wip_snap_line"
+    )
+    review.close()
+  end)
+end)
+
 local ok_all = true
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)

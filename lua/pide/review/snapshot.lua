@@ -1,15 +1,87 @@
 --- Diffable Git snapshot commits for uncommitted review baselines via temporary GIT_INDEX_FILE.
+local run_store = require("pide.review.run_store")
 local util = require("pide.util")
+local workspace = require("pide.workspace")
 
 local M = {}
 
 local uv = vim.uv
 
 local SNAPSHOT_COMMIT_MESSAGE = "pide uncommitted review snapshot"
+local is_pide_path = run_store.is_pide_path
 
 ---@param root string
----@return string|nil, string|nil
-function M.compute_head_snapshot(root)
+---@return { path: string, buf: integer, lines: string[] }[]
+function M.list_unsaved_buffers(root)
+  if type(root) ~= "string" or root == "" then
+    return {}
+  end
+  local by_path = {}
+  for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+    if
+      vim.api.nvim_buf_is_valid(buf)
+      and vim.api.nvim_buf_is_loaded(buf)
+      and vim.bo[buf].buftype == ""
+      and vim.bo[buf].modified
+      and vim.b[buf].pide_diff_side ~= "base"
+    then
+      local rel = workspace.relative_path(root, vim.api.nvim_buf_get_name(buf))
+      if rel and rel ~= "" and not is_pide_path(rel) then
+        local norm = (rel:gsub("\\", "/"))
+        local raw_lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+        local lines = {}
+        for i, line in ipairs(raw_lines) do
+          lines[i] = line:gsub("\r$", "")
+        end
+        by_path[norm] = { path = norm, buf = buf, lines = lines }
+      end
+    end
+  end
+
+  local out = {}
+  for _, entry in pairs(by_path) do
+    table.insert(out, entry)
+  end
+  table.sort(out, function(a, b)
+    return a.path < b.path
+  end)
+  return out
+end
+
+local function buffer_content_for_git(buf, lines)
+  if #lines == 0 or (#lines == 1 and lines[1] == "") then
+    return ""
+  end
+  local text = table.concat(lines, "\n")
+  local eol = true
+  if buf and vim.api.nvim_buf_is_valid(buf) then
+    eol = vim.bo[buf].endofline ~= false
+  end
+  return eol and (text .. "\n") or text
+end
+
+local function resolve_index_file_mode(root, rel_path, index_env)
+  local ls_out = util.run_git(root, { "ls-files", "-s", "--", rel_path }, { env = index_env })
+  if type(ls_out) == "string" and ls_out ~= "" then
+    local mode = ls_out:match("^(%d+)%s+")
+    if mode == "100644" or mode == "100755" or mode == "120000" then
+      return mode
+    end
+  end
+  return "100644"
+end
+
+---@class PideSnapshotCaptureResult
+---@field snapshot_sha string
+---@field base_sha string|nil
+---@field includes_unsaved_buffers boolean
+---@field unsaved_buffer_files string[]
+
+---@param root string
+---@param opts? { include_unsaved_buffers?: boolean }
+---@return PideSnapshotCaptureResult|nil, string|nil
+function M.capture_snapshot(root, opts)
+  opts = opts or {}
   if type(root) ~= "string" or root == "" then
     return nil, "invalid workspace root"
   end
@@ -21,6 +93,13 @@ function M.compute_head_snapshot(root)
 
   local head_out = util.run_git(root, { "rev-parse", "--verify", "HEAD^{commit}" })
   local head_sha = head_out and util.non_empty(vim.trim(head_out)) or nil
+
+  local unsaved_entries = M.list_unsaved_buffers(root)
+  local unsaved_paths = {}
+  for _, entry in ipairs(unsaved_entries) do
+    table.insert(unsaved_paths, entry.path)
+  end
+  local include_unsaved = opts.include_unsaved_buffers == true
 
   local raw_tmp = util.non_empty(uv.os_tmpdir()) or vim.fn.fnamemodify(vim.fn.tempname(), ":h")
   local tmp_index = util.strip_trailing_slash(raw_tmp) .. "/pide-snap-index-" .. util.unique_token()
@@ -44,6 +123,31 @@ function M.compute_head_snapshot(root)
     local _, add_err = util.run_git(root, { "add", "-A" }, { env = index_env })
     if add_err then
       return nil, add_err
+    end
+
+    if include_unsaved and #unsaved_entries > 0 then
+      for _, entry in ipairs(unsaved_entries) do
+        local raw_text = buffer_content_for_git(entry.buf, entry.lines)
+        local blob_out, hash_err = util.run_git(
+          root,
+          { "hash-object", "-w", "--stdin" },
+          { env = index_env, stdin = raw_text, text = false }
+        )
+        if not blob_out then
+          return nil, hash_err or ("git hash-object failed for " .. entry.path)
+        end
+        local blob_sha = vim.trim(blob_out)
+        local mode = resolve_index_file_mode(root, entry.path, index_env)
+        local _, upd_err = util.run_git(root, {
+          "update-index",
+          "--add",
+          "--cacheinfo",
+          string.format("%s,%s,%s", mode, blob_sha, entry.path),
+        }, { env = index_env })
+        if upd_err then
+          return nil, upd_err
+        end
+      end
     end
 
     local tree_out, tree_err = util.run_git(root, { "write-tree" }, { env = index_env })
@@ -78,15 +182,32 @@ function M.compute_head_snapshot(root)
     if not snap_sha:match("^[0-9a-f]+$") or #snap_sha < 40 then
       return nil, "invalid snapshot commit sha: " .. snap_sha
     end
-    return snap_sha, nil
+    return {
+      snapshot_sha = snap_sha,
+      base_sha = head_sha,
+      includes_unsaved_buffers = include_unsaved,
+      unsaved_buffer_files = unsaved_paths,
+    },
+      nil
   end
 
-  local ok, snap_sha, snap_err = pcall(capture)
+  local ok, result, snap_err = pcall(capture)
   cleanup()
   if not ok then
-    return nil, tostring(snap_sha)
+    return nil, tostring(result)
   end
-  return snap_sha, snap_err
+  return result, snap_err
+end
+
+---@param root string
+---@param opts? { include_unsaved_buffers?: boolean }
+---@return string|nil, string|nil
+function M.compute_head_snapshot(root, opts)
+  local res, err = M.capture_snapshot(root, opts)
+  if not res then
+    return nil, err
+  end
+  return res.snapshot_sha, nil
 end
 
 M.capture_uncommitted = M.compute_head_snapshot

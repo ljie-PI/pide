@@ -15,6 +15,9 @@ M.VALID_EVIDENCE_KINDS = { file_line = true, command_output = true, spec_clause 
 M.VALID_SIDES = { base = true, modified = true }
 M.VALID_BASELINE_KINDS = { commit = true, snapshot = true }
 M.VALID_REWORK_ROUTES = { follow_up = true, subagent = true }
+M.VALID_VERDICTS = { pass = true, incomplete = true, findings_found = true }
+M.VALID_COVERAGE_STATUSES = { full = true, partial = true }
+M.VALID_FROZEN_SOURCES = { git_refs = true, worktree_snapshot = true, snapshot = true }
 M.VALID_SCOPE_KINDS = {
   uncommitted = true,
   branch = true,
@@ -445,6 +448,201 @@ function M.validate_blast_radius(br)
     nil
 end
 
+---@param rel_path any
+---@return boolean
+function M.is_pide_path(rel_path)
+  return rel_path == ".pide" or (type(rel_path) == "string" and vim.startswith(rel_path, ".pide/"))
+end
+
+---@param raw_omitted any
+---@return table[]
+function M.normalize_omitted_files(raw_omitted)
+  local omitted = {}
+  raw_omitted = M.nil_if_json_null(raw_omitted)
+  if type(raw_omitted) == "table" and vim.islist(raw_omitted) then
+    for _, item in ipairs(raw_omitted) do
+      if type(item) == "table" then
+        local path = M.trim_non_empty(item.path)
+        local reason = M.trim_non_empty(item.reason)
+        if path and reason then
+          local old_path = M.trim_non_empty(item.old_path)
+          table.insert(omitted, {
+            path = (path:gsub("\\", "/")),
+            old_path = old_path and (old_path:gsub("\\", "/")) or nil,
+            status = M.trim_non_empty(item.status),
+            reason = reason,
+            detail = M.trim_non_empty(item.detail),
+          })
+        end
+      end
+    end
+  end
+  return omitted
+end
+
+---@param total_files? number
+---@param covered_files? number
+---@param omitted_files? table[]
+---@param force_partial? boolean
+---@return table
+function M.build_coverage(total_files, covered_files, omitted_files, force_partial)
+  local omitted = omitted_files or {}
+  local partial = force_partial == true or #omitted > 0
+  return {
+    status = partial and "partial" or "full",
+    partial_coverage = partial,
+    full_coverage = not partial,
+    total_files = math.max(0, math.floor(tonumber(total_files) or 0)),
+    covered_files = math.max(0, math.floor(tonumber(covered_files) or 0)),
+    omitted_count = #omitted,
+    omitted_files = omitted,
+  }
+end
+
+---@param frozen any
+---@return table|nil, string|nil
+function M.validate_frozen_metadata(frozen)
+  frozen = M.nil_if_json_null(frozen)
+  if frozen == nil then
+    return nil, nil
+  end
+  if type(frozen) ~= "table" then
+    return nil, "frozen metadata must be a table"
+  end
+  local base_sha = M.trim_non_empty(frozen.base_sha)
+  local target_sha = M.trim_non_empty(frozen.target_sha)
+    or M.trim_non_empty(frozen.head_sha)
+    or M.trim_non_empty(frozen.snapshot_sha)
+  if not base_sha or not target_sha then
+    return nil, "frozen metadata requires base_sha and target_sha"
+  end
+
+  local files = {}
+  local raw_files = M.nil_if_json_null(frozen.files)
+  if type(raw_files) == "table" and vim.islist(raw_files) then
+    for _, item in ipairs(raw_files) do
+      if type(item) == "table" then
+        local path = M.trim_non_empty(item.path)
+        if path then
+          local old_path = M.trim_non_empty(item.old_path)
+          table.insert(files, {
+            path = (path:gsub("\\", "/")),
+            old_path = old_path and (old_path:gsub("\\", "/")) or nil,
+            status = M.trim_non_empty(item.status) or "M",
+            binary = item.binary == true or nil,
+          })
+        end
+      end
+    end
+  end
+
+  local omitted_files = M.normalize_omitted_files(frozen.omitted_files)
+
+  local unsaved = {}
+  local raw_unsaved = M.nil_if_json_null(frozen.unsaved_buffer_files)
+  if type(raw_unsaved) == "table" and vim.islist(raw_unsaved) then
+    for _, p in ipairs(raw_unsaved) do
+      local path = M.trim_non_empty(p)
+      if path then
+        table.insert(unsaved, (path:gsub("\\", "/")))
+      end
+    end
+  end
+
+  local src = M.trim_non_empty(frozen.source)
+  if not M.VALID_FROZEN_SOURCES[src] then
+    src = M.trim_non_empty(frozen.snapshot_sha) and "worktree_snapshot" or "git_refs"
+  end
+
+  return {
+    kind = M.VALID_SCOPE_KINDS[frozen.kind] and frozen.kind or "uncommitted",
+    base_sha = base_sha,
+    head_sha = M.trim_non_empty(frozen.head_sha),
+    snapshot_sha = M.trim_non_empty(frozen.snapshot_sha),
+    target_sha = target_sha,
+    source = src,
+    files = files,
+    omitted_files = omitted_files,
+    includes_unsaved_buffers = frozen.includes_unsaved_buffers == true,
+    unsaved_buffer_files = unsaved,
+  },
+    nil
+end
+
+---@param cov any
+---@return table|nil, string|nil
+function M.validate_coverage(cov)
+  cov = M.nil_if_json_null(cov)
+  if cov == nil then
+    return nil, nil
+  end
+  if type(cov) ~= "table" then
+    return nil, "coverage must be a table"
+  end
+  local omitted = M.normalize_omitted_files(cov.omitted_files)
+  local partial = cov.partial_coverage == true or cov.status == "partial" or #omitted > 0
+  return M.build_coverage(
+    tonumber(M.nil_if_json_null(cov.total_files)) or 0,
+    tonumber(M.nil_if_json_null(cov.covered_files)) or 0,
+    omitted,
+    partial
+  ),
+    nil
+end
+
+---@param list any
+---@return table[]|nil, string|nil
+function M.validate_command_outputs(list)
+  list = M.nil_if_json_null(list)
+  if list == nil then
+    return nil, nil
+  end
+  if type(list) ~= "table" or not vim.islist(list) then
+    return nil, "command_outputs must be a list"
+  end
+  local out = {}
+  for _, item in ipairs(list) do
+    if type(item) == "table" then
+      local cmd = M.trim_non_empty(item.command or item.cmd)
+      local id = M.trim_non_empty(item.id or item.task_id)
+      local raw_out = M.nil_if_json_null(item.output or item.text or item.stdout)
+      if cmd or id then
+        table.insert(out, {
+          id = id,
+          command = cmd,
+          output = type(raw_out) == "string" and raw_out or "",
+          exit_code = tonumber(M.nil_if_json_null(item.exit_code)),
+        })
+      end
+    end
+  end
+  return out, nil
+end
+
+---@param list any
+---@return table[]|nil, string|nil
+function M.validate_unverified_observations(list)
+  list = M.nil_if_json_null(list)
+  if list == nil then
+    return nil, nil
+  end
+  if type(list) ~= "table" or not vim.islist(list) then
+    return nil, "unverified_observations must be a list"
+  end
+  local out = {}
+  for _, item in ipairs(list) do
+    if type(item) == "table" then
+      local reason = M.trim_non_empty(item.reason) or "unverified_observation"
+      table.insert(out, {
+        reason = reason,
+        detail = M.trim_non_empty(item.detail),
+        raw = M.nil_if_json_null(item.raw) ~= nil and vim.deepcopy(item.raw) or nil,
+      })
+    end
+  end
+  return out, nil
+end
+
 ---@param ws_id string
 ---@return PideReviewRunStore
 function M.ensure_ws_store(ws_id)
@@ -690,6 +888,22 @@ local function normalize_restored_run(ws, id, raw)
   end
   local snapshot_sha = M.trim_non_empty(raw.snapshot_sha) or scope.head_snapshot
   local head_sha = M.trim_non_empty(raw.head_sha) or scope.head_ref
+  local frozen = M.validate_frozen_metadata(raw.frozen)
+  local coverage = M.validate_coverage(raw.coverage)
+  local command_outputs = M.validate_command_outputs(raw.command_outputs)
+  local unverified_observations = M.validate_unverified_observations(raw.unverified_observations)
+  local rejected_findings = M.validate_unverified_observations(raw.rejected_findings)
+  local verdict = M.VALID_VERDICTS[raw.verdict] and raw.verdict or nil
+  local partial_coverage = nil
+  if coverage ~= nil then
+    partial_coverage = coverage.partial_coverage
+  elseif raw.partial_coverage ~= nil and raw.partial_coverage ~= vim.NIL then
+    partial_coverage = raw.partial_coverage == true
+  end
+  local full_pass = nil
+  if raw.full_pass ~= nil and raw.full_pass ~= vim.NIL then
+    full_pass = raw.full_pass == true and partial_coverage ~= true
+  end
   return {
     review_run_id = id,
     ws_id = ws.id,
@@ -699,7 +913,16 @@ local function normalize_restored_run(ws, id, raw)
     target_thread_id = M.trim_non_empty(raw.target_thread_id),
     run_id = M.trim_non_empty(raw.run_id),
     requirement = requirement,
+    requirement_text = M.trim_non_empty(raw.requirement_text),
     scope = scope,
+    frozen = frozen,
+    coverage = coverage,
+    partial_coverage = partial_coverage,
+    full_pass = full_pass,
+    verdict = verdict,
+    command_outputs = command_outputs,
+    unverified_observations = unverified_observations,
+    rejected_findings = rejected_findings,
     base_ref = M.trim_non_empty(raw.base_ref) or (scope.base_ref ~= "" and scope.base_ref or nil),
     head_ref = M.trim_non_empty(raw.head_ref) or scope.head_ref,
     head_sha = head_sha,

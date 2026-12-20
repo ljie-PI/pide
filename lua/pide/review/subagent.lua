@@ -22,7 +22,8 @@ end
 
 local function build_finding_instructions(run, finding, line_label, extra_instructions)
   local scope = run.scope or {}
-  local head_label = scope.head_ref or scope.head_snapshot or "worktree"
+  local base_label = finding.base_ref or scope.base_ref or "-"
+  local head_label = finding.head_ref or scope.head_ref or scope.head_snapshot or "worktree"
   local lines = {
     string.format("Review Run: %s", run.review_run_id),
     string.format(
@@ -35,7 +36,7 @@ local function build_finding_instructions(run, finding, line_label, extra_instru
     string.format(
       "Scope: %s (base=%s, head=%s)",
       scope.kind or "uncommitted",
-      scope.base_ref or "-",
+      base_label,
       head_label
     ),
     string.format("Summary: %s", finding.summary),
@@ -267,6 +268,10 @@ function M.build_finding_subagent_opts(ws_id, review_run_id, finding_id, opts)
       file = finding.file,
       side = finding.side,
       range = vim.deepcopy(finding.range),
+      base_ref = finding.base_ref,
+      target_ref = finding.target_ref,
+      head_ref = finding.head_ref,
+      revision = finding.revision,
       severity = finding.severity,
       scope = vim.deepcopy(run.scope),
     },

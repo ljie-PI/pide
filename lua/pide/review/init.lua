@@ -1,12 +1,14 @@
 --- `:PideReview` Diff controller, ReviewRun/Finding facade, and Comment Dock integration.
 local comments = require("pide.comments")
 local review_diff = require("pide.review.diff")
+local review_evidence = require("pide.review.evidence")
 local review_fix_loop = require("pide.review.fix_loop")
 local review_refs = require("pide.review.refs")
 local review_reviewer = require("pide.review.reviewer")
 local review_run = require("pide.review.run")
 local review_scope_ui = require("pide.review.scope_ui")
 local review_session = require("pide.review.session")
+local review_snapshot = require("pide.review.snapshot")
 local review_subagent = require("pide.review.subagent")
 local ui = require("pide.ui")
 local util = require("pide.util")
@@ -31,12 +33,15 @@ M.format_winbar = review_session.format_winbar
 M.get_narrow_diff_extmarks = review_diff.get_narrow_diff_extmarks
 M.compute_narrow_markers = review_diff.compute_narrow_markers
 M.resolve_scope = review_refs.resolve_scope
+M.resolve_frozen_scope = review_refs.resolve_frozen_scope
+M.materialize_frozen_review = review_refs.materialize_frozen_review
 M.discover_ref_changes = review_refs.discover_ref_changes
 M.open_blob_buf = review_refs.open_blob_buf
 M.EMPTY_TREE_SHA = review_refs.EMPTY_TREE_SHA
 
 M.SEVERITIES = review_run.SEVERITIES
 M.compute_head_snapshot = review_run.compute_head_snapshot
+M.capture_snapshot = review_snapshot.capture_snapshot
 M.create_review_run = review_run.create_review_run
 M.get_review_run = review_run.get_review_run
 M.list_review_runs = review_run.list_review_runs
@@ -57,9 +62,12 @@ M.dispatch_comment_finding_subagent = review_subagent.dispatch_comment_finding_s
 M.open_findings_picker = review_subagent.open_findings_picker
 
 M.REVIEWER_OUTPUT_FENCE = review_reviewer.OUTPUT_FENCE
+M.validate_execution_workspace = review_reviewer.validate_execution_workspace
 M.build_reviewer_instructions = review_reviewer.build_instructions
 M.build_reviewer_task_package = review_reviewer.build_task_package
 M.parse_reviewer_output = review_reviewer.parse_output
+M.verify_finding_evidence = review_evidence.verify_finding
+M.verify_findings = review_evidence.verify_findings
 M.land_findings = review_reviewer.land_findings
 M.start_reviewer_run = review_reviewer.start_reviewer_run
 M.get_reviewer_result = review_reviewer.get_result

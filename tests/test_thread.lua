@@ -4330,7 +4330,7 @@ test(
           file = "app.lua",
           range = { start_line = 1, end_line = 1 },
           summary = "LIVE-NEW-REWORK-FINDING",
-          evidence = { kind = "file_line", ref = "app.lua:1", text = "initial" },
+          evidence = { kind = "file_line", ref = "app.lua:1", text = "local a = 1" },
         },
       }, { ws_id = ws2.id }))
 
