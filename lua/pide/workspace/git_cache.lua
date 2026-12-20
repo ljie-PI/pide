@@ -185,7 +185,7 @@ end
 ---@param on_done fun(res: PideGitRunResult)
 ---@return fun()|nil
 local function default_git_runner(cwd, args, on_done)
-  local cmd = { "git", "-C", cwd }
+  local cmd = { "git", "--no-optional-locks", "-C", cwd }
   for _, arg in ipairs(args) do
     table.insert(cmd, tostring(arg))
   end
@@ -250,7 +250,7 @@ local function default_git_runner(cwd, args, on_done)
   return function()
     if not exited then
       exited = true
-      pcall(handle.kill, handle, "sigterm")
+      pcall(process.stop, handle, { grace_ms = 0, term_ms = 100, wait_ms = 500 })
     end
   end
 end
