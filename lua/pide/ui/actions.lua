@@ -13,6 +13,7 @@ local M = {}
 ---| "save_active_comment_editor"
 ---| "save_active_merge_editor"
 ---| "save_active_pr_editor"
+---| "open_pr_status"
 
 ---@class PideUiActions
 ---@field open_more_menu? fun(thread_id?: string): any
@@ -24,6 +25,7 @@ local M = {}
 ---@field save_active_comment_editor? fun(): boolean
 ---@field save_active_merge_editor? fun(): boolean
 ---@field save_active_pr_editor? fun(): boolean
+---@field open_pr_status? fun(ws_id?: string): any
 
 local ALLOWED_FIELDS = {
   open_more_menu = true,
@@ -35,6 +37,7 @@ local ALLOWED_FIELDS = {
   save_active_comment_editor = true,
   save_active_merge_editor = true,
   save_active_pr_editor = true,
+  open_pr_status = true,
 }
 
 ---@type PideUiActions

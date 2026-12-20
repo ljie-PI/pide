@@ -168,6 +168,33 @@ function M.format_batch_prompt(comment_list, target_thread)
       end
     end
 
+    if c.origin == "pr_review" and type(c.remote) == "table" then
+      local r = c.remote
+      local author = r.author and ("@" .. r.author) or "unknown"
+      local thread_state = r.thread_resolved == true and "resolved"
+        or (r.thread_resolved == false and "unresolved" or "unknown")
+      table.insert(
+        out,
+        string.format(
+          "PR Review Source: %s#%d by %s (thread: %s)",
+          tostring(r.repo or ""),
+          tonumber(r.pr_number) or 0,
+          author,
+          thread_state
+        )
+      )
+      local link = r.url or r.pr_url
+      if type(link) == "string" and link ~= "" then
+        table.insert(out, "Remote URL: " .. link)
+      end
+      if type(r.body) == "string" and vim.trim(r.body) ~= "" then
+        table.insert(out, "Remote Comment:")
+        for _, rline in ipairs(vim.split(r.body, "\n", { plain = true })) do
+          table.insert(out, "  > " .. rline)
+        end
+      end
+    end
+
     -- Follow-ups targeting the original Thread omit prior messages[] already in that Thread,
     -- except reviewer findings whose initial agent message originated in a separate reviewer run.
     local include_prior = is_follow_up and (not same_thread or c.origin == "reviewer")

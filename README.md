@@ -90,6 +90,8 @@ workspace.switch(ws.id)
 | `:PidePlan` | Open editable Plan view (`pide://plan/<id>`) for the active Thread. |
 | `:PidePlanReview [thread_id]` | Load a generated Plan doc (`.pide/plans/<thread_id>.md`) into the main workspace for review and Plan comments. |
 | `:PidePrCreate [base_ref]` | Run PR preflight, compose a draft, open the PR preview editor (with workspace image media selection and draft/ready toggle), and push/create via `gh` after explicit confirmation (defaults to Cancel; keeps the draft open and falls back to a GitHub compare URL on failure). |
+| `:PidePrStatus` | Open the PR Status panel (`pide://pr/<tab>`) showing repo, PR URL, state, review decision, mergeability, checks, review threads summary, and action availability. |
+| `:PidePrComments` | Preview GitHub PR review threads and import a single comment or all comments locally (local-only; requires adding a local follow-up before dispatching to a Thread or subagent). |
 | `:PidePrWatch` | Start explicit asynchronous PR and CI status polling for the active Workspace (stops automatically on terminal checks, closed/merged PR, consecutive failures, target switch, or exit). |
 | `:PidePrWatchStop` | Stop the active PR and CI status Watch for the current Workspace. |
 | `:PideSubagent` | Open the subagent task creation float. |
@@ -148,6 +150,7 @@ Insert-mode `<CR>` stays a normal newline by default.
 | **`:PideReview` (Base pane)** | `<Tab>` toggle Base/Modified · `]f`/`[f` next/prev file · `a` dispatch fix subagent for review finding · `q` close |
 | **Thread Tree** | `j`/`k` move · `<CR>`/`<Space>` expand history · `p` preview · `f` fork · `s` spawn subagent from node · `m` merge · `X` stop subagent run · `q`/`<Esc>` back |
 | **Merge Wizard** | `j`/`k` move · `<Space>` toggle source/attachment · `o`/`<Tab>`/`l`/`h` expand/collapse branches · `c`/`C` set/add cutoff · `a` attachments · `v` toggle comparison · `w` target workspace · `M`/`T` model/thinking (Steps 2–3) · `e` edit summary · `b`/`<BS>` back · `<CR>` next/confirm · `q`/`<Esc>` cancel |
+| **PR Status panel (`pide://pr/<tab>`)** | `j`/`k` move · `r` refresh · `w` toggle Watch · `c` preview/import review comments · `i` inspect failed CI check & choose Follow-up/Subagent/Cancel · `<CR>` run focused item · `q`/`<Esc>` close |
 | **PR Preview float** | `<C-x>d` toggle draft/ready · `<C-x>m` pick workspace image media · `<C-CR>`/`<C-x><CR>`/`:PideSend` authorize & submit · `<Esc>` cancel |
 | **Subagent creation float** | `j`/`k` move · `<CR>`/`e` edit or pick (including source Thread, branch/cutoff, workspace) · `<Space>` toggle/cycle · `<C-CR>`/`<C-x><CR>`/`<C-s>` spawn · `q`/`<Esc>` cancel |
 

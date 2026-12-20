@@ -115,6 +115,10 @@ function M._click_extension_ui()
   return extension_ui.open_pending_ui_request()
 end
 
+function M._click_pr_status()
+  return ui_actions.invoke("open_pr_status")
+end
+
 local function copy_tab_entry(entry)
   if type(entry) ~= "table" then
     return nil

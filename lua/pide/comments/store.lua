@@ -59,6 +59,10 @@ local function validate_comments_payload(data)
       return false,
         string.format("corrupt comments.json: comments[%d].messages must be an array", i)
     end
+    if item.remote ~= nil and item.remote ~= vim.NIL and not util.is_json_object(item.remote) then
+      return false,
+        string.format("corrupt comments.json: comments[%d].remote must be a JSON object", i)
+    end
   end
   return true, nil
 end
@@ -291,6 +295,89 @@ local function normalize_reply_notice(raw)
   }
 end
 
+local function optional_pos_int(v)
+  local n = tonumber(nil_if_json_null(v))
+  if n and n >= 1 then
+    return math.floor(n)
+  end
+  return nil
+end
+
+---@param raw any
+---@return PideCommentRemoteSource|nil
+function M.normalize_remote(raw)
+  if type(raw) ~= "table" then
+    return nil
+  end
+  local repo = util.non_empty(nil_if_json_null(raw.repo))
+  local pr_number = optional_pos_int(raw.pr_number)
+  local raw_cid = nil_if_json_null(raw.comment_id)
+  local comment_id = raw_cid ~= nil and util.non_empty(tostring(raw_cid)) or nil
+  if not repo or not pr_number or not comment_id then
+    return nil
+  end
+
+  local host = util.non_empty(nil_if_json_null(raw.host))
+  host = host and vim.trim(host):lower() or "github.com"
+
+  local raw_resolved = nil_if_json_null(raw.thread_resolved)
+  local thread_resolved = nil
+  if raw_resolved == true then
+    thread_resolved = true
+  elseif raw_resolved == false then
+    thread_resolved = false
+  end
+
+  local raw_reply = nil_if_json_null(raw.in_reply_to_id)
+  local in_reply_to_id = raw_reply ~= nil and util.non_empty(tostring(raw_reply)) or nil
+  local raw_tid = nil_if_json_null(raw.thread_id)
+  local thread_id = raw_tid ~= nil and util.non_empty(tostring(raw_tid)) or nil
+  local raw_body = nil_if_json_null(raw.body)
+
+  return {
+    kind = util.non_empty(nil_if_json_null(raw.kind)) or "pr_review",
+    host = host,
+    repo = vim.trim(repo),
+    pr_number = pr_number,
+    pr_url = util.non_empty(nil_if_json_null(raw.pr_url)),
+    thread_id = thread_id,
+    thread_resolved = thread_resolved,
+    comment_id = comment_id,
+    in_reply_to_id = in_reply_to_id,
+    author = util.non_empty(nil_if_json_null(raw.author)),
+    body = type(raw_body) == "string" and raw_body or "",
+    url = util.non_empty(nil_if_json_null(raw.url)),
+    path = util.non_empty(nil_if_json_null(raw.path)),
+    line = optional_pos_int(raw.line),
+    original_line = optional_pos_int(raw.original_line),
+    start_line = optional_pos_int(raw.start_line),
+    original_start_line = optional_pos_int(raw.original_start_line),
+    side = util.non_empty(nil_if_json_null(raw.side)),
+    commit_id = util.non_empty(nil_if_json_null(raw.commit_id)),
+    original_commit_id = util.non_empty(nil_if_json_null(raw.original_commit_id)),
+    diff_hunk = type(nil_if_json_null(raw.diff_hunk)) == "string" and raw.diff_hunk or nil,
+    outdated = raw.outdated == true,
+    created_at = util.non_empty(nil_if_json_null(raw.created_at)),
+    updated_at = util.non_empty(nil_if_json_null(raw.updated_at)),
+  }
+end
+
+---@param remote PideCommentRemoteSource|table|nil
+---@return string|nil
+function M.remote_dedupe_key(remote)
+  local norm = M.normalize_remote(remote)
+  if not norm then
+    return nil
+  end
+  return string.format(
+    "%s\0%s\0%d\0%s",
+    norm.host:lower(),
+    norm.repo:lower(),
+    norm.pr_number,
+    norm.comment_id
+  )
+end
+
 ---@param c PideComment
 ---@return table
 function M.serialize(c)
@@ -351,6 +438,7 @@ function M.serialize(c)
     target_origin = comment_origin.normalize_origin(c.target_origin),
     review_closure = normalize_review_closure(c.review_closure),
     reply_notice = normalize_reply_notice(c.reply_notice),
+    remote = M.normalize_remote(c.remote),
   }
 end
 
@@ -517,6 +605,7 @@ function M.normalize_restored(ws, raw)
     target_origin = target_origin,
     review_closure = review_closure,
     reply_notice = normalize_reply_notice(nil_if_json_null(raw.reply_notice)),
+    remote = M.normalize_remote(nil_if_json_null(raw.remote)),
   }
 end
 

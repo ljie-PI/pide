@@ -1049,6 +1049,33 @@ local function register_default_items()
         require("pide.pr").create(ctx.ws_id)
       end,
     },
+    {
+      id = "pr_status",
+      label = "PR Status panel",
+      group = "pr",
+      order = 20,
+      handler = function(ctx)
+        require("pide.pr").open_status_panel(ctx.ws_id)
+      end,
+    },
+    {
+      id = "pr_comments",
+      label = "PR Review comments (preview & import)",
+      group = "pr",
+      order = 30,
+      handler = function(ctx)
+        require("pide.pr").import_review_comments(ctx.ws_id)
+      end,
+    },
+    {
+      id = "pr_investigate_ci",
+      label = "Investigate failed PR CI check",
+      group = "pr",
+      order = 40,
+      handler = function(ctx)
+        require("pide.pr").investigate_ci(ctx.ws_id)
+      end,
+    },
   }
   for _, spec in ipairs(defaults) do
     M.register_item(spec)

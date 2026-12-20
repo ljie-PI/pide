@@ -133,6 +133,20 @@ COMMANDS                                                      *pide-commands*
     and falls back to a GitHub compare URL if submission fails or requires a
     fresh preview.
 
+:PidePrStatus                                                 *:PidePrStatus*
+    Open the PR Status panel (`pide://pr/<tab>`) for the active Workspace
+    (also accessible by clicking the Tabline PR badge or via the Thread
+    Actions `⋯` menu). Displays repository, PR title and URL, state, review
+    decision, mergeability conditions, check breakdown, review thread summary,
+    and per-action availability.
+
+:PidePrComments                                             *:PidePrComments*
+    Fetch and preview GitHub PR review threads for the active Workspace and
+    import a single comment or all comments locally into the Comment Dock.
+    Imported comments are local-only (no GitHub replies or resolution changes
+    are posted), retain a link to the PR URL, and require a local follow-up
+    draft before sending to a Thread or subagent.
+
 :PidePrWatch                                                   *:PidePrWatch*
     Start explicit asynchronous PR and CI status polling for the active
     Workspace, updating the Tabline PR badge without blocking editing. Stops
@@ -341,6 +355,16 @@ Merge wizard (`pide://merge`):
     b / <BS>        Previous wizard step
     <CR>            Advance step / confirm Merge
     q / <Esc>       Cancel and pop view stack
+
+PR Status panel (`:PidePrStatus`, `pide://pr/<tab>`):
+    j / k           Move across checks and actions
+    r               Refresh PR status and checks
+    w               Start or stop PR Watch
+    c               Preview and locally import PR review comments
+    i               Inspect failed CI check logs and choose Follow-up,
+                    Subagent, or Cancel
+    <CR>            Run focused action or inspect focused failed check
+    q / <Esc>       Close panel and restore focus
 
 PR preview float (`:PidePrCreate`):
     <C-x>d          Toggle `--draft` / `--ready` mode

@@ -724,7 +724,11 @@ function M.render()
       end
     end
     if pr_badge then
-      right_label = ws_label .. " · " .. pr_badge .. tab_indicator
+      right_label = ws_label
+        .. " · %0@v:lua.require'pide.ui'._click_pr_status@"
+        .. pr_badge
+        .. "%X"
+        .. tab_indicator
     else
       right_label = ws_label .. tab_indicator
     end

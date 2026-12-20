@@ -169,6 +169,14 @@ function M.relocate_comment(c, current_lines_or_nil, opts)
     return make_result(c, c.range, c.anchor, c.basis)
   end
 
+  if
+    c.origin == "pr_review"
+    and c.anchor == "outdated"
+    and (c.basis == "" or (type(c.remote) == "table" and c.remote.outdated == true))
+  then
+    return make_result(c, c.range, "outdated", c.basis)
+  end
+
   -- Fixed commit SHA anchors (`side == "base"` with `base_ref`, or `target_ref ~= nil` on
   -- Modified side) never drift with live worktree edits.
   if c.side == "base" then

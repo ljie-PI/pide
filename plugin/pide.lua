@@ -172,6 +172,18 @@ end, {
   desc = "Preview, authorize, push, and create a PR for active Pide Workspace",
 })
 
+vim.api.nvim_create_user_command("PidePrStatus", function()
+  require("pide.pr").open_status_panel()
+end, {
+  desc = "Open PR status and checks panel for active Pide Workspace",
+})
+
+vim.api.nvim_create_user_command("PidePrComments", function()
+  require("pide.pr").import_review_comments()
+end, {
+  desc = "Preview and locally import GitHub PR review comments for active Pide Workspace",
+})
+
 vim.api.nvim_create_user_command("PidePrWatch", function()
   local ok, err = require("pide.pr").start_watch()
   if not ok then

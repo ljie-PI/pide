@@ -2106,6 +2106,82 @@ test(
   end
 )
 
+test("import_pr_review_comment renders remote source in float and dock", function()
+  with_workspace("cm-pr-import-ui", function(ws)
+    local comments = require("pide.comments")
+
+    local c = assert(comments.import_pr_review_comment(ws.id, {
+      host = "github.com",
+      repo = "pide-test/demo",
+      pr_number = 9,
+      pr_url = "https://github.com/pide-test/demo/pull/9",
+      thread_id = "PRRT_9",
+      thread_resolved = nil,
+      comment_id = "PRRC_9",
+      author = "reviewer",
+      body = "Check boundary condition",
+      url = "https://github.com/pide-test/demo/pull/9#discussion_r9",
+      path = "app.lua",
+      line = 2,
+      original_line = 2,
+      side = "RIGHT",
+    }))
+
+    local dock = assert(comments.open_dock())
+    local dock_text = table.concat(vim.api.nvim_buf_get_lines(dock.buf, 0, -1, false), "\n")
+    assert(dock_text:find("PR #9 @reviewer: Check boundary", 1, true), dock_text)
+    assert(not dock_text:find("     User:", 1, true), "must not render empty User line")
+
+    local view = assert(comments.open_view(c.id, { ws_id = ws.id }))
+    local view_text = table.concat(vim.api.nvim_buf_get_lines(view.buf, 0, -1, false), "\n")
+    assert(view_text:find("PR Review: pide-test/demo#9", 1, true), view_text)
+    assert(view_text:find("thread resolution unknown (local-only)", 1, true), view_text)
+    assert(view_text:find("https://github.com/pide-test/demo/pull/9#discussion_r9", 1, true))
+    assert(view_text:find("Check boundary condition", 1, true), view_text)
+    comments.close_float({ restore_focus = false })
+    comments.close_dock(nil, { restore_focus = false })
+  end)
+end)
+
+test("import_pr_review_comment rolls back first follow-up dispatch to draft_follow_up", function()
+  with_workspace("cm-pr-import-rollback", function(ws)
+    local comments = require("pide.comments")
+
+    local c = assert(comments.import_pr_review_comment(ws.id, {
+      host = "github.com",
+      repo = "pide-test/demo",
+      pr_number = 9,
+      pr_url = "https://github.com/pide-test/demo/pull/9",
+      thread_id = "PRRT_9",
+      thread_resolved = nil,
+      comment_id = "PRRC_9",
+      author = "reviewer",
+      body = "Check boundary condition",
+      url = "https://github.com/pide-test/demo/pull/9#discussion_r9",
+      path = "app.lua",
+      line = 2,
+      original_line = 2,
+      side = "RIGHT",
+    }))
+
+    assert(comments.set_follow_up(c.id, "Fix off-by-one", ws.id))
+    assert(comments.mark_sent(c.id, { ws_id = ws.id, runtime_status = "queued" }))
+    assert(#c.messages == 1 and c.draft_follow_up == nil)
+
+    local rolled = assert(comments.rollback_dispatch({
+      id = c.id,
+      ws_id = ws.id,
+      source_origin = c.source_origin,
+      mode = "follow_up",
+      prev_text = "Fix off-by-one",
+      prev_persisted = "sent",
+      prev_confirmation = "pending",
+    }))
+    assert(#rolled.messages == 0 and rolled.draft_follow_up == "Fix off-by-one")
+    assert(rolled.selected == true and comments.is_sendable(rolled) == true)
+  end)
+end)
+
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)
   if not ok then

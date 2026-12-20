@@ -41,6 +41,32 @@
 ---@field delivery_id? string|nil
 ---@field ts integer
 
+---@class PideCommentRemoteSource
+---@field kind string
+---@field host string
+---@field repo string
+---@field pr_number integer
+---@field pr_url? string|nil
+---@field thread_id? string|nil
+---@field thread_resolved? boolean|nil
+---@field comment_id string
+---@field in_reply_to_id? string|nil
+---@field author? string|nil
+---@field body string
+---@field url? string|nil
+---@field path? string|nil
+---@field line? integer|nil
+---@field original_line? integer|nil
+---@field start_line? integer|nil
+---@field original_start_line? integer|nil
+---@field side? string|nil
+---@field commit_id? string|nil
+---@field original_commit_id? string|nil
+---@field diff_hunk? string|nil
+---@field outdated boolean
+---@field created_at? string|nil
+---@field updated_at? string|nil
+
 ---@class PideComment
 ---@field id string
 ---@field workspace_id string
@@ -74,6 +100,7 @@
 ---@field target_origin? PideWorkspaceOrigin|nil
 ---@field review_closure PideCommentReviewClosure|nil
 ---@field reply_notice? PideCommentReplyNotice|nil
+---@field remote? PideCommentRemoteSource|nil
 
 ---@class PideCommentMarkSentOpts
 ---@field target_thread_id? string
@@ -664,6 +691,281 @@ function M.create_reviewer_finding(ws_id_or_opts, maybe_opts)
   return M.create_comment(opts)
 end
 
+local function extract_hunk_excerpt(diff_hunk)
+  if type(diff_hunk) ~= "string" or vim.trim(diff_hunk) == "" then
+    return ""
+  end
+  local code_lines = {}
+  for _, line in ipairs(vim.split(diff_hunk:gsub("\r\n", "\n"), "\n", { plain = true })) do
+    if not vim.startswith(line, "@@") then
+      local stripped = line:sub(1, 1):match("[ +%-]") and line:sub(2) or line
+      table.insert(code_lines, stripped)
+    end
+  end
+  if #code_lines == 0 then
+    return ""
+  end
+  local start_idx = math.max(1, #code_lines - 3)
+  local excerpt = {}
+  for i = start_idx, #code_lines do
+    table.insert(excerpt, code_lines[i])
+  end
+  return table.concat(excerpt, "\n")
+end
+
+local function read_local_lines_for_import(ws, rel_file, side, base_ref)
+  if side == "base" then
+    if util.non_empty(base_ref) then
+      local out = util.run_git(ws.root, { "show", base_ref .. ":" .. rel_file })
+      if type(out) == "string" then
+        return workspace.lines_from_text(out)
+      end
+    end
+    return nil
+  end
+  local lines = workspace.read_current_lines(ws, rel_file)
+  return lines
+end
+
+local function read_commit_excerpt(ws, commit_id, rel_file, start_line, end_line)
+  if not util.non_empty(commit_id) then
+    return nil
+  end
+  local out = util.run_git(ws.root, { "show", commit_id .. ":" .. rel_file })
+  if type(out) ~= "string" then
+    return nil
+  end
+  local lines = workspace.lines_from_text(out)
+  if start_line < 1 or end_line > #lines or start_line > end_line then
+    return nil
+  end
+  local excerpt = {}
+  for row = start_line, end_line do
+    table.insert(excerpt, lines[row] or "")
+  end
+  return table.concat(excerpt, "\n")
+end
+
+---@param ws_id string
+---@param remote PideCommentRemoteSource|table
+---@return PideComment|nil
+function M.find_by_remote(ws_id, remote)
+  local key = comment_store.remote_dedupe_key(remote)
+  if not key then
+    return nil
+  end
+  local ws_store = store_by_ws[ws_id]
+  if not ws_store then
+    return nil
+  end
+  for _, cid in ipairs(ws_store.order) do
+    local c = ws_store.by_id[cid]
+    if c and c.remote and comment_store.remote_dedupe_key(c.remote) == key then
+      return c
+    end
+  end
+  return nil
+end
+
+local function normalize_import_remote(opts)
+  local raw = type(opts.remote) == "table" and opts.remote or opts
+  return comment_store.normalize_remote({
+    kind = "pr_review",
+    host = raw.host,
+    repo = raw.repo,
+    pr_number = raw.pr_number,
+    pr_url = raw.pr_url,
+    thread_id = raw.thread_id,
+    thread_resolved = raw.thread_resolved,
+    comment_id = raw.comment_id,
+    in_reply_to_id = raw.in_reply_to_id,
+    author = raw.author,
+    body = raw.body,
+    url = raw.url,
+    path = raw.path or opts.file,
+    line = raw.line,
+    original_line = raw.original_line,
+    start_line = raw.start_line,
+    original_start_line = raw.original_start_line,
+    side = raw.side,
+    commit_id = raw.commit_id,
+    original_commit_id = raw.original_commit_id,
+    diff_hunk = raw.diff_hunk,
+    outdated = raw.outdated,
+    created_at = raw.created_at,
+    updated_at = raw.updated_at,
+  })
+end
+
+local function normalize_line_pair(start_line, end_line)
+  local e = end_line or 1
+  local s = start_line or e
+  if s > e then
+    s, e = e, s
+  end
+  return { start_line = math.max(1, s), end_line = math.max(1, e) }
+end
+
+local function resolve_import_anchor(ws, rel_file, side, base_ref, remote)
+  local orig_range =
+    normalize_line_pair(remote.original_start_line, remote.original_line or remote.line)
+  local is_outdated = remote.outdated == true or remote.line == nil
+  local local_lines = read_local_lines_for_import(ws, rel_file, side, base_ref)
+
+  if not is_outdated then
+    local live_range = normalize_line_pair(remote.start_line, remote.line)
+    if local_lines and live_range.start_line >= 1 and live_range.end_line <= #local_lines then
+      local excerpt = {}
+      for row = live_range.start_line, live_range.end_line do
+        table.insert(excerpt, local_lines[row] or "")
+      end
+      local quote = table.concat(excerpt, "\n")
+      return {
+        range = live_range,
+        orig_range = orig_range,
+        quote = quote,
+        hash = vim.fn.sha256(quote),
+        basis = workspace.build_basis(local_lines),
+        anchor = "anchored",
+      }
+    end
+  end
+
+  local range = normalize_line_pair(
+    remote.start_line or remote.original_start_line,
+    remote.line or remote.original_line
+  )
+  local excerpt_commit
+  if side == "base" then
+    excerpt_commit = base_ref
+  else
+    excerpt_commit = remote.original_commit_id or remote.commit_id
+  end
+  local quote = read_commit_excerpt(
+    ws,
+    excerpt_commit,
+    rel_file,
+    orig_range.start_line,
+    orig_range.end_line
+  ) or extract_hunk_excerpt(remote.diff_hunk)
+  remote.outdated = true
+  return {
+    range = range,
+    orig_range = orig_range,
+    quote = quote,
+    hash = vim.fn.sha256(quote),
+    basis = "",
+    anchor = "outdated",
+  }
+end
+
+---@param ws_id_or_opts string|table
+---@param maybe_opts? table
+---@return PideComment|nil, string|nil, { created: boolean, deduplicated: boolean }|nil
+function M.import_pr_review_comment(ws_id_or_opts, maybe_opts)
+  local opts
+  if type(ws_id_or_opts) == "string" then
+    opts = vim.tbl_extend("force", {}, type(maybe_opts) == "table" and maybe_opts or {}, {
+      ws_id = ws_id_or_opts,
+    })
+  elseif type(ws_id_or_opts) == "table" then
+    opts = vim.tbl_extend("force", {}, ws_id_or_opts)
+  else
+    return nil, "PR review import options must be a table", nil
+  end
+
+  local ws, ws_err = workspace.resolve(opts.ws_id, { writable = true })
+  if not ws then
+    return nil, ws_err, nil
+  end
+
+  local remote = normalize_import_remote(opts)
+  if not remote then
+    return nil, "remote review comment requires repo, pr_number, and comment_id", nil
+  end
+  if vim.trim(remote.body) == "" then
+    return nil, "remote review comment body cannot be empty", nil
+  end
+
+  local existing = M.find_by_remote(ws.id, remote)
+  if existing then
+    return existing, nil, { created = false, deduplicated = true }
+  end
+
+  local raw_file = remote.path or opts.file
+  local rel_file = workspace.relative_path(ws.root, raw_file)
+  if not rel_file then
+    return nil, "comment file must be within workspace", nil
+  end
+  remote.path = rel_file
+
+  local raw_side = remote.side and remote.side:upper() or "RIGHT"
+  local side = (raw_side == "LEFT" or raw_side == "BASE") and "base" or "modified"
+  local base_ref = nil
+  if side == "base" and util.non_empty(opts.base_ref) then
+    base_ref = workspace.resolve_base_ref(ws.root, opts.base_ref)
+  end
+  local resolved = resolve_import_anchor(ws, rel_file, side, base_ref, remote)
+
+  local ws_store = ensure_ws_store(ws.id)
+  local seq = ws_store.next_seq
+  while ws_store.by_id["C-" .. tostring(seq)] do
+    seq = seq + 1
+  end
+  local id = "C-" .. tostring(seq)
+  local next_seq = seq + 1
+
+  local comment = {
+    id = id,
+    workspace_id = ws.id,
+    source_origin = workspace.origin_of(ws),
+    file = rel_file,
+    source_type = "diff",
+    side = side,
+    base_ref = side == "base" and base_ref or nil,
+    target_ref = nil,
+    head_ref = util.non_empty(remote.commit_id),
+    review_run_id = nil,
+    origin = "pr_review",
+    evidence = nil,
+    revision = util.non_empty(remote.commit_id or remote.original_commit_id),
+    range = comment_store.copy_range(resolved.range),
+    orig_range = comment_store.copy_range(resolved.orig_range),
+    quote = resolved.quote,
+    hash = resolved.hash,
+    doc_hash = nil,
+    snapshot = {
+      quote = resolved.quote,
+      hash = resolved.hash,
+      range = comment_store.copy_range(resolved.orig_range),
+    },
+    basis = resolved.basis,
+    anchor = resolved.anchor,
+    persisted = "sent",
+    confirmation = "pending",
+    messages = {},
+    draft_follow_up = nil,
+    selected = false,
+    target_thread_id = nil,
+    target_label = nil,
+    target_origin = nil,
+    remote = remote,
+  }
+
+  local ok_write, write_err = persist_workspace(ws.id, nil, next_seq, comment)
+  if not ok_write then
+    return nil, write_err, nil
+  end
+
+  wire_ws_close_hook(ws)
+  ws_store.by_id[comment.id] = comment
+  table.insert(ws_store.order, comment.id)
+  ws_store.next_seq = next_seq
+
+  change_emitter.emit({ type = "created", comment = comment, ws_id = ws.id })
+  return comment, nil, { created = true, deduplicated = false }
+end
+
 ---@param id string
 ---@param text string
 ---@param ws_id? string
@@ -855,12 +1157,8 @@ function M.rollback_dispatch(dispatch)
       local expected = type(dispatch.prev_text) == "string" and vim.trim(dispatch.prev_text) or ""
       local popped_text = nil
       local last = c.messages[#c.messages]
-      if
-        #c.messages > 1
-        and last
-        and last.role == "user"
-        and (expected == "" or last.text == expected)
-      then
+      local can_pop = #c.messages > 1 or (c.origin == "pr_review" and #c.messages >= 1)
+      if can_pop and last and last.role == "user" and (expected == "" or last.text == expected) then
         popped_text = table.remove(c.messages).text
       end
       local restored = expected ~= "" and expected or popped_text or c.draft_follow_up

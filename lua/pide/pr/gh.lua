@@ -384,6 +384,12 @@ function M.run_async(args, opts, on_done)
     return cancel
   end
 
+  if custom_runner then
+    local ok_call, res = pcall(custom_runner, vim.list_slice(args), run_opts)
+    finish(ok_call and res or { ok = false, code = -1, error = tostring(res) })
+    return cancel
+  end
+
   local cmd = { "gh" }
   for _, arg in ipairs(args) do
     table.insert(cmd, tostring(arg))
@@ -516,6 +522,34 @@ function M.run(args, opts)
       return normalize_result({ ok = false, code = -1, error = tostring(res) })
     end
     return normalize_result(res)
+  end
+
+  if custom_async_runner then
+    local done = false
+    local result = nil
+    local cancel_fn = M.run_async(args, run_opts, function(res)
+      result = res
+      done = true
+    end)
+    if not done then
+      local finished = vim.wait(run_opts.timeout_ms, function()
+        return done
+      end, 5)
+      if not finished then
+        if type(cancel_fn) == "function" then
+          pcall(cancel_fn)
+        end
+        return normalize_result({
+          ok = false,
+          code = -1,
+          error = "gh command timed out",
+          error_kind = "timeout",
+          timed_out = true,
+          unknown_outcome = true,
+        })
+      end
+    end
+    return result
   end
 
   local cmd = { "gh" }
@@ -1613,6 +1647,346 @@ function M.parse_repo_web_url(remote_url)
 end
 
 M.parse_repo_slug = util.parse_repo_slug
+
+---@param remote_url string|nil
+---@return string|nil
+function M.parse_repo_host(remote_url)
+  local web = M.parse_repo_web_url(remote_url)
+  if not web then
+    return nil
+  end
+  local host = web:match("^https?://([^/%s]+)/")
+  return util.non_empty(host) and host:lower() or nil
+end
+
+---@param url string|nil
+---@return { host: string, repo: string, run_id: string, job_id: string|nil }|nil
+function M.parse_actions_run_url(url)
+  local trimmed = util.non_empty(url and vim.trim(url) or nil)
+  if not trimmed then
+    return nil
+  end
+  local host, owner, name, run_id, rest =
+    trimmed:match("^https?://([^/%s]+)/([^/%s]+)/([^/%s]+)/actions/runs/(%d+)(.*)$")
+  if not host or not owner or not name or not run_id then
+    return nil
+  end
+  local job_id = rest and rest:match("^/jobs?/(%d+)") or nil
+  return {
+    host = host:lower(),
+    repo = owner .. "/" .. name,
+    run_id = run_id,
+    job_id = job_id,
+  }
+end
+
+local DEFAULT_LOG_MAX_LINES = 120
+local DEFAULT_LOG_MAX_BYTES = 12288
+
+---@param text string
+---@return string
+local function strip_ansi(text)
+  return (text:gsub("\27%[[0-9;?]*[ -/]*[@-~]", ""))
+end
+
+---@param raw_stdout string
+---@param opts? { max_lines?: integer, max_bytes?: integer }
+---@return { excerpt: string, failed_steps: string[], truncated: boolean, total_lines: integer }
+local function bound_failed_log(raw_stdout, opts)
+  opts = opts or {}
+  local max_lines = math.max(1, math.floor(tonumber(opts.max_lines) or DEFAULT_LOG_MAX_LINES))
+  local max_bytes = math.max(64, math.floor(tonumber(opts.max_bytes) or DEFAULT_LOG_MAX_BYTES))
+  local normalized = strip_ansi(raw_stdout or ""):gsub("\r\n", "\n"):gsub("\r", "\n")
+  local all_lines = vim.split(normalized, "\n", { plain = true })
+  while #all_lines > 0 and all_lines[#all_lines] == "" do
+    table.remove(all_lines)
+  end
+
+  local failed_steps = {}
+  local seen_steps = {}
+  for _, line in ipairs(all_lines) do
+    local job, step = line:match("^([^\t]+)\t([^\t]+)\t")
+    if step and vim.trim(step) ~= "" then
+      local label = (job and vim.trim(job) ~= "") and (vim.trim(job) .. " / " .. vim.trim(step))
+        or vim.trim(step)
+      if not seen_steps[label] then
+        seen_steps[label] = true
+        table.insert(failed_steps, label)
+      end
+    end
+  end
+
+  local total_lines = #all_lines
+  local truncated = false
+  local kept = all_lines
+  if total_lines > max_lines then
+    truncated = true
+    kept = {}
+    for i = total_lines - max_lines + 1, total_lines do
+      table.insert(kept, all_lines[i])
+    end
+  end
+
+  local excerpt = table.concat(kept, "\n")
+  if #excerpt > max_bytes then
+    truncated = true
+    local tail = excerpt:sub(#excerpt - max_bytes + 1)
+    local nl = tail:find("\n", 1, true)
+    if nl and nl < #tail then
+      tail = tail:sub(nl + 1)
+    end
+    excerpt = tail
+  end
+
+  return {
+    excerpt = excerpt,
+    failed_steps = failed_steps,
+    truncated = truncated,
+    total_lines = total_lines,
+  }
+end
+
+---@param opts { query: string, variables?: table<string, any>, hostname?: string }
+---@return string[]
+local function build_graphql_args(opts)
+  local args = { "api", "graphql" }
+  local host = util.non_empty(opts.hostname)
+  if host and host:lower() ~= "github.com" then
+    table.insert(args, "--hostname")
+    table.insert(args, host:lower())
+  end
+  table.insert(args, "-f")
+  table.insert(args, "query=" .. tostring(opts.query))
+
+  if type(opts.variables) == "table" then
+    local keys = {}
+    for k, v in pairs(opts.variables) do
+      if v ~= nil and v ~= vim.NIL then
+        table.insert(keys, tostring(k))
+      end
+    end
+    table.sort(keys)
+    for _, k in ipairs(keys) do
+      local v = opts.variables[k]
+      if type(v) == "number" or type(v) == "boolean" then
+        table.insert(args, "-F")
+        table.insert(args, k .. "=" .. tostring(v))
+      else
+        table.insert(args, "-f")
+        table.insert(args, k .. "=" .. tostring(v))
+      end
+    end
+  end
+  return args
+end
+
+---@param res PideGhResult
+---@return table
+local function parse_graphql_result(res)
+  local trimmed = vim.trim(res.stdout or "")
+  local decoded = nil
+  if trimmed ~= "" then
+    local ok_json, parsed = pcall(vim.json.decode, trimmed)
+    if ok_json and type(parsed) == "table" then
+      decoded = parsed
+    end
+  end
+
+  local data = (decoded and type(decoded.data) == "table") and decoded.data or nil
+  local gql_errors = {}
+  if decoded and type(decoded.errors) == "table" and vim.islist(decoded.errors) then
+    for _, item in ipairs(decoded.errors) do
+      if type(item) == "table" then
+        table.insert(gql_errors, {
+          type = util.non_empty(item.type),
+          message = util.non_empty(item.message) or tostring(item),
+          path = type(item.path) == "table" and item.path or nil,
+        })
+      elseif type(item) == "string" and item ~= "" then
+        table.insert(gql_errors, { message = item })
+      end
+    end
+  end
+
+  if data ~= nil then
+    local partial = #gql_errors > 0 or not res.ok
+    local first_err = gql_errors[1] and gql_errors[1].message or (not res.ok and res.error or nil)
+    return {
+      ok = true,
+      data = data,
+      errors = gql_errors,
+      partial = partial,
+      error = first_err,
+      error_kind = res.error_kind,
+      not_found = res.not_found,
+    }
+  end
+
+  local err_msg = (gql_errors[1] and gql_errors[1].message)
+    or res.error
+    or "failed to decode gh api graphql JSON"
+  local err_kind = res.error_kind
+  if res.ok and not decoded then
+    err_kind = "parse_error"
+  end
+  return {
+    ok = false,
+    data = nil,
+    errors = gql_errors,
+    partial = false,
+    error = err_msg,
+    error_kind = err_kind,
+    not_found = res.not_found,
+  }
+end
+
+---@class PideGhGraphqlOpts
+---@field query string
+---@field variables? table<string, any>
+---@field hostname? string
+---@field timeout_ms? integer
+
+---@param cwd string
+---@param opts PideGhGraphqlOpts
+---@return table
+function M.graphql(cwd, opts)
+  assert(type(opts) == "table" and type(opts.query) == "string", "graphql query is required")
+  local args = build_graphql_args(opts)
+  return parse_graphql_result(M.run(args, { cwd = cwd, timeout_ms = opts.timeout_ms }))
+end
+
+---@param cwd string
+---@param endpoint string
+---@param opts? { hostname?: string, timeout_ms?: integer }
+---@return { ok: boolean, data: any, error: string|nil, error_kind: string|nil, not_found: boolean }
+function M.rest_get(cwd, endpoint, opts)
+  opts = opts or {}
+  local args = { "api", tostring(endpoint) }
+  local host = util.non_empty(opts.hostname)
+  if host and host:lower() ~= "github.com" then
+    table.insert(args, "--hostname")
+    table.insert(args, host:lower())
+  end
+  local res = M.run(args, { cwd = cwd, timeout_ms = opts.timeout_ms })
+  if not res.ok then
+    return {
+      ok = false,
+      data = nil,
+      error = res.error,
+      error_kind = res.error_kind,
+      not_found = res.not_found,
+    }
+  end
+  local trimmed = vim.trim(res.stdout or "")
+  if trimmed == "" then
+    return { ok = true, data = {}, error = nil, error_kind = nil, not_found = false }
+  end
+  local ok_json, decoded = pcall(vim.json.decode, trimmed)
+  if not ok_json then
+    return {
+      ok = false,
+      data = nil,
+      error = "failed to decode gh api JSON",
+      error_kind = "parse_error",
+      not_found = false,
+    }
+  end
+  return { ok = true, data = decoded, error = nil, error_kind = nil, not_found = false }
+end
+
+---@param run_id string|integer|nil
+---@param opts? { repo?: string, hostname?: string, job_id?: string|integer }
+---@return string[]
+local function build_run_view_log_args(run_id, opts)
+  opts = opts or {}
+  local args = { "run", "view" }
+  if run_id ~= nil and tostring(run_id) ~= "" then
+    table.insert(args, tostring(run_id))
+  elseif util.non_empty(opts.job_id and tostring(opts.job_id) or nil) then
+    table.insert(args, "--job")
+    table.insert(args, tostring(opts.job_id))
+  end
+  local repo = util.non_empty(opts.repo)
+  if repo then
+    local host = util.non_empty(opts.hostname)
+    if host and host:lower() ~= "github.com" and not repo:match("^[^/%s]+/[^/%s]+/[^/%s]+$") then
+      repo = host:lower() .. "/" .. repo
+    end
+    table.insert(args, "--repo")
+    table.insert(args, repo)
+  end
+  table.insert(args, "--log-failed")
+  return args
+end
+
+---@param run_id string|integer|nil
+---@param opts table
+---@param res PideGhResult
+---@return table
+local function parse_run_view_log_result(run_id, opts, res)
+  local run_str = run_id ~= nil and tostring(run_id) or nil
+  local job_str = opts.job_id ~= nil and tostring(opts.job_id) or nil
+  if not res.ok then
+    return {
+      ok = false,
+      run_id = run_str,
+      job_id = job_str,
+      excerpt = "",
+      failed_steps = {},
+      truncated = false,
+      total_lines = 0,
+      error = res.error or "failed to fetch workflow run logs",
+      error_kind = res.error_kind or "logs_unavailable",
+      not_found = res.not_found,
+    }
+  end
+  local bounded = bound_failed_log(res.stdout, opts)
+  if vim.trim(bounded.excerpt) == "" then
+    return {
+      ok = false,
+      run_id = run_str,
+      job_id = job_str,
+      excerpt = "",
+      failed_steps = bounded.failed_steps,
+      truncated = false,
+      total_lines = bounded.total_lines,
+      error = "failed workflow run log is empty or unavailable",
+      error_kind = "logs_unavailable",
+      not_found = false,
+    }
+  end
+  return {
+    ok = true,
+    run_id = run_str,
+    job_id = job_str,
+    excerpt = bounded.excerpt,
+    failed_steps = bounded.failed_steps,
+    truncated = bounded.truncated,
+    total_lines = bounded.total_lines,
+    error = nil,
+    error_kind = nil,
+    not_found = false,
+  }
+end
+
+---@class PideGhRunLogOpts
+---@field repo? string
+---@field hostname? string
+---@field job_id? string|integer
+---@field max_lines? integer
+---@field max_bytes? integer
+---@field timeout_ms? integer
+
+---@param cwd string
+---@param run_id string|integer|nil
+---@param opts? PideGhRunLogOpts
+---@return table
+function M.run_view_failed_log(cwd, run_id, opts)
+  opts = opts or {}
+  local args = build_run_view_log_args(run_id, opts)
+  local res = M.run(args, { cwd = cwd, timeout_ms = opts.timeout_ms })
+  return parse_run_view_log_result(run_id, opts, res)
+end
 
 ---@param ref string
 ---@return string
