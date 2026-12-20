@@ -912,10 +912,18 @@ test("submit returns structured error and compare_url when git push fails", func
         push_rec = item
       end
     end
+    local util = require("pide.util")
     assert(
       push_rec
         and push_rec.head_sha == expected_head
-        and require("pide.util").path_eq(push_rec.cwd, ctx.repo)
+        and util.path_eq(util.normalize_path(push_rec.cwd), util.normalize_path(ctx.repo)),
+      string.format(
+        "unexpected push record: head=%s expected=%s cwd=%s repo=%s",
+        tostring(push_rec and push_rec.head_sha),
+        tostring(expected_head),
+        tostring(push_rec and push_rec.cwd),
+        tostring(ctx.repo)
+      )
     )
     assert(err ~= nil and res.error:find("non%-fast%-forward"))
     assert(res.pushed == false)
