@@ -135,6 +135,7 @@ M.SEVERITIES = { "must_fix", "should_fix", "nit" }
 
 ---@type table<string, PideReviewRunStore>
 local stores_by_ws = {}
+local loaded_stores = setmetatable({}, { __mode = "k" })
 
 ---@param v any
 ---@return any
@@ -850,6 +851,23 @@ local function compare_finding_keys(a, b)
   return a < b
 end
 
+local function snapshot_ws_store(ws_id)
+  local st = M.ensure_ws_store(ws_id)
+  local runs_list = {}
+  for _, id in ipairs(st.run_order) do
+    if st.runs[id] then
+      table.insert(runs_list, vim.deepcopy(st.runs[id]))
+    end
+  end
+  local findings_list = {}
+  for _, id in ipairs(st.finding_order) do
+    if st.findings[id] then
+      table.insert(findings_list, vim.deepcopy(st.findings[id]))
+    end
+  end
+  return { review_runs = runs_list, findings = findings_list }
+end
+
 ---@param ws_or_id table|string
 ---@return { review_runs: PideReviewRun[], findings: PideFinding[] }|nil, string|nil
 function M.restore_workspace(ws_or_id)
@@ -857,34 +875,49 @@ function M.restore_workspace(ws_or_id)
   if not ws or not ws.store then
     return nil, ws_err or "invalid workspace"
   end
+
+  local cached = loaded_stores[ws.store]
+  if cached then
+    if not cached.ok then
+      return nil, cached.err
+    end
+    return snapshot_ws_store(ws.id), nil
+  end
+
   local saved, read_err, status = ws.store:read_json(REVIEWS_FILE, nil)
   if read_err then
     index_guard.mark_corrupt(ws.store, read_err)
+    loaded_stores[ws.store] = { ok = false, err = read_err }
     return nil, read_err
   end
   if status == "missing" or saved == nil then
     M.ensure_ws_store(ws.id)
     index_guard.mark_loaded(ws.store, false)
+    loaded_stores[ws.store] = { ok = true, err = nil }
     return { review_runs = {}, findings = {} }, nil
   end
   if not util.is_json_object(saved) then
     local err = "corrupt reviews.json: root must be a JSON object"
     index_guard.mark_corrupt(ws.store, err)
+    loaded_stores[ws.store] = { ok = false, err = err }
     return nil, err
   end
   if saved.version ~= nil and saved.version ~= SCHEMA_VERSION then
     local err = "unsupported reviews.json version: " .. tostring(saved.version)
     index_guard.mark_corrupt(ws.store, err)
+    loaded_stores[ws.store] = { ok = false, err = err }
     return nil, err
   end
   local ok_runs, runs_err = validate_reviews_map(saved.review_runs, "review_runs", "review_run_id")
   if not ok_runs then
     index_guard.mark_corrupt(ws.store, runs_err)
+    loaded_stores[ws.store] = { ok = false, err = runs_err }
     return nil, runs_err
   end
   local ok_findings, findings_err = validate_reviews_map(saved.findings, "findings", "finding_id")
   if not ok_findings then
     index_guard.mark_corrupt(ws.store, findings_err)
+    loaded_stores[ws.store] = { ok = false, err = findings_err }
     return nil, findings_err
   end
 
@@ -910,11 +943,13 @@ function M.restore_workspace(ws_or_id)
   st.next_run_seq = math.max(st.next_run_seq, max_run_seq + 1)
   st.next_finding_seq = math.max(st.next_finding_seq, max_finding_seq + 1)
   index_guard.mark_loaded(ws.store, #restored_runs > 0 or #restored_findings > 0)
+  loaded_stores[ws.store] = { ok = true, err = nil }
   return { review_runs = restored_runs, findings = restored_findings }, nil
 end
 
 function M.reset()
   stores_by_ws = {}
+  loaded_stores = setmetatable({}, { __mode = "k" })
   index_guard.reset()
 end
 

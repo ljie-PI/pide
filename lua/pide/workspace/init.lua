@@ -30,6 +30,7 @@ M.extract_citations = workspace_source.extract_citations
 local workspaces = {}
 local workspace_order = {}
 local ws_seq = 0
+local restore_provider = nil
 local thread_status_provider = nil
 local active_tasks_provider = nil
 local tab_augroup_id = nil
@@ -156,15 +157,45 @@ local function build_workspace_record(spec)
   }
 end
 
-local function commit_workspace_record(record)
+local function commit_workspace_record(record, opts)
   workspaces[record.id] = record
   table.insert(workspace_order, record.id)
+  if type(restore_provider) == "function" then
+    local ok_call, res = pcall(restore_provider, record)
+    if ok_call and type(res) == "table" then
+      record.restore_result = res
+    else
+      local err_msg = ok_call and "invalid workspace restore provider response" or tostring(res)
+      record.restore_result = {
+        ok = false,
+        domains = {},
+        errors = { provider = err_msg },
+      }
+    end
+    if not record.restore_result.ok and not (type(opts) == "table" and opts.silent) then
+      local msgs = {}
+      for domain, msg in pairs(record.restore_result.errors or {}) do
+        table.insert(msgs, string.format("%s: %s", tostring(domain), tostring(msg)))
+      end
+      table.sort(msgs)
+      if #msgs > 0 then
+        util.notify(
+          string.format(
+            "failed to restore workspace %s (%s)",
+            tostring(record.name or record.id),
+            table.concat(msgs, "; ")
+          ),
+          vim.log.levels.WARN
+        )
+      end
+    end
+  end
   open_emitter.emit(record)
   return record
 end
 
-local function register_workspace(spec)
-  return commit_workspace_record(build_workspace_record(spec))
+local function register_workspace(spec, opts)
+  return commit_workspace_record(build_workspace_record(spec), opts)
 end
 
 local function can_reuse_current_tabpage(ws)
@@ -225,24 +256,145 @@ local function ensure_tab_autocmds()
   })
 end
 
-local function read_persisted_active_threads(ws)
-  if not ws.store then
-    return {}
-  end
-  local data = ws.store:read_json("threads.json", nil)
-  if type(data) ~= "table" or type(data.threads) ~= "table" then
-    return {}
-  end
-  local out = {}
-  for _, th in ipairs(data.threads) do
-    if
-      type(th) == "table"
-      and (th.status == "running" or th.status == "needs_input" or th.status == "unread")
-    then
-      table.insert(out, { id = th.id, title = th.title, status = th.status })
+local function classify_thread_entries(entries, total_override)
+  local running, needs_input, unread, active = {}, {}, {}, {}
+  local total = 0
+  for _, th in ipairs(entries or {}) do
+    if type(th) == "table" then
+      total = total + 1
+      local entry = { id = th.id, title = th.title, status = th.status }
+      if th.status == "running" then
+        table.insert(running, entry)
+        table.insert(active, entry)
+      elseif th.status == "needs_input" then
+        table.insert(needs_input, entry)
+        table.insert(active, entry)
+      elseif th.status == "unread" then
+        table.insert(unread, entry)
+        table.insert(active, entry)
+      end
     end
   end
-  return out
+  local final_total = type(total_override) == "number" and total_override or total
+  return {
+    total = final_total,
+    running = running,
+    needs_input = needs_input,
+    unread = unread,
+    active = active,
+  }
+end
+
+local function empty_thread_summary(state, source, err)
+  return {
+    state = state,
+    source = source,
+    error = err,
+    total = 0,
+    running = {},
+    needs_input = {},
+    unread = {},
+    active = {},
+  }
+end
+
+local function read_persisted_thread_summary(ws)
+  if not ws or not ws.store then
+    return empty_thread_summary("load_failed", "persisted", "invalid workspace store")
+  end
+  local data, read_err, status = ws.store:read_json("threads.json", nil)
+  if read_err then
+    return empty_thread_summary("load_failed", "persisted", read_err)
+  end
+  if status == "missing" then
+    return empty_thread_summary("empty", "persisted", nil)
+  end
+  if
+    not util.is_json_object(data)
+    or type(data.threads) ~= "table"
+    or not vim.islist(data.threads)
+  then
+    return empty_thread_summary("load_failed", "persisted", "corrupt threads.json")
+  end
+  if data.version ~= nil and data.version ~= 1 then
+    return empty_thread_summary(
+      "load_failed",
+      "persisted",
+      "unsupported threads.json version: " .. tostring(data.version)
+    )
+  end
+  for i, item in ipairs(data.threads) do
+    if not util.is_json_object(item) or type(item.id) ~= "string" or vim.trim(item.id) == "" then
+      return empty_thread_summary(
+        "load_failed",
+        "persisted",
+        string.format("corrupt threads.json: invalid threads[%d]", i)
+      )
+    end
+  end
+  local buckets = classify_thread_entries(data.threads, #data.threads)
+  return {
+    state = #data.threads == 0 and "empty" or "loaded",
+    source = "persisted",
+    error = nil,
+    total = buckets.total,
+    running = buckets.running,
+    needs_input = buckets.needs_input,
+    unread = buckets.unread,
+    active = buckets.active,
+  }
+end
+
+local function resolve_thread_status(ws)
+  if not thread_status_provider then
+    return read_persisted_thread_summary(ws)
+  end
+  local ok, res = pcall(thread_status_provider, ws.id)
+  if not ok or type(res) ~= "table" then
+    return empty_thread_summary(
+      "load_failed",
+      "provider",
+      ok and "invalid thread status provider response" or tostring(res)
+    )
+  end
+  if type(res.state) == "string" then
+    local running = type(res.running) == "table" and res.running or {}
+    local needs_input = type(res.needs_input) == "table" and res.needs_input or {}
+    local unread = type(res.unread) == "table" and res.unread or {}
+    local active = type(res.active) == "table" and res.active or nil
+    if not active then
+      active = {}
+      for _, list in ipairs({ running, needs_input, unread }) do
+        for _, item in ipairs(list) do
+          table.insert(active, item)
+        end
+      end
+    end
+    return {
+      state = res.state,
+      source = res.source or "provider",
+      error = res.error,
+      total = type(res.total) == "number" and res.total or #active,
+      running = running,
+      needs_input = needs_input,
+      unread = unread,
+      active = active,
+    }
+  end
+  if vim.islist(res) then
+    local buckets = classify_thread_entries(res, #res)
+    return {
+      state = #res > 0 and "loaded" or "empty",
+      source = "provider",
+      error = nil,
+      total = buckets.total,
+      running = buckets.running,
+      needs_input = buckets.needs_input,
+      unread = buckets.unread,
+      active = res,
+    }
+  end
+  return empty_thread_summary("load_failed", "provider", "invalid thread status provider response")
 end
 
 local function activate_hooks()
@@ -349,7 +501,7 @@ local function open_existing_workspace(root, expected_kind, opts)
     initial_prompt = meta.initial_prompt,
     archived = false,
     store = store,
-  })
+  }, opts)
   if meta.archived and not M.is_read_only(ws) then
     local ok_meta, write_err = lifecycle.persist_meta(ws, { "archived", "archived_at" })
     if not ok_meta and not opts.silent then
@@ -451,7 +603,7 @@ function M.attach_external(path, opts)
       return nil, write_err
     end
   end
-  local ws = commit_workspace_record(record)
+  local ws = commit_workspace_record(record, opts)
   event_emitter.emit({ type = "workspace_attached", ws_id = ws.id, kind = "external" })
 
   if opts.switch ~= false then
@@ -537,10 +689,11 @@ function M.create_managed(opts)
     initial_prompt = opts.initial_prompt,
     archived = false,
     store = store,
-  }),
+  }, opts),
     nil
 end
 
+--- Git-only working tree and branch status (no Thread history or activity summary).
 ---@param ws_id string
 ---@return table|nil, string|nil
 function M.get_status(ws_id)
@@ -551,6 +704,9 @@ function M.get_status(ws_id)
   return lifecycle.get_status(ws)
 end
 
+--- Combined Workspace Git status plus Thread activity/history snapshot.
+--- Uses the injected Thread status provider when registered; otherwise falls back to
+--- a read-only persisted `.pide/threads.json` snapshot.
 ---@param ws_id string
 ---@return table|nil, string|nil
 function M.status(ws_id)
@@ -564,13 +720,7 @@ function M.status(ws_id)
     return nil, git_err
   end
 
-  local active_threads
-  if thread_status_provider then
-    local ok, res = pcall(thread_status_provider, ws.id)
-    active_threads = (ok and type(res) == "table") and res or {}
-  else
-    active_threads = read_persisted_active_threads(ws)
-  end
+  local summary = resolve_thread_status(ws)
 
   return {
     id = ws.id,
@@ -585,7 +735,16 @@ function M.status(ws_id)
     untracked = git_st.untracked,
     changes = git_st.changes,
     dirty = git_st.dirty,
-    active_threads = active_threads,
+    active_threads = summary.active,
+    thread_status = {
+      state = summary.state,
+      source = summary.source,
+      error = summary.error,
+      total = summary.total,
+      running = summary.running,
+      needs_input = summary.needs_input,
+      unread = summary.unread,
+    },
   },
     nil
 end
@@ -611,7 +770,7 @@ function M.preview_archive(ws_id)
   return lifecycle.preview_archive(ws, {
     active_tasks = active_tasks_provider,
     thread_status = thread_status_provider,
-    persisted_threads = read_persisted_active_threads,
+    persisted_threads = read_persisted_thread_summary,
   }),
     nil
 end
@@ -674,12 +833,17 @@ function M.switch(ws_id)
   return ws, nil
 end
 
----@param fn fun(ws_id: string): table[]
+---@param fn fun(ws: table): table
+function M.set_restore_provider(fn)
+  restore_provider = fn
+end
+
+---@param fn fun(ws_id: string): table
 function M.set_thread_status_provider(fn)
   thread_status_provider = fn
 end
 
----@param fn fun(ws_id: string): { threads?: table[], subagents?: table[], background?: table[] }
+---@param fn fun(ws_id: string): table
 function M.set_active_tasks_provider(fn)
   active_tasks_provider = fn
 end
@@ -994,6 +1158,7 @@ function M.reset()
   workspaces = {}
   workspace_order = {}
   ws_seq = 0
+  restore_provider = nil
   thread_status_provider = nil
   active_tasks_provider = nil
   event_emitter.clear()

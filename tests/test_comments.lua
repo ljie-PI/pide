@@ -533,7 +533,7 @@ test(
 test("reset_all preserves persisted comments.json", function()
   with_workspace("cm-reset-preserve", function(ws, repo)
     local comments = require("pide.comments")
-    assert(comments.index_state(ws.id) == "unloaded")
+    assert(comments.index_state(ws.id) == "empty")
     local c1 = assert(comments.create_comment({
       ws_id = ws.id,
       file = "app.lua",
@@ -551,7 +551,7 @@ test("reset_all preserves persisted comments.json", function()
 end)
 
 test("unloaded comments.json blocks writes until restore_workspace succeeds", function()
-  with_workspace("cm-unloaded-guard", function(ws, repo, ctx)
+  with_workspace("cm-unloaded-guard", function(ws, repo)
     local comments = require("pide.comments")
     local workspace = require("pide.workspace")
 
@@ -564,7 +564,7 @@ test("unloaded comments.json blocks writes until restore_workspace succeeds", fu
     }))
     local saved_raw = helpers.read_file(repo .. "/.pide/comments.json")
 
-    ctx.restart()
+    pide.reset_all()
     local ws2 = assert(workspace.open_default(repo, { silent = true }))
     assert(comments.index_state(ws2.id) == "unloaded")
     local blocked, block_err = comments.create_comment({

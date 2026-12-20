@@ -54,6 +54,7 @@ local function next_user_queue_id(th)
       max_n = scan_user_queue_seq(th.queue.steering, max_n)
       max_n = scan_user_queue_seq(th.queue.follow_up, max_n)
     end
+    max_n = scan_user_queue_seq(th.historical_queue, max_n)
     if type(th.last_queue_seq) == "number" and th.last_queue_seq > max_n then
       max_n = math.floor(th.last_queue_seq)
     end
@@ -89,6 +90,8 @@ function M.normalize_input(input)
       comment_ids = {},
       comment_dispatches = {},
       dedupe_key = nil,
+      origin = nil,
+      rework = nil,
     }
   end
   return {
@@ -98,6 +101,8 @@ function M.normalize_input(input)
     comment_ids = vim.deepcopy(input.comment_ids or {}),
     comment_dispatches = vim.deepcopy(input.comment_dispatches or {}),
     dedupe_key = input.dedupe_key,
+    origin = input.origin ~= nil and vim.deepcopy(input.origin) or nil,
+    rework = type(input.rework) == "table" and vim.deepcopy(input.rework) or nil,
   }
 end
 
@@ -317,9 +322,68 @@ function M.enqueue(th, lane, payload, opts)
     comment_ids = payload.comment_ids,
     comment_dispatches = payload.comment_dispatches,
     dedupe_key = payload.dedupe_key,
+    origin = payload.origin ~= nil and vim.deepcopy(payload.origin) or nil,
+    rework = type(payload.rework) == "table" and vim.deepcopy(payload.rework) or nil,
   }
   table.insert(th.queue[lane], item)
   return item
+end
+
+---@param th table
+---@return table[]
+function M.historical_items(th)
+  local out = {}
+  if type(th) ~= "table" then
+    return out
+  end
+  for _, item in ipairs(th.historical_queue or {}) do
+    if type(item) == "table" then
+      table.insert(out, vim.deepcopy(item))
+    end
+  end
+  if type(th.queue) == "table" then
+    for _, lane in ipairs({ "steering", "follow_up" }) do
+      for _, item in ipairs(th.queue[lane] or {}) do
+        if M.is_historical(item) then
+          table.insert(out, vim.deepcopy(item))
+        end
+      end
+    end
+  end
+  return out
+end
+
+--- Build a clean prompt payload copied from a read-only historical record.
+--- Strips old IDs, delivery flags, dedupe keys, and comment/rework links so re-sending
+--- creates a fresh request with no inherited side effects.
+---@param th table
+---@param index_or_id integer|string
+---@return { text: string, refs: string[], attachments: table[] }|nil, string|nil
+function M.copy_historical_item(th, index_or_id)
+  if type(th) ~= "table" then
+    return nil, "unknown thread"
+  end
+  local items = M.historical_items(th)
+  local target = nil
+  if type(index_or_id) == "number" then
+    target = items[index_or_id]
+  elseif type(index_or_id) == "string" and index_or_id ~= "" then
+    for _, item in ipairs(items) do
+      if item.id == index_or_id then
+        target = item
+        break
+      end
+    end
+  end
+  if not target then
+    return nil, "historical queue item not found: " .. tostring(index_or_id)
+  end
+  return {
+    text = type(target.text) == "string" and target.text or "",
+    refs = type(target.refs) == "table" and vim.deepcopy(target.refs) or {},
+    attachments = thread_attachments.clone_metadata_list(target.attachments),
+  },
+    nil
 end
 
 ---@param th table
@@ -337,6 +401,7 @@ function M.find_item(th, lane, index_or_id, opts)
     idx = index_or_id
   elseif type(index_or_id) == "string" then
     local total_matches = 0
+    local historical_match = nil
     for _, scan_lane in ipairs({ "steering", "follow_up" }) do
       for i, item in ipairs(th.queue[scan_lane] or {}) do
         if type(item) == "table" and item.id == index_or_id then
@@ -347,8 +412,20 @@ function M.find_item(th, lane, index_or_id, opts)
         end
       end
     end
+    for _, hitem in ipairs(th.historical_queue or {}) do
+      if type(hitem) == "table" and hitem.id == index_or_id then
+        total_matches = total_matches + 1
+        historical_match = historical_match or hitem
+      end
+    end
     if total_matches > 1 then
       return nil, nil, "ambiguous duplicate queue item id: " .. tostring(index_or_id)
+    end
+    if idx == nil and historical_match ~= nil then
+      if opts and opts.active_only then
+        return nil, nil, "cannot withdraw historical queue item: " .. tostring(historical_match.id)
+      end
+      return nil, nil, "queue item not found"
     end
   end
   local item = idx and list[idx] or nil

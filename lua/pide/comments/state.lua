@@ -145,6 +145,7 @@ local ALLOWED_CONFIG_FIELDS = {
 
 local store_by_ws = {}
 local ws_store_order = {}
+local loaded_stores = setmetatable({}, { __mode = "k" })
 local change_emitter = util.new_emitter()
 ---@type PideCommentsConfig
 local config = {}
@@ -1341,8 +1342,21 @@ end
 ---@param ws table
 ---@return PideComment[], string|nil
 function M.restore_workspace(ws)
+  if type(ws) ~= "table" or not ws.store then
+    return {}, "invalid workspace"
+  end
+
+  local cached = loaded_stores[ws.store]
+  if cached then
+    if not cached.ok then
+      return {}, cached.err
+    end
+    return M.list(ws.id, { include_dismissed = true }), nil
+  end
+
   local saved, read_err = comment_store.load_workspace(ws)
   if not saved then
+    loaded_stores[ws.store] = { ok = false, err = read_err }
     return {}, read_err
   end
 
@@ -1370,6 +1384,7 @@ function M.restore_workspace(ws)
   local saved_next = tonumber(saved.next_seq) or 1
   ws_store.next_seq = math.max(ws_store.next_seq, saved_next, max_seq + 1)
   wire_ws_close_hook(ws)
+  loaded_stores[ws.store] = { ok = true, err = nil }
   change_emitter.emit({ type = "restored", ws_id = ws.id, count = #restored })
   return restored, nil
 end
@@ -1387,6 +1402,7 @@ function M.reset()
   comment_store.reset()
   store_by_ws = {}
   ws_store_order = {}
+  loaded_stores = setmetatable({}, { __mode = "k" })
   config = {}
   change_emitter.emit({ type = "reset" })
   change_emitter.clear()

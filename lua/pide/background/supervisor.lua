@@ -23,10 +23,10 @@ local tasks_by_id = {}
 local task_order = {}
 local live_entries = {}
 local detached_timers = {}
+local loaded_stores = setmetatable({}, { __mode = "k" })
 local events = util.new_emitter()
 local flush_emitter = util.new_emitter()
 local settings = nil
-local workspace_open_unsub = nil
 local leave_augroup = nil
 local leave_autocmd_id = nil
 local flush_in_progress = false
@@ -144,11 +144,6 @@ local function handle_leave()
 end
 
 local function ensure_hooks()
-  if not workspace_open_unsub then
-    workspace_open_unsub = workspace.on_open(function(ws)
-      pcall(M.restore_workspace, ws)
-    end)
-  end
   if not leave_autocmd_id then
     leave_augroup = vim.api.nvim_create_augroup("PideBackgroundLeave", { clear = true })
     leave_autocmd_id = vim.api.nvim_create_autocmd("VimLeavePre", {
@@ -162,11 +157,6 @@ local function ensure_hooks()
 end
 
 local function clear_hooks()
-  if workspace_open_unsub then
-    local unsub = workspace_open_unsub
-    workspace_open_unsub = nil
-    pcall(unsub)
-  end
   if leave_augroup then
     pcall(vim.api.nvim_del_augroup_by_id, leave_augroup)
     leave_augroup = nil
@@ -381,9 +371,6 @@ function M.setup(opts)
     settings = base
   end
   ensure_hooks()
-  for _, ws in ipairs(workspace.list()) do
-    pcall(M.restore_workspace, ws)
-  end
   return vim.deepcopy(current_settings())
 end
 
@@ -695,16 +682,32 @@ function M.stop_all(opts)
   return count
 end
 
+M.index_state = store.index_state
+
 ---@param ws table
 ---@return table[], string|nil
 function M.restore_workspace(ws)
   if type(ws) ~= "table" or not ws.store then
     return {}, "invalid workspace"
   end
+
+  local cached = loaded_stores[ws.store]
+  if cached then
+    if not cached.ok then
+      return {}, cached.err
+    end
+    local existing_list = {}
+    for _, task in ipairs(tasks_for_workspace(ws.id)) do
+      table.insert(existing_list, clone_task(task))
+    end
+    return existing_list, nil
+  end
+
   store.wire_close_hook(ws, on_store_before_close)
 
   local saved, read_err = store.load_workspace(ws)
   if not saved then
+    loaded_stores[ws.store] = { ok = false, err = read_err }
     return {}, read_err
   end
 
@@ -769,6 +772,7 @@ function M.restore_workspace(ws)
     store.save_workspace(ws, tasks_for_workspace(ws.id))
   end
 
+  loaded_stores[ws.store] = { ok = true, err = nil }
   return restored, nil
 end
 
@@ -858,6 +862,7 @@ function M.reset()
   task_order = {}
   live_entries = {}
   detached_timers = {}
+  loaded_stores = setmetatable({}, { __mode = "k" })
   events.clear()
   settings = nil
 end

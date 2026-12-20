@@ -47,6 +47,18 @@ local function validate_comments_payload(data)
     if item.file ~= nil and type(item.file) ~= "string" then
       return false, string.format("corrupt comments.json: comments[%d].file must be a string", i)
     end
+    if item.range ~= nil and item.range ~= vim.NIL and not util.is_json_object(item.range) then
+      return false,
+        string.format("corrupt comments.json: comments[%d].range must be a JSON object", i)
+    end
+    if
+      item.messages ~= nil
+      and item.messages ~= vim.NIL
+      and (type(item.messages) ~= "table" or not vim.islist(item.messages))
+    then
+      return false,
+        string.format("corrupt comments.json: comments[%d].messages must be an array", i)
+    end
   end
   return true, nil
 end

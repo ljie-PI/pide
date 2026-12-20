@@ -36,6 +36,13 @@ local function validate_background_payload(data)
   return true, nil
 end
 
+---@param ws_or_id table|string|nil
+---@return "unloaded"|"empty"|"loaded"|"corrupt", string|nil
+function M.index_state(ws_or_id)
+  local ws = type(ws_or_id) == "string" and workspace.get(ws_or_id) or ws_or_id
+  return index_guard.index_state(ws)
+end
+
 ---@param ws table|nil
 ---@return boolean, string|nil
 function M.check_writable(ws)

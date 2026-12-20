@@ -6,6 +6,7 @@ local thread_attachments = require("pide.thread.attachments")
 local thread_pi_subagents = require("pide.thread.pi_subagents")
 local thread_plan = require("pide.thread.plan")
 local thread_queue = require("pide.thread.queue")
+local thread_restore = require("pide.thread.restore")
 local thread_store = require("pide.thread.store")
 local thread_ui_requests = require("pide.thread.ui_requests")
 local thread_usage = require("pide.thread.usage")
@@ -178,6 +179,7 @@ function Runtime:reconcile_async(on_done)
     self.reconciling = false
     if ok and type(data) == "table" then
       transcript.apply_entries(th, self.seen_entries, data.entries, data.leafId)
+      thread_restore.clear_history_unverified(th)
       thread_pi_subagents.observe_entries(th.id, data.entries, self.hooks.on_event)
       self.hooks.on_persist(th.ws_id)
     end

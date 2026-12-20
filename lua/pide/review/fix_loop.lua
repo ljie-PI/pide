@@ -482,6 +482,11 @@ function M.route_rework(ws_id, review_run_id, opts)
     local send_res, send_err = thread.send(decision.thread_id, {
       text = prompt,
       dedupe_key = opts.dedupe_key,
+      origin = { domain = "review", review_run_id = rev_run.review_run_id },
+      rework = {
+        review_run_id = rev_run.review_run_id,
+        finding_ids = finding_ids,
+      },
     }, { steer = false, ack_timeout_ms = opts.ack_timeout_ms })
     if not send_res then
       return nil, send_err or "failed to send rework follow-up"

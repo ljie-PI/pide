@@ -43,22 +43,96 @@ local function configure_ui_actions()
   })
 end
 
-local function configure_workspace()
-  require("pide.workspace").set_active_tasks_provider(function(ws_id)
-    local active_threads = {}
-    for _, th in ipairs(require("pide.thread").list(ws_id)) do
-      if th.status == "running" or th.status == "needs_input" then
-        table.insert(active_threads, {
-          id = th.id,
-          title = th.title,
-          status = th.status,
-        })
-      end
+local function restore_workspace_domains(ws)
+  if type(ws) ~= "table" or not ws.store then
+    return {
+      ok = false,
+      domains = {},
+      errors = { workspace = "invalid workspace" },
+    }
+  end
+  local domain_order = {
+    { name = "background", mod = "pide.background" },
+    { name = "subagents", mod = "pide.subagents" },
+    { name = "thread", mod = "pide.thread" },
+    { name = "comments", mod = "pide.comments" },
+    { name = "review", mod = "pide.review" },
+  }
+  local results = {}
+  local errors = {}
+  local ok_all = true
+
+  for _, entry in ipairs(domain_order) do
+    local ok_call, res, err = pcall(function()
+      return require(entry.mod).restore_workspace(ws)
+    end)
+    if not ok_call then
+      ok_all = false
+      local msg = tostring(res)
+      results[entry.name] = { ok = false, status = "load_failed", error = msg }
+      errors[entry.name] = msg
+    elseif err ~= nil then
+      ok_all = false
+      local msg = tostring(err)
+      results[entry.name] = { ok = false, status = "load_failed", error = msg, data = res }
+      errors[entry.name] = msg
+    else
+      results[entry.name] = { ok = true, status = "loaded", data = res }
     end
+  end
+
+  local summary = {
+    ok = ok_all,
+    domains = results,
+    errors = errors,
+  }
+  ws.restore_result = summary
+  return summary
+end
+
+local function configure_workspace()
+  local workspace = require("pide.workspace")
+  workspace.set_restore_provider(restore_workspace_domains)
+  workspace.set_thread_status_provider(function(ws_id)
+    return require("pide.thread").workspace_status(ws_id)
+  end)
+  workspace.set_active_tasks_provider(function(ws_id)
+    local thread = require("pide.thread")
+    local subagents = require("pide.subagents")
+    local background = require("pide.background")
+
+    local th_st = thread.workspace_status(ws_id)
+    local active_threads = {}
+    for _, item in ipairs(th_st.running) do
+      table.insert(active_threads, item)
+    end
+    for _, item in ipairs(th_st.needs_input) do
+      table.insert(active_threads, item)
+    end
+
+    local query_errors = {}
+    if th_st.state == "load_failed" then
+      table.insert(query_errors, "thread: " .. tostring(th_st.error or "load failed"))
+    elseif th_st.state == "unloaded" then
+      table.insert(query_errors, "thread: workspace not loaded")
+    end
+
+    local bg_state, bg_err = background.index_state(ws_id)
+    if bg_state == "corrupt" then
+      table.insert(query_errors, "background: " .. tostring(bg_err or "load failed"))
+    end
+    local sub_err = subagents.load_error(ws_id)
+    if sub_err then
+      table.insert(query_errors, "subagents: " .. tostring(sub_err))
+    end
+
     return {
       threads = active_threads,
-      subagents = require("pide.subagents").active_runs(ws_id),
-      background = require("pide.background").active_tasks(ws_id),
+      subagents = subagents.active_runs(ws_id),
+      background = background.active_tasks(ws_id),
+      thread_state = th_st.state,
+      query_failed = #query_errors > 0,
+      query_errors = query_errors,
     }
   end)
 end
@@ -135,6 +209,12 @@ local function ensure_registered()
   })
 end
 
+---@param ws table
+---@return table
+function M.restore_workspace(ws)
+  return restore_workspace_domains(ws)
+end
+
 ---@param opts? table
 ---@return table
 function M.setup(opts)
@@ -144,6 +224,12 @@ function M.setup(opts)
   local ok, errs = runner.enable_all(merged)
   if not ok then
     error("pide.setup failed:\n  " .. table.concat(errs, "\n  "))
+  end
+  local workspace = require("pide.workspace")
+  for _, list in ipairs({ workspace.list(), workspace.list_archived() }) do
+    for _, ws in ipairs(list) do
+      restore_workspace_domains(ws)
+    end
   end
   return M.config
 end

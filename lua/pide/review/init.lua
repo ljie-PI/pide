@@ -180,9 +180,6 @@ local function bind_listeners()
         session:handle_external_refresh(target, cur_tab)
       end
     end),
-    workspace.on_open(function(ws)
-      review_run.restore_workspace(ws)
-    end),
   })
   listeners_bound = true
 end
@@ -611,9 +608,6 @@ function M.enable()
   ensure_hooks()
   bind_listeners()
   review_reviewer.enable()
-  for _, ws in ipairs(workspace.list()) do
-    review_run.restore_workspace(ws)
-  end
 end
 
 function M.reset()

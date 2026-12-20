@@ -15,6 +15,7 @@ local SCHEMA_VERSION = 1
 M.RUNS_INDEX_FILE = RUNS_INDEX_FILE
 
 local index_cache = {}
+local loaded_stores = setmetatable({}, { __mode = "k" })
 
 local function nil_if_json_null(v)
   if v == nil or v == vim.NIL then
@@ -989,6 +990,20 @@ local function build_preserve_roots(reconciled_roots)
   return preserve
 end
 
+---@param ws_or_id table|string|nil
+---@return string|nil
+function M.load_error(ws_or_id)
+  local ws = type(ws_or_id) == "string" and workspace.get(ws_or_id) or ws_or_id
+  if type(ws) ~= "table" or not ws.store then
+    return nil
+  end
+  local cached = loaded_stores[ws.store]
+  if cached and not cached.ok then
+    return cached.err
+  end
+  return nil
+end
+
 ---@param ws_or_id table|string
 ---@param opts? { is_live_run?: fun(run_id: string): boolean }
 ---@return table[], string|nil
@@ -998,6 +1013,14 @@ function M.restore_workspace(ws_or_id, opts)
     return {}, "invalid workspace"
   end
 
+  local cached = loaded_stores[ws.store]
+  if cached then
+    if not cached.ok then
+      return cached.restored or {}, cached.err
+    end
+    return registry.list(ws.id), nil
+  end
+
   local is_live_run = (opts and type(opts.is_live_run) == "function") and opts.is_live_run
     or function()
       return false
@@ -1005,6 +1028,7 @@ function M.restore_workspace(ws_or_id, opts)
 
   local restored, _, err = reconcile_exec_runs(ws, is_live_run)
   if err then
+    loaded_stores[ws.store] = { ok = false, err = err, restored = {} }
     return {}, err
   end
 
@@ -1059,11 +1083,17 @@ function M.restore_workspace(ws_or_id, opts)
     reconcile_source_index(src_ws, is_live_run, build_preserve_roots(reconciled_roots))
   end
 
+  if idx_err then
+    loaded_stores[ws.store] = { ok = false, err = idx_err, restored = restored }
+  else
+    loaded_stores[ws.store] = { ok = true, err = nil }
+  end
   return restored, idx_err
 end
 
 function M.reset()
   index_cache = {}
+  loaded_stores = setmetatable({}, { __mode = "k" })
 end
 
 return M

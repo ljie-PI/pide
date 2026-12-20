@@ -227,21 +227,58 @@ function M.preview_archive(ws, providers)
   local threads = {}
   local subagents = {}
   local background = {}
+  local query_failed = false
+  local query_errors = {}
 
   if type(providers.active_tasks) == "function" then
     local ok, res = pcall(providers.active_tasks, ws.id)
-    if ok and type(res) == "table" then
+    if not ok or type(res) ~= "table" then
+      query_failed = true
+      table.insert(query_errors, ok and "invalid active tasks provider response" or tostring(res))
+    else
       threads = type(res.threads) == "table" and res.threads or {}
       subagents = type(res.subagents) == "table" and res.subagents or {}
       background = type(res.background) == "table" and res.background or {}
+      if
+        res.query_failed == true
+        or res.thread_state == "load_failed"
+        or res.thread_state == "unloaded"
+      then
+        query_failed = true
+        if type(res.query_errors) == "table" and #res.query_errors > 0 then
+          for _, msg in ipairs(res.query_errors) do
+            table.insert(query_errors, tostring(msg))
+          end
+        else
+          table.insert(query_errors, "thread status: " .. tostring(res.thread_state or "failed"))
+        end
+      end
     end
   elseif type(providers.thread_status) == "function" then
     local ok, res = pcall(providers.thread_status, ws.id)
-    if ok and type(res) == "table" then
+    if not ok or type(res) ~= "table" then
+      query_failed = true
+      table.insert(query_errors, ok and "invalid thread status provider response" or tostring(res))
+    elseif type(res.state) == "string" then
+      if res.state == "load_failed" or res.state == "unloaded" then
+        query_failed = true
+        table.insert(query_errors, tostring(res.error or ("thread status: " .. res.state)))
+      else
+        threads = filter_running_threads(res.active)
+      end
+    else
       threads = filter_running_threads(res)
     end
   else
-    threads = filter_running_threads(providers.persisted_threads(ws))
+    local persisted = providers.persisted_threads(ws)
+    if type(persisted) == "table" and persisted.state == "load_failed" then
+      query_failed = true
+      table.insert(query_errors, tostring(persisted.error or "failed to read threads.json"))
+    elseif type(persisted) == "table" and type(persisted.active) == "table" then
+      threads = filter_running_threads(persisted.active)
+    else
+      threads = filter_running_threads(persisted)
+    end
   end
 
   local has_active = (#threads > 0) or (#subagents > 0) or (#background > 0)
@@ -251,6 +288,8 @@ function M.preview_archive(ws, providers)
     subagents = subagents,
     background = background,
     has_active = has_active,
+    query_failed = query_failed,
+    query_errors = query_errors,
   }
 end
 
@@ -266,6 +305,16 @@ function M.format_active_tasks_summary(preview)
   end
   if #(preview.background or {}) > 0 then
     table.insert(parts, string.format("%d background command(s)", #preview.background))
+  end
+  if preview.query_failed then
+    local detail = type(preview.query_errors) == "table"
+        and #preview.query_errors > 0
+        and table.concat(preview.query_errors, "; ")
+      or "load failed"
+    if #parts > 0 then
+      return table.concat(parts, ", ") .. "; status unavailable (" .. detail .. ")"
+    end
+    return "active task status unavailable (" .. detail .. ")"
   end
   if #parts == 0 then
     return "no active tasks"
@@ -317,12 +366,21 @@ function M.archive(ws, opts, preview, hide_tab, emit)
   if ws.archived then
     return ws, nil, preview
   end
-  if preview.has_active and opts.force ~= true then
-    local msg = string.format(
-      "workspace %q has active tasks (%s); pass force = true to archive anyway",
-      ws.name,
-      M.format_active_tasks_summary(preview)
-    )
+  if (preview.has_active or preview.query_failed) and opts.force ~= true then
+    local msg
+    if preview.has_active then
+      msg = string.format(
+        "workspace %q has active tasks (%s); pass force = true to archive anyway",
+        ws.name,
+        M.format_active_tasks_summary(preview)
+      )
+    else
+      msg = string.format(
+        "workspace %q %s; pass force = true to archive anyway",
+        ws.name,
+        M.format_active_tasks_summary(preview)
+      )
+    end
     return nil, msg, preview
   end
 

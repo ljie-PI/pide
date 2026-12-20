@@ -14,6 +14,7 @@ local thread_plan_patch = require("pide.thread.plan_patch")
 local thread_plan_pr_report = require("pide.thread.plan_pr_report")
 local thread_plan_steps = require("pide.thread.plan_steps")
 local thread_queue = require("pide.thread.queue")
+local thread_restore = require("pide.thread.restore")
 local thread_run_binding = require("pide.thread.run_binding")
 local thread_runtime = require("pide.thread.runtime")
 local thread_step_commit = require("pide.thread.step_commit")
@@ -60,7 +61,6 @@ local turn_complete_emitter = util.new_emitter()
 local comment_rollback_emitter = util.new_emitter()
 local listener_disposables = util.new_disposables()
 local delivery_watchers = {}
-local provider_wired = false
 local resume_resync_in_flight = {}
 
 local function clear_delivery_watchers(thread_id, settle_ev)
@@ -338,18 +338,6 @@ local function flush_workspace_on_close(ws_id)
 end
 
 local function wire_workspace_hooks(ws)
-  if not provider_wired then
-    provider_wired = true
-    workspace.set_thread_status_provider(function(ws_id)
-      local out = {}
-      for _, th in ipairs(threads_in_workspace(ws_id)) do
-        if th.status == "running" or th.status == "needs_input" or th.status == "unread" then
-          table.insert(out, { id = th.id, title = th.title, status = th.status })
-        end
-      end
-      return out
-    end)
-  end
   thread_store.wire_close_hook(ws, flush_workspace_on_close)
 end
 
@@ -389,7 +377,15 @@ local function rollback_queued_items(th, items)
 end
 
 local function stop_and_drain(th, rt)
-  local clear_res = rt:abort(true, { cancel_pending_ui = true, cancel_reason = "stopped" })
+  local was_active = th.status == "running" or th.status == "needs_input" or rt.pi_streaming
+  local had_active_queue = thread_queue.has_active_user_items(th)
+  local clear_res
+  if was_active or had_active_queue then
+    clear_res = rt:abort(true, { cancel_pending_ui = true, cancel_reason = "stopped" })
+  else
+    thread_ui_requests.clear_thread(th, rt, "stopped")
+    clear_res = { ok = true, status = "cleared" }
+  end
   local rolled
   if clear_res.ok then
     local drained = thread_queue.drain_user_queues(th)
@@ -407,6 +403,10 @@ local function stop_and_drain(th, rt)
         and "Stopped active turn, but queued prompts were not confirmed withdrawn ("
       or "Stopped active turn, but remote queue clear was not confirmed ("
     util.notify(prefix .. clear_res.message .. ")", vim.log.levels.WARN)
+  end
+  rolled.active = was_active or had_active_queue or rolled.count > 0
+  if not rolled.active and not rolled.queue_clear_failed then
+    rolled.reason = "no_active_run"
   end
   rt:set_status("idle")
   event_emitter.emit({ type = "aborted", thread_id = th.id })
@@ -1087,16 +1087,22 @@ function M.interrupt(thread_id, new_input)
       return nil, cap_err
     end
   end
+  local was_active = th.status == "running" or th.status == "needs_input" or rt.pi_streaming
+  local had_active_queue = thread_queue.has_active_user_items(th)
   -- Pi has no native interrupt; clear queues, abort active run, then re-prompt.
-  if rt.client then
-    local clear_res = thread_queue.clear_remote_queue(rt.client, {
-      require_client = th.status == "running" or th.status == "needs_input" or rt.pi_streaming,
-    })
-    if not clear_res.ok then
-      return nil, clear_res.message
+  if was_active or had_active_queue then
+    if rt.client then
+      local clear_res = thread_queue.clear_remote_queue(rt.client, {
+        require_client = was_active,
+      })
+      if not clear_res.ok then
+        return nil, clear_res.message
+      end
     end
+    rt:abort(false, { cancel_pending_ui = true, cancel_reason = "interrupt" })
+  else
+    thread_ui_requests.clear_thread(th, rt, "interrupt")
   end
-  rt:abort(false, { cancel_pending_ui = true, cancel_reason = "interrupt" })
   local drained = thread_queue.drain_user_queues(th)
   local rolled = rollback_queued_items(th, drained)
   if #drained > 0 then
@@ -1127,14 +1133,20 @@ function M.compact(thread_id)
     return gate_res, err
   end
 
+  local was_active = th.status == "running" or th.status == "needs_input" or rt.pi_streaming
+  local had_active_queue = thread_queue.has_active_user_items(th)
   -- Compact aborts active turns without draining Pi queues; clear & rollback first.
-  if rt.client then
-    local clear_res = thread_queue.clear_remote_queue(rt.client, {
-      require_client = th.status == "running" or th.status == "needs_input" or rt.pi_streaming,
-    })
-    if not clear_res.ok then
-      return nil, clear_res.message
+  if was_active or had_active_queue then
+    if rt.client then
+      local clear_res = thread_queue.clear_remote_queue(rt.client, {
+        require_client = was_active,
+      })
+      if not clear_res.ok then
+        return nil, clear_res.message
+      end
     end
+  else
+    thread_ui_requests.clear_thread(th, rt, "compact")
   end
 
   local drained = thread_queue.drain_user_queues(th)
@@ -1146,7 +1158,7 @@ function M.compact(thread_id)
   -- Preserve lazy backend_session_id materialization on empty threads.
   if not th.backend_session_id and not th.session_file then
     thread_ui_requests.clear_thread(th, rt, "compact")
-    return { rolled = rolled, compacted = false }, nil
+    return { rolled = rolled, compacted = false, reason = "no_active_session" }, nil
   end
 
   local ok_c, c_err = rt:compact()
@@ -1331,6 +1343,7 @@ function M.reconcile(thread_id, opts)
   if not ok then
     return false, rec_err
   end
+  thread_restore.clear_history_unverified(th)
   if type(data) == "table" then
     thread_pi_subagents.observe_entries(th.id, data.entries, event_emitter.emit)
     system_delivery.reconcile_delivered(th, data.entries)
@@ -1347,85 +1360,81 @@ end
 ---@param ws table
 ---@return table[], string|nil
 function M.restore_workspace(ws)
-  local saved, read_err = thread_store.load_workspace(ws)
-  if not saved then
-    return {}, read_err
+  return thread_restore.restore_workspace(ws, {
+    threads = threads,
+    thread_order = thread_order,
+    threads_in_workspace = threads_in_workspace,
+    runtime_for = runtime_for,
+    adopt_hooks = adopt_hooks,
+    on_close = flush_workspace_on_close,
+  })
+end
+
+---@class PideWorkspaceThreadStatus
+---@field state "unloaded"|"load_failed"|"empty"|"loaded"
+---@field source "memory"
+---@field error string|nil
+---@field total integer
+---@field running table[]
+---@field needs_input table[]
+---@field unread table[]
+---@field active table[]
+
+---@param ws_id string
+---@return PideWorkspaceThreadStatus
+function M.workspace_status(ws_id)
+  local idx_state, idx_err = thread_store.index_state(ws_id)
+  if idx_state == "unloaded" then
+    return {
+      state = "unloaded",
+      source = "memory",
+      error = nil,
+      total = 0,
+      running = {},
+      needs_input = {},
+      unread = {},
+      active = {},
+    }
   end
-  wire_workspace_hooks(ws)
-  subagents.restore_workspace(ws)
+  if idx_state == "corrupt" then
+    return {
+      state = "load_failed",
+      source = "memory",
+      error = idx_err or "failed to load threads.json",
+      total = 0,
+      running = {},
+      needs_input = {},
+      unread = {},
+      active = {},
+    }
+  end
 
-  local read_only = thread_store.is_workspace_read_only(ws.id)
-  local restored = {}
-
-  for _, raw in ipairs(saved.threads or {}) do
-    if type(raw) == "table" and type(raw.id) == "string" then
-      local restored_id = raw.id
-      if threads[restored_id] then
-        if threads[restored_id].ws_id == ws.id then
-          table.insert(restored, threads[restored_id])
-          goto continue
-        end
-        -- Avoid cross-workspace ID collision when two workspaces persisted identical legacy IDs.
-        restored_id = string.format("%s-%s", raw.id, util.unique_token())
-      end
-
-      local was_active = raw.status == "running" or raw.status == "needs_input"
-      local th = thread_store.build_thread(
-        ws,
-        vim.tbl_extend("force", raw, {
-          id = restored_id,
-          status = (not read_only and was_active) and "interrupted" or (raw.status or "idle"),
-          messages = {},
-        }),
-        {
-          restored = true,
-          raw_ws_id = util.non_empty(raw.ws_id),
-        }
-      )
-      th.leaf_entry_id = nil
-
-      threads[th.id] = th
-      table.insert(thread_order, th.id)
-      local rt = runtime_for(th)
-
-      if thread_adopt.is_subagent_thread(th) then
-        thread_adopt.reconcile_restored_thread(th, adopt_hooks(), {
-          raw_messages = raw.messages,
-          raw_leaf_entry_id = raw.leaf_entry_id,
-          read_only = read_only,
-        })
-        if not read_only then
-          thread_queue.strip_system_folds(th)
-        end
-      else
-        local reconciled = false
-        if not read_only and (th.backend_session_id or th.session_file) then
-          reconciled = M.reconcile(th.id, { full = true, persist = false })
-        end
-        if not reconciled then
-          transcript.load_fallback_messages(th, rt.seen_entries, raw.messages)
-          th.leaf_entry_id = raw.leaf_entry_id
-          if not read_only and th.session_file then
-            system_delivery.reconcile_delivered(th, th.session_file)
-          end
-        end
-        if not read_only then
-          thread_queue.strip_system_folds(th)
-        end
-
-        -- Hanging user turns restore as interrupted and are never auto-resent.
-        if not read_only and (was_active or transcript.has_hanging_user_turn(th)) then
-          th.status = "interrupted"
-        end
-      end
-
-      table.insert(restored, th)
-      ::continue::
+  local list = threads_in_workspace(ws_id)
+  local running, needs_input, unread, active = {}, {}, {}, {}
+  for _, th in ipairs(list) do
+    local entry = { id = th.id, title = th.title, status = th.status }
+    if th.status == "running" then
+      table.insert(running, entry)
+      table.insert(active, entry)
+    elseif th.status == "needs_input" then
+      table.insert(needs_input, entry)
+      table.insert(active, entry)
+    elseif th.status == "unread" then
+      table.insert(unread, entry)
+      table.insert(active, entry)
     end
   end
 
-  workspace.refresh_external_changes(ws.root)
-  return restored, nil
+  return {
+    state = #list == 0 and "empty" or "loaded",
+    source = "memory",
+    error = nil,
+    total = #list,
+    running = running,
+    needs_input = needs_input,
+    unread = unread,
+    active = active,
+  }
 end
 
 ---@param thread_id string
@@ -2089,6 +2098,27 @@ function M.user_queue_count(thread_id)
 end
 
 ---@param thread_id string
+---@return table[]
+function M.historical_queue(thread_id)
+  local th = threads[thread_id]
+  if not th then
+    return {}
+  end
+  return thread_queue.historical_items(th)
+end
+
+---@param thread_id string
+---@param index_or_id integer|string
+---@return { text: string, refs: string[], attachments: table[] }|nil, string|nil
+function M.copy_historical_queue_item(thread_id, index_or_id)
+  local th = threads[thread_id]
+  if not th then
+    return nil, "unknown thread: " .. tostring(thread_id)
+  end
+  return thread_queue.copy_historical_item(th, index_or_id)
+end
+
+---@param thread_id string
 ---@param viewed boolean
 ---@return boolean, string|nil
 function M.set_viewed(thread_id, viewed)
@@ -2353,6 +2383,7 @@ function M.reset()
   -- Flush pending debounced drafts and unregister close hooks before clearing memory.
   thread_store.flush_all()
   thread_store.reset()
+  thread_restore.reset()
   thread_adopt.reset()
   thread_pi_subagents.reset()
   thread_run_binding.reset()
@@ -2367,7 +2398,6 @@ function M.reset()
   event_emitter.clear()
   turn_complete_emitter.clear()
   comment_rollback_emitter.clear()
-  provider_wired = false
   resume_resync_in_flight = {}
 end
 

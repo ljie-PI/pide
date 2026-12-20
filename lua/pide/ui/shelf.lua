@@ -108,12 +108,28 @@ local function render_queue(st)
     for _, item in ipairs(th.queue.steering or {}) do
       local row_nr = #lines + 1
       table.insert(lines, format_queue_item_line("steer", item))
-      rows[row_nr] = { lane = "steering", id = item.id }
+      rows[row_nr] = { lane = "steering", id = item.id, text = item.text }
     end
     for _, item in ipairs(th.queue.follow_up or {}) do
       local row_nr = #lines + 1
       table.insert(lines, format_queue_item_line("follow-up", item))
-      rows[row_nr] = { lane = "follow_up", id = item.id }
+      rows[row_nr] = { lane = "follow_up", id = item.id, text = item.text }
+    end
+    local hist = thread.historical_queue(th.id)
+    if #hist > 0 then
+      table.insert(lines, "── Historical (read-only · y copy) ──")
+      for idx, item in ipairs(hist) do
+        local row_nr = #lines + 1
+        local tag = item.lane == "steering" and "history/steer" or "history/follow-up"
+        table.insert(lines, format_queue_item_line(tag, item))
+        rows[row_nr] = {
+          lane = item.lane or "follow_up",
+          id = item.id,
+          index = idx,
+          historical = true,
+          text = item.text,
+        }
+      end
     end
   end
 
@@ -275,6 +291,22 @@ end
 local apply_page
 
 ---@param tab integer
+---@return table|nil, table|nil
+local function selected_queue_item(tab)
+  local cur = panel.current("shelf", tab)
+  if not cur then
+    return nil, nil
+  end
+  local row = vim.api.nvim_win_get_cursor(cur.win)[1]
+  local target = cur.rows[row]
+  if not target or not cur.thread_id then
+    util.notify("No queued item selected", vim.log.levels.INFO)
+    return cur, nil
+  end
+  return cur, target
+end
+
+---@param tab integer
 ---@return table|nil, string|nil
 local function selected_task(tab)
   local cur = panel.current("shelf", tab)
@@ -359,14 +391,8 @@ local function bind_page_keys(tab, page, buf)
     table.insert(keys, {
       "r",
       function()
-        local cur = panel.current("shelf", tab)
-        if not cur then
-          return
-        end
-        local row = vim.api.nvim_win_get_cursor(cur.win)[1]
-        local target = cur.rows[row]
-        if not target or not cur.thread_id then
-          util.notify("No queued item selected", vim.log.levels.INFO)
+        local cur, target = selected_queue_item(tab)
+        if not cur or not target then
           return
         end
         local rolled, err = thread.withdraw_queue_item(cur.thread_id, target.lane, target.id)
@@ -379,6 +405,29 @@ local function bind_page_keys(tab, page, buf)
         views.refresh_winbars()
       end,
       desc = "Withdraw selected queued item",
+    })
+    table.insert(keys, {
+      "y",
+      function()
+        local cur, target = selected_queue_item(tab)
+        if not cur or not target then
+          return
+        end
+        local text = target.text or ""
+        if target.historical then
+          local copied, err =
+            thread.copy_historical_queue_item(cur.thread_id, target.id or target.index)
+          if not copied then
+            util.notify("Copy failed: " .. tostring(err), vim.log.levels.WARN)
+            return
+          end
+          text = copied.text or ""
+        end
+        vim.fn.setreg('"', text)
+        pcall(vim.fn.setreg, "+", text)
+        util.notify("Copied queued prompt to register", vim.log.levels.INFO)
+      end,
+      desc = "Copy selected queued or historical prompt",
     })
   elseif page == "background" then
     table.insert(keys, {
