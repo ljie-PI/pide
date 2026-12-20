@@ -1044,6 +1044,7 @@ function M.commit_step(ws_id, thread_id, step_id, opts)
 
   record_commit_on_thread(opts.thread, step_id, entry, opts.hooks)
   M.clear_baseline(thread_id, step_id)
+  workspace.refresh_status_async(ws.id)
 
   return vim.tbl_extend("force", { committed = true }, entry)
 end

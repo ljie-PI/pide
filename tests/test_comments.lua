@@ -932,7 +932,7 @@ test(
       open_default = false,
       reply_rules = {
         rules = {
-          { contains = "MULTI_ORIGIN_A", reply = "[C-1] Reply for origin A." },
+          { contains = "MULTI_ORIGIN_A", delay_ms = 200, reply = "[C-1] Reply for origin A." },
           { contains = "MULTI_ORIGIN_B", reply = "[C-1] Reply for origin B." },
         },
       },

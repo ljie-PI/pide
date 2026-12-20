@@ -770,6 +770,89 @@ test("offline thread detects pi-subagents from message tool_calls without sessio
     end,
   })
 end)
+
+test(
+  "thread view tabline renders 10x cold and 10x warm with zero spawns and stays responsive",
+  function()
+    with_workspace("tv-tabline-async", function(ws1, _, run_dir)
+      local ui = require("pide.ui")
+      local workspace = require("pide.workspace")
+
+      local pending = {}
+      workspace.set_git_status_runner(function(cwd, args, on_done)
+        table.insert(pending, { cwd = cwd, args = args, resolve = on_done })
+      end)
+
+      local ws2 = assert(workspace.create_managed({
+        source_root = ws1.root,
+        name = "Slow Git",
+        branch = "feat/slow-git",
+        worktree_base = run_dir .. "/wt-slow",
+        silent = true,
+      }))
+      ws2.base_name = nil
+      ws2.base_ref = nil
+      assert(workspace.switch(ws2.id))
+      local th = assert(ui.open_thread())
+
+      local orig_system = vim.system
+      local orig_uv_spawn = vim.uv.spawn
+      local spawns = 0
+      vim.system = function(...)
+        spawns = spawns + 1
+        return orig_system(...)
+      end
+      vim.uv.spawn = function(...)
+        spawns = spawns + 1
+        return orig_uv_spawn(...)
+      end
+
+      local ok, err = pcall(function()
+        for _ = 1, 10 do
+          local line = ui._render_tabline()
+          assert(line:find("Slow Git", 1, true), "missing workspace label: " .. line)
+          assert(line:find("?", 1, true), "expected cold unknown marker: " .. line)
+        end
+        assert(
+          spawns == 0,
+          "cold thread view tabline render spawned processes: " .. tostring(spawns)
+        )
+
+        ui.buffers.set_composer_text(th.id, "responsive while git is slow")
+        assert(ui.buffers.composer_text(th.id) == "responsive while git is slow")
+
+        pending = {}
+        assert(workspace.refresh_status_async(ws2.id, { force = true }))
+        assert(#pending == 1)
+        pending[1].resolve({
+          ok = true,
+          code = 0,
+          stdout = "# branch.oid 1111111\n# branch.head feat/slow-git\n",
+          stderr = "",
+        })
+
+        local warm = assert(workspace.get_cached_status(ws2.id))
+        assert(warm.status == "ready" and warm.base_ref == nil)
+
+        spawns = 0
+        for _ = 1, 10 do
+          local line = ui._render_tabline()
+          assert(line:find("feat/slow-git", 1, true), "missing warm branch: " .. line)
+          assert(not line:find("?", 1, true), "unexpected unknown marker in warm render: " .. line)
+        end
+        assert(
+          spawns == 0,
+          "warm thread view tabline render spawned processes: " .. tostring(spawns)
+        )
+      end)
+
+      vim.system = orig_system
+      vim.uv.spawn = orig_uv_spawn
+      assert(ok, tostring(err))
+    end)
+  end
+)
+
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)
   if not ok then
