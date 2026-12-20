@@ -3,6 +3,7 @@ local config = require("pide.config")
 local health = require("pide.health")
 local menus = require("pide.menus")
 local process = require("pide.process")
+local review = require("pide.review")
 local subagents = require("pide.subagents")
 local thread = require("pide.thread")
 local transport_pi = require("pide.transport_pi")
@@ -2098,7 +2099,7 @@ test("spawn rejects conflicting workspace mode and explicit execution workspace"
 end)
 
 test(
-  "explicit cross-workspace target reuses prebuilt worktree when clean and downgrades when dirty",
+  "explicit cross-workspace target keeps tree on unrelated edits and conflicts on required input",
   function()
     helpers.with_workspace("subagent-exec-ws-isolation", function(ctx)
       local ws = ctx.ws
@@ -2123,17 +2124,30 @@ test(
 
       local orig_app = vim.fn.readfile(ws.root .. "/app.lua")
       vim.fn.writefile({ "local a = 123", "return a" }, ws.root .. "/app.lua")
-      local downgraded_wt, dg_err = subagents.spawn({
-        goal = "cross ws must still check source isolation",
+
+      -- Unrelated edit in source A must NOT switch explicit execution workspace B back to A.
+      local kept_wt, kept_err = subagents.spawn({
+        goal = "unrelated work in explicit tree B",
         workspace = { mode = "worktree", ws_id = existing_wt.id },
       }, { source_workspace_id = ws.id, silent = true })
-      assert(downgraded_wt ~= nil, tostring(dg_err))
-      assert(downgraded_wt.execution_workspace_id == ws.id)
-      assert(downgraded_wt.workspace_resolution.decision == "disable_isolation")
-      assert(downgraded_wt.workspace_resolution.effective_mode == "current")
-      assert(downgraded_wt.workspace_resolution.downgraded == true)
-      assert(downgraded_wt.workspace_resolution.reason_code == "uncommitted_changes")
-      wait_status(downgraded_wt.run_id, "completed")
+      assert(kept_wt ~= nil, tostring(kept_err))
+      assert(kept_wt.execution_workspace_id == existing_wt.id)
+      assert(kept_wt.workspace_resolution.decision == "use_worktree")
+      assert(kept_wt.workspace_resolution.downgraded == false)
+      wait_status(kept_wt.run_id, "completed")
+
+      -- When app.lua IS required by the task, return structured conflict without switching to A.
+      local conflict_run, conflict = subagents.spawn({
+        goal = "requires modified app.lua",
+        attachments = { { kind = "artifact", path = "app.lua" } },
+        workspace = { mode = "worktree", ws_id = existing_wt.id },
+      }, { source_workspace_id = ws.id, silent = true })
+      assert(conflict_run == nil)
+      assert(type(conflict) == "table" and conflict.code == "workspace_input_conflict")
+      assert(vim.tbl_contains(conflict.files, "app.lua"))
+      assert(util.path_eq(conflict.source_root, ws.root))
+      assert(util.path_eq(conflict.execution_root, existing_wt.root))
+
       vim.fn.writefile(orig_app, ws.root .. "/app.lua")
     end)
   end
@@ -2843,31 +2857,42 @@ test("ui.open_subagent_create clears stale fork_entry_id when leaving fork conte
     local ws = ctx.ws
     local parent = assert(thread.create({ ws_id = ws.id, title = "ForkClearHost" }))
 
-    local form = assert(ui.open_subagent_create({
-      parent_thread_id = parent.id,
-      source_workspace_id = ws.id,
-      task = {
-        goal = "fork clear check",
-        context_mode = "fork",
-        fork_entry_id = "e-stale",
-        workspace = { mode = "current", ws_id = ws.id },
-      },
-    }))
-    assert(form.get_state().fork_entry_id == "e-stale")
+    local orig_caps = subagents.capabilities
+    subagents.capabilities = function(provider_name)
+      local caps = orig_caps(provider_name)
+      caps.optional.context_modes = { "fresh", "fork", "compact" }
+      return caps
+    end
 
-    vim.api.nvim_win_set_cursor(form.win, { form.field_rows.context_mode, 0 })
-    vim.api.nvim_feedkeys(" ", "x", false)
-    assert(form.get_state().context_mode == "compact")
-    assert(form.get_state().fork_entry_id == nil, "switching off fork must clear fork_entry_id")
+    local ok, call_err = pcall(function()
+      local form = assert(ui.open_subagent_create({
+        parent_thread_id = parent.id,
+        source_workspace_id = ws.id,
+        task = {
+          goal = "fork clear check",
+          context_mode = "fork",
+          fork_entry_id = "e-stale",
+          workspace = { mode = "current", ws_id = ws.id },
+        },
+      }))
+      assert(form.get_state().fork_entry_id == "e-stale")
 
-    vim.api.nvim_feedkeys(" ", "x", false)
-    assert(form.get_state().context_mode == "fresh")
-    assert(form.get_state().fork_entry_id == nil)
+      vim.api.nvim_win_set_cursor(form.win, { form.field_rows.context_mode, 0 })
+      vim.api.nvim_feedkeys(" ", "x", false)
+      assert(form.get_state().context_mode == "compact")
+      assert(form.get_state().fork_entry_id == nil, "switching off fork must clear fork_entry_id")
 
-    local res, err = form.submit()
-    assert(res ~= nil and err == nil, tostring(err))
-    assert(res.task_package.fork_entry_id == nil)
-    wait_status(res.run.run_id, "completed")
+      vim.api.nvim_feedkeys(" ", "x", false)
+      assert(form.get_state().context_mode == "fresh")
+      assert(form.get_state().fork_entry_id == nil)
+
+      local res, err = form.submit()
+      assert(res ~= nil and err == nil, tostring(err))
+      assert(res.task_package.fork_entry_id == nil)
+      wait_status(res.run.run_id, "completed")
+    end)
+    subagents.capabilities = orig_caps
+    assert(ok, tostring(call_err))
   end)
 end)
 
@@ -5690,6 +5715,14 @@ test(
         subagents.get(r3.run_id).child_thread_id == nil,
         "child_thread_id must roll back on persist failure"
       )
+      local probe_run, probe_err = subagents.spawn(
+        { goal = "probe rolled-back child index", workspace = cur_ws },
+        { source_workspace_id = ws.id, parent_thread_id = "th-bad-child", depth = 1 }
+      )
+      assert(
+        probe_run == nil and probe_err == "runs_write_failed",
+        "by_child_thread must roll back on persist failure, got: " .. tostring(probe_err)
+      )
 
       -- Direct mark_orphaned rollback on persist_run failure.
       local ok_orph_fail, orph_fail_err = subagents.mark_orphaned(r3.run_id)
@@ -6480,6 +6513,593 @@ test("controlled subagent expired UI request rejects late replies without hittin
     unsub()
   end)
 end)
+
+local function install_spawn_worktree_spies(ctx)
+  local counts = { spawn = 0, worktree = 0 }
+  local orig_pi_spawn = transport_pi.spawn
+  local orig_create_wt = workspace.create_managed
+  transport_pi.spawn = function(...)
+    counts.spawn = counts.spawn + 1
+    return orig_pi_spawn(...)
+  end
+  workspace.create_managed = function(...)
+    counts.worktree = counts.worktree + 1
+    return orig_create_wt(...)
+  end
+  local function restore()
+    transport_pi.spawn = orig_pi_spawn
+    workspace.create_managed = orig_create_wt
+  end
+  ctx.on_cleanup("restore spawn/worktree spies", restore)
+  return counts, restore
+end
+
+local function spawn_depth_one_child(ws, title)
+  local parent = assert(thread.create({ ws_id = ws.id, title = title or "MainParent" }))
+  local run = assert(
+    subagents.spawn(
+      { goal = "depth one child", workspace = { mode = "current" } },
+      { source_workspace_id = ws.id, parent_thread_id = parent.id }
+    )
+  )
+  local child = assert(thread.adopt_run(run.run_id, {
+    parent_thread_id = parent.id,
+    title = "DepthOneChild",
+  }))
+  wait_status(run.run_id, "completed")
+  return parent, run, child
+end
+
+local function setup_explicit_exec_ws(ctx)
+  local ws_a = ctx.ws
+  local ws_b = assert(workspace.create_managed({
+    source_root = ws_a.root,
+    name = "exec-tree-b",
+    branch = "feat/exec-tree-b",
+    base_ref = "HEAD",
+    silent = true,
+  }))
+  assert(workspace.switch(ws_a.id))
+  local seen_cwds = {}
+  local orig_pi_spawn = transport_pi.spawn
+  transport_pi.spawn = function(opts)
+    table.insert(seen_cwds, opts.cwd)
+    return orig_pi_spawn(opts)
+  end
+  ctx.on_cleanup("restore transport_pi.spawn", function()
+    transport_pi.spawn = orig_pi_spawn
+  end)
+  return ws_a, ws_b, seen_cwds
+end
+
+test(
+  "max_depth=1 rejects nested form dispatch without side effects or parent quota loss",
+  function()
+    helpers.with_workspace("subagent-depth-nested-form", function(ctx)
+      local ws = ctx.ws
+      subagents.setup({ max_depth = 1, max_spawns_per_thread = 2 })
+      local parent = assert(thread.create({ ws_id = ws.id, title = "RootParent" }))
+
+      local root_form = assert(ui.open_subagent_create({
+        parent_thread_id = parent.id,
+        source_workspace_id = ws.id,
+        task = {
+          goal = "depth one child",
+          workspace = { mode = "current", ws_id = ws.id },
+        },
+      }))
+      local root_res, root_err = root_form.submit()
+      assert(root_res ~= nil and root_err == nil, tostring(root_err))
+      assert(root_res.run.depth == 1)
+      wait_status(root_res.run.run_id, "completed")
+      local child = root_res.thread
+
+      local spies, restore_spies = install_spawn_worktree_spies(ctx)
+      local ws_before = #workspace.list()
+
+      local nested_form = assert(ui.open_subagent_create({
+        parent_thread_id = child.id,
+        source_workspace_id = ws.id,
+        task = { goal = "nested via form" },
+      }))
+      local nested_res, nested_err = nested_form.submit()
+      assert(nested_res == nil and tostring(nested_err):find("max_depth_exceeded", 1, true))
+      nested_form.close()
+      assert(spies.spawn == 0 and spies.worktree == 0 and #workspace.list() == ws_before)
+
+      restore_spies()
+      local second_ok, second_err = subagents.spawn(
+        { goal = "legitimate second parent run", workspace = { mode = "current" } },
+        { source_workspace_id = ws.id, parent_thread_id = parent.id }
+      )
+      assert(second_ok ~= nil and second_err == nil, tostring(second_err))
+      wait_status(second_ok.run_id, "completed")
+    end)
+  end
+)
+
+test("spawn rejects spoofed depth, unknown parent_run_id, and mismatched parent pair", function()
+  helpers.with_workspace("subagent-depth-spoof-params", function(ctx)
+    local ws = ctx.ws
+    subagents.setup({ max_depth = 1 })
+    local parent, root_run, child = spawn_depth_one_child(ws, "SpoofParent")
+    local spies = install_spawn_worktree_spies(ctx)
+    local ws_before = #workspace.list()
+
+    local spoof_depth, err_sd = subagents.spawn({ goal = "spoof depth" }, {
+      source_workspace_id = ws.id,
+      parent_thread_id = child.id,
+      depth = 1,
+    })
+    assert(spoof_depth == nil and tostring(err_sd):find("parent_chain_mismatch", 1, true))
+
+    local spoof_run, err_sr = subagents.spawn({ goal = "spoof run id" }, {
+      source_workspace_id = ws.id,
+      parent_thread_id = child.id,
+      parent_run_id = "run-spoofed-nonexistent",
+    })
+    assert(spoof_run == nil and tostring(err_sr):find("parent_chain_mismatch", 1, true))
+
+    local spoof_pair, err_sp = subagents.spawn({ goal = "contradictory pair" }, {
+      source_workspace_id = ws.id,
+      parent_thread_id = parent.id,
+      parent_run_id = root_run.run_id,
+    })
+    assert(spoof_pair == nil and tostring(err_sp):find("parent_chain_mismatch", 1, true))
+
+    assert(spies.spawn == 0 and spies.worktree == 0 and #workspace.list() == ws_before)
+  end)
+end)
+
+test("max_depth=1 rejects spawn_fanout from depth-1 child thread with zero side effects", function()
+  helpers.with_workspace("subagent-depth-child-fanout", function(ctx)
+    local ws = ctx.ws
+    subagents.setup({ max_depth = 1 })
+    local _, _, child = spawn_depth_one_child(ws, "FanoutParent")
+    local spies = install_spawn_worktree_spies(ctx)
+    local ws_before = #workspace.list()
+
+    local fan_runs, fan_err = subagents.spawn_fanout(
+      { { goal = "fan child 1" }, { goal = "fan child 2" } },
+      { source_workspace_id = ws.id, parent_thread_id = child.id }
+    )
+    assert(fan_runs == nil and tostring(fan_err):find("max_depth_exceeded", 1, true))
+    assert(spies.spawn == 0 and spies.worktree == 0 and #workspace.list() == ws_before)
+  end)
+end)
+
+test("max_depth=1 rejects Reviewer dispatch from depth-1 child thread", function()
+  helpers.with_workspace("subagent-depth-reviewer", function(ctx)
+    local ws = ctx.ws
+    subagents.setup({ max_depth = 1 })
+    local _, _, child = spawn_depth_one_child(ws)
+    local spies = install_spawn_worktree_spies(ctx)
+    local ws_before = #workspace.list()
+
+    local rev_res, rev_err = review.start_reviewer_run({
+      ws_id = ws.id,
+      thread_id = child.id,
+      scope = { kind = "uncommitted", base_ref = "HEAD" },
+      axes = { standards = true, spec = false },
+      silent = true,
+    })
+    assert(rev_res == nil and tostring(rev_err):find("max_depth_exceeded", 1, true))
+    assert(spies.spawn == 0 and spies.worktree == 0 and #workspace.list() == ws_before)
+  end)
+end)
+
+test(
+  "max_depth=1 rejects single and parallel Plan item delegation from depth-1 child thread",
+  function()
+    helpers.with_workspace("subagent-depth-plan", function(ctx)
+      local ws = ctx.ws
+      subagents.setup({ max_depth = 1 })
+      local _, _, child = spawn_depth_one_child(ws)
+      assert(thread.set_plan(
+        child.id,
+        thread.new_plan({
+          goal = "Child plan",
+          items = { { id = "p1", title = "Nested step", status = "pending" } },
+        })
+      ))
+
+      local spies = install_spawn_worktree_spies(ctx)
+      local ws_before = #workspace.list()
+
+      local plan_form = assert(ui.open_plan_item_dispatch(child.id, "p1"))
+      local plan_res, plan_err = plan_form.submit({ interactive = false })
+      assert(plan_res == nil and tostring(plan_err):find("max_depth_exceeded", 1, true))
+      plan_form.close()
+      assert(thread.find_plan_item(thread.get_plan(child.id), "p1").status == "pending")
+
+      local fan_res, fan_err = ui.dispatch_unblocked_plan_steps(child.id, { confirm = true })
+      assert(fan_res == nil and tostring(fan_err):find("max_depth_exceeded", 1, true))
+      assert(thread.find_plan_item(thread.get_plan(child.id), "p1").status == "pending")
+      assert(spies.spawn == 0 and spies.worktree == 0 and #workspace.list() == ws_before)
+    end)
+  end
+)
+
+test(
+  "restore_workspace preserves parent chain depth enforcement across API, form, and Reviewer",
+  function()
+    helpers.with_workspace("subagent-depth-restore", function(ctx)
+      local ws = ctx.ws
+      local repo_root = ws.root
+      subagents.setup({ max_depth = 1 })
+      local _, _, child = spawn_depth_one_child(ws)
+      local saved_child_id = child.id
+
+      subagents.flush()
+      review.reset()
+      subagents.reset()
+      thread.reset()
+      workspace.reset()
+
+      local ws_reopened = assert(workspace.open_default(repo_root, { silent = true }))
+      assert(select(2, subagents.restore_workspace(ws_reopened)) == nil)
+      assert(select(2, thread.restore_workspace(ws_reopened)) == nil)
+      assert(select(2, review.restore_workspace(ws_reopened)) == nil)
+      subagents.setup({ max_depth = 1 })
+
+      local spies = install_spawn_worktree_spies(ctx)
+      local ws_before = #workspace.list()
+
+      local post_api, post_api_err = subagents.spawn({ goal = "nested after restore" }, {
+        source_workspace_id = ws_reopened.id,
+        parent_thread_id = saved_child_id,
+      })
+      assert(post_api == nil and tostring(post_api_err):find("max_depth_exceeded", 1, true))
+
+      local post_form = assert(ui.open_subagent_create({
+        parent_thread_id = saved_child_id,
+        source_workspace_id = ws_reopened.id,
+        task = { goal = "nested form after restore" },
+      }))
+      local post_form_res, post_form_err = post_form.submit({ interactive = false })
+      assert(post_form_res == nil and tostring(post_form_err):find("max_depth_exceeded", 1, true))
+      post_form.close()
+
+      local post_rev, post_rev_err = review.start_reviewer_run({
+        ws_id = ws_reopened.id,
+        thread_id = saved_child_id,
+        scope = { kind = "uncommitted", base_ref = "HEAD" },
+        axes = { standards = true, spec = false },
+        silent = true,
+      })
+      assert(post_rev == nil and tostring(post_rev_err):find("max_depth_exceeded", 1, true))
+      assert(spies.spawn == 0 and spies.worktree == 0 and #workspace.list() == ws_before)
+    end)
+  end
+)
+
+test("spawn_fanout enforces max_spawns_per_thread upfront before creating worktrees", function()
+  helpers.with_workspace("subagent-fanout-quota-upfront", function(ctx)
+    local ws = ctx.ws
+    subagents.setup({ max_spawns_per_thread = 2 })
+    local spies, restore_spies = install_spawn_worktree_spies(ctx)
+
+    local rejected, rej_err = subagents.spawn_fanout(
+      { { goal = "one" }, { goal = "two" }, { goal = "three" } },
+      { source_workspace_id = ws.id, parent_thread_id = "th-fanout-cap" }
+    )
+    assert(rejected == nil and tostring(rej_err):find("max_spawns_per_thread_exceeded", 1, true))
+    assert(spies.spawn == 0 and spies.worktree == 0)
+
+    restore_spies()
+    local ok_runs, ok_err = subagents.spawn_fanout(
+      { { goal = "one" }, { goal = "two" } },
+      { source_workspace_id = ws.id, parent_thread_id = "th-fanout-cap" }
+    )
+    assert(ok_runs ~= nil and ok_err == nil and #ok_runs == 2, tostring(ok_err))
+    wait_status(ok_runs[1].run_id, "completed")
+    wait_status(ok_runs[2].run_id, "completed")
+  end)
+end)
+
+test("explicit execution workspace B ignores unrelated untracked note in source A", function()
+  helpers.with_workspace({
+    prefix = "subagent-exec-ws-unrelated",
+    files = { ["app.lua"] = { "local a = 1", "return a" } },
+  }, function(ctx)
+    local ws_a, ws_b, seen_cwds = setup_explicit_exec_ws(ctx)
+    vim.fn.mkdir(ws_a.root .. "/notes", "p")
+    vim.fn.writefile({ "personal scratch" }, ws_a.root .. "/notes/scratch note.md")
+
+    local ok_run, ok_err = subagents.spawn({
+      goal = "run clean task in B",
+      workspace = { mode = "worktree", ws_id = ws_b.id },
+    }, { source_workspace_id = ws_a.id })
+    assert(ok_run ~= nil and ok_err == nil, tostring(ok_err))
+    assert(ok_run.execution_workspace_id == ws_b.id)
+    assert(#seen_cwds == 1 and util.path_eq(seen_cwds[1], ws_b.root))
+    wait_status(ok_run.run_id, "completed")
+  end)
+end)
+
+test(
+  "explicit execution workspace B conflicts on missing required untracked attachment in A",
+  function()
+    helpers.with_workspace({
+      prefix = "subagent-exec-ws-attachment",
+      files = { ["app.lua"] = { "local a = 1", "return a" } },
+    }, function(ctx)
+      local ws_a, ws_b, seen_cwds = setup_explicit_exec_ws(ctx)
+      vim.fn.mkdir(ws_a.root .. "/notes", "p")
+      vim.fn.writefile({ "spec body" }, ws_a.root .. "/notes/required spec.md")
+
+      local att_run, att_conflict = subagents.spawn({
+        goal = "needs untracked attachment",
+        attachments = { { kind = "artifact", path = "notes/required spec.md" } },
+        workspace = { mode = "worktree", ws_id = ws_b.id },
+      }, { source_workspace_id = ws_a.id })
+      assert(att_run == nil)
+      assert(type(att_conflict) == "table" and att_conflict.code == "workspace_input_conflict")
+      assert(vim.tbl_contains(att_conflict.files, "notes/required spec.md"))
+      assert(util.path_eq(att_conflict.source_root, ws_a.root))
+      assert(util.path_eq(att_conflict.execution_root, ws_b.root))
+      assert(#seen_cwds == 0, "conflict must not spawn a process")
+    end)
+  end
+)
+
+test("explicit execution workspace B conflicts on unsaved dirty target buffer in A", function()
+  helpers.with_workspace({
+    prefix = "subagent-exec-ws-unsaved",
+    files = { ["app.lua"] = { "local a = 1", "return a" } },
+  }, function(ctx)
+    local ws_a, ws_b, seen_cwds = setup_explicit_exec_ws(ctx)
+    local buf = vim.fn.bufadd(ws_a.root .. "/app.lua")
+    vim.fn.bufload(buf)
+    vim.api.nvim_buf_set_lines(buf, 0, 1, false, { "local a = 999 -- unsaved" })
+
+    local dirty_run, dirty_conflict = subagents.spawn({
+      goal = "needs unsaved app.lua",
+      target_files = { "app.lua" },
+      workspace = { mode = "worktree", ws_id = ws_b.id },
+    }, { source_workspace_id = ws_a.id })
+    vim.api.nvim_buf_delete(buf, { force = true })
+
+    assert(dirty_run == nil)
+    assert(type(dirty_conflict) == "table" and dirty_conflict.code == "workspace_input_conflict")
+    assert(dirty_conflict.reason_code == "unsaved_dirty_buffer")
+    assert(vim.tbl_contains(dirty_conflict.files, "app.lua"))
+    assert(#seen_cwds == 0)
+  end)
+end)
+
+test("explicit execution workspace B scopes conflicts for renamed path with spaces", function()
+  helpers.with_workspace({
+    prefix = "subagent-exec-ws-renamed",
+    files = {
+      ["app.lua"] = { "local a = 1", "return a" },
+      ["dir one/old name.lua"] = { "return 'v1'" },
+    },
+  }, function(ctx)
+    local ws_a, ws_b, seen_cwds = setup_explicit_exec_ws(ctx)
+    assert(util.run_git(ws_a.root, { "mv", "dir one/old name.lua", "dir one/new name.lua" }))
+
+    local unrel_run, unrel_err = subagents.spawn({
+      goal = "unrelated to renamed file",
+      target_files = { "app.lua" },
+      workspace = { mode = "worktree", ws_id = ws_b.id },
+    }, { source_workspace_id = ws_a.id })
+    assert(unrel_run ~= nil and unrel_err == nil, tostring(unrel_err))
+    assert(util.path_eq(seen_cwds[1], ws_b.root))
+    wait_status(unrel_run.run_id, "completed")
+
+    local ren_run, ren_conflict = subagents.spawn({
+      goal = "requires renamed file",
+      attachments = { { kind = "artifact", path = "dir one/new name.lua" } },
+      workspace = { mode = "worktree", ws_id = ws_b.id },
+    }, { source_workspace_id = ws_a.id })
+    assert(ren_run == nil)
+    assert(type(ren_conflict) == "table" and ren_conflict.code == "workspace_input_conflict")
+    assert(vim.tbl_contains(ren_conflict.files, "dir one/new name.lua"))
+    assert(#seen_cwds == 1)
+  end)
+end)
+
+test(
+  "ui.open_subagent_create presents actionable workspace conflict choices without silent cwd swap",
+  function()
+    helpers.with_workspace("subagent-ui-conflict-choices", function(ctx)
+      local ws_a, ws_b, seen_cwds = setup_explicit_exec_ws(ctx)
+      local parent = assert(thread.create({ ws_id = ws_a.id, title = "ConflictHost" }))
+
+      vim.fn.mkdir(ws_a.root .. "/notes", "p")
+      vim.fn.writefile({ "needed" }, ws_a.root .. "/notes/spec.md")
+
+      local spawned_results = {}
+      local form = assert(ui.open_subagent_create({
+        parent_thread_id = parent.id,
+        source_workspace_id = ws_a.id,
+        task = {
+          goal = "conflict choice test",
+          attachments = { { kind = "artifact", path = "notes/spec.md" } },
+          workspace = { mode = "worktree", ws_id = ws_b.id },
+        },
+        on_spawn = function(res)
+          table.insert(spawned_results, res)
+        end,
+      }))
+
+      local res1, conflict = form.submit()
+      assert(
+        res1 == nil and type(conflict) == "table" and conflict.code == "workspace_input_conflict"
+      )
+      assert(#seen_cwds == 0)
+
+      local picker = assert(ui.floats.active_floats()[2], "expected conflict choice picker")
+      local picker_text = helpers.buf_text(picker.buf)
+      assert(picker_text:find("notes/spec.md", 1, true))
+      assert(picker_text:find("Continue in execution workspace", 1, true))
+      assert(picker_text:find("Explicitly share source workspace", 1, true))
+      assert(picker_text:find("Cancel", 1, true))
+
+      local picker_lines = vim.api.nvim_buf_get_lines(picker.buf, 0, -1, false)
+      local cancel_row, continue_row, share_row
+      for i, line in ipairs(picker_lines) do
+        if line:find("Continue in execution workspace", 1, true) then
+          continue_row = i
+        elseif line:find("Explicitly share source workspace", 1, true) then
+          share_row = i
+        elseif line:find("Cancel", 1, true) then
+          cancel_row = i
+        end
+      end
+      assert(continue_row and share_row and cancel_row)
+      vim.api.nvim_win_set_cursor(picker.win, { cancel_row, 0 })
+      picker.confirm()
+      assert(form.is_open() and form.get_state().goal == "conflict choice test")
+      assert(#seen_cwds == 0)
+
+      assert(select(2, form.submit()).code == "workspace_input_conflict")
+      local picker2 = assert(ui.floats.active_floats()[2])
+      vim.api.nvim_win_set_cursor(picker2.win, { continue_row, 0 })
+      picker2.confirm()
+      assert(#spawned_results == 1)
+      assert(spawned_results[1].run.execution_workspace_id == ws_b.id)
+      assert(util.path_eq(seen_cwds[1], ws_b.root))
+      wait_status(spawned_results[1].run.run_id, "completed")
+
+      local form2 = assert(ui.open_subagent_create({
+        parent_thread_id = parent.id,
+        source_workspace_id = ws_a.id,
+        task = {
+          goal = "explicit share A",
+          attachments = { { kind = "artifact", path = "notes/spec.md" } },
+          workspace = { mode = "worktree", ws_id = ws_b.id },
+        },
+        on_spawn = function(res)
+          table.insert(spawned_results, res)
+        end,
+      }))
+      assert(select(2, form2.submit()).code == "workspace_input_conflict")
+      local picker3 = assert(ui.floats.active_floats()[2])
+      vim.api.nvim_win_set_cursor(picker3.win, { share_row, 0 })
+      picker3.confirm()
+      assert(#spawned_results == 2)
+      assert(spawned_results[2].run.execution_workspace_id == ws_a.id)
+      assert(spawned_results[2].run.workspace_resolution.shared_file_warning == true)
+      assert(util.path_eq(seen_cwds[2], ws_a.root))
+      wait_status(spawned_results[2].run.run_id, "completed")
+    end)
+  end
+)
+
+test("ui.open_subagent_create restricts context_mode to native provider capabilities", function()
+  helpers.with_workspace("subagent-context-mode-native", function(ctx)
+    local ws = ctx.ws
+    local parent = assert(thread.create({ ws_id = ws.id, title = "CapHost" }))
+
+    local form = assert(ui.open_subagent_create({
+      parent_thread_id = parent.id,
+      source_workspace_id = ws.id,
+      task = {
+        goal = "Keep native goal",
+        instructions = "Keep native notes",
+        context_mode = "fork",
+        fork_entry_id = "e-1",
+        workspace = { mode = "current", ws_id = ws.id },
+      },
+    }))
+    local st = form.get_state()
+    assert(st.context_mode == "fresh" and st.fork_entry_id == nil)
+    assert(st.goal == "Keep native goal" and st.instructions == "Keep native notes")
+
+    vim.api.nvim_win_set_cursor(form.win, { form.field_rows.context_mode, 0 })
+    vim.api.nvim_feedkeys(" ", "x", false)
+    assert(form.get_state().context_mode == "fresh")
+
+    form.edit_current()
+    local ctx_picker = assert(ui.floats.active_floats()[2])
+    local ctx_picker_text = helpers.buf_text(ctx_picker.buf)
+    assert(ctx_picker_text:find("fresh", 1, true))
+    assert(not ctx_picker_text:find("fork", 1, true))
+    assert(not ctx_picker_text:find("compact", 1, true))
+    ctx_picker.close()
+
+    local set_ok, set_err = form.set_field("context_mode", "compact")
+    assert(set_ok == false and tostring(set_err):find("unsupported context_mode", 1, true))
+    form.close()
+  end)
+end)
+
+test(
+  "ui.open_subagent_create rejects unsupported context_mode after mid-form capability fallback",
+  function()
+    helpers.with_workspace("subagent-context-mode-fallback", function(ctx)
+      local ws = ctx.ws
+      local parent = assert(thread.create({ ws_id = ws.id, title = "FallbackHost" }))
+
+      local allow_extended = true
+      local orig_caps = subagents.capabilities
+      subagents.capabilities = function(provider_name)
+        local caps = orig_caps(provider_name)
+        if allow_extended then
+          caps.optional.context_modes = { "fresh", "fork", "compact" }
+        end
+        return caps
+      end
+      ctx.on_cleanup("restore subagents.capabilities", function()
+        subagents.capabilities = orig_caps
+      end)
+
+      local form = assert(ui.open_subagent_create({
+        parent_thread_id = parent.id,
+        source_workspace_id = ws.id,
+        spawn_opts = { provider = "pi-subagents" },
+        task = {
+          goal = "Preserved across fallback",
+          instructions = "Important constraints",
+          context_mode = "fork",
+          fork_entry_id = "e-42",
+          workspace = { mode = "current", ws_id = ws.id },
+        },
+      }))
+      assert(form.get_state().context_mode == "fork")
+
+      allow_extended = false
+      local bad_res, bad_err = form.submit()
+      assert(bad_res == nil and tostring(bad_err):find("unsupported context_mode", 1, true))
+      assert(form.is_open())
+      local preserved = form.get_state()
+      assert(preserved.goal == "Preserved across fallback")
+      assert(preserved.instructions == "Important constraints")
+      assert(helpers.buf_text(form.buf):find("unsupported", 1, true))
+
+      vim.api.nvim_win_set_cursor(form.win, { form.field_rows.context_mode, 0 })
+      vim.api.nvim_feedkeys(" ", "x", false)
+      assert(form.get_state().context_mode == "fresh")
+      assert(form.get_state().fork_entry_id == nil)
+      assert(form.get_state().goal == "Preserved across fallback")
+
+      local ok_res, ok_err = form.submit()
+      assert(ok_res ~= nil and ok_err == nil, tostring(ok_err))
+      assert(ok_res.task_package.context_mode == "fresh")
+      assert(ok_res.task_package.goal == "Preserved across fallback")
+      wait_status(ok_res.run.run_id, "completed")
+    end)
+  end
+)
+
+test(
+  "standalone thread.fork remains available despite native subagent fresh-only context_modes",
+  function()
+    helpers.with_workspace("subagent-standalone-thread-fork", function(ctx)
+      local parent = assert(thread.create({ ws_id = ctx.ws.id, title = "ForkHost" }))
+      assert(thread.send(parent.id, "seed message for standalone fork"))
+      helpers.wait_for(function()
+        return parent.status == "idle"
+      end, 3000, "parent thread should settle")
+
+      local forked, fork_err = thread.fork(parent.id, { title = "StandaloneFork" })
+      assert(forked ~= nil and fork_err == nil, tostring(fork_err))
+      assert(forked.origin == "fork" and forked.parent_id == parent.id)
+    end)
+  end
+)
 
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)

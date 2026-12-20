@@ -5,7 +5,8 @@ local util = require("pide.util")
 
 local M = {}
 
-local spawns_by_thread = {}
+local reserved_by_thread = {}
+local rolled_back_runs = {}
 local queue = {}
 local queued_by_id = {}
 local starting = {}
@@ -82,43 +83,168 @@ function M.set_settings_getter(get_settings)
   end
 end
 
+local function resolve_run_chain_depth(run, visited)
+  if type(run) ~= "table" then
+    return 0
+  end
+  visited = visited or {}
+  if visited[run.run_id] then
+    return tonumber(run.depth) or 1
+  end
+  visited[run.run_id] = true
+
+  local recorded = tonumber(run.depth)
+  if not is_positive_int(recorded) then
+    recorded = 1
+  end
+
+  local ancestor = util.non_empty(run.parent_run_id) and registry.get(run.parent_run_id) or nil
+  if not ancestor and util.non_empty(run.parent_thread_id) then
+    ancestor = registry.find_by_child_thread_id(run.parent_thread_id)
+  end
+  if ancestor and ancestor.run_id ~= run.run_id then
+    local ancestor_depth = resolve_run_chain_depth(ancestor, visited)
+    if ancestor_depth + 1 > recorded then
+      return ancestor_depth + 1
+    end
+  end
+  return recorded
+end
+
+---@param opts? table
+---@return table|nil, string|nil
+function M.resolve_parent_chain(opts)
+  opts = opts or {}
+
+  if opts.depth ~= nil and not is_positive_int(opts.depth) then
+    return nil, "depth must be a positive integer, got " .. tostring(opts.depth)
+  end
+
+  local explicit_parent_run = nil
+  if opts.parent_run_id ~= nil then
+    local explicit_parent_run_id = util.non_empty(opts.parent_run_id)
+    if not explicit_parent_run_id then
+      return nil, "parent_chain_mismatch: invalid parent_run_id: " .. tostring(opts.parent_run_id)
+    end
+    explicit_parent_run = registry.get(explicit_parent_run_id)
+    if not explicit_parent_run then
+      return nil, "parent_chain_mismatch: unknown parent_run_id: " .. explicit_parent_run_id
+    end
+  end
+
+  local parent_thread_id = util.non_empty(opts.parent_thread_id)
+  local thread_parent_run = parent_thread_id and registry.find_by_child_thread_id(parent_thread_id)
+    or nil
+
+  if thread_parent_run and explicit_parent_run then
+    if thread_parent_run.run_id ~= explicit_parent_run.run_id then
+      return nil,
+        string.format(
+          "parent_chain_mismatch: parent_thread_id %s belongs to run %s, not %s",
+          parent_thread_id,
+          thread_parent_run.run_id,
+          explicit_parent_run.run_id
+        )
+    end
+  elseif explicit_parent_run and parent_thread_id then
+    local bound_child = util.non_empty(explicit_parent_run.child_thread_id)
+    if bound_child and bound_child ~= parent_thread_id then
+      return nil,
+        string.format(
+          "parent_chain_mismatch: parent_run_id %s belongs to child thread %s, not %s",
+          explicit_parent_run.run_id,
+          bound_child,
+          parent_thread_id
+        )
+    end
+  end
+
+  local real_parent_run = thread_parent_run or explicit_parent_run
+  local resolved_depth
+  if real_parent_run then
+    resolved_depth = resolve_run_chain_depth(real_parent_run) + 1
+    if opts.depth ~= nil and opts.depth ~= resolved_depth then
+      return nil,
+        string.format(
+          "parent_chain_mismatch: explicit depth %d conflicts with parent chain depth %d",
+          opts.depth,
+          resolved_depth
+        )
+    end
+  else
+    resolved_depth = opts.depth or 1
+  end
+
+  return {
+    depth = resolved_depth,
+    parent_run_id = real_parent_run and real_parent_run.run_id or nil,
+    parent_thread_id = parent_thread_id,
+  },
+    nil
+end
+
 ---@param opts? table
 ---@return integer|nil, string|nil
 function M.resolve_depth(opts)
-  opts = opts or {}
-  local parent_run = opts.parent_run_id and registry.get(opts.parent_run_id) or nil
-  if parent_run then
-    return (tonumber(parent_run.depth) or 1) + 1, nil
+  local chain, err = M.resolve_parent_chain(opts)
+  if not chain then
+    return nil, err
   end
-  if opts.depth == nil then
-    return 1, nil
+  return chain.depth, nil
+end
+
+---@param parent_thread_id string|nil
+---@return integer
+function M.thread_spawn_count(parent_thread_id)
+  if type(parent_thread_id) ~= "string" or parent_thread_id == "" then
+    return 0
   end
-  if not is_positive_int(opts.depth) then
-    return nil, "depth must be a positive integer, got " .. tostring(opts.depth)
+  local counted = {}
+  local count = 0
+  for _, run in ipairs(registry.list()) do
+    if
+      run.parent_thread_id == parent_thread_id
+      and not rolled_back_runs[run.run_id]
+      and not counted[run.run_id]
+    then
+      counted[run.run_id] = true
+      count = count + 1
+    end
   end
-  return opts.depth, nil
+  local reserved = reserved_by_thread[parent_thread_id]
+  if reserved then
+    for key in pairs(reserved) do
+      if not counted[key] then
+        counted[key] = true
+        count = count + 1
+      end
+    end
+  end
+  return count
 end
 
 ---@param opts? table
 ---@param settings? table
----@return { depth: integer, parent_thread_id: string|nil }|nil, string|nil
-function M.check_spawn(opts, settings)
+---@param extra? { count?: integer }
+---@return table|nil, string|nil
+function M.check_spawn(opts, settings, extra)
   opts = opts or {}
-  local depth, depth_err = M.resolve_depth(opts)
-  if not depth then
-    return nil, depth_err
+  local chain, chain_err = M.resolve_parent_chain(opts)
+  if not chain then
+    return nil, chain_err
   end
 
   local lim = resolve_limits(settings)
-  if depth > lim.max_depth then
+  if chain.depth > lim.max_depth then
     return nil,
-      string.format("max_depth_exceeded: depth %d exceeds max_depth %d", depth, lim.max_depth)
+      string.format("max_depth_exceeded: depth %d exceeds max_depth %d", chain.depth, lim.max_depth)
   end
 
-  local parent_thread_id = util.non_empty(opts.parent_thread_id)
+  local add_count = (type(extra) == "table" and is_positive_int(extra.count)) and extra.count or 1
+  local parent_thread_id = chain.parent_thread_id
   if parent_thread_id then
-    local count = spawns_by_thread[parent_thread_id] or 0
-    if count >= lim.max_spawns_per_thread then
+    local count = M.thread_spawn_count(parent_thread_id)
+    if count + add_count > lim.max_spawns_per_thread then
       return nil,
         string.format(
           "max_spawns_per_thread_exceeded: thread %s reached limit %d",
@@ -128,34 +254,42 @@ function M.check_spawn(opts, settings)
     end
   end
 
-  return {
-    depth = depth,
-    parent_thread_id = parent_thread_id,
-  }, nil
+  return chain, nil
 end
 
 ---@param parent_thread_id string|nil
+---@param run_id string|nil
 ---@return integer
-function M.record_spawn(parent_thread_id)
-  if type(parent_thread_id) ~= "string" or parent_thread_id == "" then
+function M.record_spawn(parent_thread_id, run_id)
+  local key = util.non_empty(run_id)
+  if type(parent_thread_id) ~= "string" or parent_thread_id == "" or not key then
     return 0
   end
-  local next_count = (spawns_by_thread[parent_thread_id] or 0) + 1
-  spawns_by_thread[parent_thread_id] = next_count
-  return next_count
+  rolled_back_runs[key] = nil
+  local bucket = reserved_by_thread[parent_thread_id]
+  if not bucket then
+    bucket = {}
+    reserved_by_thread[parent_thread_id] = bucket
+  end
+  bucket[key] = true
+  return M.thread_spawn_count(parent_thread_id)
 end
 
 ---@param parent_thread_id string|nil
-function M.rollback_spawn(parent_thread_id)
-  if type(parent_thread_id) ~= "string" or parent_thread_id == "" then
+---@param run_id string|nil
+function M.rollback_spawn(parent_thread_id, run_id)
+  local key = util.non_empty(run_id)
+  if type(parent_thread_id) ~= "string" or parent_thread_id == "" or not key then
     return
   end
-  local count = spawns_by_thread[parent_thread_id] or 0
-  if count <= 1 then
-    spawns_by_thread[parent_thread_id] = nil
-  else
-    spawns_by_thread[parent_thread_id] = count - 1
+  local bucket = reserved_by_thread[parent_thread_id]
+  if bucket then
+    bucket[key] = nil
+    if next(bucket) == nil then
+      reserved_by_thread[parent_thread_id] = nil
+    end
   end
+  rolled_back_runs[key] = true
 end
 
 ---@return integer
@@ -264,7 +398,8 @@ function M.reset()
     event_unsub = nil
     pcall(unsub)
   end
-  spawns_by_thread = {}
+  reserved_by_thread = {}
+  rolled_back_runs = {}
   queue = {}
   queued_by_id = {}
   starting = {}

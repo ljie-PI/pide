@@ -145,6 +145,21 @@ function M.capabilities(name, settings)
   return caps
 end
 
+---@param name? string
+---@param settings? table
+---@return table
+function M.effective_capabilities(name, settings)
+  local caps = M.capabilities(name, settings)
+  if caps.available == false and util.non_empty(caps.fallback_provider) then
+    local fb = M.capabilities(caps.fallback_provider, settings)
+    fb.requested_provider = caps.provider
+    fb.fallback = true
+    fb.fallback_notice = caps.fallback_notice
+    return fb
+  end
+  return caps
+end
+
 ---@param opts? table
 ---@param settings? table
 ---@return table|nil, string|nil

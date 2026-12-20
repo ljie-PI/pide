@@ -7,7 +7,6 @@ local review_run = require("pide.review.run")
 local review_snapshot = require("pide.review.snapshot")
 local review_subagent = require("pide.review.subagent")
 local run_store = require("pide.review.run_store")
-local subagents = require("pide.subagents")
 local thread = require("pide.thread")
 local ui = require("pide.ui")
 local util = require("pide.util")
@@ -564,21 +563,18 @@ function M.route_rework(ws_id, review_run_id, opts)
     }
   )
 
-  local run, spawn_err = subagents.spawn(task_package, spawn_opts)
-  if not run then
-    return nil, spawn_err
-  end
-
-  local child_thread, adopt_err = thread.adopt_run(run.run_id, {
+  local launched, launch_err = thread.spawn_subagent(task_package, {
+    spawn_opts = spawn_opts,
     parent_thread_id = parent_id,
     title = title,
-    execution_workspace_id = run.execution_workspace_id,
     model = task_package.model,
     thinking = task_package.thinking,
   })
-  if not child_thread then
-    return nil, adopt_err
+  if not launched then
+    return nil, launch_err
   end
+  local run = launched.run
+  local child_thread = launched.thread
 
   local exec_origin = workspace.origin_of(child_thread.ws_id)
   local now = os.time()

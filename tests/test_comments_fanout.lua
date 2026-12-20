@@ -1263,6 +1263,110 @@ test(
   end
 )
 
+test("dispatch_subagent to explicit workspace B ignores unrelated untracked note in A", function()
+  helpers.with_workspace({
+    prefix = "fanout-explicit-ws-clean",
+    files = {
+      ["app.lua"] = { "local a = 1", "local b = 2", "return a + b" },
+    },
+    reply_rules = {
+      rules = {
+        { contains = "CLEAN_B", reply = "[C-1]\nHandled in B." },
+      },
+    },
+  }, function(ctx)
+    local ws_a = ctx.ws
+    local wt_base = ctx.run_dir .. "/worktrees"
+    vim.fn.mkdir(wt_base, "p")
+
+    local ws_b = assert(workspace.create_managed({
+      source_root = ws_a.root,
+      name = "explicit-b",
+      branch = "feat/explicit-b",
+      worktree_base = wt_base,
+      silent = true,
+    }))
+    assert(workspace.switch(ws_a.id))
+
+    vim.fn.mkdir(ws_a.root .. "/notes", "p")
+    vim.fn.writefile({ "unrelated scratch" }, ws_a.root .. "/notes/unrelated note.md")
+
+    local c1 = assert(comments.create_comment({
+      ws_id = ws_a.id,
+      file = "app.lua",
+      side = "modified",
+      start_line = 2,
+      end_line = 2,
+      text = "CLEAN_B verify in B",
+    }))
+
+    local res, err = comments.dispatch_subagent(ws_a.id, { c1.id }, {
+      mode = "combined",
+      execution_workspace_id = ws_b.id,
+      worktree_base = wt_base,
+      silent = true,
+    })
+    assert(res ~= nil and err == nil, tostring(err))
+    assert(res.run.execution_workspace_id == ws_b.id)
+    assert(util.path_eq(res.run.execution_workspace_root, ws_b.root))
+    helpers.wait_for(function()
+      local cur = comments.get(c1.id, ws_a.id)
+      return cur ~= nil and #cur.messages == 2
+    end, 4000, "expected reply in B")
+  end)
+end)
+
+test(
+  "dispatch_subagent to explicit workspace B conflicts on comment targeting renamed file in A",
+  function()
+    helpers.with_workspace({
+      prefix = "fanout-explicit-ws-renamed-conflict",
+      files = {
+        ["dir one/old name.lua"] = { "local x = 1", "return x" },
+      },
+    }, function(ctx)
+      local ws_a = ctx.ws
+      local wt_base = ctx.run_dir .. "/worktrees"
+      vim.fn.mkdir(wt_base, "p")
+
+      local ws_b = assert(workspace.create_managed({
+        source_root = ws_a.root,
+        name = "explicit-b",
+        branch = "feat/explicit-b",
+        worktree_base = wt_base,
+        silent = true,
+      }))
+      assert(workspace.switch(ws_a.id))
+
+      assert(util.run_git(ws_a.root, { "mv", "dir one/old name.lua", "dir one/new name.lua" }))
+      local c1 = assert(comments.create_comment({
+        ws_id = ws_a.id,
+        file = "dir one/new name.lua",
+        side = "modified",
+        start_line = 1,
+        end_line = 1,
+        text = "RENAMED_B check renamed file",
+      }))
+
+      local runs_before = #subagents.list()
+      local conflict_res, conflict = comments.dispatch_subagent(ws_a.id, { c1.id }, {
+        mode = "combined",
+        execution_workspace_id = ws_b.id,
+        worktree_base = wt_base,
+        notify = false,
+        silent = true,
+      })
+      assert(conflict_res == nil)
+      assert(type(conflict) == "table" and conflict.code == "workspace_input_conflict")
+      assert(vim.tbl_contains(conflict.files, "dir one/new name.lua"))
+      assert(util.path_eq(conflict.source_root, ws_a.root))
+      assert(util.path_eq(conflict.execution_root, ws_b.root))
+      assert(#subagents.list() == runs_before, "conflict must not spawn a run in A")
+      assert(comments.get(c1.id, ws_a.id).persisted == "draft")
+    end)
+  end
+)
+
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)
   if not ok then

@@ -623,6 +623,20 @@ function M.adopt_run(run_id, opts)
   return thread_adopt.adopt_run(run_id, opts, adopt_hooks())
 end
 
+---@param task_package table
+---@param opts? table
+---@return table|nil, table|string|nil
+function M.spawn_subagent(task_package, opts)
+  return thread_adopt.spawn_and_adopt(task_package, opts, adopt_hooks())
+end
+
+---@param items table[]
+---@param opts? table
+---@return table|nil, table|string|nil
+function M.spawn_subagent_fanout(items, opts)
+  return thread_adopt.spawn_fanout_and_adopt(items, opts, adopt_hooks())
+end
+
 ---@param thread_id string|nil
 ---@param opts? table
 ---@return boolean, string|nil

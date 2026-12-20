@@ -14,6 +14,7 @@ local native = require("pide.subagents.native")
 local provider = require("pide.subagents.provider")
 local registry = require("pide.subagents.registry")
 local runs = require("pide.subagents.runs")
+local task_pkg = require("pide.subagents.task_package")
 local util = require("pide.util")
 local workspace = require("pide.workspace")
 local workspace_select = require("pide.subagents.workspace_select")
@@ -159,7 +160,7 @@ local function build_spawn_only_runner(selection, task_package, opts, ctx, check
     source_workspace_id = source_ws_id,
     execution_workspace_id = exec_ws_id,
     depth = check.depth,
-    parent_run_id = opts.parent_run_id,
+    parent_run_id = check.parent_run_id or opts.parent_run_id,
     session_file = opts.session_file,
     pid = nil,
     pgid = nil,
@@ -251,9 +252,26 @@ function M.setup(opts)
   return vim.deepcopy(settings)
 end
 
+---@param input table
+---@param opts? table
+---@return PideTaskPackage|nil, string|nil
+function M.build_task_package(input, opts)
+  local build_opts = type(opts) == "table" and vim.tbl_extend("force", {}, opts) or {}
+  if build_opts.settings == nil then
+    build_opts.settings = current_settings()
+  end
+  if
+    (build_opts.enforce_capabilities == true or build_opts.provider ~= nil)
+    and build_opts.capabilities == nil
+  then
+    build_opts.capabilities = M.effective_capabilities(build_opts.provider)
+  end
+  return task_pkg.build(input, build_opts)
+end
+
 ---@param task_package table
 ---@param opts? table
----@return table|nil, string|nil
+---@return table|nil, table|string|nil
 function M.spawn(task_package, opts)
   opts = opts or {}
   local cfg = current_settings()
@@ -264,6 +282,11 @@ function M.spawn(task_package, opts)
     return nil, limit_err
   end
 
+  local _, budget_err = budget.resolve(opts, cfg)
+  if budget_err then
+    return nil, budget_err
+  end
+
   local selection, sel_err = provider.select(opts, cfg)
   if not selection then
     return nil, sel_err
@@ -272,6 +295,7 @@ function M.spawn(task_package, opts)
   local ctx = {
     settings = cfg,
     depth = check.depth,
+    parent_run_id = check.parent_run_id,
     fallback_notice = selection.fallback_notice,
     requested_provider = selection.requested,
   }
@@ -281,14 +305,14 @@ function M.spawn(task_package, opts)
     return nil, prep_err
   end
 
-  limits.record_spawn(check.parent_thread_id)
+  limits.record_spawn(check.parent_thread_id, run.run_id)
 
   if limits.has_queued() or not limits.has_slot(cfg) then
     local ok_persist, perr = runs.persist_run(run)
     if not ok_persist then
       limits.remove_queued(run.run_id)
       registry.remove(run.run_id)
-      limits.rollback_spawn(check.parent_thread_id)
+      limits.rollback_spawn(check.parent_thread_id, run.run_id)
       return nil, perr
     end
     registry.put(run)
@@ -306,9 +330,7 @@ function M.spawn(task_package, opts)
   local started, start_err = start_fn(false)
   limits.unmark_starting(run.run_id)
   if not started then
-    if not registry.get(run.run_id) then
-      limits.rollback_spawn(check.parent_thread_id)
-    end
+    limits.rollback_spawn(check.parent_thread_id, run.run_id)
     if limits.has_queued() and limits.has_slot(cfg) then
       limits.schedule_drain()
     end
@@ -331,9 +353,41 @@ function M.spawn_fanout(task_packages, opts)
   end
 
   opts = opts or {}
+  local cfg = current_settings()
+  ensure_leave_hooks()
+
+  local check, limit_err = limits.check_spawn(opts, cfg, { count = #task_packages })
+  if not check then
+    return nil, limit_err
+  end
+
+  local _, budget_err = budget.resolve(opts, cfg)
+  if budget_err then
+    return nil, budget_err
+  end
+
   local source_ws, src_err = workspace_select.resolve_source_workspace(opts)
   if not source_ws then
     return nil, src_err
+  end
+  if workspace.is_read_only(source_ws) then
+    return nil, "read_only"
+  end
+
+  local caps = M.effective_capabilities(opts.provider)
+  for idx, pkg in ipairs(task_packages) do
+    if not task_pkg.has_prompt_content(pkg) then
+      return nil,
+        string.format(
+          "task_packages[%d] requires goal, completion, instructions, or comment_block",
+          idx
+        )
+    end
+    local mode = pkg.context_mode == nil and "fresh" or pkg.context_mode
+    local ok_mode, mode_err = task_pkg.validate_context_mode(mode, caps)
+    if not ok_mode then
+      return nil, mode_err
+    end
   end
 
   local spawned = {}
@@ -390,7 +444,7 @@ function M.set_child_thread_id(run_id, thread_id)
   if run then
     local ok_persist, perr = runs.persist_run(run)
     if not ok_persist then
-      run.child_thread_id = prev_child_id
+      registry.set_child_thread_id(run_id, prev_child_id)
       run.updated_at = prev_updated_at
       return false, perr
     end
@@ -613,6 +667,46 @@ end
 ---@return table
 function M.capabilities(provider_name)
   return provider.capabilities(provider_name, current_settings())
+end
+
+---@param provider_name? string
+---@return table
+function M.effective_capabilities(provider_name)
+  local caps = M.capabilities(provider_name)
+  if
+    type(caps) == "table"
+    and caps.available == false
+    and util.non_empty(caps.fallback_provider)
+  then
+    local fb = M.capabilities(caps.fallback_provider)
+    if type(fb) == "table" then
+      fb = vim.deepcopy(fb)
+      fb.requested_provider = caps.provider
+      fb.fallback = true
+      fb.fallback_notice = caps.fallback_notice
+      return fb
+    end
+  end
+  return caps
+end
+
+---@param provider_name? string
+---@return string[]
+function M.supported_context_modes(provider_name)
+  return task_pkg.supported_context_modes_from_caps(M.effective_capabilities(provider_name))
+end
+
+---@param context_mode any
+---@param provider_name? string
+---@return boolean, string|nil, string[]
+function M.validate_context_mode(context_mode, provider_name)
+  return task_pkg.validate_context_mode(context_mode, M.effective_capabilities(provider_name))
+end
+
+---@param value any
+---@return table|nil, string|nil
+function M.normalize_workspace_spec(value)
+  return task_pkg.normalize_workspace_spec(value)
 end
 
 ---@param opts? table

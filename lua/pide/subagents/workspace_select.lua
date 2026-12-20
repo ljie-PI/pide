@@ -35,7 +35,31 @@ local BLOCKER_SPECS = {
     reason = "Worktree isolation disabled: target file has uncommitted changes relative to HEAD "
       .. "that a Managed worktree will not inherit; commit changes or run in the current workspace",
   },
+  {
+    list_key = "missing_files",
+    code = "missing_in_execution_workspace",
+    reason = "Required task input is absent from the selected execution workspace",
+  },
 }
+
+local CONFLICT_MT = {
+  __tostring = function(self)
+    return self.reason or self.code or "workspace_input_conflict"
+  end,
+}
+
+local function rel_key(rel)
+  if type(rel) ~= "string" then
+    return nil
+  end
+  return util.is_windows() and rel:lower() or rel
+end
+
+local function is_explicit_blocker_spec(spec)
+  return spec.list_key == "dirty_files"
+    or spec.list_key == "untracked_files"
+    or spec.list_key == "uncommitted_files"
+end
 
 local worktree_seq = 0
 
@@ -84,7 +108,7 @@ end
 
 local function has_explicit_blocker_lists(opts)
   for _, spec in ipairs(BLOCKER_SPECS) do
-    if type(opts[spec.list_key]) == "table" then
+    if is_explicit_blocker_spec(spec) and type(opts[spec.list_key]) == "table" then
       return true
     end
   end
@@ -96,7 +120,11 @@ local function collect_explicit_blockers(opts)
   local primary_rank = nil
 
   for rank, spec in ipairs(BLOCKER_SPECS) do
-    if append_file_list_blockers(blockers, opts[spec.list_key], spec) and not primary_rank then
+    if
+      is_explicit_blocker_spec(spec)
+      and append_file_list_blockers(blockers, opts[spec.list_key], spec)
+      and not primary_rank
+    then
       primary_rank = rank
     end
   end
@@ -111,9 +139,21 @@ end
 
 local function is_ignored_pide_path(rel, attachment_set)
   if rel == ".pide" or vim.startswith(rel, ".pide/") then
-    return not (is_pide_attachment_path(rel) and attachment_set[rel] == true)
+    return not (is_pide_attachment_path(rel) and attachment_set[rel_key(rel)] == true)
   end
   return false
+end
+
+local function add_rel_path(ordered, set, source_root, raw_path)
+  if not util.non_empty(raw_path) then
+    return
+  end
+  local rel = workspace.relative_path(source_root, raw_path)
+  local key = rel and rel_key(rel) or nil
+  if rel and key and not set[key] then
+    set[key] = true
+    table.insert(ordered, rel)
+  end
 end
 
 local function collect_attachment_paths(source_root, attachments)
@@ -123,11 +163,33 @@ local function collect_attachment_paths(source_root, attachments)
     return ordered, set
   end
   for _, att in ipairs(attachments) do
-    if type(att) == "table" and util.non_empty(att.path) then
-      local rel = workspace.relative_path(source_root, att.path)
-      if rel and not set[rel] then
-        set[rel] = true
-        table.insert(ordered, rel)
+    if type(att) == "table" then
+      add_rel_path(ordered, set, source_root, att.path)
+    end
+  end
+  table.sort(ordered)
+  return ordered, set
+end
+
+local function collect_required_paths(source_root, task_package, opts)
+  local ordered = {}
+  local set = {}
+  if type(task_package.attachments) == "table" then
+    for _, att in ipairs(task_package.attachments) do
+      if type(att) == "table" then
+        add_rel_path(ordered, set, source_root, att.path)
+      end
+    end
+  end
+  for _, list in ipairs({
+    task_package.target_files,
+    task_package.files,
+    opts and opts.target_files or nil,
+    opts and opts.files or nil,
+  }) do
+    if type(list) == "table" then
+      for _, p in ipairs(list) do
+        add_rel_path(ordered, set, source_root, p)
       end
     end
   end
@@ -135,25 +197,7 @@ local function collect_attachment_paths(source_root, attachments)
   return ordered, set
 end
 
-local function parse_porcelain_path(x, raw)
-  local path = raw
-  if x == "R" or x == "C" then
-    local renamed = raw:match(" -> (.+)$")
-    if renamed then
-      path = renamed
-    end
-  end
-  if #path >= 2 and path:sub(1, 1) == '"' and path:sub(-1) == '"' then
-    path = path:sub(2, -2):gsub('\\"', '"'):gsub("\\\\", "\\")
-  end
-  path = path:gsub("\\", "/")
-  return util.non_empty(path)
-end
-
-local function inspect_source_workspace(source_ws, task_package)
-  local attachment_paths, attachment_set =
-    collect_attachment_paths(source_ws.root, task_package.attachments)
-
+local function list_dirty_buffers(root, filter_fn)
   local dirty_files = {}
   local dirty_set = {}
   for _, buf in ipairs(vim.api.nvim_list_bufs()) do
@@ -165,9 +209,10 @@ local function inspect_source_workspace(source_ws, task_package)
       then
         local name = vim.api.nvim_buf_get_name(buf)
         if name ~= "" then
-          local rel = workspace.relative_path(source_ws.root, name)
-          if rel and not is_ignored_pide_path(rel, attachment_set) and not dirty_set[rel] then
-            dirty_set[rel] = true
+          local rel = workspace.relative_path(root, name)
+          local key = rel and rel_key(rel) or nil
+          if rel and key and (not filter_fn or filter_fn(rel, key)) and not dirty_set[key] then
+            dirty_set[key] = true
             table.insert(dirty_files, rel)
           end
         end
@@ -175,12 +220,161 @@ local function inspect_source_workspace(source_ws, task_package)
     end
   end
   table.sort(dirty_files)
+  return dirty_files, dirty_set
+end
 
-  local status_out, status_err = util.run_git(
-    source_ws.root,
-    { "-c", "core.quotepath=false", "status", "--porcelain=v1", "-uall" }
+local function build_workspace_conflict(source_ws, exec_ws, blockers, primary_code)
+  local files = {}
+  local seen = {}
+  for _, b in ipairs(blockers or {}) do
+    local f = type(b) == "table" and util.non_empty(b.file) or nil
+    local key = f and rel_key(f) or nil
+    if f and key and not seen[key] then
+      seen[key] = true
+      table.insert(files, f)
+    end
+  end
+  table.sort(files)
+
+  local exec_label = util.non_empty(exec_ws.name) or exec_ws.id
+  local source_label = util.non_empty(source_ws.name) or source_ws.id
+  local detail = #files > 0 and table.concat(files, ", ") or "(required task inputs)"
+  local reason = string.format(
+    "Execution workspace %s is missing or out of sync with required task inputs from %s: %s",
+    exec_label,
+    source_label,
+    detail
   )
-  if not status_out then
+
+  return setmetatable({
+    code = "workspace_input_conflict",
+    reason_code = primary_code or "missing_in_execution_workspace",
+    reason = reason,
+    files = files,
+    blockers = vim.deepcopy(blockers or {}),
+    source_workspace_id = source_ws.id,
+    execution_workspace_id = exec_ws.id,
+    source_root = util.normalize_path(source_ws.root),
+    execution_root = util.normalize_path(exec_ws.root),
+    choices = { "continue_in_execution", "share_source", "cancel" },
+  }, CONFLICT_MT)
+end
+
+local function inspect_explicit_execution_workspace(source_ws, exec_ws, task_package, opts)
+  local blockers = {}
+  local primary_rank = nil
+
+  if has_explicit_blocker_lists(opts) then
+    blockers, primary_rank = collect_explicit_blockers(opts)
+  end
+
+  local required_paths, required_set = collect_required_paths(source_ws.root, task_package, opts)
+  if #required_paths == 0 then
+    if #blockers > 0 then
+      local primary = BLOCKER_SPECS[primary_rank]
+      return build_workspace_conflict(source_ws, exec_ws, blockers, primary and primary.code)
+    end
+    return nil, nil
+  end
+
+  local already_blocked = {}
+  for _, b in ipairs(blockers) do
+    local key = b.file and rel_key(b.file) or nil
+    if key then
+      already_blocked[key] = true
+    end
+  end
+
+  local _, src_dirty_set = list_dirty_buffers(source_ws.root, function(_, key)
+    return required_set[key] == true
+  end)
+  local _, exec_dirty_set = list_dirty_buffers(exec_ws.root, function(_, key)
+    return required_set[key] == true
+  end)
+
+  local changes, status_err = workspace.list_git_changes(source_ws.id)
+  if not changes then
+    return nil, "failed to inspect source workspace git status: " .. tostring(status_err)
+  end
+
+  local untracked_set = {}
+  local uncommitted_set = {}
+  for _, entry in ipairs(changes) do
+    local key = rel_key(entry.path)
+    if key then
+      if entry.untracked then
+        untracked_set[key] = true
+      else
+        uncommitted_set[key] = true
+      end
+    end
+    if entry.orig_path then
+      local orig_key = rel_key(entry.orig_path)
+      if orig_key then
+        uncommitted_set[orig_key] = true
+      end
+    end
+  end
+
+  local lists = {
+    dirty_files = {},
+    untracked_files = {},
+    uncommitted_files = {},
+    missing_files = {},
+  }
+
+  for _, rel in ipairs(required_paths) do
+    local key = rel_key(rel)
+    if key and not already_blocked[key] then
+      if src_dirty_set[key] or exec_dirty_set[key] then
+        table.insert(lists.dirty_files, rel)
+      else
+        local src_abs = source_ws.root .. "/" .. rel
+        local exec_abs = exec_ws.root .. "/" .. rel
+        local src_raw = workspace.read_file(src_abs)
+        local exec_raw = workspace.read_file(exec_abs)
+        local exec_exists = exec_raw ~= nil or vim.uv.fs_stat(exec_abs) ~= nil
+        local src_exists = src_raw ~= nil or vim.uv.fs_stat(src_abs) ~= nil
+        local differs = (not exec_exists) or (src_raw ~= nil and exec_raw ~= src_raw)
+
+        if untracked_set[key] and differs then
+          table.insert(lists.untracked_files, rel)
+        elseif uncommitted_set[key] and differs then
+          table.insert(lists.uncommitted_files, rel)
+        elseif (src_exists or is_pide_attachment_path(rel)) and not exec_exists then
+          if is_pide_attachment_path(rel) then
+            table.insert(lists.untracked_files, rel)
+          else
+            table.insert(lists.missing_files, rel)
+          end
+        end
+      end
+    end
+  end
+
+  for rank, spec in ipairs(BLOCKER_SPECS) do
+    if append_file_list_blockers(blockers, lists[spec.list_key], spec) and not primary_rank then
+      primary_rank = rank
+    end
+  end
+
+  if #blockers > 0 then
+    local primary = BLOCKER_SPECS[primary_rank]
+    return build_workspace_conflict(source_ws, exec_ws, blockers, primary and primary.code), nil
+  end
+  return nil, nil
+end
+
+local function inspect_source_workspace(source_ws, task_package)
+  local attachment_paths, attachment_set =
+    collect_attachment_paths(source_ws.root, task_package.attachments)
+
+  local dirty_files, dirty_set = list_dirty_buffers(source_ws.root, function(rel)
+    return not is_ignored_pide_path(rel, attachment_set)
+  end)
+
+  local changes, status_err = workspace.list_git_changes(source_ws.id)
+  if not changes then
     return nil, nil, "failed to inspect source workspace git status: " .. tostring(status_err)
   end
 
@@ -189,38 +383,37 @@ local function inspect_source_workspace(source_ws, task_package)
   local uncommitted_files = {}
   local uncommitted_set = {}
 
-  for line in status_out:gmatch("[^\r\n]+") do
-    if #line >= 4 then
-      local x = line:sub(1, 1)
-      local y = line:sub(2, 2)
-      local rel = parse_porcelain_path(x, line:sub(4))
-      if rel and not is_ignored_pide_path(rel, attachment_set) and not dirty_set[rel] then
-        if x == "?" and y == "?" then
-          if not untracked_set[rel] then
-            untracked_set[rel] = true
-            table.insert(untracked_files, rel)
-          end
-        elseif not (x == "!" and y == "!") then
-          if not untracked_set[rel] and not uncommitted_set[rel] then
-            uncommitted_set[rel] = true
-            table.insert(uncommitted_files, rel)
-          end
+  for _, entry in ipairs(changes) do
+    local rel = entry.path
+    local key = rel and rel_key(rel) or nil
+    if rel and key and not is_ignored_pide_path(rel, attachment_set) and not dirty_set[key] then
+      if entry.untracked then
+        if not untracked_set[key] then
+          untracked_set[key] = true
+          table.insert(untracked_files, rel)
+        end
+      else
+        if not untracked_set[key] and not uncommitted_set[key] then
+          uncommitted_set[key] = true
+          table.insert(uncommitted_files, rel)
         end
       end
     end
   end
 
   for _, rel in ipairs(attachment_paths) do
+    local key = rel_key(rel)
     if
-      not is_ignored_pide_path(rel, attachment_set)
-      and not dirty_set[rel]
-      and not untracked_set[rel]
-      and not uncommitted_set[rel]
+      key
+      and not is_ignored_pide_path(rel, attachment_set)
+      and not dirty_set[key]
+      and not untracked_set[key]
+      and not uncommitted_set[key]
     then
       local stat = vim.uv.fs_stat(source_ws.root .. "/" .. rel)
       local in_head = util.run_git(source_ws.root, { "cat-file", "-e", "HEAD:" .. rel }) ~= nil
       if (stat ~= nil or is_pide_attachment_path(rel)) and not in_head then
-        untracked_set[rel] = true
+        untracked_set[key] = true
         table.insert(untracked_files, rel)
       end
     end
@@ -237,7 +430,11 @@ local function inspect_source_workspace(source_ws, task_package)
     uncommitted_files = uncommitted_files,
   }
   for rank, spec in ipairs(BLOCKER_SPECS) do
-    if append_file_list_blockers(blockers, lists[spec.list_key], spec) and not primary_rank then
+    if
+      is_explicit_blocker_spec(spec)
+      and append_file_list_blockers(blockers, lists[spec.list_key], spec)
+      and not primary_rank
+    then
       primary_rank = rank
     end
   end
@@ -489,18 +686,62 @@ function M.resolve(task_package, opts)
           .. "a different execution workspace"
     end
 
-    local eval, eval_err =
-      M.evaluate_isolation(task_package, opts, M.WORKSPACE_MODES.WORKTREE, source_ws)
-    if not eval then
-      return nil, nil, eval_err
+    local eval = {
+      requested_mode = M.WORKSPACE_MODES.WORKTREE,
+      effective_mode = M.WORKSPACE_MODES.WORKTREE,
+      decision = "use_worktree",
+      downgraded = false,
+      shared_file_warning = false,
+      reason_code = nil,
+      reason = nil,
+      blockers = {},
+      source_workspace_id = source_ws.id,
+      execution_workspace_id = exec_ws.id,
+      created_worktree = false,
+      base_ref = exec_ws.base_ref,
+    }
+
+    if opts.workspace_conflict_resolution == "continue_in_execution" then
+      return exec_ws, eval, nil
     end
-    if eval.effective_mode == M.WORKSPACE_MODES.CURRENT then
-      return finalize_current_workspace(source_ws, eval, opts)
+
+    local policy = task_package.isolation_policy or opts.isolation_policy
+    if type(policy) == "table" then
+      local decision = util.non_empty(policy.decision)
+      if
+        decision
+        and decision ~= "use_worktree"
+        and decision ~= "use_current"
+        and decision ~= "disable_isolation"
+      then
+        return nil, nil, "invalid isolation_policy decision: " .. tostring(decision)
+      end
+      if
+        decision == "disable_isolation"
+        or decision == "use_current"
+        or policy.isolation_allowed == false
+        or policy.effective_mode == M.WORKSPACE_MODES.CURRENT
+      then
+        local conflict = build_workspace_conflict(
+          source_ws,
+          exec_ws,
+          type(policy.blockers) == "table" and policy.blockers or {},
+          util.non_empty(policy.reason_code) or "uncommitted_changes"
+        )
+        return nil, nil, conflict
+      end
+      return exec_ws, eval, nil
     end
-    eval.source_workspace_id = source_ws.id
-    eval.execution_workspace_id = exec_ws.id
-    eval.created_worktree = false
-    eval.base_ref = exec_ws.base_ref
+
+    local conflict, inspect_err =
+      inspect_explicit_execution_workspace(source_ws, exec_ws, task_package, opts)
+    if inspect_err then
+      return nil, nil, inspect_err
+    end
+    if conflict then
+      return nil, nil, conflict
+    end
+
     return exec_ws, eval, nil
   end
 

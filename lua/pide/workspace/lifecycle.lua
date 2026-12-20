@@ -98,35 +98,133 @@ local function resolve_upstream(root)
   return trimmed ~= "" and trimmed or nil
 end
 
+local function unquote_porcelain_path(raw)
+  local s = raw
+  if #s >= 2 and s:sub(1, 1) == '"' and s:sub(-1) == '"' then
+    s = s:sub(2, -2)
+    s = s:gsub('\\([\\"tnr])', function(c)
+      if c == "t" then
+        return "\t"
+      end
+      if c == "n" then
+        return "\n"
+      end
+      if c == "r" then
+        return "\r"
+      end
+      return c
+    end)
+  end
+  s = s:gsub("\\", "/")
+  return util.non_empty(s)
+end
+
+local function find_closing_quote(s, start_idx)
+  local i = start_idx + 1
+  local len = #s
+  while i <= len do
+    local ch = s:sub(i, i)
+    if ch == "\\" then
+      i = i + 2
+    elseif ch == '"' then
+      return i
+    else
+      i = i + 1
+    end
+  end
+  return nil
+end
+
+local function split_porcelain_rename(raw)
+  if raw:sub(1, 1) == '"' then
+    local close_idx = find_closing_quote(raw, 1)
+    if close_idx and raw:sub(close_idx + 1, close_idx + 4) == " -> " then
+      return raw:sub(1, close_idx), raw:sub(close_idx + 5)
+    end
+  end
+  local sep_s, sep_e = raw:find(" -> ", 1, true)
+  if sep_s then
+    return raw:sub(1, sep_s - 1), raw:sub(sep_e + 1)
+  end
+  return nil, raw
+end
+
+---@class PideGitChangeEntry
+---@field code string
+---@field x string
+---@field y string
+---@field path string
+---@field orig_path string|nil
+---@field untracked boolean
+---@field staged boolean
+---@field unstaged boolean
+
 ---@param porcelain_out string
----@return table[], integer, integer, integer
-local function parse_porcelain(porcelain_out)
+---@return PideGitChangeEntry[], integer, integer, integer
+function M.parse_porcelain_changes(porcelain_out)
   local changes = {}
   local staged = 0
   local unstaged = 0
   local untracked = 0
 
-  for line in porcelain_out:gmatch("[^\r\n]+") do
+  for line in (porcelain_out or ""):gmatch("[^\r\n]+") do
     if #line >= 4 then
       local code = line:sub(1, 2)
       local x = code:sub(1, 1)
       local y = code:sub(2, 2)
-      if x == "?" and y == "?" then
-        untracked = untracked + 1
-        table.insert(changes, { code = code, path = line:sub(4) })
-      elseif not (x == "!" and y == "!") then
-        if x ~= " " then
-          staged = staged + 1
+      if not (x == "!" and y == "!") then
+        local raw = line:sub(4)
+        local orig_path = nil
+        local path
+        if x == "R" or x == "C" or y == "R" or y == "C" then
+          local old_raw, new_raw = split_porcelain_rename(raw)
+          orig_path = old_raw and unquote_porcelain_path(old_raw) or nil
+          path = unquote_porcelain_path(new_raw)
+        else
+          path = unquote_porcelain_path(raw)
         end
-        if y ~= " " then
-          unstaged = unstaged + 1
+        if path then
+          local is_untracked = x == "?" and y == "?"
+          local is_staged = not is_untracked and x ~= " "
+          local is_unstaged = not is_untracked and y ~= " "
+          if is_untracked then
+            untracked = untracked + 1
+          else
+            if is_staged then
+              staged = staged + 1
+            end
+            if is_unstaged then
+              unstaged = unstaged + 1
+            end
+          end
+          table.insert(changes, {
+            code = code,
+            x = x,
+            y = y,
+            path = path,
+            orig_path = orig_path,
+            untracked = is_untracked,
+            staged = is_staged,
+            unstaged = is_unstaged,
+          })
         end
-        table.insert(changes, { code = code, path = line:sub(4) })
       end
     end
   end
 
   return changes, staged, unstaged, untracked
+end
+
+---@param ws table
+---@return PideGitChangeEntry[]|nil, string|nil
+function M.list_git_changes(ws)
+  local porcelain_out, porcelain_err =
+    util.run_git(ws.root, { "-c", "core.quotepath=false", "status", "--porcelain=v1", "-uall" })
+  if not porcelain_out then
+    return nil, "git status failed: " .. tostring(porcelain_err or "unknown error")
+  end
+  local changes = M.parse_porcelain_changes(porcelain_out)
+  return changes, nil
 end
 
 ---@param ws table
@@ -145,11 +243,12 @@ function M.compute_git_status(ws)
   end
   ws.branch = branch
 
-  local porcelain_out, porcelain_err = util.run_git(ws.root, { "status", "--porcelain" })
+  local porcelain_out, porcelain_err =
+    util.run_git(ws.root, { "-c", "core.quotepath=false", "status", "--porcelain" })
   if not porcelain_out then
     return nil, porcelain_err
   end
-  local changes, staged, unstaged, untracked = parse_porcelain(porcelain_out)
+  local changes, staged, unstaged, untracked = M.parse_porcelain_changes(porcelain_out)
 
   local compare_ref = resolve_valid_ref(ws.root, ws.base_name)
   if not compare_ref then
