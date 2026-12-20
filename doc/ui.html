@@ -681,7 +681,7 @@
       <h3>1. 键位作用域边界（绝不污染原生 Vim 操作符） <span>PRD §14.1, §14.6</span></h3>
       <table class="tbl">
         <tr><th>Buffer 类型</th><th>允许的键位形式</th><th>禁止事项与作用域边界</th></tr>
-        <tr><td><strong>可编辑代码 / Diff / Plan Buffer</strong></td><td>仅注册 <code>&lt;leader&gt;a…</code> 11 项前缀命令（<code>s/S</code> 合算为 10 项）：<code>c</code> 评论、<code>a</code> 打开 Thread、<code>s/S</code> 选区快问（Follow-up/Steer）、<code>r</code> 评论栏、<code>l</code> 左导航、<code>q</code> 底部 Shelf（Queue ⇄ Background）、<code>t</code> Thread Tree、<code>m</code> Merge、<code>M</code> 模型、<code>p</code> 打开 Plan doc；窗口跳转沿用原生 <code>&lt;C-w&gt;h/j/k/l</code>，Workspace 切换沿用原生 <code>gt/gT</code></td><td>严禁占用 <code>c/C</code>（修改）、<code>r</code>（替换）、<code>gd</code>（跳定义）、<code>gt</code>（切 Tabpage）、<code>gq/gw</code>（排版）</td></tr>
+        <tr><td><strong>可编辑代码 / Diff / Plan Buffer</strong></td><td>仅注册 <code>&lt;leader&gt;a…</code> 13 项前缀命令（<code>s/S</code> 合算为 12 项）：<code>a</code> 打开 Thread、<code>c</code> 评论、<code>s/S</code> 选区快问（Follow-up/Steer）、<code>d</code> Diff 视图（<code>:PideReview</code>）、<code>r</code> AI 独立审查（<code>:PideReviewRun</code>）、<code>R</code> 评论栏、<code>L</code> 左导航、<code>q</code> 底部 Shelf（Queue ⇄ Background）、<code>t</code> Thread Tree、<code>m</code> Merge、<code>M</code> 模型、<code>p</code> 打开 Plan doc；窗口跳转沿用原生 <code>&lt;C-w&gt;h/j/k/l</code>，Workspace 切换沿用原生 <code>gt/gT</code></td><td>严禁占用 <code>c/C</code>（修改）、<code>r</code>（替换）、<code>gd</code>（跳定义）、<code>gt</code>（切 Tabpage）、<code>gq/gw</code>（排版）</td></tr>
         <tr><td><strong>pide 只读插件 Buffer / 浮窗</strong></td><td>按各自 Buffer 局部绑定短键：<br>• <b>Thread Buffer</b>：<code>j/k</code>、<code>v</code>、<code>Esc</code>、<code>i</code> 进 composer、<code>Tab</code> 切 Thread、<code>n</code> 新建、<code>f</code> Fork、<code>s</code> 拆分 skill、<code>m</code> Merge、<code>r</code> 撤回队首、<code>1/2</code> 评论栏（不绑 <code>q</code>，切页签即返回）<br>• <b>右侧评论 Dock</b>：<code>j/k</code> 移动、<code>Space</code> 勾选待发、<code>e</code> 编辑草稿/追加追问、<code>T</code> 发送目标、<code>s/S</code> 批量发送、<code>Enter</code> 定位原文件弹多轮对话浮窗、<code>t</code> 查看所属 Thread、<code>r/R</code> Resolved/Reopen、<code>d</code> 清理、<code>q</code> 收起<br>• <b>底部 Shelf（Queue ⇄ Background）</b>：<code>j/k</code>、<code>Tab</code>（或 <code>1/2</code>）切页、<code>r</code> 撤回（Queue）、<code>Enter</code> 查看日志 / <code>X</code> 停止（Background）、<code>q</code>/<code>Esc</code> 收起<br>• <b>Thread Tree / Merge</b>：<code>j/k</code>、<code>&lt;CR&gt;/&lt;Space&gt;</code> 展开/折叠历史（Tree）、<code>p</code> 预览（Tree）、<code>f</code> Fork / <code>s</code> 子代理、<code>m</code> Merge、<code>q</code> 栈式返回</td><td>浮窗（评论查看、评论草稿/追问、Merge 摘要、发送目标、模型选择、选区快问）均支持纯键盘闭环；不设工作区选择器浮窗</td></tr>
       </table>
     </div>
@@ -716,7 +716,7 @@
       <h3>4. 右侧 Dock、锚定浮窗与底部 Shelf <span>PRD §14.3, §14.6</span></h3>
       <table class="tbl">
         <tr><th>机制</th><th>用户可见行为</th></tr>
-        <tr><td><strong>Dock 摘要</strong></td><td>所有屏幕尺寸均使用可切换的右侧 Dock（<code>&lt;Space&gt;ar</code>）；每条仅显示行号、截断原文引用、最新摘要与状态，不显示 Comment ID。移动选择不自动跳转。</td></tr>
+        <tr><td><strong>Dock 摘要</strong></td><td>所有屏幕尺寸均使用可切换的右侧 Dock（<code>&lt;Space&gt;aR</code>）；每条仅显示行号、截断原文引用、最新摘要与状态，不显示 Comment ID。移动选择不自动跳转。</td></tr>
         <tr><td><strong>确认后浮窗展示多轮对话</strong></td><td>按 <code>Enter</code> 后复用已打开的原文窗口，或在主工作区打开原文（不覆盖 <code>[+]</code> 未保存窗口）并跳转；在评论行附近以统一 <code>minimal</code> 浮窗展示多轮「用户 / Agent」对话（内部 wrap），<strong>不使用 <code>virt_lines</code> 承载评论正文</strong>。</td></tr>
         <tr><td><strong>保留与清理</strong></td><td>Resolved 折叠保留且后续不再发送，可 <code>R</code> Reopen；Dismissed（<code>d</code>）才清理锚点。Dock 中 <code>q</code> 收起面板并归还焦点。</td></tr>
         <tr><td><strong>底部 Shelf</strong></td><td><code>&lt;Space&gt;aq</code> 承载 Queue（<code>pide://queue/&lt;tab&gt;</code>，<code>r</code> 撤回）⇄ Background（<code>pide://background/&lt;tab&gt;</code>，<code>Enter</code> 查看有界日志、<code>X</code> 停止）双页，按 <code>Tab</code>（或 <code>1/2</code>）切页，<code>:PideBackground</code> 直达 Background 页；不承载 Comments。</td></tr>
@@ -741,7 +741,7 @@
         <tr><td><strong>评论多轮跟踪与分批投递</strong></td><td>代码/Diff 中 <code>&lt;Space&gt;ac</code> 新建草稿或打开当前行对话浮窗；Dock 只显示摘要，<code>Enter</code> 跳转并弹多轮对话浮窗。所有发送统一经 Dock 勾选批量投递（<code>N = 0</code> 禁发）；已发送消息不可修改，通过追加 <code>user</code> message 形成多轮对话，Resolved 评论后续不再发送。</td></tr>
         <tr><td><strong>运行中发送与撤回</strong></td><td>空闲立即发送，运行中默认 Follow-up，显式 <code>S</code> 才 Steer；发送即真实入队/执行，撤回未消费项统一在 Thread / Queue 完成并精准回滚草稿</td></tr>
         <tr><td><strong>Fork 与 Skill 拆分</strong></td><td>Thread 内 <code>f</code> 显式 Fork（当前节点；Thread Tree 支持从任意历史节点 Fork）；<code>s</code> 拆分 skill 派生子 Thread；记录 <code>parentId</code>、<code>forkEntryId</code> 与 <code>entryLineage</code></td></tr>
-        <tr><td><strong>Merge 边界与目标</strong></td><td>至少选择同一 Project 内两个 Threads，阻止跨 Project Merge。只合并 Thread 上下文，不合并或移动代码；同一 Workspace 直接合并，跨 Workspace 可选现有 target 或新建 Managed Workspace，并配置 backend、模型与 thinking level。</td></tr>
+        <tr><td><strong>Merge 边界与目标</strong></td><td>至少选择同一 Project 内两个 Threads，阻止跨 Project Merge。只合并 Thread 上下文，不合并或移动代码；同一 Workspace 直接合并，跨 Workspace 可选现有 target 或新建 Managed Workspace，并配置模型与 thinking level。</td></tr>
         <tr><td><strong>Handoff 与公共前缀</strong></td><td>有真实共享祖先时优先复用主谱系公共前缀（只继承或引用一次），无公共祖先来源使用结构化 Handoff Merge，绝不伪造共享历史；支持混合来源合并。</td></tr>
       </table>
     </div>
@@ -976,7 +976,6 @@ function initState() {
     pageView: "sim",
     activeLoop: 1,
     totalCols: 140,
-    backend: "pi", // pi | acp
     runningEnterPref: "followUp", // "followUp" | "steer"
     composerMenuOpen: false,
 
@@ -1023,7 +1022,6 @@ function initState() {
     mergeStep: 1,
     mergeIdx: 0,
     mergeTargetId: "auto",
-    mergeBackend: "pi",
     mergeModelIdx: 0,
     mergeThinking: "high",
 
@@ -1130,7 +1128,6 @@ function switchActiveThread(threadId) {
   const target = state.threadRegistry[threadId];
   if (!target) return;
   state.activeThreadId = target.id;
-  state.backend = target.backend || state.backend;
   state.statusNotice = `当前发送目标 Thread 已切换为「${target.title}」（各自队列独立）`;
   render();
 }
@@ -1343,12 +1340,6 @@ function enterDiffReview() {
 }
 
 function openThreadTree() {
-  if (state.backend === "acp") {
-    state.statusNotice = "当前 ACP Agent 未提供原生分支树；可通过菜单新建带交接摘要的 Thread";
-    logEvent("warn", "ACP 后端隐藏原生 Thread Tree 入口。");
-    render();
-    return;
-  }
   pushCenterView("tree");
   state.focusedPane = "code";
   render();
@@ -1358,7 +1349,6 @@ function openMergeView() {
   pushCenterView("merge");
   state.mergeStep = 1;
   state.mergeTargetId = null;
-  state.mergeBackend = currentThread()?.backend || state.backend;
   state.mergeModelIdx = threadModelIndex();
   state.mergeThinking = currentThread()?.thinking || "high";
   state.focusedPane = "code";
@@ -1481,7 +1471,7 @@ function dispatchCodePrompt(ref, question, explicitSteer) {
     logEvent("warn", "新发送指令已自动取消挂起的待回答问题。");
   }
 
-  const useSteer = explicitSteer && state.backend === "pi";
+  const useSteer = Boolean(explicitSteer);
   const lane = useSteer ? "steering" : "followUp";
   state.queue[lane].push({
     id: "q" + Date.now().toString().slice(-3),
@@ -1621,7 +1611,6 @@ function createThread(options = {}) {
     wsId: activeWsId(),
     modelIdx: options.modelIdx ?? threadModelIndex(),
     thinking: options.thinking || currentThread()?.thinking || "high",
-    backend: options.backend || state.backend,
     title: options.title || `新 Thread #${allThreads().length + 1}`,
     parentId: options.parentId ?? null,
     parentIds: options.parentIds || [],
@@ -1685,11 +1674,10 @@ function splitActiveThreadWithSkill() {
 }
 
 function availableSendTargets() {
-  const base = state.backend === "pi" ? SEND_TARGETS : SEND_TARGETS.filter(t => !t.piOnly);
   const others = allThreads()
     .filter(t => t.id !== state.activeThreadId)
     .map(t => ({ id: `thread:${t.id}`, threadId: t.id, label: `Thread：${t.title}` }));
-  return [...base, ...others];
+  return [...SEND_TARGETS, ...others];
 }
 
 function sendTargetById(id) {
@@ -1720,7 +1708,7 @@ function selectSendTarget(targetId) {
 function deliverCommentsToThread(targetThread, targets, explicitSteer) {
   if (!targetThread) return { immediate: false, lane: "followUp" };
   const tIds = targets.map(c => c.id);
-  const useSteer = Boolean(explicitSteer && state.backend === "pi");
+  const useSteer = Boolean(explicitSteer);
   const immediate = targetThread.status === "idle" || targetThread.status === "unread";
   const dispatches = [];
   const blocks = targets.map(c => {
@@ -1950,7 +1938,7 @@ function submitComposer(mode) {
     state.chat.push({ role: "你", text });
     state.statusNotice = "已发送消息";
   } else {
-    const lane = (mode === "steer" && state.backend === "pi") ? "steering" : "followUp";
+    const lane = mode === "steer" ? "steering" : "followUp";
     state.queue[lane].push({ id: "q" + Date.now().toString().slice(-3), text, refs: [], commentIds: [] });
     state.statusNotice = lane === "steering" ? "已显式加入下一步插话 (+1)" : "已安全排入后续队列 (+1)";
   }
@@ -1967,9 +1955,8 @@ function stopRunningThread() {
 
 function runCompact() {
   state.composerMenuOpen = false;
-  if (state.backend === "acp") return;
   const drained = drainAllUserQueuesToDraft();
-  state.chat.push({ role: "系统", text: "上下文已压缩（活跃 Spec 与计划摘要已保留）" });
+  state.chat.push({ role: "系统", text: "上下文已压缩（计划摘要已保留）" });
   state.statusNotice = `已完成上下文压缩（${drained.count} 条未消费排队项已回填草稿，关联评论已安全退回草稿）`;
   render();
 }
@@ -2077,14 +2064,6 @@ function cycleThreadState() {
 function toggleRunningDefaultPref() {
   state.runningEnterPref = state.runningEnterPref === "followUp" ? "steer" : "followUp";
   state.statusNotice = `用户偏好已更新：Thread 运行中回车默认 = ${state.runningEnterPref === "followUp" ? "Follow-up（后续排队）" : "Steer（下一步插话）"}`;
-  render();
-}
-
-function toggleBackend() {
-  state.backend = state.backend === "pi" ? "acp" : "pi";
-  if (state.backend === "acp") {
-    if (state.centerMode === "tree") popCenterView();
-  }
   render();
 }
 
@@ -2427,11 +2406,6 @@ function cycleMergeTarget() {
   render();
 }
 
-function cycleMergeBackend() {
-  state.mergeBackend = state.mergeBackend === "pi" ? "acp" : "pi";
-  render();
-}
-
 function cycleMergeModel() {
   state.mergeModelIdx = (state.mergeModelIdx + 1) % MODELS.length;
   render();
@@ -2521,7 +2495,6 @@ function renderMergePane() {
             <div style="color:var(--foam);">${esc(mergeStrategyText(checked))}</div>
             <div style="margin-top:8px;">${targetConfig}</div>
             <div style="margin-top:8px;">新 Thread 配置：
-              <span class="wb-seg" onclick="event.stopPropagation(); cycleMergeBackend()">b backend: ${esc(state.mergeBackend)}</span>
               <span class="wb-seg" onclick="event.stopPropagation(); cycleMergeModel()">M 模型: ${esc(MODELS[state.mergeModelIdx].id)}</span>
               <span class="wb-seg" onclick="event.stopPropagation(); cycleMergeThinking()">T thinking: ${esc(state.mergeThinking)}</span>
             </div>
@@ -2609,7 +2582,6 @@ function finishMerge() {
   state.threadRegistry[newId] = {
     id: newId,
     wsId: targetWsId,
-    backend: state.mergeBackend,
     modelIdx: state.mergeModelIdx,
     thinking: state.mergeThinking,
     title: newTitle,
@@ -2629,7 +2601,6 @@ function finishMerge() {
   wsData.mergeSources.push({ id: `src_${newId}`, threadId: newId, checked: false, name: newTitle, note: "合并产生的 Thread" });
   state.activeThreadId = newId;
   activateMergedWorkspace(targetWsId);
-  state.backend = state.mergeBackend;
   state.viewStack = [];
   state.dockOpen = false;
   state.dockTab = "review";
@@ -2727,7 +2698,7 @@ function renderThreadPane() {
   ];
   const firstQ = allQueued[0];
   const isRunning = state.threadStatus === "running" || state.threadStatus === "needs_input";
-  const effMode = state.backend === "acp" ? "followUp" : state.runningEnterPref;
+  const effMode = state.runningEnterPref;
   const primaryLabel = !isRunning ? "Send" : (effMode === "steer" ? "Steer" : "Follow-up");
   const isComposerFocused = document.activeElement?.id === "chatTextarea";
 
@@ -2740,9 +2711,9 @@ function renderThreadPane() {
     </div>
   ` : state.composerMenuOpen ? `
     <div class="menu-pop" onclick="event.stopPropagation()">
-      ${isRunning && state.backend === "pi" ? `<div class="menu-row" onclick="submitComposer('steer')">↳ 下一步插话发送 (Steer)</div>` : ""}
-      ${isRunning && state.backend === "pi" ? `<div class="menu-row" onclick="submitComposer('interrupt')">⚡ 立即打断并改做 (Interrupt)</div>` : ""}
-      ${state.backend === "pi" ? `<div class="menu-row" onclick="runCompact()">🗜 压缩上下文 (Compact)</div>` : ""}
+      ${isRunning ? `<div class="menu-row" onclick="submitComposer('steer')">↳ 下一步插话发送 (Steer)</div>` : ""}
+      ${isRunning ? `<div class="menu-row" onclick="submitComposer('interrupt')">⚡ 立即打断并改做 (Interrupt)</div>` : ""}
+      <div class="menu-row" onclick="runCompact()">🗜 压缩上下文 (Compact)</div>
       <div class="menu-row" onclick="state.composerMenuOpen=false; openModelFloat();">⚙ 切换模型 (${esc(MODELS[threadModelIndex(activeTh)].id)})</div>
       <div class="menu-row" onclick="state.composerMenuOpen=false; openThreadTree();">🌿 分支树 (Thread Tree)</div>
     </div>
@@ -2907,9 +2878,10 @@ function renderLeaderGuide() {
     ? `<div class="leader-guide-title">Space</div><div class="leader-guide-grid"><span><b>a</b> pide</span></div>`
     : `<div class="leader-guide-title">Space a</div>
        <div class="leader-guide-grid">
-         <span><b>c</b> 评论</span><span><b>a</b> 打开Thread</span><span><b>s/S</b> 发送/Steer</span>
-         <span><b>r</b> 评论栏</span><span><b>l</b> 左导航</span><span><b>q</b> Shelf</span>
-         <span><b>t</b> Thread Tree</span><span><b>m</b> Merge</span><span><b>M</b> 模型</span>
+         <span><b>a</b> 打开Thread</span><span><b>c</b> 评论</span><span><b>s/S</b> 发送/Steer</span>
+         <span><b>d</b> Diff视图</span><span><b>r</b> AI审查</span><span><b>R</b> 评论栏</span>
+         <span><b>L</b> 左导航</span><span><b>q</b> Shelf</span><span><b>t</b> Thread Tree</span>
+         <span><b>m</b> Merge</span><span><b>M</b> 模型</span><span><b>p</b> Plan文档</span>
        </div>`;
 }
 
@@ -3147,8 +3119,9 @@ document.addEventListener("keydown", (e) => {
     else if (e.key === "m") openMergeView();
     else if (e.key === "M") openModelFloat();
     else if (e.key === "a") openActiveThread();
-    else if (e.key === "r") toggleDock();
-    else if (e.key === "l") toggleLeftNav();
+    else if (e.key === "d") enterDiffReview();
+    else if (e.key === "R") toggleDock();
+    else if (e.key === "L") toggleLeftNav();
     return;
   }
   if (leaderSeq === "space") {
@@ -3274,7 +3247,6 @@ document.addEventListener("keydown", (e) => {
     else if (e.key === "k") { state.mergeIdx = Math.max(0, state.mergeIdx - 1); render(); }
     else if (e.key === " " && state.mergeStep === 1) { e.preventDefault(); toggleMergeSource(state.mergeIdx); }
     else if (state.mergeStep === 2 && e.key === "w" && mergeWorkspaceIds(checkedMergeSources()).length > 1) cycleMergeTarget();
-    else if (state.mergeStep === 2 && e.key === "b") cycleMergeBackend();
     else if (state.mergeStep === 2 && e.key === "M") cycleMergeModel();
     else if (state.mergeStep === 2 && e.key === "T") cycleMergeThinking();
     else if (e.key === "e" && state.mergeStep === 3) openMergeScratch();
