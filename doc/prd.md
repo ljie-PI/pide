@@ -225,9 +225,9 @@ pide 是一个以 Neovim 为中心的 Agentic IDE：用户从需求或 issue 出
 
 ### 6.6 处理与后续沟通闭环
 
-- Agent Turn 完成后，系统根据 `[C-<id>]` 从回复中拆解出针对每条评论的回复内容，**append 保存为该评论的 `agent` message**（附对应 Thread/Turn 引用）；若 Agent 回复未按 `[C-<id>]` 标签分段，则兜底用该 Turn 的简短摘要与 Thread 链接 append 为本批次每条评论的 `agent` message。回复到达后评论进入 `待确认`，最新回复摘要同步展示在右侧评论侧边栏，批次回复不能自动把其中每条评论都视为已解决。
-- 用户在评论侧边栏按 `Enter` 定位原文后，浮窗以多轮「用户评论 / Agent 回复」对话形式展示该 `[C-<id>]` 的完整往来记录。核对满意后可按 `r` 标记为 `Resolved`（折叠保留，且后续 Thread 问答不再发送）；仍需继续讨论时，可直接在浮窗按 `e` 往后追加新的 `user` message（存为待发追问草稿并自动勾选，经 Dock `s`/`S` 再次投递后由 Agent 继续按 `[C-<id>]` append 新的 `agent` message，形成单条评论的多轮对话），也可按 `t` 打开所属 Thread 主视图。
-- 已 `Resolved` 的评论可展开查看历史对话，需先按 `R`（`Reopen`）恢复为 `待确认` 后才允许继续追加 `user` message；Reopen 不改写原始对话与 Thread 历史。
+- 队列中或处理中的评论（含多轮工具调用期间）不可标记 `Resolved`。中间工具进度保留在 Thread 中，不写入评论历史；能明确归属到该投递批次的最终答复按 `[C-<id>]` 拆解并**每项最多 append 一次为该评论的 `agent` message**（附对应 Thread/Turn 引用）。完全无 `[C-<id>]` 标签且所属批次唯一明确时，才兜底用该 Turn 的简短摘要与 Thread 链接为本批次每项追加一次 `agent` message；部分回复仅归档已匹配项，遇到重复标签、插话抢占、终止或归属不明时保留待核对提示。回复到达后评论进入 `待确认`，绝不凭会话结束自动标记为已解决。
+- 用户在评论侧边栏按 `Enter` 定位原文后，浮窗以多轮「用户评论 / Agent 回复」对话形式展示该 `[C-<id>]` 的完整往来记录。核对满意后可按 `r` 标记为 `Resolved`（折叠保留，取消勾选且后续 Thread 问答不再发送；若存在已保存的追问草稿则原样保留，解决期间不可投递）；仍需继续讨论时，可直接在浮窗按 `e` 往后追加新的 `user` message（存为待发追问草稿并自动勾选，经 Dock `s`/`S` 再次投递后由 Agent 继续按 `[C-<id>]` append 新的 `agent` message，形成单条评论的多轮对话），也可按 `t` 打开所属 Thread 主视图。
+- 已 `Resolved` 的评论可展开查看历史对话与保留的追问草稿，需先按 `R`（`Reopen`）恢复为 `待确认` 后才允许继续编辑或发送追问；Reopen 不改写原始对话与 Thread 历史。
 - 在评论列表按 `t` 可打开该评论所属的 Thread（查看 Thread 属于评论上下文操作，在侧边栏内以本地键完成，不占 `<leader>a` 前缀）；按 `d` 执行 `dismissed`，主动清理评论与锚点，不影响目标 Thread 的持久聊天记录。
 
 ## 7. Changes 与 Review

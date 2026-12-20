@@ -315,7 +315,7 @@ test(
       "- [C-2]：→ Extracted helper cleanly.",
     }, "\n")
 
-    local parsed, matched = comments.protocol.parse_comment_replies(
+    local parsed, matched, meta = comments.protocol.parse_comment_replies(
       reply,
       { "C-1", "C-2", "C-3" },
       { thread_label = "Thread #1" }
@@ -324,8 +324,26 @@ test(
     assert(parsed["C-1"] == "Renamed local variable.\nAdded nil guard.")
     assert(matched["C-2"] == true)
     assert(parsed["C-2"] == "→ Extracted helper cleanly.")
-    assert(matched["C-3"] == false)
-    assert(parsed["C-3"]:find("Thread #1", 1, true), "fallback must include thread link label")
+    assert(matched["C-3"] == false and parsed["C-3"] == nil)
+    assert(meta.untagged == false)
+
+    local dup_parsed, dup_matched, dup_meta = comments.protocol.parse_comment_replies(
+      "[C-1] First\n[C-1] Second",
+      { "C-1" },
+      { thread_label = "Thread #1" }
+    )
+    assert(dup_matched["C-1"] == false and dup_parsed["C-1"] == nil)
+    assert(dup_meta.duplicate_ids["C-1"] == true)
+
+    local raw_parsed, raw_matched, raw_meta = comments.protocol.parse_comment_replies(
+      "Plain summary without tags.",
+      { "C-1", "C-2" },
+      { thread_label = "Thread #1" }
+    )
+    assert(raw_meta.untagged == true)
+    assert(raw_matched["C-1"] == false)
+    assert(raw_parsed["C-1"]:find("Thread #1", 1, true))
+    assert(raw_parsed["C-2"] == raw_parsed["C-1"])
 
     -- End-to-end untagged reply from Mock Pi enters pending with concise Turn summary fallback.
     with_workspace("dock-untagged", {
@@ -485,12 +503,12 @@ test(
         return c1.confirmation == "pending" and #c1.messages == 2
       end, 5000)
 
-      -- Add follow-up draft, then press `r` in Dock to Resolve (allowed on followup_draft too).
+      -- Add follow-up draft, then press `r` in Dock to Resolve: keeps follow-up, clears selected.
       assert(comments.set_follow_up(c1.id, "Temporary follow-up"))
       local st = assert(comments.open_dock())
       vim.api.nvim_feedkeys("r", "tx", false)
       assert(c1.confirmation == "resolved")
-      assert(c1.draft_follow_up == nil and c1.selected == false)
+      assert(c1.draft_follow_up == "Temporary follow-up" and c1.selected == false)
       assert(comments.is_sendable(c1) == false)
 
       -- Folded anchor stays visible in app.lua with check sign.
@@ -505,10 +523,12 @@ test(
       })
       assert(res_blk == nil and err_blk == "no sendable comments")
 
-      -- `R` in Dock Reopens comment to pending, allowing a new follow-up without mutating history.
+      -- `R` in Dock Reopens comment, restoring preserved follow-up without mutating history.
       vim.api.nvim_set_current_win(st.win)
       vim.api.nvim_feedkeys("R", "tx", false)
       assert(c1.confirmation == "pending" and #c1.messages == 2)
+      assert(c1.draft_follow_up == "Temporary follow-up")
+      assert(comments.is_sendable(c1) == true)
       assert(comments.set_follow_up(c1.id, "Follow-up after reopen"))
       assert(comments.is_sendable(c1) == true)
 
@@ -969,6 +989,141 @@ test(
     end)
   end
 )
+
+test(
+  "Dock and Float preserve saved follow-up across Resolve and Reopen without confirmation dialog",
+  function()
+    with_workspace("dock-resolve-preserve-fu", {
+      rules = {
+        { contains = "INIT_Q", reply = "[C-1] Initial answer." },
+        { contains = "PRESERVED_FOLLOWUP", reply = "[C-1] Follow-up answer." },
+      },
+    }, function(ws, repo)
+      local comments = require("pide.comments")
+      local thread = require("pide.thread")
+      local ui = require("pide.ui")
+
+      vim.cmd("edit " .. vim.fn.fnameescape(repo .. "/app.lua"))
+      local th = assert(thread.create({ ws_id = ws.id, title = "PreserveFuThread" }))
+      local c1 = assert(comments.create_comment({
+        ws_id = ws.id,
+        file = "app.lua",
+        start_line = 2,
+        end_line = 2,
+        text = "INIT_Q check line 2",
+      }))
+
+      assert(comments.send_comments({ ws_id = ws.id, target_thread_id = th.id, notify = false }))
+      wait_for(function()
+        return c1.confirmation == "pending" and #c1.messages == 2
+      end, 5000)
+
+      assert(comments.set_follow_up(c1.id, "PRESERVED_FOLLOWUP verify nil"))
+      local st = assert(comments.open_dock())
+      vim.api.nvim_set_current_win(st.win)
+
+      -- Resolve via Dock `r` succeeds directly with no extra confirmation dialog.
+      vim.api.nvim_feedkeys("r", "tx", false)
+      assert(#ui.floats.active_floats() == 0, "normal Resolve must not open a confirmation dialog")
+      assert(c1.confirmation == "resolved" and c1.selected == false)
+      assert(c1.draft_follow_up == "PRESERVED_FOLLOWUP verify nil")
+
+      local resolved_dock = helpers.buf_text(st.buf)
+      assert(resolved_dock:find("[Resolved]", 1, true) ~= nil)
+      assert(resolved_dock:find("Follow-up: PRESERVED_FOLLOWUP", 1, true) ~= nil)
+      assert(resolved_dock:find("Selected: 0", 1, true) ~= nil)
+
+      -- Open view float while resolved: displays preserved follow-up and blocks `e`.
+      local cr = vim.api.nvim_replace_termcodes("<CR>", true, false, true)
+      vim.api.nvim_feedkeys(cr, "tx", false)
+      local view = assert(comments.current_float())
+      assert(view.mode == "view")
+      local view_text = helpers.buf_text(view.buf)
+      assert(view_text:find("PRESERVED_FOLLOWUP verify nil", 1, true) ~= nil)
+      assert(view_text:find("preserved, reopen to edit/send", 1, true) ~= nil)
+      vim.api.nvim_feedkeys("e", "tx", false)
+      assert(comments.current_float().mode == "view")
+
+      -- Reopen via float `R`, then `e` opens follow-up editor prefilled with preserved text.
+      vim.api.nvim_feedkeys("R", "tx", false)
+      assert(c1.confirmation == "pending" and c1.draft_follow_up == "PRESERVED_FOLLOWUP verify nil")
+      vim.api.nvim_feedkeys("e", "tx", false)
+      local ed = assert(comments.current_float())
+      assert(ed.mode == "follow_up")
+      assert(helpers.buf_text(ed.buf) == "PRESERVED_FOLLOWUP verify nil")
+      ed.cancel()
+
+      -- Re-select via Dock `<Space>` and send via `s`.
+      vim.api.nvim_set_current_win(st.win)
+      vim.api.nvim_feedkeys(" s", "tx", false)
+      wait_for(function()
+        return #c1.messages == 4 and c1.confirmation == "pending"
+      end, 6000, "waiting for preserved follow-up reply")
+      assert(c1.messages[3].text == "PRESERVED_FOLLOWUP verify nil")
+      assert(c1.messages[4].text == "Follow-up answer.")
+    end)
+  end
+)
+
+test("Dock shows Processing on immediate send and Unverified notice on partial reply", function()
+  with_workspace("dock-processing-unverified", {
+    rules = {
+      {
+        contains = "DOCK_PARTIAL",
+        turns = {
+          {
+            delay_ms = 220,
+            tool_call = { name = "read", path = "app.lua", delay_ms = 120 },
+            reply = "Checking app.lua",
+          },
+          {
+            reply = "[C-1] Handled C-1 only.",
+          },
+        },
+      },
+    },
+  }, function(ws)
+    local comments = require("pide.comments")
+    local thread = require("pide.thread")
+
+    local th = assert(thread.create({ ws_id = ws.id, title = "DockStatusThread" }))
+    local c1 = assert(comments.create_comment({
+      ws_id = ws.id,
+      file = "app.lua",
+      start_line = 1,
+      end_line = 1,
+      text = "DOCK_PARTIAL one",
+    }))
+    local c2 = assert(comments.create_comment({
+      ws_id = ws.id,
+      file = "helper.lua",
+      start_line = 2,
+      end_line = 2,
+      text = "DOCK_PARTIAL two",
+    }))
+
+    local st = assert(comments.open_dock())
+    st.target_mode = "thread"
+    st.target_thread_id = th.id
+    comments.refresh_dock()
+
+    vim.api.nvim_set_current_win(st.win)
+    vim.api.nvim_feedkeys("s", "tx", false)
+    local live_text = helpers.buf_text(st.buf)
+    assert(live_text:find("[Processing]", 1, true) ~= nil)
+    assert(comments.set_resolved(c1.id, ws.id) == nil)
+    assert(comments.set_resolved(c2.id, ws.id) == nil)
+
+    wait_for(function()
+      return th.status ~= "running" and c1.confirmation == "pending"
+    end, 10000, "waiting for Dock partial reply")
+
+    comments.refresh_dock()
+    local final_text = helpers.buf_text(st.buf)
+    assert(final_text:find("! Unverified:", 1, true) ~= nil)
+    assert(#c1.messages == 2 and #c2.messages == 1 and c2.confirmation == nil)
+  end)
+end)
 
 local ok_all = true
 for _, t in ipairs(tests) do

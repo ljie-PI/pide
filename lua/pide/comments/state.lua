@@ -34,6 +34,13 @@
 ---@field execution_workspace_root? string|nil
 ---@field execution_origin? PideWorkspaceOrigin|nil
 
+---@class PideCommentReplyNotice
+---@field reason "partial_reply"|"duplicate_tag"|"preempted"|"aborted"|"ambiguous"|"error"
+---@field text string
+---@field thread_id? string|nil
+---@field delivery_id? string|nil
+---@field ts integer
+
 ---@class PideComment
 ---@field id string
 ---@field workspace_id string
@@ -66,6 +73,7 @@
 ---@field target_label string|nil
 ---@field target_origin? PideWorkspaceOrigin|nil
 ---@field review_closure PideCommentReviewClosure|nil
+---@field reply_notice? PideCommentReplyNotice|nil
 
 ---@class PideCommentMarkSentOpts
 ---@field target_thread_id? string
@@ -76,6 +84,7 @@
 ---@field ws_id? string
 ---@field source_origin? PideWorkspaceOrigin
 ---@field await_reply? boolean
+---@field runtime_status? "queued"|"processing"|false
 ---@field review_closure? PideCommentReviewClosure|false
 
 ---@class PideCommentRollbackDispatch
@@ -218,9 +227,8 @@ function M.clear_thread_processing(thread_id)
   local cleared = {}
   for _, ws_store in pairs(store_by_ws) do
     for _, c in pairs(ws_store.by_id) do
-      if c.target_thread_id == thread_id and (c.processing or c.queued) then
+      if c.target_thread_id == thread_id and c.processing then
         c.processing = false
-        c.queued = false
         table.insert(cleared, c.id)
       end
     end
@@ -261,19 +269,6 @@ end
 
 -- Runtime flags are memory-only on purpose: a restart loses them, which leaves
 -- the comment sendable (safe to resend) instead of stuck queued.
----@param id string
----@param ws_id? string
----@return boolean
-function M.mark_queued(id, ws_id)
-  local c = M.get(id, ws_id)
-  if not c then
-    return false
-  end
-  c.queued = true
-  c.processing = false
-  return true
-end
-
 ---@param id string
 ---@param ws_id? string
 ---@return boolean
@@ -759,7 +754,39 @@ local function append_message_internal(id, role, msg, ws_id, event_type)
     end
     if role == "agent" then
       c.confirmation = "pending"
+      c.reply_notice = nil
     end
+    return true
+  end)
+end
+
+---@param id string
+---@param notice PideCommentReplyNotice|nil
+---@param ws_id_or_origin? string|PideWorkspaceOrigin
+---@return PideComment|nil, string|nil
+function M.set_reply_notice(id, notice, ws_id_or_origin)
+  return mutate_comment(id, ws_id_or_origin, "updated", function(c)
+    if c.persisted ~= "sent" or c.confirmation == "resolved" then
+      return false, "reply notice applies only to open sent comments"
+    end
+    if notice == nil then
+      c.reply_notice = nil
+      return true
+    end
+    if
+      type(notice) ~= "table"
+      or not util.non_empty(notice.reason)
+      or not util.non_empty(notice.text)
+    then
+      return false, "invalid reply notice"
+    end
+    c.reply_notice = {
+      reason = notice.reason,
+      text = vim.trim(notice.text),
+      thread_id = util.non_empty(notice.thread_id),
+      delivery_id = util.non_empty(notice.delivery_id),
+      ts = tonumber(notice.ts) or os.time(),
+    }
     return true
   end)
 end
@@ -823,6 +850,7 @@ function M.rollback_dispatch(dispatch)
     end
     c.processing = false
     c.queued = false
+    c.reply_notice = nil
     if dispatch.mode == "follow_up" then
       local expected = type(dispatch.prev_text) == "string" and vim.trim(dispatch.prev_text) or ""
       local popped_text = nil
@@ -930,6 +958,18 @@ function M.mark_sent(id, opts, ws_id_or_origin)
     elseif opts.review_closure ~= nil then
       c.review_closure = vim.deepcopy(opts.review_closure)
     end
+    c.reply_notice = nil
+    -- Set in-flight runtime flags inside mutate_comment so UI listeners see them immediately.
+    if opts.runtime_status == "queued" then
+      c.queued = true
+      c.processing = false
+    elseif opts.runtime_status == "processing" then
+      c.queued = false
+      c.processing = true
+    elseif opts.runtime_status == false then
+      c.queued = false
+      c.processing = false
+    end
     return true
   end)
 end
@@ -947,7 +987,7 @@ function M.set_resolved(id, ws_id)
     end
     c.confirmation = "resolved"
     c.selected = false
-    c.draft_follow_up = nil
+    c.reply_notice = nil
     return true
   end)
 end
@@ -973,6 +1013,7 @@ function M.dismiss(id, ws_id)
     c.persisted = "dismissed"
     c.selected = false
     c.draft_follow_up = nil
+    c.reply_notice = nil
     return true
   end)
 end

@@ -95,6 +95,7 @@ function M.normalize_input(input)
   if type(input) == "string" then
     return {
       text = input,
+      delivery_id = nil,
       refs = {},
       attachments = {},
       comment_ids = {},
@@ -107,6 +108,7 @@ function M.normalize_input(input)
   end
   return {
     text = input.text or "",
+    delivery_id = util.non_empty(input.delivery_id),
     refs = vim.deepcopy(input.refs or {}),
     attachments = vim.deepcopy(input.attachments or {}),
     comment_ids = vim.deepcopy(input.comment_ids or {}),

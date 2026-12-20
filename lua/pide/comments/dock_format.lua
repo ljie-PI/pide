@@ -154,6 +154,19 @@ function M.render(opts)
       )
     end
 
+    if
+      c.confirmation ~= "resolved"
+      and type(c.reply_notice) == "table"
+      and type(c.reply_notice.text) == "string"
+      and vim.trim(c.reply_notice.text) ~= ""
+    then
+      table.insert(
+        lines,
+        "     ! Unverified: "
+          .. util.truncate_display_width(c.reply_notice.text, math.max(8, width - 19))
+      )
+    end
+
     if review_badge then
       local badge_text = review_badge(c)
       if type(badge_text) == "string" and vim.trim(badge_text) ~= "" then

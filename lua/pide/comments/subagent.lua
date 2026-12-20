@@ -1,5 +1,6 @@
 --- Comment-batch subagent dispatch (combined & per-comment fan-out), B0-3 mapping,
 --- reply write-back on `run_result`, and cross-workspace jump actions.
+local comment_delivery = require("pide.comments.delivery")
 local comment_fanout = require("pide.comments.fanout")
 local comment_origin = require("pide.comments.origin")
 local comment_protocol = require("pide.comments.protocol")
@@ -444,6 +445,22 @@ local function handle_run_result(ev)
         comment_ids = rolled_ids,
       })
     else
+      local reason = ev.status == "cancelled" and "aborted" or "error"
+      if tracked.source_origin then
+        for _, cid in ipairs(tracked.comment_ids) do
+          comment_state.set_reply_notice(
+            cid,
+            comment_delivery.build_reply_notice(
+              reason,
+              cid,
+              tracked.child_thread_id,
+              ev.run_id,
+              { subagent = true }
+            ),
+            tracked.source_origin
+          )
+        end
+      end
       status_emitter.emit({
         type = "cleared",
         run_id = ev.run_id,
@@ -507,7 +524,7 @@ local function handle_run_result(ev)
     return
   end
 
-  local parsed = comment_protocol.parse_comment_replies(ev.summary or "", eligible, {
+  local parsed, _, meta = comment_protocol.parse_comment_replies(ev.summary or "", eligible, {
     thread_label = tracked.child_thread_title,
     thread_id = tracked.child_thread_id,
   })
@@ -523,12 +540,14 @@ local function handle_run_result(ev)
   local now = os.time()
 
   local replied_ids = {}
+  local unverified_ids = {}
   local closures = {}
   local any_cross = false
 
   for _, cid in ipairs(eligible) do
     local c = comment_state.get_by_origin(tracked.source_origin, cid)
-    if c then
+    local reply_text = parsed[cid]
+    if c and type(reply_text) == "string" and reply_text ~= "" then
       local pre_mapping = tracked.mappings and tracked.mappings[cid] or nil
       local mapping = nil
       if exec_ws then
@@ -579,7 +598,7 @@ local function handle_run_result(ev)
       end
 
       local updated = comment_state.record_agent_reply(cid, {
-        text = parsed[cid],
+        text = reply_text,
         turn_ref = turn_ref,
         ts = now,
         run_id = ev.run_id,
@@ -595,14 +614,29 @@ local function handle_run_result(ev)
       if updated then
         table.insert(replied_ids, cid)
       end
+    elseif c then
+      local reason = meta.duplicate_ids[cid] and "duplicate_tag" or "partial_reply"
+      comment_state.set_reply_notice(
+        cid,
+        comment_delivery.build_reply_notice(
+          reason,
+          cid,
+          tracked.child_thread_id,
+          ev.run_id,
+          { subagent = true, ts = now }
+        ),
+        tracked.source_origin
+      )
+      table.insert(unverified_ids, cid)
     end
   end
 
-  status_emitter.emit({
-    type = "replied",
+  comment_delivery.emit_reply_status(status_emitter, {
     run_id = ev.run_id,
     thread_id = tracked.child_thread_id,
-    comment_ids = replied_ids,
+    replied_ids = replied_ids,
+    unverified_ids = unverified_ids,
+    cleared_ids = tracked.comment_ids,
     cross_workspace = any_cross,
   })
 
@@ -641,6 +675,12 @@ local function register_spawned_unit(source_ws, comments, run, child_thread, not
     source_ws = source_ws,
   })
 
+  local cur_run = subagents.get(run.run_id) or run
+  local initial_rt = nil
+  if not TERMINAL_RUN_STATUSES[cur_run.status] then
+    initial_rt = cur_run.status == "queued" and "queued" or "processing"
+  end
+
   for _, c in ipairs(comments) do
     comment_state.mark_sent(c.id, {
       ws_id = source_ws.id,
@@ -650,6 +690,7 @@ local function register_spawned_unit(source_ws, comments, run, child_thread, not
       target_origin = target_origin,
       await_reply = true,
       review_closure = false,
+      runtime_status = initial_rt,
     }, source_origin or source_ws.id)
   end
 
@@ -664,12 +705,11 @@ local function register_spawned_unit(source_ws, comments, run, child_thread, not
     comment_ids = ids,
     dispatches = dispatches,
     mappings = mappings,
-    started = run.status ~= "queued",
+    started = cur_run.status ~= "queued",
     handled = false,
     notify = notify ~= false,
   }
 
-  local cur_run = subagents.get(run.run_id) or run
   if TERMINAL_RUN_STATUSES[cur_run.status] then
     handle_run_result({
       type = "run_result",
@@ -682,9 +722,6 @@ local function register_spawned_unit(source_ws, comments, run, child_thread, not
       partial = cur_run.partial,
     })
   elseif cur_run.status == "queued" then
-    for _, cid in ipairs(ids) do
-      comment_state.mark_queued(cid, source_origin or source_ws.id)
-    end
     status_emitter.emit({
       type = "queued",
       run_id = run.run_id,
@@ -692,9 +729,6 @@ local function register_spawned_unit(source_ws, comments, run, child_thread, not
       comment_ids = ids,
     })
   else
-    for _, cid in ipairs(ids) do
-      comment_state.mark_processing(cid, source_origin or source_ws.id)
-    end
     status_emitter.emit({
       type = "processing",
       run_id = run.run_id,

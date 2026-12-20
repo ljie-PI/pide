@@ -1218,6 +1218,894 @@ test(
   end
 )
 
+test(
+  "immediate batch sets processing before UI events, skips two tool turns, archives final once",
+  function()
+    helpers.with_workspace({
+      prefix = "cm-imm-two-tools",
+      reply_rules = {
+        rules = {
+          {
+            contains = "IMM_TWO_TOOLS",
+            turns = {
+              {
+                delay_ms = 120,
+                tool_call = { name = "read", path = "app.lua", delay_ms = 80 },
+                reply = "Checking app.lua",
+              },
+              {
+                delay_ms = 80,
+                tool_call = { name = "edit", path = "app.lua", delay_ms = 80 },
+                reply = "Updating app.lua",
+              },
+              {
+                reply = "[C-1] Final immediate answer for app.lua.",
+              },
+            },
+          },
+        },
+      },
+    }, function(ctx)
+      local comments = require("pide.comments")
+      local thread = require("pide.thread")
+      local ws = ctx.ws
+
+      local th = assert(thread.create({ ws_id = ws.id, title = "ImmTwoTools" }))
+      local c1 = assert(comments.create_comment({
+        ws_id = ws.id,
+        file = "app.lua",
+        start_line = 2,
+        end_line = 2,
+        text = "IMM_TWO_TOOLS rename b",
+      }))
+
+      local sent_saw_processing = false
+      local resolve_blocked_in_sent = false
+      local unsub_change = comments.on_change(function(ev)
+        if ev.type == "sent" and ev.comment and ev.comment.id == c1.id then
+          sent_saw_processing = comments.runtime_status(ws.id, c1.id) == "processing"
+          local r = comments.set_resolved(c1.id, ws.id)
+          resolve_blocked_in_sent = r == nil
+        end
+      end)
+
+      local tool_turns_seen = 0
+      local resolve_blocked_mid_tool = true
+      local unsub_turn = thread.on_turn_complete(function(_, info)
+        if info.has_tool_calls then
+          tool_turns_seen = tool_turns_seen + 1
+          if comments.set_resolved(c1.id, ws.id) ~= nil then
+            resolve_blocked_mid_tool = false
+          end
+        end
+      end)
+
+      local res, send_err = comments.send_comments({
+        ws_id = ws.id,
+        comment_ids = { c1.id },
+        target_thread_id = th.id,
+        notify = false,
+      })
+      assert(res ~= nil and send_err == nil, tostring(send_err))
+      assert(res.queued == false and type(res.delivery_id) == "string")
+      assert(sent_saw_processing == true, "processing flag must be set before sent UI event")
+      assert(resolve_blocked_in_sent == true, "immediate send must block resolve before reply")
+      assert(comments.runtime_status(ws.id, c1.id) == "processing")
+      assert(comments.set_resolved(c1.id, ws.id) == nil)
+
+      helpers.wait_for(function()
+        return c1.confirmation == "pending" and th.status ~= "running"
+      end, 10000, "waiting for immediate two-tool-turn batch")
+
+      unsub_change()
+      unsub_turn()
+
+      assert(tool_turns_seen == 2, "expected 2 intermediate tool turns, got " .. tool_turns_seen)
+      assert(resolve_blocked_mid_tool == true, "resolve must remain blocked during tool turns")
+      assert(#c1.messages == 2, "only final reply may be archived once, got " .. #c1.messages)
+      assert(c1.messages[2].text == "Final immediate answer for app.lua.")
+      assert(c1.confirmation == "pending" and c1.reply_notice == nil)
+      assert(comments.runtime_status(ws.id, c1.id) == nil)
+
+      -- Tool progress stays in the Thread transcript.
+      local transcript_texts = {}
+      for _, msg in ipairs(th.messages) do
+        if msg.role == "assistant" then
+          table.insert(transcript_texts, msg.text)
+        end
+      end
+      local joined = table.concat(transcript_texts, "\n")
+      assert(joined:find("Checking app.lua", 1, true) ~= nil)
+      assert(joined:find("Updating app.lua", 1, true) ~= nil)
+    end)
+  end
+)
+
+test(
+  "queued batch transitions to processing, skips two tool turns, and interleaves cleanly",
+  function()
+    helpers.with_workspace({
+      prefix = "cm-queued-interleave",
+      reply_rules = {
+        rules = {
+          {
+            contains = "BATCH_ONE_PROMPT",
+            turns = {
+              {
+                delay_ms = 120,
+                tool_call = { name = "read", path = "app.lua", delay_ms = 80 },
+                reply = "Checking app.lua for batch one",
+              },
+              {
+                tool_call = { name = "edit", path = "app.lua", delay_ms = 60 },
+                reply = "Updating app.lua for batch one",
+              },
+              {
+                reply = "[C-1] Batch one final reply.",
+              },
+            },
+          },
+          {
+            contains = "PLAIN_INTERLEAVE",
+            reply = "Plain thread answer without comments.",
+          },
+          {
+            contains = "BATCH_TWO_PROMPT",
+            turns = {
+              {
+                tool_call = { name = "read", path = "helper.lua", delay_ms = 60 },
+                reply = "Checking helper.lua for batch two",
+              },
+              {
+                tool_call = { name = "edit", path = "helper.lua", delay_ms = 60 },
+                reply = "Updating helper.lua for batch two",
+              },
+              {
+                reply = "[C-2] Batch two final reply.",
+              },
+            },
+          },
+        },
+      },
+    }, function(ctx)
+      local comments = require("pide.comments")
+      local thread = require("pide.thread")
+      local ws = ctx.ws
+
+      local th = assert(thread.create({ ws_id = ws.id, title = "InterleaveThread" }))
+      local c1 = assert(comments.create_comment({
+        ws_id = ws.id,
+        file = "app.lua",
+        start_line = 1,
+        end_line = 1,
+        text = "BATCH_ONE_PROMPT first",
+      }))
+      local c2 = assert(comments.create_comment({
+        ws_id = ws.id,
+        file = "helper.lua",
+        start_line = 2,
+        end_line = 2,
+        text = "BATCH_TWO_PROMPT second",
+      }))
+
+      local res1 = assert(comments.send_comments({
+        ws_id = ws.id,
+        comment_ids = { c1.id },
+        target_thread_id = th.id,
+        notify = false,
+      }))
+      assert(res1.queued == false and comments.runtime_status(ws.id, c1.id) == "processing")
+
+      assert(thread.send(th.id, "PLAIN_INTERLEAVE"))
+
+      local res2 = assert(comments.send_comments({
+        ws_id = ws.id,
+        comment_ids = { c2.id },
+        target_thread_id = th.id,
+        notify = false,
+      }))
+      assert(res2.queued == true and comments.runtime_status(ws.id, c2.id) == "queued")
+      assert(comments.set_resolved(c1.id, ws.id) == nil)
+      assert(comments.set_resolved(c2.id, ws.id) == nil)
+
+      helpers.wait_for(function()
+        return c1.confirmation == "pending"
+          and c2.confirmation == "pending"
+          and th.status ~= "running"
+      end, 12000, "waiting for interleaved batches")
+
+      assert(#c1.messages == 2 and c1.messages[2].text == "Batch one final reply.")
+      assert(#c2.messages == 2 and c2.messages[2].text == "Batch two final reply.")
+      assert(c1.confirmation == "pending" and c1.reply_notice == nil)
+      assert(c2.confirmation == "pending" and c2.reply_notice == nil)
+      assert(comments.runtime_status(ws.id, c1.id) == nil)
+      assert(comments.runtime_status(ws.id, c2.id) == nil)
+    end)
+  end
+)
+
+test(
+  "partial tagged replies archive only matched items and preserve unverified notice on unmatched",
+  function()
+    helpers.with_workspace({
+      prefix = "cm-partial-reply",
+      reply_rules = {
+        rules = {
+          {
+            contains = "PARTIAL_BATCH",
+            reply = "[C-1] Addressed C-1 only.",
+          },
+        },
+      },
+    }, function(ctx)
+      local comments = require("pide.comments")
+      local thread = require("pide.thread")
+      local ws = ctx.ws
+
+      local th = assert(thread.create({ ws_id = ws.id, title = "PartialThread" }))
+      local c1 = assert(comments.create_comment({
+        ws_id = ws.id,
+        file = "app.lua",
+        start_line = 1,
+        end_line = 1,
+        text = "PARTIAL_BATCH item 1",
+      }))
+      local c2 = assert(comments.create_comment({
+        ws_id = ws.id,
+        file = "helper.lua",
+        start_line = 2,
+        end_line = 2,
+        text = "PARTIAL_BATCH item 2",
+      }))
+
+      assert(comments.send_comments({
+        ws_id = ws.id,
+        comment_ids = { c1.id, c2.id },
+        target_thread_id = th.id,
+        notify = false,
+      }))
+
+      helpers.wait_for(function()
+        return th.status ~= "running" and #c1.messages == 2
+      end, 8000, "waiting for partial reply settlement")
+
+      assert(#c1.messages == 2 and c1.messages[2].text == "Addressed C-1 only.")
+      assert(c1.confirmation == "pending" and c1.reply_notice == nil)
+      assert(#c2.messages == 1, "unmatched comment must not receive fabricated reply")
+      assert(c2.confirmation == nil, "unmatched comment must not be marked pending or resolved")
+      assert(type(c2.reply_notice) == "table" and c2.reply_notice.reason == "partial_reply")
+      assert(comments.runtime_status(ws.id, c2.id) == nil)
+    end)
+  end
+)
+
+test("duplicate comment tags refuse write-back and preserve unverified notice", function()
+  helpers.with_workspace({
+    prefix = "cm-dup-tags",
+    reply_rules = {
+      rules = {
+        {
+          contains = "DUP_TAG_BATCH",
+          reply = "[C-1] First attempt.\n[C-1] Second conflicting attempt.\n[C-2] Clean fix.",
+        },
+      },
+    },
+  }, function(ctx)
+    local comments = require("pide.comments")
+    local thread = require("pide.thread")
+    local ws = ctx.ws
+
+    local th = assert(thread.create({ ws_id = ws.id, title = "DupTagThread" }))
+    local c1 = assert(comments.create_comment({
+      ws_id = ws.id,
+      file = "app.lua",
+      start_line = 1,
+      end_line = 1,
+      text = "DUP_TAG_BATCH first",
+    }))
+    local c2 = assert(comments.create_comment({
+      ws_id = ws.id,
+      file = "helper.lua",
+      start_line = 2,
+      end_line = 2,
+      text = "DUP_TAG_BATCH second",
+    }))
+
+    assert(comments.send_comments({
+      ws_id = ws.id,
+      comment_ids = { c1.id, c2.id },
+      target_thread_id = th.id,
+      notify = false,
+    }))
+
+    helpers.wait_for(function()
+      return th.status ~= "running" and #c2.messages == 2
+    end, 8000, "waiting for duplicate-tag turn")
+
+    assert(#c1.messages == 1 and c1.confirmation == nil)
+    assert(type(c1.reply_notice) == "table" and c1.reply_notice.reason == "duplicate_tag")
+    assert(#c2.messages == 2 and c2.messages[2].text == "Clean fix.")
+    assert(c2.confirmation == "pending" and c2.reply_notice == nil)
+  end)
+end)
+
+test(
+  "steer preemption mid-tool-turn keeps unverified notice on preempted batch and routes steer",
+  function()
+    helpers.with_workspace({
+      prefix = "cm-steer-preempt",
+      reply_rules = {
+        rules = {
+          {
+            contains = "PREEMPT_TARGET",
+            turns = {
+              {
+                delay_ms = 220,
+                tool_call = { name = "read", path = "app.lua", delay_ms = 120 },
+                reply = "Checking app.lua before steer",
+              },
+              {
+                reply = "[C-1] Should never run after steer preemption.",
+              },
+            },
+          },
+          {
+            contains = "STEER_BATCH",
+            reply = "[C-2] Handled steer comment cleanly.",
+          },
+        },
+      },
+    }, function(ctx)
+      local comments = require("pide.comments")
+      local thread = require("pide.thread")
+      local ws = ctx.ws
+
+      local th = assert(thread.create({ ws_id = ws.id, title = "PreemptThread" }))
+      local c1 = assert(comments.create_comment({
+        ws_id = ws.id,
+        file = "app.lua",
+        start_line = 1,
+        end_line = 1,
+        text = "PREEMPT_TARGET check app",
+      }))
+      local c2 = assert(comments.create_comment({
+        ws_id = ws.id,
+        file = "helper.lua",
+        start_line = 2,
+        end_line = 2,
+        text = "STEER_BATCH urgent fix",
+      }))
+
+      assert(comments.send_comments({
+        ws_id = ws.id,
+        comment_ids = { c1.id },
+        target_thread_id = th.id,
+        notify = false,
+      }))
+      local res2 = assert(comments.send_comments({
+        ws_id = ws.id,
+        comment_ids = { c2.id },
+        target_thread_id = th.id,
+        steer = true,
+        notify = false,
+      }))
+      assert(res2.queued == true and res2.lane == "steering")
+
+      helpers.wait_for(function()
+        return th.status ~= "running" and c2.confirmation == "pending"
+      end, 10000, "waiting for steer preemption settlement")
+
+      assert(#c1.messages == 1, "preempted batch must not archive tool progress or steer reply")
+      assert(c1.confirmation == nil, "preempted batch must never auto-resolve")
+      assert(type(c1.reply_notice) == "table" and c1.reply_notice.reason == "preempted")
+      assert(comments.runtime_status(ws.id, c1.id) == nil)
+
+      assert(#c2.messages == 2 and c2.messages[2].text == "Handled steer comment cleanly.")
+      assert(c2.confirmation == "pending" and c2.reply_notice == nil)
+    end)
+  end
+)
+
+test(
+  "untagged reply refuses write-back when queue mode all merges multiple deliveries ambiguously",
+  function()
+    helpers.with_workspace({
+      prefix = "cm-ambiguous-all",
+      reply_rules = {
+        follow_up_mode = "all",
+        rules = {
+          { contains = "PRELUDE_HOLD", delay_ms = 260, reply = "prelude done" },
+          { contains = "ALL_BATCH_A", reply = "merged untagged part A" },
+          { contains = "ALL_BATCH_B", reply = "merged untagged part B" },
+        },
+      },
+    }, function(ctx)
+      local comments = require("pide.comments")
+      local thread = require("pide.thread")
+      local ws = ctx.ws
+
+      local th = assert(thread.create({ ws_id = ws.id, title = "AmbigAllThread" }))
+      local c1 = assert(comments.create_comment({
+        ws_id = ws.id,
+        file = "app.lua",
+        start_line = 1,
+        end_line = 1,
+        text = "ALL_BATCH_A first",
+      }))
+      local c2 = assert(comments.create_comment({
+        ws_id = ws.id,
+        file = "helper.lua",
+        start_line = 2,
+        end_line = 2,
+        text = "ALL_BATCH_B second",
+      }))
+
+      assert(thread.send(th.id, "PRELUDE_HOLD"))
+      assert(comments.send_comments({
+        ws_id = ws.id,
+        comment_ids = { c1.id },
+        target_thread_id = th.id,
+        notify = false,
+      }))
+      assert(comments.send_comments({
+        ws_id = ws.id,
+        comment_ids = { c2.id },
+        target_thread_id = th.id,
+        notify = false,
+      }))
+
+      helpers.wait_for(function()
+        return th.status ~= "running" and #th.messages >= 5
+      end, 8000, "waiting for mode=all merged turn")
+
+      assert(#c1.messages == 1 and c1.confirmation == nil)
+      assert(#c2.messages == 1 and c2.confirmation == nil)
+      assert(type(c1.reply_notice) == "table" and c1.reply_notice.reason == "ambiguous")
+      assert(type(c2.reply_notice) == "table" and c2.reply_notice.reason == "ambiguous")
+    end)
+  end
+)
+
+test(
+  "withdrawing a queued sibling batch reverses only that batch and leaves active processing intact",
+  function()
+    helpers.with_workspace({
+      prefix = "cm-withdraw-sibling",
+      reply_rules = {
+        rules = {
+          {
+            contains = "KEEP_PROCESSING",
+            turns = {
+              {
+                delay_ms = 240,
+                tool_call = { name = "read", path = "app.lua", delay_ms = 120 },
+                reply = "Checking app.lua",
+              },
+              {
+                reply = "[C-1] Completed after sibling withdrawal.",
+              },
+            },
+          },
+          {
+            contains = "WITHDRAW_ME",
+            reply = "[C-2] Should never arrive.",
+          },
+        },
+      },
+    }, function(ctx)
+      local comments = require("pide.comments")
+      local thread = require("pide.thread")
+      local ws = ctx.ws
+
+      local th = assert(thread.create({ ws_id = ws.id, title = "WithdrawSiblingThread" }))
+      local c1 = assert(comments.create_comment({
+        ws_id = ws.id,
+        file = "app.lua",
+        start_line = 1,
+        end_line = 1,
+        text = "KEEP_PROCESSING first",
+      }))
+      local c2 = assert(comments.create_comment({
+        ws_id = ws.id,
+        file = "helper.lua",
+        start_line = 2,
+        end_line = 2,
+        text = "WITHDRAW_ME second",
+      }))
+
+      assert(comments.send_comments({
+        ws_id = ws.id,
+        comment_ids = { c1.id },
+        target_thread_id = th.id,
+        notify = false,
+      }))
+      local q_res = assert(comments.send_comments({
+        ws_id = ws.id,
+        comment_ids = { c2.id },
+        target_thread_id = th.id,
+        notify = false,
+      }))
+      assert(q_res.queued == true)
+
+      -- Withdraw only queued c2 while c1 continues processing through its tool turn.
+      assert(thread.withdraw_queue_item(th.id, "follow_up", 1))
+      assert(c2.persisted == "draft" and c2.selected == true)
+      assert(comments.runtime_status(ws.id, c2.id) == nil)
+      assert(comments.runtime_status(ws.id, c1.id) == "processing")
+
+      helpers.wait_for(function()
+        return c1.confirmation == "pending" and th.status ~= "running"
+      end, 10000, "waiting for c1 to finish after c2 withdrawal")
+      assert(#c1.messages == 2 and c1.messages[2].text == "Completed after sibling withdrawal.")
+      assert(c1.confirmation == "pending" and c1.reply_notice == nil)
+    end)
+  end
+)
+
+test(
+  "aborting or stopping mid-tool-turn sets aborted notice and abort preserves queued comments",
+  function()
+    helpers.with_workspace({
+      prefix = "cm-abort-processing",
+      reply_rules = {
+        rules = {
+          {
+            contains = "ABORT_ME",
+            turns = {
+              {
+                delay_ms = 500,
+                tool_call = { name = "read", path = "app.lua", delay_ms = 400 },
+                reply = "Checking app.lua before abort",
+              },
+              {
+                reply = "[C-1] Should never arrive.",
+              },
+            },
+          },
+          {
+            contains = "STAY_QUEUED",
+            turns = {
+              {
+                delay_ms = 500,
+                tool_call = { name = "read", path = "helper.lua", delay_ms = 400 },
+                reply = "Checking helper.lua before stop",
+              },
+              {
+                reply = "[C-2] Should never arrive.",
+              },
+            },
+          },
+        },
+      },
+    }, function(ctx)
+      local comments = require("pide.comments")
+      local thread = require("pide.thread")
+      local ws = ctx.ws
+
+      local th = assert(thread.create({ ws_id = ws.id, title = "AbortProcessingThread" }))
+      local c1 = assert(comments.create_comment({
+        ws_id = ws.id,
+        file = "app.lua",
+        start_line = 1,
+        end_line = 1,
+        text = "ABORT_ME first",
+      }))
+      local c2 = assert(comments.create_comment({
+        ws_id = ws.id,
+        file = "helper.lua",
+        start_line = 2,
+        end_line = 2,
+        text = "STAY_QUEUED second",
+      }))
+
+      assert(comments.send_comments({
+        ws_id = ws.id,
+        comment_ids = { c1.id },
+        target_thread_id = th.id,
+        notify = false,
+      }))
+      local q_res = assert(comments.send_comments({
+        ws_id = ws.id,
+        comment_ids = { c2.id },
+        target_thread_id = th.id,
+        notify = false,
+      }))
+      assert(comments.runtime_status(ws.id, c1.id) == "processing")
+      assert(q_res.queued == true and comments.runtime_status(ws.id, c2.id) == "queued")
+
+      -- Aborting the active turn must clear only processing c1 and preserve unconsumed queued c2.
+      assert(thread.abort(th.id))
+      assert(comments.runtime_status(ws.id, c1.id) == nil)
+      assert(#c1.messages == 1, "aborted run must not archive tool progress")
+      assert(c1.confirmation == nil, "aborted run must never auto-resolve")
+      assert(type(c1.reply_notice) == "table" and c1.reply_notice.reason == "aborted")
+      assert(c2.queued == true and comments.runtime_status(ws.id, c2.id) == "queued")
+      assert(c2.reply_notice == nil)
+      assert(comments.set_resolved(c2.id, ws.id) == nil)
+
+      -- Stopping drains queued c2 back to draft; re-send and stop mid-tool-turn to verify aborted.
+      assert(thread.stop(th.id))
+      assert(c2.persisted == "draft" and c2.queued == false)
+      assert(comments.runtime_status(ws.id, c2.id) == nil)
+
+      assert(comments.send_comments({
+        ws_id = ws.id,
+        comment_ids = { c2.id },
+        target_thread_id = th.id,
+        notify = false,
+      }))
+      assert(comments.runtime_status(ws.id, c2.id) == "processing")
+      assert(thread.stop(th.id))
+
+      assert(comments.runtime_status(ws.id, c2.id) == nil)
+      assert(#c2.messages == 1, "stopped run must not archive tool progress")
+      assert(c2.confirmation == nil, "stopped run must never auto-resolve")
+      assert(type(c2.reply_notice) == "table" and c2.reply_notice.reason == "aborted")
+    end)
+  end
+)
+
+test(
+  "clean tool-only run settlement marks ambiguous notice and emits unverified instead of aborted",
+  function()
+    helpers.with_workspace({
+      prefix = "cm-tool-only-settle",
+      reply_rules = {
+        emit_agent_settled = true,
+        rules = {
+          {
+            contains = "TOOL_ONLY_SETTLE",
+            turns = {
+              {
+                tool_call = { name = "read", path = "app.lua", delay_ms = 50 },
+                reply = "Read app.lua without final answer",
+              },
+            },
+          },
+        },
+      },
+    }, function(ctx)
+      local comments = require("pide.comments")
+      local thread = require("pide.thread")
+      local ws = ctx.ws
+
+      local th = assert(thread.create({ ws_id = ws.id, title = "ToolOnlySettleThread" }))
+      local c1 = assert(comments.create_comment({
+        ws_id = ws.id,
+        file = "app.lua",
+        start_line = 1,
+        end_line = 1,
+        text = "TOOL_ONLY_SETTLE check",
+      }))
+
+      local events = {}
+      local unsub = comments.on_status_change(function(ev)
+        if ev.thread_id == th.id then
+          table.insert(events, ev)
+        end
+      end)
+
+      assert(comments.send_comments({
+        ws_id = ws.id,
+        comment_ids = { c1.id },
+        target_thread_id = th.id,
+        notify = false,
+      }))
+
+      helpers.wait_for(function()
+        return th.status ~= "running" and c1.reply_notice ~= nil
+      end, 8000, "waiting for tool-only run settlement")
+      unsub()
+
+      assert(#c1.messages == 1, "tool progress must not be archived as final reply")
+      assert(c1.confirmation == nil)
+      assert(comments.runtime_status(ws.id, c1.id) == nil)
+      assert(type(c1.reply_notice) == "table" and c1.reply_notice.reason == "ambiguous")
+
+      local saw_unverified = false
+      local saw_cleared = false
+      for _, ev in ipairs(events) do
+        if ev.type == "unverified" and ev.reason == "ambiguous" then
+          saw_unverified = true
+        elseif ev.type == "cleared" then
+          saw_cleared = true
+        end
+      end
+      assert(saw_unverified == true, "expected unverified event with ambiguous reason")
+      assert(saw_cleared == false, "status_changed must not emit cleared after agent_settled")
+    end)
+  end
+)
+
+test("auto-retry archives recovered reply and marks exhausted retries with error notice", function()
+  helpers.with_workspace({
+    prefix = "cm-auto-retry",
+    reply_rules = {
+      emit_agent_settled = true,
+      rules = {
+        {
+          contains = "RETRY_OK",
+          attempts = {
+            {
+              error = "529 overloaded",
+              will_retry = true,
+              after_events = {
+                {
+                  type = "auto_retry_start",
+                  attempt = 1,
+                  maxAttempts = 2,
+                  errorMessage = "529 overloaded",
+                },
+              },
+            },
+            {
+              reply = "[C-1] Recovered after auto-retry.",
+              mid_events = {
+                { type = "auto_retry_end", success = true, attempt = 1 },
+              },
+              will_retry = false,
+            },
+          },
+        },
+        {
+          contains = "RETRY_FAIL",
+          attempts = {
+            {
+              error = "529 overloaded",
+              will_retry = true,
+              after_events = {
+                {
+                  type = "auto_retry_start",
+                  attempt = 1,
+                  maxAttempts = 1,
+                  errorMessage = "529 overloaded",
+                },
+              },
+            },
+            {
+              error = "still overloaded",
+              will_retry = false,
+              after_events = {
+                {
+                  type = "auto_retry_end",
+                  success = false,
+                  attempt = 1,
+                  finalError = "retries exhausted",
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+  }, function(ctx)
+    local comments = require("pide.comments")
+    local thread = require("pide.thread")
+    local ws = ctx.ws
+
+    local th = assert(thread.create({ ws_id = ws.id, title = "AutoRetryThread" }))
+    local c1 = assert(comments.create_comment({
+      ws_id = ws.id,
+      file = "app.lua",
+      start_line = 1,
+      end_line = 1,
+      text = "RETRY_OK check",
+    }))
+
+    assert(comments.send_comments({
+      ws_id = ws.id,
+      comment_ids = { c1.id },
+      target_thread_id = th.id,
+      notify = false,
+    }))
+
+    helpers.wait_for(function()
+      return th.status ~= "running" and #c1.messages == 2
+    end, 8000, "waiting for auto-retry recovery reply")
+
+    assert(#c1.messages == 2)
+    assert(c1.messages[2].role == "agent")
+    assert(c1.messages[2].text:find("Recovered after auto-retry", 1, true) ~= nil)
+    assert(c1.confirmation == "pending")
+    assert(c1.reply_notice == nil)
+    assert(comments.runtime_status(ws.id, c1.id) == nil)
+
+    local c2 = assert(comments.create_comment({
+      ws_id = ws.id,
+      file = "helper.lua",
+      start_line = 2,
+      end_line = 2,
+      text = "RETRY_FAIL check",
+    }))
+
+    assert(comments.send_comments({
+      ws_id = ws.id,
+      comment_ids = { c2.id },
+      target_thread_id = th.id,
+      notify = false,
+    }))
+
+    helpers.wait_for(function()
+      return th.status == "failed" and c2.reply_notice ~= nil
+    end, 8000, "waiting for exhausted retry error settlement")
+
+    assert(#c2.messages == 1, "exhausted retry must not archive an agent reply")
+    assert(c2.confirmation == nil)
+    assert(comments.runtime_status(ws.id, c2.id) == nil)
+    assert(type(c2.reply_notice) == "table" and c2.reply_notice.reason == "error")
+  end)
+end)
+
+test(
+  "resolve keeps saved follow-up unselected and unsendable across reopen and restart round-trip",
+  function()
+    with_workspace("cm-resolve-keep-followup", function(ws1, repo, ctx)
+      local comments = require("pide.comments")
+      local workspace = require("pide.workspace")
+
+      local c = assert(comments.create_comment({
+        ws_id = ws1.id,
+        file = "app.lua",
+        start_line = 2,
+        end_line = 2,
+        text = "Initial review question",
+      }))
+      assert(comments.mark_sent(c.id, { target_thread_id = "th-1", target_label = "T1" }))
+      assert(
+        comments.record_agent_reply(c.id, { text = "Initial agent reply", turn_ref = "th-1:e2" })
+      )
+
+      local follow_up_text = "Keep this saved follow-up\nwith multiple lines"
+      assert(comments.set_follow_up(c.id, follow_up_text))
+      assert(c.draft_follow_up == follow_up_text and c.selected == true)
+      assert(comments.is_sendable(c) == true)
+
+      -- Resolve keeps draft_follow_up intact, clears selected, and blocks edits/sends.
+      assert(comments.set_resolved(c.id, ws1.id))
+      assert(c.confirmation == "resolved")
+      assert(c.draft_follow_up == follow_up_text, "resolve must preserve draft_follow_up")
+      assert(c.selected == false, "resolve must unselect comment")
+      assert(comments.is_sendable(c) == false, "resolved comment must not be sendable")
+      assert(comments.toggle_selected(c.id, ws1.id) == nil)
+      assert(comments.set_follow_up(c.id, "blocked edit", ws1.id) == nil)
+      assert(c.draft_follow_up == follow_up_text)
+      local blocked_send, blocked_err = comments.send_comments({
+        ws_id = ws1.id,
+        comment_ids = { c.id },
+        notify = false,
+      })
+      assert(blocked_send == nil and blocked_err == "no sendable comments")
+
+      -- Restart while resolved: preserved follow-up survives disk round-trip and stays blocked.
+      ctx.restart()
+      local ws2 = assert(workspace.open_default(repo, { silent = true }))
+      assert(comments.restore_workspace(ws2))
+      local r_resolved = assert(comments.get(c.id, ws2.id))
+      assert(r_resolved.confirmation == "resolved")
+      assert(r_resolved.draft_follow_up == follow_up_text)
+      assert(r_resolved.selected == false)
+      assert(comments.is_sendable(r_resolved) == false)
+      assert(#r_resolved.messages == 2 and r_resolved.messages[1].text == "Initial review question")
+
+      -- Reopen restores pending, editability, and sendability of the preserved follow-up.
+      assert(comments.reopen(r_resolved.id, ws2.id))
+      assert(r_resolved.confirmation == "pending")
+      assert(r_resolved.draft_follow_up == follow_up_text)
+      assert(comments.is_sendable(r_resolved) == true)
+
+      -- Restart after reopen: original follow-up remains intact and sendable.
+      ctx.restart()
+      local ws3 = assert(workspace.open_default(repo, { silent = true }))
+      assert(comments.restore_workspace(ws3))
+      local r_reopened = assert(comments.get(c.id, ws3.id))
+      assert(r_reopened.confirmation == "pending")
+      assert(r_reopened.draft_follow_up == follow_up_text)
+      assert(comments.is_sendable(r_reopened) == true)
+      assert(#r_reopened.messages == 2 and r_reopened.messages[2].text == "Initial agent reply")
+    end)
+  end
+)
+
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)
   if not ok then

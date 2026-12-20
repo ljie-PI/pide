@@ -244,14 +244,15 @@ Comment Dock (`pide://comments`):
     <CR>            Locate anchor (execution worktree for cross-workspace
                     subagent replies, `:PideReview` for Base) & view
     t               Open target Thread (or linked subagent child Thread)
-    r / R           Mark Resolved / Reopen back to Pending
+    r / R           Mark Resolved (keeps saved follow-up unselected and
+                    unsendable) / Reopen back to Pending
     d               Dismiss comment (clears extmark & Dock; keeps Thread)
     q / <Esc>       Close Dock and restore focus
 
 Anchored Comment conversation float:
     e               Edit draft or write multi-line follow-up
-    r               Mark Resolved (excluded from future sends)
-    R               Reopen Resolved comment back to Pending
+    r               Mark Resolved (keeps saved follow-up; excluded from sends)
+    R               Reopen Resolved comment back to Pending (restores follow-up)
     t               Open target Thread (or linked subagent child Thread)
     q / <Esc>       Close conversation float and restore focus
 

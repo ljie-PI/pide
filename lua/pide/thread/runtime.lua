@@ -53,6 +53,7 @@ function M.for_thread(th, hooks)
       model_input = nil,
       queue_modes = { steering = nil, follow_up = nil },
       active_turn = nil,
+      turn_had_tool_calls = false,
       in_flight_prompt = nil,
       in_flight_prompt_text = nil,
       in_flight_prompt_meta = nil,
@@ -216,6 +217,81 @@ function Runtime:reconcile_async(on_done)
   end)
 end
 
+local TOOL_STOP_REASONS = {
+  toolUse = true,
+  tool_use = true,
+  tool_calls = true,
+}
+
+local function assistant_message_has_tool_calls(msg)
+  if type(msg) ~= "table" then
+    return false
+  end
+  if type(msg.stopReason) == "string" and TOOL_STOP_REASONS[msg.stopReason] then
+    return true
+  end
+  if type(msg.content) == "table" then
+    for _, block in ipairs(msg.content) do
+      if type(block) == "table" and (block.type == "toolCall" or block.type == "tool_use") then
+        return true
+      end
+    end
+  end
+  return false
+end
+
+local function new_active_turn()
+  return {
+    has_assistant_turn = false,
+    ambiguous = false,
+    delivery_ids = {},
+    deliveries = {},
+    comment_ids = {},
+    comment_dispatches = {},
+  }
+end
+
+local function append_active_turn(rt, delivery_id, lane, comment_ids, comment_dispatches)
+  if not rt.active_turn then
+    rt.active_turn = new_active_turn()
+  end
+  local at = rt.active_turn
+  if type(delivery_id) == "string" and delivery_id ~= "" then
+    table.insert(at.delivery_ids, delivery_id)
+    table.insert(at.deliveries, {
+      delivery_id = delivery_id,
+      lane = lane or "prompt",
+      comment_ids = vim.deepcopy(comment_ids or {}),
+      comment_dispatches = vim.deepcopy(comment_dispatches or {}),
+    })
+  end
+  for _, cid in ipairs(comment_ids or {}) do
+    table.insert(at.comment_ids, cid)
+  end
+  for _, d in ipairs(comment_dispatches or {}) do
+    table.insert(at.comment_dispatches, d)
+  end
+end
+
+local function preempt_active_turn(rt, reason)
+  local at = rt.active_turn
+  if not at then
+    return
+  end
+  rt.active_turn = nil
+  local th = rt.thread
+  local client_id = rt.client and rt.client.id or nil
+  for _, entry in ipairs(at.deliveries or {}) do
+    thread_queue_ops.emit_delivery_outcome(th, nil, entry.lane, "preempted", {
+      client_id = client_id,
+      delivery_id = entry.delivery_id,
+      reason = reason,
+      comment_ids = entry.comment_ids,
+      comment_dispatches = entry.comment_dispatches,
+    }, rt.hooks)
+  end
+end
+
 function Runtime:finish_turn()
   if self.ignoring_aborted_turn then
     return
@@ -224,13 +300,21 @@ function Runtime:finish_turn()
   local gen = self.run_gen
   local client = self.client
   local stop_reason = self.last_stop_reason
+  local had_tool_calls = self.turn_had_tool_calls == true
   local is_transient_error = stop_reason == "error"
-  local turn_meta = self.active_turn or {}
+  local is_aborted = stop_reason == "aborted"
+  local active = self.active_turn
+  if active then
+    active.has_assistant_turn = true
+  end
+  local turn_meta = active and vim.deepcopy(active) or {}
   local final_text = self.stream_text
   local usage = self.last_usage
-  if not is_transient_error then
+  -- Keep delivery attribution alive across intermediate tool-call turns and transient errors.
+  if not is_transient_error and (is_aborted or not had_tool_calls) then
     self.active_turn = nil
   end
+  self.turn_had_tool_calls = false
   self.stream_text = ""
   self.stream_thinking = ""
   self.last_usage = nil
@@ -247,11 +331,15 @@ function Runtime:finish_turn()
     if final_text == "" and last_msg and last_msg.role == "assistant" then
       final_text = last_msg.text
     end
+    local delivery_ids = turn_meta.delivery_ids or {}
     self.hooks.on_turn_complete(th, {
       text = final_text,
       entry_id = last_msg and last_msg.entry_id or th.leaf_entry_id,
       usage = usage,
       stop_reason = stop_reason,
+      has_tool_calls = had_tool_calls,
+      delivery_ids = delivery_ids,
+      ambiguous = turn_meta.ambiguous == true or #delivery_ids > 1,
       comment_ids = turn_meta.comment_ids,
       comment_dispatches = turn_meta.comment_dispatches,
     })
@@ -261,18 +349,6 @@ function Runtime:finish_turn()
     thread_usage.refresh_async(th, client, self.hooks.on_event, function()
       return self.run_gen == gen and self.client == client
     end)
-  end
-end
-
-local function append_active_turn_comments(rt, comment_ids, comment_dispatches)
-  if not rt.active_turn then
-    rt.active_turn = { comment_ids = {}, comment_dispatches = {} }
-  end
-  for _, cid in ipairs(comment_ids or {}) do
-    table.insert(rt.active_turn.comment_ids, cid)
-  end
-  for _, d in ipairs(comment_dispatches or {}) do
-    table.insert(rt.active_turn.comment_dispatches, d)
   end
 end
 
@@ -298,7 +374,16 @@ function Runtime:handle_message_event(ev)
         end
       elseif obs.kind == "queued" and obs.item then
         local consumed = obs.item
-        append_active_turn_comments(self, consumed.comment_ids, consumed.comment_dispatches)
+        if self.active_turn and self.active_turn.has_assistant_turn then
+          preempt_active_turn(self, "preempted_by_" .. tostring(consumed.lane or "queue"))
+        end
+        append_active_turn(
+          self,
+          consumed.delivery_id,
+          consumed.lane,
+          consumed.comment_ids,
+          consumed.comment_dispatches
+        )
         self.hooks.on_event({
           type = "queue_changed",
           thread_id = th.id,
@@ -307,8 +392,17 @@ function Runtime:handle_message_event(ev)
           consumed_comment_ids = consumed.comment_ids,
           consumed_comment_dispatches = consumed.comment_dispatches,
         })
+      elseif obs.kind == "unmatched" then
+        if self.active_turn and self.active_turn.has_assistant_turn then
+          preempt_active_turn(self, "preempted_by_unmatched_user_message")
+        elseif self.active_turn then
+          self.active_turn.ambiguous = true
+        end
       end
     elseif role == "assistant" then
+      if assistant_message_has_tool_calls(ev.message) then
+        self.turn_had_tool_calls = true
+      end
       if text ~= "" then
         self.stream_text = text
       end
@@ -322,14 +416,19 @@ function Runtime:handle_message_event(ev)
         usage = ev.message.usage,
         stop_reason = ev.message.stopReason,
       })
+    elseif role == "toolResult" then
+      self.turn_had_tool_calls = true
     end
   end
 end
 
 function Runtime:settle_run(outcome, client)
   local th = self.thread
+  local unsettled_delivery_ids = self.active_turn and vim.deepcopy(self.active_turn.delivery_ids)
+    or nil
   thread_ui_requests.clear_thread(th, self, outcome.aborted and "aborted" or "settled")
   self.pi_streaming = false
+  self.turn_had_tool_calls = false
   self.in_flight_prompt = nil
   self.in_flight_prompt_text = nil
   self.in_flight_prompt_meta = nil
@@ -342,6 +441,13 @@ function Runtime:settle_run(outcome, client)
     if self.run_gen ~= gen or (client ~= nil and self.client ~= client) then
       return
     end
+    self.hooks.on_event({
+      type = "agent_settled",
+      thread_id = th.id,
+      aborted = outcome.aborted == true,
+      error = outcome.error,
+      unsettled_delivery_ids = unsettled_delivery_ids,
+    })
     if outcome.error ~= nil then
       self:set_status("failed")
       self.hooks.on_event({
@@ -357,12 +463,6 @@ function Runtime:settle_run(outcome, client)
       type = "agent_end",
       thread_id = th.id,
       aborted = outcome.aborted == true,
-    })
-    self.hooks.on_event({
-      type = "agent_settled",
-      thread_id = th.id,
-      aborted = outcome.aborted == true,
-      error = outcome.error,
     })
   end)
 end
@@ -418,6 +518,7 @@ function Runtime:handle_event(ev, client)
     end
     self.tracker:observe(ev)
     self.pi_streaming = true
+    self.turn_had_tool_calls = false
     self.stream_text = ""
     self.stream_thinking = ""
     self.last_usage = nil
@@ -434,12 +535,19 @@ function Runtime:handle_event(ev, client)
     return
   end
 
-  if ev_type == "message_update" or ev_type == "message_end" then
+  if ev_type == "turn_start" then
+    self.turn_had_tool_calls = false
+    self.stream_text = ""
+    self.stream_thinking = ""
+    self.last_usage = nil
+    self.last_stop_reason = nil
+  elseif ev_type == "message_update" or ev_type == "message_end" then
     self:handle_message_event(ev)
   elseif ev_type == "turn_end" then
     self:finish_turn()
     self.hooks.on_event({ type = "turn_end", thread_id = th.id })
   elseif ev_type == "tool_execution_start" then
+    self.turn_had_tool_calls = true
     local is_ext = thread_pi_subagents.observe_tool_event(th.id, ev, self.hooks.on_event)
     self.hooks.on_event({
       type = "tool_execution_start",
@@ -450,6 +558,7 @@ function Runtime:handle_event(ev, client)
       external_delegation = is_ext or nil,
     })
   elseif ev_type == "tool_execution_end" then
+    self.turn_had_tool_calls = true
     local path = type(ev.result) == "table" and ev.result.path or nil
     self:refresh_workspace_files(path)
     self.hooks.on_event({
@@ -464,10 +573,12 @@ function Runtime:handle_event(ev, client)
   elseif ev_type == "aborted" then
     thread_ui_requests.clear_thread(th, self, "aborted")
     self.pi_streaming = false
+    self.turn_had_tool_calls = false
     self.in_flight_prompt = nil
     self.in_flight_prompt_text = nil
     self.in_flight_prompt_meta = nil
     self.in_flight_system_ids = nil
+    self.active_turn = nil
     self.hooks.on_event({ type = "aborted", thread_id = th.id })
   elseif ev_type == "auto_retry_start" or ev_type == "auto_retry_end" then
     self.hooks.on_event(vim.tbl_extend("force", {}, ev, { thread_id = th.id }))
@@ -507,6 +618,7 @@ function Runtime:detach_client()
   end
   self.client = nil
   self.client_expects_settled = false
+  self.turn_had_tool_calls = false
   self.queue_modes = { steering = nil, follow_up = nil }
   self.in_flight_prompt = nil
   self.in_flight_prompt_meta = nil
@@ -547,6 +659,7 @@ function Runtime:attach_client(client)
       thread_ui_requests.clear_thread(th, self, "exit")
       self:detach_client()
       self.pi_streaming = false
+      self.turn_had_tool_calls = false
       self.in_flight_prompt_text = nil
       self.in_flight_prompt_meta = nil
       self.in_flight_system_ids = nil
@@ -646,21 +759,21 @@ function Runtime:start_prompt(payload, opts)
   self.run_gen = self.run_gen + 1
   local gen = self.run_gen
   self.pi_streaming = true
+  self.turn_had_tool_calls = false
   self.ignoring_aborted_turn = false
   self.ignoring_expects_settled = false
   self.in_flight_prompt_text = prompt_text
   self.in_flight_system_ids = folded_system_ids
-  self.active_turn = {
-    comment_ids = vim.deepcopy(payload.comment_ids or {}),
-    comment_dispatches = vim.deepcopy(payload.comment_dispatches or {}),
-  }
+  local delivery_id = util.non_empty(payload.delivery_id) or ("d-" .. util.unique_token())
+  self.active_turn = nil
+  append_active_turn(self, delivery_id, "prompt", payload.comment_ids, payload.comment_dispatches)
   self.tracker = agent.new_settlement_tracker({
     expects_agent_settled = self.client_expects_settled,
     active = true,
   })
 
   local delivery = {
-    id = "d-" .. util.unique_token(),
+    id = delivery_id,
     client = client,
     gen = gen,
     state = "submitted",
@@ -708,6 +821,7 @@ function Runtime:start_prompt(payload, opts)
       delivery.state = "rejected"
       delivery.error = rpc_err or "prompt failed"
       self.pi_streaming = false
+      self.turn_had_tool_calls = false
       self.in_flight_prompt = nil
       self.in_flight_prompt_text = nil
       self.in_flight_prompt_meta = nil
@@ -766,6 +880,7 @@ function Runtime:start_prompt(payload, opts)
     if disp == "handled" then
       delivery.state = "handled"
       self.pi_streaming = false
+      self.turn_had_tool_calls = false
       self.in_flight_prompt = nil
       self.in_flight_prompt_text = nil
       self.in_flight_prompt_meta = nil
@@ -834,6 +949,7 @@ function Runtime:start_prompt(payload, opts)
 
   if not req_id then
     self.pi_streaming = false
+    self.turn_had_tool_calls = false
     self.in_flight_prompt = nil
     self.in_flight_prompt_text = nil
     self.in_flight_prompt_meta = nil
@@ -920,6 +1036,7 @@ function Runtime:abort(clear_pi_queue, opts)
   end
   self.run_gen = self.run_gen + 1
   self.pi_streaming = false
+  self.turn_had_tool_calls = false
   self.in_flight_prompt = nil
   self.in_flight_prompt_text = nil
   self.in_flight_prompt_meta = nil

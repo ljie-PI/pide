@@ -1800,13 +1800,27 @@ function handleCommentAction(id, action) {
     c.persisted = "draft";
     state.statusNotice = `已将 ${c.id} 恢复为草稿`;
   } else if (action === "resolve") {
+    const view = deriveCommentView(c);
+    if (c.persisted !== "sent" || view.key === "queued" || view.key === "processing") {
+      state.statusNotice = `评论 ${c.id} 仍在${view.label}，等待答复或先从 Queue 撤回后再 Resolved`;
+      render();
+      return;
+    }
     c.confirmation = "resolved";
     c.selected = false;
-    c.draftFollowUp = null;
-    state.statusNotice = `评论 ${c.id} 已 Resolved，折叠保留锚点且后续不再发送；按 R 可 Reopen`;
+    state.statusNotice = c.draftFollowUp
+      ? `评论 ${c.id} 已 Resolved（已保存追问草稿保留并取消勾选，解决期间不可发送）；按 R 可 Reopen 继续编辑`
+      : `评论 ${c.id} 已 Resolved，折叠保留锚点且后续不再发送；按 R 可 Reopen`;
   } else if (action === "reopen") {
+    if (c.persisted !== "sent" || c.confirmation !== "resolved") {
+      state.statusNotice = `仅已 Resolved 的评论可 Reopen`;
+      render();
+      return;
+    }
     c.confirmation = "pending";
-    state.statusNotice = `评论 ${c.id} 已 Reopen，恢复为待确认（可按 e 追加追问）`;
+    state.statusNotice = c.draftFollowUp
+      ? `评论 ${c.id} 已 Reopen，保留的追问草稿已恢复为可编辑/可勾选发送`
+      : `评论 ${c.id} 已 Reopen，恢复为待确认（可按 e 追加追问）`;
   } else if (action === "view_thread") {
     if (c.targetThreadId) state.activeThreadId = c.targetThreadId;
     openActiveThread();
@@ -1815,16 +1829,36 @@ function handleCommentAction(id, action) {
   render();
 }
 
-function parseCommentReplies(turnText, commentIds) {
+function parseCommentReplies(turnText, commentIds, threadLabel) {
+  const counts = {};
   const matched = {};
-  const regex = /\[([A-Z]+-\d+)\]\s*([\s\S]*?)(?=(?:\n\s*\[[A-Z]+-\d+\])|$)/g;
+  let anyTagSeen = false;
+  const regex = /(?:^|\n)\s*\[([A-Z]+-\d+)\]\s*([\s\S]*?)(?=(?:\n\s*\[[A-Z]+-\d+\])|$)/g;
   let m;
   while ((m = regex.exec(turnText || "")) !== null) {
-    if (commentIds.includes(m[1])) matched[m[1]] = m[2].trim();
+    anyTagSeen = true;
+    const tagId = m[1];
+    if (commentIds.includes(tagId)) {
+      counts[tagId] = (counts[tagId] || 0) + 1;
+      if (counts[tagId] === 1) {
+        matched[tagId] = m[2].trim();
+      } else {
+        delete matched[tagId];
+      }
+    }
   }
-  const fallback = shortText(turnText || "已按评论处理并更新实现", 140);
+  const summary = shortText(turnText || "已按评论处理并更新实现", 140);
+  const fallback = threadLabel ? `${summary} [${threadLabel}]` : summary;
   const result = {};
-  commentIds.forEach(cid => { result[cid] = matched[cid] || fallback; });
+  commentIds.forEach(cid => {
+    if (!anyTagSeen) {
+      result[cid] = fallback;
+    } else if (counts[cid] === 1 && matched[cid]) {
+      result[cid] = matched[cid];
+    } else {
+      result[cid] = null;
+    }
+  });
   return result;
 }
 
@@ -1846,15 +1880,22 @@ function simulateAgentReplyComments(rawTurnText) {
     const round = c.messages.filter(m => m.role === "user").length;
     return `[${c.id}] 第 ${round} 轮回复：已按评论修改实现并补充断言验证。`;
   }).join("\n");
-  const byId = parseCommentReplies(turnText, ids);
+  const thLabel = state.threadRegistry[processing[0].targetThreadId]?.title || processing[0].targetThreadId;
+  const byId = parseCommentReplies(turnText, ids, thLabel);
+  let archivedCount = 0;
   processing.forEach(c => {
-    c.messages.push({ role: "agent", text: byId[c.id], threadId: c.targetThreadId });
-    c.confirmation = "pending";
     const th = state.threadRegistry[c.targetThreadId];
     if (th && th.status === "running") th.status = "idle";
+    if (byId[c.id]) {
+      c.messages.push({ role: "agent", text: byId[c.id], threadId: c.targetThreadId });
+      c.confirmation = "pending";
+      archivedCount += 1;
+    }
   });
-  state.statusNotice = `Agent 已按 [C-id] 回复 ${processing.length} 条评论 → Enter 定位原文看多轮对话，r Resolved 或 e 追加追问`;
-  logEvent("info", `${processing.length} 条处理中评论收到按 [C-id] 拆解的回复 → append 为 agent message 并进入「待确认」。`);
+  state.statusNotice = archivedCount === processing.length
+    ? `Agent 已按 [C-id] 回复 ${archivedCount} 条评论 → Enter 定位原文看多轮对话，r Resolved 或 e 追加追问`
+    : `已归档 ${archivedCount}/${processing.length} 条可归属评论答复，其余保留待核对（请按 t 检查 Thread）`;
+  logEvent("info", `${archivedCount}/${processing.length} 条处理中评论收到可归属答复并归档。`);
   render();
 }
 
@@ -2920,8 +2961,9 @@ function renderOverlay() {
       const isAgent = m.role === "agent";
       return `<div style="margin-top:4px; color:${isAgent ? "var(--foam)" : "var(--text)"}; white-space:pre-wrap;"><b>${isAgent ? "Agent：" : "用户："}</b>${esc(m.text)}</div>`;
     }).join("");
+    const followUpLabel = c.confirmation === "resolved" ? "已保留追问草稿（Reopen 后可编辑/发送）：" : "待发追问草稿：";
     const followUpHtml = c.draftFollowUp
-      ? `<div style="margin-top:6px; padding-top:4px; border-top:1px dashed var(--hl-high); color:var(--gold); white-space:pre-wrap;"><b>待发追问草稿：</b>${esc(c.draftFollowUp)}</div>`
+      ? `<div style="margin-top:6px; padding-top:4px; border-top:1px dashed var(--hl-high); color:var(--gold); white-space:pre-wrap;"><b>${followUpLabel}</b>${esc(c.draftFollowUp)}</div>`
       : "";
     const hintText = c.persisted === "draft"
       ? "e 编辑草稿 · Esc 关闭"
