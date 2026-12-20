@@ -75,9 +75,7 @@ local function normalize_rel_path(path, ws_root)
   return (s:gsub("^%./+", ""))
 end
 
-local function is_pide_path(path)
-  return path == ".pide" or vim.startswith(path, ".pide/")
-end
+local is_pide_path = run_store.is_pide_path
 
 local function format_line_range(range)
   if type(range) ~= "table" then
@@ -1119,7 +1117,9 @@ function M.start_incremental_rereview(ws_id, prior_review_run_id, opts)
     target_thread_id = target_thread_id,
     run_id = opts.run_id,
     requirement = requirement,
-    requirement_text = opts.requirement_text,
+    requirement_text = opts.requirement_text or prior_run.requirement_text,
+    command_outputs = opts.command_outputs,
+    materialization_opts = opts.materialization_opts,
     axes = axes,
     scope = inc_scope.scope,
     snapshot_sha = inc_scope.snapshot_sha,

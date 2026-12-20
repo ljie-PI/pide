@@ -1465,8 +1465,14 @@ test("single reviewer run covers Standards and Spec axes and lands findings", fu
     local started, start_err = review.start_reviewer_run({
       ws_id = ws.id,
       thread_id = parent_th.id,
-      requirement = { kind = "issue", ref = "#165", path = "doc/plans/phase2.md" },
-      requirement_text = "Verify single-run Standards+Spec review and evidence gate.",
+      requirement = {
+        kind = "issue",
+        ref = "#165",
+        path = "doc/plans/phase2.md",
+        revision = "v1",
+      },
+      requirement_text = "Verify single-run Standards+Spec review and evidence gate.\n"
+        .. "- AC #2: must guard nil in helper.lua",
       silent = true,
     })
     assert(started ~= nil, tostring(start_err))
@@ -1603,7 +1609,10 @@ test("reviewer evidence gate drops unverified observations and never creates com
     local rev_run = assert(review.create_review_run({
       ws_id = ws.id,
       thread_id = th.id,
-      requirement = { kind = "issue", ref = "#165" },
+      requirement = { kind = "issue", ref = "#165", revision = "v1" },
+      command_outputs = {
+        { command = "make test", output = "FAIL helper.lua:3\nexpected non-nil", exit_code = 1 },
+      },
     }))
 
     local raw_output = table.concat({
@@ -2491,6 +2500,741 @@ test(
     end)
   end
 )
+
+test("frozen A..B materialization reads A and B when HEAD is C with deletes and renames", function()
+  with_workspace("rev-frozen-ab-head-c", function(ws, repo)
+    local review = require("pide.review")
+    local thread = require("pide.thread")
+
+    vim.fn.writefile({ "local obsolete = true", "return obsolete" }, repo .. "/obsolete.lua")
+    vim.fn.writefile({ "local old_name = 1", "return old_name" }, repo .. "/old_mod.lua")
+    git(repo, "add", "obsolete.lua", "old_mod.lua")
+    git(repo, "commit", "-m", "commit A")
+    local sha_a = git(repo, "rev-parse", "HEAD")
+
+    vim.fn.writefile(
+      { "local a = 1", "local b = 42 -- bug_in_B", "local c = 3", "return a + b + c" },
+      repo .. "/app.lua"
+    )
+    vim.fn.delete(repo .. "/obsolete.lua")
+    vim.fn.delete(repo .. "/old_mod.lua")
+    vim.fn.writefile(
+      { "local old_name = 1", "local renamed_in_B = true", "return old_name" },
+      repo .. "/new_mod.lua"
+    )
+    git(repo, "add", "-A")
+    git(repo, "commit", "-m", "commit B")
+    local sha_b = git(repo, "rev-parse", "HEAD")
+
+    vim.fn.writefile(
+      { "local a = 1", "local b = 2 -- fixed_in_C", "local c = 3", "return a + b + c" },
+      repo .. "/app.lua"
+    )
+    vim.fn.writefile({ "local only_in_C = true" }, repo .. "/c_only.lua")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-m", "commit C")
+    local sha_c = git(repo, "rev-parse", "HEAD")
+    assert(git(repo, "rev-parse", "HEAD") == sha_c and sha_c ~= sha_b)
+
+    local th = assert(thread.create({ ws_id = ws.id, title = "FrozenABThread" }))
+    local rev_run = assert(review.create_review_run({
+      ws_id = ws.id,
+      thread_id = th.id,
+      axes = { standards = true, spec = false },
+      scope = { kind = "refs", base_ref = sha_a, head_ref = sha_b },
+    }))
+    assert(rev_run.frozen.base_sha == sha_a and rev_run.frozen.head_sha == sha_b)
+    assert(rev_run.frozen.source == "git_refs")
+    assert(rev_run.frozen.includes_unsaved_buffers == false)
+
+    local mat = assert(review.materialize_frozen_review(repo, rev_run))
+    assert(mat.partial_coverage == false and mat.coverage.full_coverage == true)
+
+    local instr = review.build_reviewer_instructions(rev_run, { ws = ws, materialization = mat })
+    assert(instr:find("local b = 2", 1, true), "must include original A content")
+    assert(instr:find("local b = 42 -- bug_in_B", 1, true), "must include frozen B issue")
+    assert(not instr:find("fixed_in_C", 1, true), "must never leak HEAD=C content")
+    assert(not instr:find("only_in_C", 1, true), "must never leak files added in C")
+    assert(instr:find("obsolete.lua (D)", 1, true), "must report deleted file")
+    assert(instr:find("local obsolete = true", 1, true), "must include deleted file Base content")
+    assert(
+      instr:find("old_mod.lua -> new_mod.lua (R)", 1, true),
+      "must report renamed file with old and new paths"
+    )
+    assert(instr:find("renamed_in_B", 1, true), "must include renamed file Modified content")
+  end)
+end)
+
+test("frozen uncommitted snapshot isolates post-snapshot WIP edits", function()
+  with_workspace("rev-frozen-wip-snap", function(ws, repo)
+    local review = require("pide.review")
+    local thread = require("pide.thread")
+
+    vim.fn.writefile(
+      { "local a = 1", "local wip = 'frozen_v1'", "local c = 3", "return a + c" },
+      repo .. "/app.lua"
+    )
+
+    local th = assert(thread.create({ ws_id = ws.id, title = "FrozenWipThread" }))
+    local rev_run = assert(review.create_review_run({
+      ws_id = ws.id,
+      thread_id = th.id,
+      axes = { standards = true, spec = false },
+      scope = { kind = "uncommitted" },
+    }))
+    assert(rev_run.frozen.source == "worktree_snapshot")
+    assert(rev_run.frozen.snapshot_sha == rev_run.snapshot_sha)
+    assert(rev_run.frozen.includes_unsaved_buffers == false)
+
+    vim.fn.writefile(
+      { "local a = 1", "local wip = 'mutated_after_snap'", "local c = 3", "return a + c" },
+      repo .. "/app.lua"
+    )
+    local instr = review.build_reviewer_instructions(rev_run, { ws = ws })
+    assert(instr:find("frozen_v1", 1, true), "frozen WIP review must keep snapshotted content")
+    assert(
+      not instr:find("mutated_after_snap", 1, true),
+      "post-snapshot WIP edits must not alter frozen review inputs"
+    )
+  end)
+end)
+
+test(
+  "frozen uncommitted snapshot excludes unsaved buffers by default and includes them on opt-in",
+  function()
+    with_workspace("rev-frozen-unsaved-buf", function(_, repo)
+      local review = require("pide.review")
+
+      vim.cmd("edit " .. vim.fn.fnameescape(repo .. "/helper.lua"))
+      local helper_buf = vim.api.nvim_get_current_buf()
+      vim.api.nvim_buf_set_lines(helper_buf, 2, 3, false, { "  return x * 99 -- unsaved_edit" })
+      assert(vim.bo[helper_buf].modified == true)
+
+      local excl_scope = assert(review.resolve_frozen_scope(repo, { kind = "uncommitted" }))
+      assert(excl_scope.includes_unsaved_buffers == false)
+      local found_excl = false
+      for _, item in ipairs(excl_scope.omitted_files) do
+        if item.path == "helper.lua" and item.reason == "unsaved_buffer_excluded" then
+          found_excl = true
+        end
+      end
+      assert(found_excl, "excluded unsaved buffer must be listed in omitted_files")
+
+      local incl_scope = assert(review.resolve_frozen_scope(repo, { kind = "uncommitted" }, {
+        include_unsaved_buffers = true,
+      }))
+      assert(incl_scope.includes_unsaved_buffers == true)
+      local incl_mat = assert(review.materialize_frozen_review(repo, incl_scope))
+      assert(incl_mat.partial_coverage == false)
+      local found_unsaved_line = false
+      for _, f in ipairs(incl_mat.materialized_files) do
+        if f.path == "helper.lua" and f.modified_lines[3]:find("unsaved_edit", 1, true) then
+          found_unsaved_line = true
+        end
+      end
+      assert(found_unsaved_line, "snapshot with include_unsaved_buffers must contain buffer text")
+      assert(vim.bo[helper_buf].modified == true, "capturing snapshot must not save dirty buffer")
+    end)
+  end
+)
+
+test("start_reviewer_run refuses reused execution worktree with mismatched HEAD", function()
+  with_workspace("rev-exec-wt-mismatch", function(ws, repo, ctx)
+    local review = require("pide.review")
+    local subagents = require("pide.subagents")
+    local thread = require("pide.thread")
+    local workspace = require("pide.workspace")
+
+    local sha_a = git(repo, "rev-parse", "HEAD")
+    vim.fn.writefile(
+      { "local a = 1", "local b = 20 -- commit B", "local c = 3", "return a + b + c" },
+      repo .. "/app.lua"
+    )
+    git(repo, "add", "app.lua")
+    git(repo, "commit", "-m", "commit B")
+    local sha_b = git(repo, "rev-parse", "HEAD")
+
+    vim.fn.writefile(
+      { "local a = 1", "local b = 30 -- commit C", "local c = 3", "return a + b + c" },
+      repo .. "/app.lua"
+    )
+    git(repo, "add", "app.lua")
+    git(repo, "commit", "-m", "commit C")
+    local sha_c = git(repo, "rev-parse", "HEAD")
+
+    local wt_base = ctx.run_dir .. "/exec-wt-base"
+    vim.fn.mkdir(wt_base, "p")
+    local wt_c = assert(workspace.create_managed({
+      source_root = repo,
+      name = "wt-at-c",
+      branch = "review/wt-at-c",
+      base_ref = sha_c,
+      worktree_base = wt_base,
+      silent = true,
+    }))
+
+    local th = assert(thread.create({ ws_id = ws.id, title = "ExecMismatchThread" }))
+    local mismatch, mis_err = review.start_reviewer_run({
+      ws_id = ws.id,
+      thread_id = th.id,
+      axes = { standards = true, spec = false },
+      scope = { kind = "refs", base_ref = sha_a, head_ref = sha_b },
+      execution_workspace_id = wt_c.id,
+      silent = true,
+    })
+    assert(mismatch == nil and mis_err and mis_err:find("HEAD mismatch", 1, true))
+    assert(#review.list_review_runs(ws.id) == 0)
+    assert(#subagents.list(ws.id) == 0)
+  end)
+end)
+
+test("start_reviewer_run rejects reused worktree at base_sha for uncommitted snapshot", function()
+  with_workspace("rev-exec-wt-base-snap", function(ws, repo, ctx)
+    local review = require("pide.review")
+    local subagents = require("pide.subagents")
+    local thread = require("pide.thread")
+    local workspace = require("pide.workspace")
+
+    local base_sha = git(repo, "rev-parse", "HEAD")
+    vim.fn.writefile(
+      { "local a = 1", "local wip = 'uncommitted_edit'", "local c = 3", "return a + c" },
+      repo .. "/app.lua"
+    )
+
+    local wt_base = ctx.run_dir .. "/exec-wt-snap"
+    vim.fn.mkdir(wt_base, "p")
+    local wt_at_base = assert(workspace.create_managed({
+      source_root = repo,
+      name = "wt-at-base",
+      branch = "review/wt-at-base",
+      base_ref = base_sha,
+      worktree_base = wt_base,
+      silent = true,
+    }))
+
+    local th = assert(thread.create({ ws_id = ws.id, title = "ExecSnapBaseThread" }))
+    local res, err = review.start_reviewer_run({
+      ws_id = ws.id,
+      thread_id = th.id,
+      axes = { standards = true, spec = false },
+      scope = { kind = "uncommitted" },
+      execution_workspace_id = wt_at_base.id,
+      silent = true,
+    })
+    assert(res == nil and err and err:find("HEAD mismatch", 1, true))
+    assert(#review.list_review_runs(ws.id) == 0)
+    assert(#subagents.list(ws.id) == 0)
+  end)
+end)
+
+test("start_reviewer_run refuses dirty reused execution worktree", function()
+  with_workspace("rev-exec-wt-dirty", function(ws, repo, ctx)
+    local review = require("pide.review")
+    local subagents = require("pide.subagents")
+    local thread = require("pide.thread")
+    local workspace = require("pide.workspace")
+
+    local sha_a = git(repo, "rev-parse", "HEAD")
+    vim.fn.writefile(
+      { "local a = 1", "local b = 20 -- commit B", "local c = 3", "return a + b + c" },
+      repo .. "/app.lua"
+    )
+    git(repo, "add", "app.lua")
+    git(repo, "commit", "-m", "commit B")
+    local sha_b = git(repo, "rev-parse", "HEAD")
+
+    local wt_base = ctx.run_dir .. "/exec-wt-dirty"
+    vim.fn.mkdir(wt_base, "p")
+    local wt_b = assert(workspace.create_managed({
+      source_root = repo,
+      name = "wt-at-b",
+      branch = "review/wt-at-b",
+      base_ref = sha_b,
+      worktree_base = wt_base,
+      silent = true,
+    }))
+    vim.fn.writefile({ "-- dirty edit in reused worktree" }, wt_b.root .. "/dirty.lua")
+
+    local th = assert(thread.create({ ws_id = ws.id, title = "ExecDirtyThread" }))
+    local dirty_res, dirty_err = review.start_reviewer_run({
+      ws_id = ws.id,
+      thread_id = th.id,
+      axes = { standards = true, spec = false },
+      scope = { kind = "refs", base_ref = sha_a, head_ref = sha_b },
+      execution_workspace_id = wt_b.id,
+      silent = true,
+    })
+    assert(dirty_res == nil and dirty_err and dirty_err:find("dirty", 1, true))
+    assert(#review.list_review_runs(ws.id) == 0)
+    assert(#subagents.list(ws.id) == 0)
+  end)
+end)
+
+test("start_reviewer_run dispatches on clean reused execution worktree at matching HEAD", function()
+  local clean_payload = '```pide-review-findings\n{"version":1,"findings":[]}\n```'
+  with_workspace("rev-exec-wt-clean", {
+    rules = {
+      { contains = "Frozen Review Materialization", reply = clean_payload },
+    },
+  }, function(ws, repo, ctx)
+    local review = require("pide.review")
+    local thread = require("pide.thread")
+    local workspace = require("pide.workspace")
+
+    local sha_a = git(repo, "rev-parse", "HEAD")
+    vim.fn.writefile(
+      { "local a = 1", "local b = 20 -- commit B", "local c = 3", "return a + b + c" },
+      repo .. "/app.lua"
+    )
+    git(repo, "add", "app.lua")
+    git(repo, "commit", "-m", "commit B")
+    local sha_b = git(repo, "rev-parse", "HEAD")
+
+    local wt_base = ctx.run_dir .. "/exec-wt-clean"
+    vim.fn.mkdir(wt_base, "p")
+    local wt_b = assert(workspace.create_managed({
+      source_root = repo,
+      name = "wt-at-b",
+      branch = "review/wt-at-b",
+      base_ref = sha_b,
+      worktree_base = wt_base,
+      silent = true,
+    }))
+
+    local th = assert(thread.create({ ws_id = ws.id, title = "ExecCleanThread" }))
+    local ok_res, ok_err = review.start_reviewer_run({
+      ws_id = ws.id,
+      thread_id = th.id,
+      axes = { standards = true, spec = false },
+      scope = { kind = "refs", base_ref = sha_a, head_ref = sha_b },
+      execution_workspace_id = wt_b.id,
+      silent = true,
+    })
+    assert(ok_res ~= nil, tostring(ok_err))
+    assert(ok_res.run.execution_workspace_id == wt_b.id)
+    local rev_id = ok_res.review_run.review_run_id
+    wait_for(function()
+      return review.get_reviewer_result(rev_id) ~= nil
+    end, 5000)
+    local finished = assert(review.get_reviewer_result(rev_id))
+    assert(finished.status == "completed" and finished.full_pass == true)
+  end)
+end)
+
+test("partial coverage from binary or budget-truncated files never claims full pass", function()
+  local empty_payload = '```pide-review-findings\n{"version":1,"findings":[]}\n```'
+  with_workspace("rev-partial-coverage", {
+    rules = {
+      { contains = "Coverage: PARTIAL", reply = empty_payload },
+    },
+  }, function(ws, repo)
+    local review = require("pide.review")
+    local thread = require("pide.thread")
+
+    local sha_a = git(repo, "rev-parse", "HEAD")
+
+    local bin_f = assert(io.open(repo .. "/logo.bin", "wb"))
+    bin_f:write("\137PNG\r\n\26\n\0\0\0\rIHDR\0\1\2\3")
+    bin_f:close()
+    vim.fn.writefile({ "local x = 1", "local y = 2", "return x + y" }, repo .. "/alpha.lua")
+    vim.fn.writefile({ "local p = 1", "local q = 2", "return p + q" }, repo .. "/beta.lua")
+    git(repo, "add", "logo.bin", "alpha.lua", "beta.lua")
+    git(repo, "commit", "-m", "add binary and text files")
+    local sha_b = git(repo, "rev-parse", "HEAD")
+
+    local th = assert(thread.create({ ws_id = ws.id, title = "PartialCovThread" }))
+    local started, start_err = review.start_reviewer_run({
+      ws_id = ws.id,
+      thread_id = th.id,
+      axes = { standards = true, spec = false },
+      scope = { kind = "refs", base_ref = sha_a, head_ref = sha_b },
+      materialization_opts = { max_files = 1 },
+      silent = true,
+    })
+    assert(started ~= nil, tostring(start_err))
+    assert(started.coverage.partial_coverage == true)
+    assert(started.coverage.status == "partial")
+
+    local saw_binary, saw_budget = false, false
+    for _, item in ipairs(started.coverage.omitted_files) do
+      if item.path == "logo.bin" and item.reason == "binary" then
+        saw_binary = true
+      elseif item.path == "beta.lua" and item.reason == "budget_truncated" then
+        saw_budget = true
+      end
+    end
+    assert(saw_binary, "binary file must be explicitly marked omitted")
+    assert(saw_budget, "budget-truncated file must be explicitly marked omitted")
+    assert(started.task_package.instructions:find("Coverage: PARTIAL", 1, true))
+
+    local rev_id = started.review_run.review_run_id
+    wait_for(function()
+      return review.get_reviewer_result(rev_id) ~= nil
+    end, 5000)
+
+    local res = assert(review.get_reviewer_result(rev_id))
+    assert(res.status == "completed" and #res.findings == 0)
+    assert(res.partial_coverage == true)
+    assert(res.full_pass == false, "partial review must never claim full_pass")
+    assert(res.verdict == "incomplete", "partial review with 0 findings must report incomplete")
+
+    local saved_run = assert(review.get_review_run(rev_id, ws.id))
+    assert(saved_run.partial_coverage == true and saved_run.full_pass == false)
+    assert(saved_run.verdict == "incomplete")
+  end)
+end)
+
+test("materialize_frozen_review marks missing Git object as partial coverage", function()
+  with_workspace("rev-missing-obj", function(_, repo)
+    local review = require("pide.review")
+    local sha_a = git(repo, "rev-parse", "HEAD")
+
+    local missing_mat = assert(review.materialize_frozen_review(repo, {
+      kind = "refs",
+      base_sha = sha_a,
+      head_sha = string.rep("f", 40),
+      target_sha = string.rep("f", 40),
+      source = "git_refs",
+    }))
+    assert(missing_mat.partial_coverage == true and missing_mat.coverage.full_coverage == false)
+    assert(missing_mat.omitted_files[1].reason == "missing_object")
+  end)
+end)
+
+test(
+  "pre-landing evidence rejects wrong side, out-of-bounds line, deleted file, and stale snapshot",
+  function()
+    with_workspace("rev-evidence-file-rejects", function(ws, repo)
+      local comments = require("pide.comments")
+      local review = require("pide.review")
+      local thread = require("pide.thread")
+
+      vim.fn.writefile({ "local deleted_line = 1" }, repo .. "/gone.lua")
+      git(repo, "add", "gone.lua")
+      git(repo, "commit", "-m", "commit A")
+      local sha_a = git(repo, "rev-parse", "HEAD")
+
+      vim.fn.writefile(
+        { "local a = 1", "local b = 42 -- modified_B", "local c = 3", "return a + b + c" },
+        repo .. "/app.lua"
+      )
+      vim.fn.delete(repo .. "/gone.lua")
+      git(repo, "add", "-A")
+      git(repo, "commit", "-m", "commit B")
+      local sha_b = git(repo, "rev-parse", "HEAD")
+
+      local th = assert(thread.create({ ws_id = ws.id, title = "RejectFileThread" }))
+      local rev_run = assert(review.create_review_run({
+        ws_id = ws.id,
+        thread_id = th.id,
+        axes = { standards = true, spec = false },
+        scope = { kind = "refs", base_ref = sha_a, head_ref = sha_b },
+      }))
+
+      local landed = assert(review.land_findings(rev_run.review_run_id, {
+        {
+          axis = "standards",
+          severity = "must_fix",
+          file = "app.lua",
+          side = "modified",
+          range = { start_line = 999, end_line = 999 },
+          summary = "Out of bounds line must not clamp to 1",
+          evidence = { kind = "file_line", ref = "app.lua:999" },
+        },
+        {
+          axis = "standards",
+          severity = "must_fix",
+          file = "gone.lua",
+          side = "modified",
+          range = { start_line = 1, end_line = 1 },
+          summary = "Deleted file cited on modified side",
+          evidence = { kind = "file_line", ref = "gone.lua:1", text = "local deleted_line = 1" },
+        },
+        {
+          axis = "standards",
+          severity = "must_fix",
+          file = "app.lua",
+          side = "modified",
+          range = { start_line = 2, end_line = 2 },
+          summary = "Quote belongs to base side, not modified",
+          evidence = { kind = "file_line", ref = "app.lua:2", text = "local b = 2" },
+        },
+        {
+          axis = "standards",
+          severity = "must_fix",
+          file = "ghost.lua",
+          side = "modified",
+          range = { start_line = 1, end_line = 1 },
+          summary = "Nonexistent file in snapshot",
+          evidence = { kind = "file_line", ref = "ghost.lua:1", text = "local ghost = true" },
+        },
+        {
+          axis = "standards",
+          severity = "must_fix",
+          file = "app.lua",
+          side = "modified",
+          range = { start_line = 2, end_line = 2 },
+          revision = sha_a,
+          summary = "Finding built against stale snapshot revision",
+          evidence = { kind = "file_line", ref = "app.lua:2", text = "local b = 42 -- modified_B" },
+        },
+      }, { ws_id = ws.id }))
+
+      assert(#landed.findings == 0, "invalid findings must never become formal Findings")
+      assert(#landed.comments == 0, "invalid findings must never create formal comments")
+      assert(#comments.list(ws.id) == 0)
+      assert(#landed.rejected_findings == 5)
+      assert(#landed.unverified_observations == 5)
+
+      local reasons = {}
+      for _, rej in ipairs(landed.rejected_findings) do
+        reasons[rej.reason] = (reasons[rej.reason] or 0) + 1
+        assert(type(rej.raw) == "table" and type(rej.raw.summary) == "string")
+      end
+      assert(reasons.line_out_of_bounds == 1)
+      assert(reasons.wrong_side == 2)
+      assert(reasons.file_not_in_snapshot == 1)
+      assert(reasons.stale_snapshot == 1)
+
+      -- Invalid findings must never enter automatic rework.
+      local rework_res, rework_err = review.route_rework(ws.id, rev_run.review_run_id)
+      assert(rework_res == nil and rework_err:find("no open findings", 1, true))
+    end)
+  end
+)
+
+test(
+  "pre-landing evidence rejects fabricated command_output and accepts observable background output",
+  function()
+    with_workspace("rev-evidence-cmd", function(ws)
+      local background = require("pide.background")
+      local comments = require("pide.comments")
+      local review = require("pide.review")
+      local thread = require("pide.thread")
+
+      local th = assert(thread.create({ ws_id = ws.id, title = "CmdEvidenceThread" }))
+      local rev_run = assert(review.create_review_run({
+        ws_id = ws.id,
+        thread_id = th.id,
+        axes = { standards = true, spec = false },
+      }))
+
+      local task = assert(background.start({
+        ws_id = ws.id,
+        command = { helpers.PYTHON, "-c", "print('OBSERVED_FAIL app.lua:2')" },
+        reason = "verify observable command output",
+      }))
+      wait_for(function()
+        local cur = background.get(task.task_id)
+        return cur and cur.status ~= "running"
+      end, 5000)
+
+      local landed = assert(review.land_findings(rev_run.review_run_id, {
+        {
+          axis = "standards",
+          severity = "must_fix",
+          file = "app.lua",
+          side = "modified",
+          range = { start_line = 2, end_line = 2 },
+          summary = "Fabricated command never ran",
+          evidence = { kind = "command_output", ref = "make nonexistent", text = "FAIL: fake" },
+        },
+        {
+          axis = "standards",
+          severity = "must_fix",
+          file = "app.lua",
+          side = "modified",
+          range = { start_line = 2, end_line = 2 },
+          summary = "Real command with fabricated output text",
+          evidence = { kind = "command_output", ref = task.task_id, text = "FABRICATED_LINE_999" },
+        },
+        {
+          axis = "standards",
+          severity = "should_fix",
+          file = "app.lua",
+          side = "modified",
+          range = { start_line = 2, end_line = 2 },
+          summary = "Real observed background failure",
+          evidence = {
+            kind = "command_output",
+            ref = task.task_id,
+            text = "OBSERVED_FAIL app.lua:2",
+          },
+        },
+      }, { ws_id = ws.id }))
+
+      assert(#landed.findings == 1 and #landed.comments == 1)
+      assert(landed.findings[1].summary == "Real observed background failure")
+      assert(#comments.list(ws.id) == 1)
+      assert(#landed.rejected_findings == 2)
+      assert(landed.rejected_findings[1].reason == "unverified_command_output")
+      assert(landed.rejected_findings[2].reason == "fabricated_command_output")
+    end)
+  end
+)
+
+test("verify_finding_evidence checks nil side default, invalid side, and integer range", function()
+  with_workspace("rev-evidence-side-range", function(ws)
+    local review = require("pide.review")
+    local thread = require("pide.thread")
+
+    local th = assert(thread.create({ ws_id = ws.id, title = "SideRangeThread" }))
+    local rev_run = assert(review.create_review_run({
+      ws_id = ws.id,
+      thread_id = th.id,
+      axes = { standards = true, spec = false },
+    }))
+
+    local nil_side = review.verify_finding_evidence(ws, rev_run, {
+      file = "app.lua",
+      side = nil,
+      range = { start_line = 1, end_line = 1 },
+      evidence = { kind = "file_line", ref = "app.lua:1" },
+    })
+    assert(nil_side.ok == true and nil_side.location.side == "modified")
+
+    local bad_side = review.verify_finding_evidence(ws, rev_run, {
+      file = "app.lua",
+      side = "head",
+      range = { start_line = 1, end_line = 1 },
+      evidence = { kind = "file_line", ref = "app.lua:1" },
+    })
+    assert(bad_side.ok == false and bad_side.reason == "invalid_side")
+
+    local float_range = review.verify_finding_evidence(ws, rev_run, {
+      file = "app.lua",
+      side = "modified",
+      range = { start_line = 1.5, end_line = 2 },
+      evidence = { kind = "file_line", ref = "app.lua:1" },
+    })
+    assert(float_range.ok == false and float_range.reason == "invalid_range")
+
+    local float_end = review.verify_finding_evidence(ws, rev_run, {
+      file = "app.lua",
+      side = "modified",
+      range = { start_line = 1, end_line = 2.2 },
+      evidence = { kind = "file_line", ref = "app.lua:1" },
+    })
+    assert(float_end.ok == false and float_end.reason == "invalid_range")
+  end)
+end)
+
+test(
+  "pre-landing evidence validates versioned spec_clause and rejects stale or fabricated clauses",
+  function()
+    with_workspace("rev-evidence-spec", function(ws, repo)
+      local review = require("pide.review")
+      local thread = require("pide.thread")
+
+      vim.fn.writefile({
+        "# Issue #243 Spec",
+        "- AC-1: Frozen review must read exact Git objects.",
+        "- AC-2: Reject unverified findings before landing.",
+      }, repo .. "/spec.md")
+      git(repo, "add", "spec.md")
+      git(repo, "commit", "-m", "add spec")
+
+      local th = assert(thread.create({ ws_id = ws.id, title = "SpecEvidenceThread" }))
+      local rev_run = assert(review.create_review_run({
+        ws_id = ws.id,
+        thread_id = th.id,
+        requirement = { kind = "issue", ref = "#243", path = "spec.md", revision = "v2" },
+      }))
+
+      local landed = assert(review.land_findings(rev_run.review_run_id, {
+        {
+          axis = "spec",
+          severity = "must_fix",
+          file = "app.lua",
+          side = "modified",
+          range = { start_line = 2, end_line = 2 },
+          summary = "Valid versioned spec clause",
+          evidence = {
+            kind = "spec_clause",
+            ref = "#243 AC-2@v2",
+            text = "Reject unverified findings before landing.",
+          },
+        },
+        {
+          axis = "spec",
+          severity = "must_fix",
+          file = "app.lua",
+          side = "modified",
+          range = { start_line = 2, end_line = 2 },
+          summary = "Stale spec version cited",
+          evidence = {
+            kind = "spec_clause",
+            ref = "#243 AC-2@v1",
+            text = "Reject unverified findings before landing.",
+          },
+        },
+        {
+          axis = "spec",
+          severity = "must_fix",
+          file = "app.lua",
+          side = "modified",
+          range = { start_line = 2, end_line = 2 },
+          summary = "Nonexistent spec clause",
+          evidence = {
+            kind = "spec_clause",
+            ref = "#243 AC-99",
+            text = "Invented acceptance criterion",
+          },
+        },
+        {
+          axis = "spec",
+          severity = "must_fix",
+          file = "app.lua",
+          side = "modified",
+          range = { start_line = 2, end_line = 2 },
+          summary = "Wrong requirement ref",
+          evidence = {
+            kind = "spec_clause",
+            ref = "#999 AC-1",
+            text = "Frozen review must read exact Git objects.",
+          },
+        },
+      }, { ws_id = ws.id }))
+
+      assert(#landed.findings == 1 and #landed.comments == 1)
+      assert(landed.findings[1].summary == "Valid versioned spec clause")
+      assert(#landed.rejected_findings == 3)
+      assert(landed.rejected_findings[1].reason == "stale_requirement_version")
+      assert(landed.rejected_findings[2].reason == "spec_clause_mismatch")
+      assert(landed.rejected_findings[3].reason == "spec_clause_mismatch")
+    end)
+  end
+)
+
+test("pre-landing evidence rejects spec_clause when requirement is unversioned", function()
+  with_workspace("rev-evidence-spec-unversioned", function(ws)
+    local comments = require("pide.comments")
+    local review = require("pide.review")
+    local thread = require("pide.thread")
+
+    local th = assert(thread.create({ ws_id = ws.id, title = "SpecUnversionedThread" }))
+    local unversioned_run = assert(review.create_review_run({
+      ws_id = ws.id,
+      thread_id = th.id,
+      requirement = { kind = "issue", ref = "#243" },
+      requirement_text = "- AC-1: Frozen review must read exact Git objects.",
+    }))
+    local unv_landed = assert(review.land_findings(unversioned_run.review_run_id, {
+      {
+        axis = "spec",
+        severity = "must_fix",
+        file = "app.lua",
+        side = "modified",
+        range = { start_line = 1, end_line = 1 },
+        summary = "Spec clause without versioned source",
+        evidence = { kind = "spec_clause", ref = "#243 AC-1" },
+      },
+    }, { ws_id = ws.id }))
+    assert(#unv_landed.findings == 0 and #unv_landed.rejected_findings == 1)
+    assert(unv_landed.rejected_findings[1].reason == "unversioned_requirement")
+    assert(#comments.list(ws.id) == 0)
+  end)
+end)
 
 local ok_all = true
 for _, t in ipairs(tests) do

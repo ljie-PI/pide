@@ -96,55 +96,55 @@ function M.create_review_run(opts)
     return nil, br_err
   end
 
-  local resolved_scope, scope_err =
-    review_refs.resolve_scope(ws.root, opts.scope or { kind = "uncommitted" })
-  if not resolved_scope then
-    return nil, scope_err
+  local command_outputs, cmd_err = run_store.validate_command_outputs(opts.command_outputs)
+  if cmd_err then
+    return nil, cmd_err
+  end
+
+  local requirement_text = nil_if_json_null(opts.requirement_text)
+  if requirement_text ~= nil then
+    requirement_text = trim_non_empty(requirement_text)
+  end
+
+  local frozen_scope
+  if type(opts.frozen_scope) == "table" then
+    local validated_frozen, frozen_err = run_store.validate_frozen_metadata(opts.frozen_scope)
+    if not validated_frozen then
+      return nil, frozen_err
+    end
+    frozen_scope = validated_frozen
+  else
+    local resolved_frozen, scope_err =
+      review_refs.resolve_frozen_scope(ws.root, opts.scope or { kind = "uncommitted" }, {
+        snapshot_sha = opts.snapshot_sha,
+        include_unsaved_buffers = opts.include_unsaved_buffers == true,
+      })
+    if not resolved_frozen then
+      return nil, scope_err
+    end
+    frozen_scope = resolved_frozen
   end
 
   local now = math.floor(tonumber(opts.created_at) or os.time())
   local run_scope = {
-    kind = resolved_scope.kind,
-    base_ref = resolved_scope.base_ref,
-    head_ref = resolved_scope.head_ref,
+    kind = frozen_scope.kind,
+    base_ref = frozen_scope.base_sha,
+    head_ref = frozen_scope.head_sha,
+    head_snapshot = frozen_scope.snapshot_sha,
   }
 
+  local snapshot_sha = frozen_scope.snapshot_sha
+  local head_sha = frozen_scope.head_sha
   local baseline
-  local snapshot_sha = nil
-  local head_sha = nil
-  if resolved_scope.kind == "uncommitted" then
-    local explicit_snap = type(opts.scope) == "table" and trim_non_empty(opts.scope.head_snapshot)
-      or trim_non_empty(opts.snapshot_sha)
-      or nil
-    local head_snapshot
-    if explicit_snap then
-      head_snapshot = workspace.resolve_base_ref(ws.root, explicit_snap)
-      if not head_snapshot then
-        return nil, "invalid head_snapshot commit ref: " .. explicit_snap
-      end
-    else
-      local snap, snap_err = review_snapshot.compute_head_snapshot(ws.root)
-      if not snap then
-        return nil, snap_err
-      end
-      head_snapshot = snap
-    end
-    run_scope.head_snapshot = head_snapshot
-    snapshot_sha = head_snapshot
-    baseline = { kind = "snapshot", ref = head_snapshot, recorded_at = now }
+  if snapshot_sha then
+    baseline = { kind = "snapshot", ref = snapshot_sha, recorded_at = now }
   else
-    head_sha = resolved_scope.head_ref
-    local explicit_snap = trim_non_empty(opts.snapshot_sha)
-    if explicit_snap then
-      snapshot_sha = workspace.resolve_base_ref(ws.root, explicit_snap)
-      if not snapshot_sha then
-        return nil, "invalid snapshot_sha commit ref: " .. explicit_snap
-      end
-      run_scope.head_snapshot = snapshot_sha
-      baseline = { kind = "snapshot", ref = snapshot_sha, recorded_at = now }
-    else
-      baseline = { kind = "commit", ref = resolved_scope.head_ref, recorded_at = now }
-    end
+    baseline = { kind = "commit", ref = head_sha, recorded_at = now }
+  end
+
+  local coverage, cov_err = run_store.validate_coverage(opts.coverage)
+  if cov_err then
+    return nil, cov_err
   end
 
   local st = run_store.ensure_ws_store(ws.id)
@@ -163,7 +163,16 @@ function M.create_review_run(opts)
     target_thread_id = target_thread_id,
     run_id = run_id,
     requirement = requirement,
+    requirement_text = requirement_text,
     scope = run_scope,
+    frozen = frozen_scope,
+    coverage = coverage,
+    partial_coverage = coverage and coverage.partial_coverage or nil,
+    full_pass = nil,
+    verdict = nil,
+    command_outputs = command_outputs,
+    unverified_observations = nil,
+    rejected_findings = nil,
     base_ref = run_scope.base_ref,
     head_ref = run_scope.head_ref,
     head_sha = head_sha,
@@ -302,13 +311,24 @@ function M.update_review_run(review_run_id, patch, ws_id)
 
   if patch.refresh_baseline == true then
     if next_run.scope.kind == "uncommitted" then
-      local snap, snap_err = review_snapshot.compute_head_snapshot(ws.root)
-      if not snap then
+      local include_unsaved = next_run.frozen and next_run.frozen.includes_unsaved_buffers == true
+        or false
+      local refreshed_frozen, snap_err = review_refs.resolve_frozen_scope(
+        ws.root,
+        { kind = "uncommitted", base_ref = next_run.scope.base_ref },
+        { include_unsaved_buffers = include_unsaved }
+      )
+      if not refreshed_frozen then
         return nil, snap_err
       end
-      next_run.scope.head_snapshot = snap
-      next_run.snapshot_sha = snap
-      next_run.baseline = { kind = "snapshot", ref = snap, recorded_at = now }
+      next_run.frozen = refreshed_frozen
+      next_run.scope.head_snapshot = refreshed_frozen.snapshot_sha
+      next_run.snapshot_sha = refreshed_frozen.snapshot_sha
+      next_run.baseline = {
+        kind = "snapshot",
+        ref = refreshed_frozen.snapshot_sha,
+        recorded_at = now,
+      }
     else
       next_run.head_sha = next_run.scope.head_ref
       next_run.baseline = { kind = "commit", ref = next_run.scope.head_ref, recorded_at = now }
@@ -319,6 +339,78 @@ function M.update_review_run(review_run_id, patch, ws_id)
       return nil, bl_err
     end
     next_run.baseline = bl
+  end
+
+  if patch.coverage ~= nil then
+    if patch.coverage == false then
+      next_run.coverage = nil
+      next_run.partial_coverage = nil
+    else
+      local cov, cov_err = run_store.validate_coverage(patch.coverage)
+      if cov_err then
+        return nil, cov_err
+      end
+      next_run.coverage = cov
+      next_run.partial_coverage = cov.partial_coverage
+    end
+  end
+
+  if patch.verdict ~= nil then
+    if patch.verdict == false then
+      next_run.verdict = nil
+    elseif not run_store.VALID_VERDICTS[patch.verdict] then
+      return nil, "invalid verdict: " .. tostring(patch.verdict)
+    else
+      next_run.verdict = patch.verdict
+    end
+  end
+
+  if patch.full_pass ~= nil then
+    next_run.full_pass = patch.full_pass == true and next_run.partial_coverage ~= true
+  end
+
+  if patch.requirement_text ~= nil then
+    if patch.requirement_text == false then
+      next_run.requirement_text = nil
+    else
+      next_run.requirement_text = trim_non_empty(patch.requirement_text)
+    end
+  end
+
+  if patch.command_outputs ~= nil then
+    if patch.command_outputs == false then
+      next_run.command_outputs = nil
+    else
+      local cmds, cmd_err = run_store.validate_command_outputs(patch.command_outputs)
+      if cmd_err then
+        return nil, cmd_err
+      end
+      next_run.command_outputs = cmds
+    end
+  end
+
+  if patch.unverified_observations ~= nil then
+    if patch.unverified_observations == false then
+      next_run.unverified_observations = nil
+    else
+      local obs, obs_err = run_store.validate_unverified_observations(patch.unverified_observations)
+      if obs_err then
+        return nil, obs_err
+      end
+      next_run.unverified_observations = obs
+    end
+  end
+
+  if patch.rejected_findings ~= nil then
+    if patch.rejected_findings == false then
+      next_run.rejected_findings = nil
+    else
+      local rej, rej_err = run_store.validate_unverified_observations(patch.rejected_findings)
+      if rej_err then
+        return nil, rej_err
+      end
+      next_run.rejected_findings = rej
+    end
   end
 
   if patch.target_thread_id ~= nil then

@@ -1,7 +1,9 @@
 --- Single-run Standards+Spec reviewer orchestration, strict output parser, and comment landing.
 local comments = require("pide.comments")
-local review_diff = require("pide.review.diff")
+local review_evidence = require("pide.review.evidence")
+local review_refs = require("pide.review.refs")
 local review_run = require("pide.review.run")
+local review_snapshot = require("pide.review.snapshot")
 local run_store = require("pide.review.run_store")
 local subagents = require("pide.subagents")
 local thread = require("pide.thread")
@@ -222,7 +224,8 @@ local function validate_concrete_evidence(raw_ev)
     end
   end
 
-  return { kind = kind, ref = ref, text = text }, nil
+  local ev_revision = trim_non_empty(raw_ev.revision)
+  return { kind = kind, ref = ref, text = text, revision = ev_revision }, nil
 end
 
 local function validate_candidate_finding(raw, opts)
@@ -269,6 +272,7 @@ local function validate_candidate_finding(raw, opts)
   local requirement_ref = trim_non_empty(raw.requirement_ref)
     or trim_non_empty(raw.standard_ref)
     or trim_non_empty(raw.requirement)
+  local requirement_revision = trim_non_empty(raw.requirement_revision)
   local suggestion = trim_non_empty(raw.suggestion)
 
   return {
@@ -281,7 +285,11 @@ local function validate_candidate_finding(raw, opts)
     summary = summary,
     evidence = evidence,
     requirement_ref = requirement_ref,
+    requirement_revision = requirement_revision,
     suggestion = suggestion,
+    revision = trim_non_empty(raw.revision),
+    base_ref = trim_non_empty(raw.base_ref),
+    head_ref = trim_non_empty(raw.head_ref),
   },
     nil
 end
@@ -445,32 +453,236 @@ function M.format_finding_comment_text(finding)
   return table.concat(lines, "\n")
 end
 
-local function discover_scope_files(ws, scope)
-  if not ws or type(scope) ~= "table" then
-    return {}
+local function resolve_git_head(root)
+  local out, err = util.run_git(root, { "rev-parse", "--verify", "HEAD^{commit}" })
+  if not out then
+    return nil, err or "failed to resolve HEAD in execution workspace"
   end
-  local discovered = review_diff.discover_changes(ws, { scope = scope })
-  if not discovered or type(discovered.files) ~= "table" then
-    return {}
+  local sha = vim.trim(out)
+  if sha == "" then
+    return nil, "empty HEAD in execution workspace"
   end
-  local paths = {}
-  for _, entry in ipairs(discovered.files) do
-    if type(entry) == "table" and type(entry.path) == "string" and entry.path ~= "" then
-      table.insert(paths, string.format("%s (%s)", entry.path, entry.status or "M"))
-    end
-  end
-  return paths
+  return sha, nil
 end
 
+---@param source_ws table
+---@param frozen_scope PideFrozenReviewScope
+---@param opts? table
+---@return boolean, string|nil
+function M.validate_execution_workspace(source_ws, frozen_scope, opts)
+  opts = opts or {}
+  local task_ws = type(opts.workspace) == "table" and opts.workspace or nil
+  local explicit_exec_id = (task_ws and trim_non_empty(task_ws.ws_id))
+    or trim_non_empty(opts.execution_workspace_id)
+
+  if not explicit_exec_id then
+    if opts.require_clean_workspace == true then
+      local dirty, dirty_err = review_snapshot.has_uncommitted_changes(source_ws.root)
+      if dirty_err then
+        return false, dirty_err
+      end
+      if dirty then
+        return false, "execution workspace is dirty; clean baseline required"
+      end
+    end
+    return true, nil
+  end
+
+  local exec_ws = workspace.get(explicit_exec_id)
+  if not exec_ws then
+    return false, "unknown execution workspace: " .. tostring(explicit_exec_id)
+  end
+
+  local is_reused_worktree = exec_ws.id ~= source_ws.id
+  if is_reused_worktree or opts.require_clean_workspace == true then
+    local dirty, dirty_err = review_snapshot.has_uncommitted_changes(exec_ws.root)
+    if dirty_err then
+      return false, dirty_err
+    end
+    if dirty then
+      return false,
+        string.format(
+          "reused execution worktree %s is dirty; clean baseline required",
+          tostring(exec_ws.id)
+        )
+    end
+  end
+
+  if
+    is_reused_worktree or (opts.require_clean_workspace == true and frozen_scope.head_sha ~= nil)
+  then
+    local exec_head, head_err = resolve_git_head(exec_ws.root)
+    if not exec_head then
+      return false, head_err
+    end
+    local expected_sha = frozen_scope.target_sha
+      or frozen_scope.head_sha
+      or frozen_scope.snapshot_sha
+    if exec_head ~= expected_sha then
+      return false,
+        string.format(
+          "reused execution worktree %s HEAD mismatch: expected %s, got %s",
+          tostring(exec_ws.id),
+          tostring(expected_sha),
+          exec_head
+        )
+    end
+  end
+
+  return true, nil
+end
+
+local function append_numbered_lines(out, header, lines)
+  table.insert(out, header)
+  table.insert(out, "```text")
+  for idx, line in ipairs(lines or {}) do
+    table.insert(out, string.format("%d: %s", idx, line))
+  end
+  table.insert(out, "```")
+end
+
+local function append_frozen_materialization(out, mat)
+  if type(mat) ~= "table" then
+    return
+  end
+
+  table.insert(out, "")
+  table.insert(out, "## Frozen Review Materialization")
+  table.insert(
+    out,
+    "- Review ONLY the frozen Git objects materialized below; do NOT rely on the live working "
+      .. "tree or current HEAD if they differ."
+  )
+  table.insert(out, "- Source: " .. tostring(mat.source or "git_refs"))
+  table.insert(out, "- Frozen Base SHA: " .. tostring(mat.base_sha or ""))
+  if mat.head_sha then
+    table.insert(out, "- Frozen Head SHA: " .. tostring(mat.head_sha))
+  end
+  if mat.snapshot_sha then
+    table.insert(out, "- Frozen Snapshot SHA: " .. tostring(mat.snapshot_sha))
+  end
+  table.insert(
+    out,
+    "- Includes unsaved buffers: " .. tostring(mat.includes_unsaved_buffers == true)
+  )
+
+  local cov = mat.coverage or {}
+  if cov.partial_coverage then
+    table.insert(
+      out,
+      string.format(
+        "- Coverage: PARTIAL (%d/%d files covered; %d omitted item(s)) — do NOT claim full pass.",
+        tonumber(cov.covered_files) or 0,
+        tonumber(cov.total_files) or 0,
+        tonumber(cov.omitted_count) or #(mat.omitted_files or {})
+      )
+    )
+    for _, item in ipairs(mat.omitted_files or {}) do
+      local path_label = item.old_path and (item.old_path .. " -> " .. item.path) or item.path
+      local detail = item.detail and (" — " .. item.detail) or ""
+      table.insert(
+        out,
+        string.format(
+          "  - UNCOVERED [%s]: %s%s",
+          tostring(item.reason),
+          tostring(path_label),
+          detail
+        )
+      )
+    end
+  else
+    table.insert(
+      out,
+      string.format(
+        "- Coverage: FULL (%d/%d files covered)",
+        tonumber(cov.covered_files) or #(mat.materialized_files or {}),
+        tonumber(cov.total_files) or #(mat.files or {})
+      )
+    )
+  end
+
+  for _, f in ipairs(mat.materialized_files or {}) do
+    local header = f.old_path
+        and string.format("### %s -> %s (%s)", f.old_path, f.path, tostring(f.status))
+      or string.format("### %s (%s)", f.path, tostring(f.status))
+    table.insert(out, "")
+    table.insert(out, header)
+    if f.status == "D" then
+      table.insert(out, "- Deleted in Modified side (exists only on Base side).")
+    elseif f.status == "A" then
+      table.insert(out, "- Added in Modified side (absent on Base side).")
+    elseif f.old_path then
+      table.insert(
+        out,
+        string.format("- Renamed from `%s` (Base) to `%s` (Modified).", f.old_path, f.path)
+      )
+    end
+
+    if type(f.diff) == "string" and vim.trim(f.diff) ~= "" then
+      table.insert(out, "#### Unified Diff")
+      table.insert(out, "```diff")
+      table.insert(out, (f.diff:gsub("\n$", "")))
+      table.insert(out, "```")
+    end
+
+    if f.base_exists then
+      append_numbered_lines(
+        out,
+        string.format(
+          "#### Base (`%s:%s`)",
+          tostring(mat.base_sha),
+          tostring(f.base_path or f.path)
+        ),
+        f.base_lines
+      )
+    end
+    if f.modified_exists then
+      append_numbered_lines(
+        out,
+        string.format("#### Modified (`%s:%s`)", tostring(mat.target_sha), tostring(f.path)),
+        f.modified_lines
+      )
+    end
+  end
+end
+
+---@class PideReviewerInstructionsOpts
+---@field ws? table
+---@field changed_files? string[]
+---@field requirement_text? string
+---@field materialization? table
+---@field materialization_opts? PideFrozenMaterializationOpts
+---@field extra_sections? string
+
 ---@param rev_run PideReviewRun
----@param opts? { ws?: table, changed_files?: string[], requirement_text?: string }
+---@param opts? PideReviewerInstructionsOpts
 ---@return string
 function M.build_instructions(rev_run, opts)
   opts = opts or {}
   local ws = opts.ws or (rev_run.ws_id and workspace.get(rev_run.ws_id)) or nil
   local scope = rev_run.scope or { kind = "uncommitted", base_ref = "" }
   local axes = rev_run.axes or { standards = true, spec = true }
-  local changed_files = opts.changed_files or discover_scope_files(ws, scope)
+
+  local materialization = opts.materialization
+  if materialization == nil and ws then
+    materialization =
+      review_refs.materialize_frozen_review(ws.root, rev_run, opts.materialization_opts)
+  end
+
+  local changed_files = opts.changed_files
+  if not changed_files then
+    changed_files = {}
+    local src_files = (materialization and materialization.files)
+      or (rev_run.frozen and rev_run.frozen.files)
+      or {}
+    for _, entry in ipairs(src_files) do
+      if type(entry) == "table" and type(entry.path) == "string" and entry.path ~= "" then
+        local label = entry.old_path and (entry.old_path .. " -> " .. entry.path) or entry.path
+        local suffix = entry.binary and ", binary" or ""
+        table.insert(changed_files, string.format("%s (%s%s)", label, entry.status or "M", suffix))
+      end
+    end
+  end
 
   local out = {
     "You are an independent read-only code reviewer running a single review pass.",
@@ -491,6 +703,8 @@ function M.build_instructions(rev_run, opts)
     end
   end
 
+  append_frozen_materialization(out, materialization)
+
   if axes.standards ~= false then
     table.insert(out, "")
     table.insert(out, "## Axis 1: Standards (`standards`)")
@@ -507,6 +721,8 @@ function M.build_instructions(rev_run, opts)
 
   if axes.spec ~= false then
     local req = rev_run.requirement or {}
+    local req_text = trim_non_empty(opts.requirement_text)
+      or trim_non_empty(rev_run.requirement_text)
     table.insert(out, "")
     table.insert(out, "## Axis 2: Spec (`spec`)")
     table.insert(
@@ -519,9 +735,9 @@ function M.build_instructions(rev_run, opts)
         req.revision and (" | revision=" .. req.revision) or ""
       )
     )
-    if trim_non_empty(opts.requirement_text) then
+    if req_text then
       table.insert(out, "- Requirement details:")
-      for _, line in ipairs(vim.split(opts.requirement_text, "\n", { plain = true })) do
+      for _, line in ipairs(vim.split(req_text, "\n", { plain = true })) do
         table.insert(out, "  " .. line)
       end
     end
@@ -601,6 +817,10 @@ local function resolve_task_workspace(rev_run, opts)
       ws_id = exec_ws_id,
     }
   end
+  local head_ref = rev_run.scope and trim_non_empty(rev_run.scope.head_ref) or nil
+  if head_ref then
+    return { mode = "worktree", base_ref = head_ref }
+  end
   return { mode = "worktree" }
 end
 
@@ -663,16 +883,61 @@ function M.build_task_package(rev_run, opts)
   }
 end
 
+local function resolve_run_coverage(rev_run, opts)
+  if type(opts) == "table" and type(opts.coverage) == "table" then
+    local validated = run_store.validate_coverage(opts.coverage)
+    if validated then
+      return validated
+    end
+  end
+  if type(rev_run.coverage) == "table" then
+    local validated = run_store.validate_coverage(rev_run.coverage)
+    if validated then
+      return validated
+    end
+  end
+  local frozen = type(rev_run.frozen) == "table" and rev_run.frozen or nil
+  local omitted = frozen
+      and type(frozen.omitted_files) == "table"
+      and vim.deepcopy(frozen.omitted_files)
+    or {}
+  local total = frozen and type(frozen.files) == "table" and #frozen.files or 0
+  return run_store.build_coverage(total, math.max(0, total - #omitted), omitted)
+end
+
+local function compute_verdict(finding_count, coverage)
+  if finding_count > 0 then
+    return "findings_found", false
+  end
+  if coverage and coverage.partial_coverage then
+    return "incomplete", false
+  end
+  return "pass", true
+end
+
 ---@class PideLandFindingsResult
 ---@field review_run_id string
 ---@field findings PideFinding[]
 ---@field comments PideComment[]
----@field dropped_observations { reason: string, raw: any }[]
+---@field dropped_observations { reason: string, detail?: string, raw: any }[]
+---@field unverified_observations { reason: string, detail?: string, raw: any }[]
+---@field rejected_findings { reason: string, detail?: string, raw: any }[]
 ---@field unverified_count integer
+---@field coverage table
+---@field partial_coverage boolean
+---@field full_pass boolean
+---@field verdict "pass"|"incomplete"|"findings_found"
+
+---@class PideLandFindingsOpts
+---@field ws_id? string
+---@field command_outputs? table[]
+---@field requirement_text? string
+---@field expected_snapshot_sha? string
+---@field coverage? table
 
 ---@param review_run_id string
 ---@param parsed_or_input string|table
----@param opts? { ws_id?: string }
+---@param opts? PideLandFindingsOpts
 ---@return PideLandFindingsResult|nil, string|nil
 function M.land_findings(review_run_id, parsed_or_input, opts)
   opts = opts or {}
@@ -690,7 +955,7 @@ function M.land_findings(review_run_id, parsed_or_input, opts)
   end
 
   local parse_opts = { axes = rev_run.axes, ws_root = ws.root }
-  local verified = {}
+  local candidates = {}
   local dropped = {}
 
   if type(parsed_or_input) == "string" then
@@ -698,7 +963,7 @@ function M.land_findings(review_run_id, parsed_or_input, opts)
     if not parsed then
       return nil, parse_err
     end
-    verified = parsed.findings
+    candidates = parsed.findings
     dropped = parsed.dropped_observations
   elseif type(parsed_or_input) == "table" then
     local raw_list
@@ -718,7 +983,7 @@ function M.land_findings(review_run_id, parsed_or_input, opts)
     for _, candidate in ipairs(raw_list) do
       local valid, err = validate_candidate_finding(candidate, parse_opts)
       if valid then
-        table.insert(verified, valid)
+        table.insert(candidates, valid)
       else
         table.insert(dropped, { reason = err or "invalid_finding", raw = candidate })
       end
@@ -727,30 +992,37 @@ function M.land_findings(review_run_id, parsed_or_input, opts)
     return nil, "findings input must be parsed output, raw text, or a list of findings"
   end
 
+  local verification = review_evidence.verify_findings(ws, rev_run, candidates, {
+    command_outputs = opts.command_outputs,
+    requirement_text = opts.requirement_text,
+    expected_snapshot_sha = opts.expected_snapshot_sha,
+  })
+  for _, rej in ipairs(verification.rejected) do
+    table.insert(dropped, vim.deepcopy(rej))
+  end
+
   local target_th = thread.get(rev_run.thread_id)
   local target_label = target_th and target_th.title or nil
   local turn_ref = rev_run.run_id or rev_run.review_run_id
 
   local landed_findings = {}
   local landed_comments = {}
-  for _, item in ipairs(verified) do
-    local base_ref = rev_run.scope.base_ref
-    local head_ref = rev_run.scope.head_ref or rev_run.scope.head_snapshot
-    local target_ref = item.side == "modified" and rev_run.scope.head_ref or nil
-    local revision = rev_run.baseline and rev_run.baseline.ref or nil
+  for _, entry in ipairs(verification.verified) do
+    local item = entry.finding
+    local loc = entry.location
 
     local comment, c_err = comments.create_reviewer_finding(ws.id, {
-      file = item.file,
+      file = loc.file,
       source_type = "diff",
-      side = item.side,
-      start_line = item.range.start_line,
-      end_line = item.range.end_line,
-      base_ref = base_ref,
-      target_ref = target_ref,
-      head_ref = head_ref,
+      side = loc.side,
+      start_line = loc.range.start_line,
+      end_line = loc.range.end_line,
+      base_ref = loc.base_ref,
+      target_ref = loc.target_ref,
+      head_ref = loc.head_ref,
       review_run_id = rev_run.review_run_id,
       evidence = item.evidence,
-      revision = revision,
+      revision = loc.revision,
       text = M.format_finding_comment_text(item),
       target_thread_id = rev_run.thread_id,
       target_label = target_label,
@@ -762,17 +1034,17 @@ function M.land_findings(review_run_id, parsed_or_input, opts)
 
     local persisted_finding, f_err = review_run.add_finding(rev_run.review_run_id, {
       comment_id = comment.id,
-      file = item.file,
-      side = item.side,
-      range = item.range,
-      base_ref = base_ref,
-      target_ref = target_ref,
-      head_ref = head_ref,
+      file = loc.file,
+      side = loc.side,
+      range = loc.range,
+      base_ref = loc.base_ref,
+      target_ref = loc.target_ref,
+      head_ref = loc.head_ref,
       axis = item.axis,
       severity = item.severity,
       evidence = item.evidence,
       summary = item.summary,
-      revision = revision,
+      revision = loc.revision,
     }, ws.id)
     if not persisted_finding then
       pcall(comments.dismiss, comment.id, ws.id)
@@ -783,12 +1055,29 @@ function M.land_findings(review_run_id, parsed_or_input, opts)
     table.insert(landed_findings, persisted_finding)
   end
 
+  local coverage = resolve_run_coverage(rev_run, opts)
+  local verdict, full_pass = compute_verdict(#landed_findings, coverage)
+
+  pcall(review_run.update_review_run, rev_run.review_run_id, {
+    coverage = coverage,
+    verdict = verdict,
+    full_pass = full_pass,
+    unverified_observations = dropped,
+    rejected_findings = verification.rejected,
+  }, ws.id)
+
   return {
     review_run_id = rev_run.review_run_id,
     findings = landed_findings,
     comments = landed_comments,
     dropped_observations = dropped,
+    unverified_observations = vim.deepcopy(dropped),
+    rejected_findings = verification.rejected,
     unverified_count = #dropped,
+    coverage = coverage,
+    partial_coverage = coverage.partial_coverage,
+    full_pass = full_pass,
+    verdict = verdict,
   },
     nil
 end
@@ -823,7 +1112,13 @@ local function handle_run_result(ev)
       findings = {},
       comments = {},
       dropped_observations = {},
+      unverified_observations = {},
+      rejected_findings = {},
       unverified_count = 0,
+      coverage = tracked.coverage,
+      partial_coverage = tracked.coverage and tracked.coverage.partial_coverage or false,
+      full_pass = false,
+      verdict = nil,
     })
   end
 
@@ -836,15 +1131,20 @@ local function handle_run_result(ev)
     return
   end
 
-  local landed, land_err =
-    M.land_findings(tracked.review_run_id, ev.summary or "", { ws_id = tracked.ws_id })
+  local landed, land_err = M.land_findings(tracked.review_run_id, ev.summary or "", {
+    ws_id = tracked.ws_id,
+    coverage = tracked.coverage,
+    command_outputs = tracked.command_outputs,
+    requirement_text = tracked.requirement_text,
+  })
   if not landed then
     finish_error("failed", land_err)
     return
   end
 
-  local _, upd_err =
-    review_run.update_review_run(tracked.review_run_id, { status = "completed" }, tracked.ws_id)
+  local _, upd_err = review_run.update_review_run(tracked.review_run_id, {
+    status = "completed",
+  }, tracked.ws_id)
   if upd_err then
     finish_error("failed", upd_err)
     return
@@ -858,7 +1158,13 @@ local function handle_run_result(ev)
     findings = landed.findings,
     comments = landed.comments,
     dropped_observations = landed.dropped_observations,
+    unverified_observations = landed.unverified_observations,
+    rejected_findings = landed.rejected_findings,
     unverified_count = landed.unverified_count,
+    coverage = landed.coverage,
+    partial_coverage = landed.partial_coverage,
+    full_pass = landed.full_pass,
+    verdict = landed.verdict,
   })
 end
 
@@ -897,6 +1203,36 @@ function M.start_reviewer_run(opts)
     return nil, "thread_id is required"
   end
 
+  -- Validate axes and requirement before capturing snapshots or spawning worktrees.
+  local axes, axes_err = run_store.validate_axes(opts.axes)
+  if not axes then
+    return nil, axes_err
+  end
+  local _, req_err = run_store.validate_requirement(opts.requirement, axes.spec)
+  if req_err then
+    return nil, req_err
+  end
+
+  local frozen_scope, frozen_err =
+    review_refs.resolve_frozen_scope(ws.root, opts.scope or { kind = "uncommitted" }, {
+      snapshot_sha = opts.snapshot_sha,
+      include_unsaved_buffers = opts.include_unsaved_buffers == true,
+    })
+  if not frozen_scope then
+    return nil, frozen_err
+  end
+
+  local exec_ok, exec_err = M.validate_execution_workspace(ws, frozen_scope, opts)
+  if not exec_ok then
+    return nil, exec_err
+  end
+
+  local materialization, mat_err =
+    review_refs.materialize_frozen_review(ws.root, frozen_scope, opts.materialization_opts)
+  if not materialization then
+    return nil, mat_err
+  end
+
   local pre_run_id = trim_non_empty(opts.run_id) or ("run-" .. util.unique_token())
   local rev_run, rev_err = review_run.create_review_run({
     ws_id = ws.id,
@@ -904,13 +1240,18 @@ function M.start_reviewer_run(opts)
     target_thread_id = opts.target_thread_id,
     run_id = pre_run_id,
     requirement = opts.requirement,
+    requirement_text = opts.requirement_text,
+    command_outputs = opts.command_outputs,
     scope = opts.scope,
+    frozen_scope = frozen_scope,
+    coverage = materialization.coverage,
     axes = opts.axes,
     status = "running",
     parent_review_run_id = opts.parent_review_run_id,
     incremental = opts.incremental,
     blast_radius = opts.blast_radius,
     snapshot_sha = opts.snapshot_sha,
+    include_unsaved_buffers = opts.include_unsaved_buffers,
   })
   if not rev_run then
     return nil, rev_err
@@ -922,6 +1263,8 @@ function M.start_reviewer_run(opts)
     completion = opts.completion,
     changed_files = opts.changed_files,
     requirement_text = opts.requirement_text,
+    materialization = materialization,
+    materialization_opts = opts.materialization_opts,
     extra_sections = opts.extra_sections,
     attachments = opts.attachments,
     workspace = opts.workspace,
@@ -940,6 +1283,9 @@ function M.start_reviewer_run(opts)
     ws_id = ws.id,
     silent = opts.silent == true,
     on_complete = opts.on_complete,
+    coverage = materialization.coverage,
+    command_outputs = opts.command_outputs,
+    requirement_text = opts.requirement_text,
   }
 
   local spawn_opts = {
@@ -989,6 +1335,8 @@ function M.start_reviewer_run(opts)
     run = run,
     child_thread = child_thread,
     task_package = task_package,
+    materialization = materialization,
+    coverage = materialization.coverage,
     landing = landing and vim.deepcopy(landing) or nil,
   },
     nil

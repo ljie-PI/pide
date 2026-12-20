@@ -80,13 +80,14 @@ COMMANDS                                                      *pide-commands*
     Uses a wide side-by-side `Base | Modified` layout (`indent-heuristic`,
     `inline:char`) when effective code width is >= 78 columns, and a narrow
     single-column `Base ⇄ Modified` layout below 78 columns. Reviewer runs
-    (`require("pide.review").start_reviewer_run(...)`) evaluate both Standards
-    and Spec axes in one pass and land evidence-backed findings as pending
-    `[C-<id>]` comments ready for follow-up or resolution. Open findings can
-    be routed back as Follow-up messages or a new subagent Thread
-    (`require("pide.review").route_rework(...)`) and verified via incremental
-    re-review (`require("pide.review").start_incremental_rereview(...)`) over
-    committed or uncommitted fixes.
+    (`require("pide.review").start_reviewer_run(...)`) review a fixed diff
+    across Standards and Spec axes, reporting partial coverage when files are
+    omitted and landing verified findings as pending `[C-<id>]` comments.
+    Open findings can be routed back as Follow-up messages or a new subagent
+    Thread (`require("pide.review").route_rework(...)`) and verified via
+    incremental re-review
+    (`require("pide.review").start_incremental_rereview(...)`) over committed
+    or uncommitted fixes.
 
 :PideReviewScope                                           *:PideReviewScope*
     Open the floating review scope picker for the active Workspace (also

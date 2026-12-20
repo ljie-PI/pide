@@ -256,16 +256,22 @@ end
 
 ---@param cwd string
 ---@param args string[]
----@param opts? { env?: table<string, string> }
+---@param opts? { env?: table<string, string>, stdin?: string|string[], text?: boolean }
 ---@return string|nil, string|nil
 function M.run_git(cwd, args, opts)
   local cmd = { "git", "-C", cwd }
   for _, arg in ipairs(args) do
     table.insert(cmd, arg)
   end
-  local sys_opts = { text = true }
-  if type(opts) == "table" and type(opts.env) == "table" then
-    sys_opts.env = opts.env
+  local text_mode = not (type(opts) == "table" and opts.text == false)
+  local sys_opts = { text = text_mode }
+  if type(opts) == "table" then
+    if type(opts.env) == "table" then
+      sys_opts.env = opts.env
+    end
+    if opts.stdin ~= nil then
+      sys_opts.stdin = opts.stdin
+    end
   end
   local res = vim.system(cmd, sys_opts):wait()
   if res.code ~= 0 then
