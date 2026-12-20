@@ -116,6 +116,17 @@ COMMANDS                                                      *pide-commands*
     and falls back to a GitHub compare URL if submission fails or requires a
     fresh preview.
 
+:PidePrWatch                                                   *:PidePrWatch*
+    Start explicit asynchronous PR and CI status polling for the active
+    Workspace, updating the Tabline PR badge without blocking editing. Stops
+    automatically when checks reach a terminal state, the PR is closed or
+    merged, consecutive failures hit the limit, the target changes, or Neovim
+    exits. Does not auto-resume across restarts.
+
+:PidePrWatchStop                                           *:PidePrWatchStop*
+    Stop the active PR and CI status Watch for the current Workspace and
+    cancel any in-flight status query.
+
 :PideSubagent                                                 *:PideSubagent*
     Open the subagent task creation float to configure and spawn a subagent.
 
@@ -359,6 +370,9 @@ Call `setup()` to initialize keymaps, hooks, and optional overrides: >lua
       plans = {
         auto_commit = true,
       },
+      pr = {
+        watch_interval_ms = 30000,
+      },
     })
 <
 `agent.command` accepts a string or string list (`--mode rpc` is added
@@ -385,6 +399,9 @@ disables automatic per-step Git commits for Shared Plans (default `true`; set
 `false` to disable auto-commit globally). After a restart, any `in_progress`
 step is marked for manual verification and will not auto-commit; reopen the
 step or start a new revision from a clean working tree to resume auto-commit.
+`pr.watch_interval_ms` sets the polling interval in milliseconds for explicit
+`:PidePrWatch` checks (integer `>= 5000`, default `30000`); PR status is
+fetched on demand and never polls automatically.
 
 ==============================================================================
 STORAGE & WORKSPACES                                            *pide-storage*
@@ -446,6 +463,8 @@ Run `:checkhealth pide` to verify:
 - Neovim 0.12 or newer
 - `git` executable availability
 - Configured `agent.command` (`pi`) executable availability
+- GitHub CLI (`gh`) availability for PR status and Watch (missing `gh` warns
+  without blocking local Threads)
 - Configured `subagents.provider` availability (warns on fallback)
 - `pi-subagents` extension detection and provider coexistence status
 

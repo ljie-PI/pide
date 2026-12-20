@@ -2,6 +2,7 @@
 local tab_session = require("pide.ui.tab_session")
 local thread = require("pide.thread")
 local thread_actions = require("pide.ui.thread_actions")
+local ui_actions = require("pide.ui.actions")
 local util = require("pide.util")
 local views = require("pide.ui.views")
 local workspace = require("pide.workspace")
@@ -693,7 +694,20 @@ function M.render()
   local right_label
   if ws then
     local st = workspace.get_cached_status(ws.id)
-    right_label = M.format_workspace_status(ws, st) .. tab_indicator
+    local ws_label = M.format_workspace_status(ws, st)
+    local pr_badge_fn = ui_actions.get("format_pr_badge")
+    local pr_badge = nil
+    if type(pr_badge_fn) == "function" then
+      local ok_badge, formatted = pcall(pr_badge_fn, ws.id)
+      if ok_badge and type(formatted) == "string" and formatted ~= "" then
+        pr_badge = util.escape_statusline(formatted)
+      end
+    end
+    if pr_badge then
+      right_label = ws_label .. " · " .. pr_badge .. tab_indicator
+    else
+      right_label = ws_label .. tab_indicator
+    end
   else
     right_label = "pide" .. tab_indicator
   end

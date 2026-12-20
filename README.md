@@ -89,6 +89,8 @@ workspace.switch(ws.id)
 | `:PidePlan` | Open editable Plan view (`pide://plan/<id>`) for the active Thread. |
 | `:PidePlanReview [thread_id]` | Load a generated Plan doc (`.pide/plans/<thread_id>.md`) into the main workspace for review and Plan comments. |
 | `:PidePrCreate [base_ref]` | Run PR preflight, compose a draft, open the PR preview editor (with workspace image media selection and draft/ready toggle), and push/create via `gh` after explicit confirmation (defaults to Cancel; keeps the draft open and falls back to a GitHub compare URL on failure). |
+| `:PidePrWatch` | Start explicit asynchronous PR and CI status polling for the active Workspace (stops automatically on terminal checks, closed/merged PR, consecutive failures, target switch, or exit). |
+| `:PidePrWatchStop` | Stop the active PR and CI status Watch for the current Workspace. |
 | `:PideSubagent` | Open the subagent task creation float. |
 | `:PideBackground` | Open the bottom Shelf directly on the Background tasks page (`pide://background/<tab>`). |
 | `:PideThread` | Open or switch to the active Thread (opens the Workspace binding picker if no Workspace is active). |
@@ -182,6 +184,9 @@ require("pide").setup({
   plans = {
     auto_commit = true,
   },
+  pr = {
+    watch_interval_ms = 30000,
+  },
 })
 ```
 
@@ -197,6 +202,7 @@ require("pide").setup({
 - `subagents.budget_summary_timeout_ms`: Timeout in milliseconds for summarizing a run after it reaches a budget cap.
 - `background.log_cap_bytes`: Maximum on-disk log size in bytes retained per background command under `.pide/background/` (default `1048576`).
 - `plans.auto_commit`: Enable or disable automatic per-step commits for Shared Plans (default `true`; set `false` to disable auto-commit globally).
+- `pr.watch_interval_ms`: Polling interval in milliseconds for explicit `:PidePrWatch` status checks (integer `>= 5000`, default `30000`; PR status is fetched on demand unless Watch is started).
 
 For full help inside Neovim, run `:help pide`.
 

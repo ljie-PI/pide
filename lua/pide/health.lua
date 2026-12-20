@@ -1,8 +1,8 @@
---- `:checkhealth pide` verification for Neovim 0.12+, git, Pi CLI, subagent provider,
---- and `pi-subagents` coexistence.
+--- `:checkhealth pide` verification for Neovim 0.12+, git, Pi CLI, GitHub CLI (`gh`),
+--- subagent provider, and `pi-subagents` coexistence.
 local M = {}
 
----@param opts? { ws_root?: string, detect_opts?: table }
+---@param opts? { ws_root?: string, detect_opts?: table, gh_exepath?: fun(name: string): string }
 function M.check(opts)
   opts = type(opts) == "table" and opts or {}
   local report_info = type(vim.health.info) == "function" and vim.health.info or vim.health.ok
@@ -22,6 +22,7 @@ function M.check(opts)
   end
 
   local config = require("pide.config")
+  local pr = require("pide.pr")
   local process = require("pide.process")
   local subagents = require("pide.subagents")
   local thread = require("pide.thread")
@@ -34,6 +35,37 @@ function M.check(opts)
     vim.health.ok(string.format("Pi agent command: %s", plan.display))
   else
     vim.health.warn(string.format("Pi agent executable not found: %s", tostring(err)))
+  end
+
+  local gh_plan = process.resolve_command(
+    { "gh" },
+    type(opts.gh_exepath) == "function" and { exepath = opts.gh_exepath } or nil
+  )
+  local watch_interval_ms = type(cfg.pr) == "table" and tonumber(cfg.pr.watch_interval_ms) or 30000
+  if not gh_plan then
+    vim.health.warn(
+      "GitHub CLI (gh) not found in PATH: PR status and Watch are unavailable "
+        .. "(local Threads are unaffected)"
+    )
+  else
+    local cached_pr = pr.get_cached_status()
+    if cached_pr and cached_pr.error_kind == "unauthenticated" then
+      vim.health.warn(
+        string.format(
+          "GitHub CLI (gh): %s (unauthenticated; run 'gh auth login' for PR status; "
+            .. "local Threads are unaffected)",
+          gh_plan.display
+        )
+      )
+    else
+      vim.health.ok(
+        string.format(
+          "GitHub CLI (gh): %s (PR status available; watch_interval_ms=%d)",
+          gh_plan.display,
+          watch_interval_ms
+        )
+      )
+    end
   end
 
   local caps = subagents.capabilities()

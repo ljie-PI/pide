@@ -1,6 +1,7 @@
 --- Top-level configuration and L4 composition root for pide.nvim.
 local config = require("pide.config")
 local lifecycle = require("pide.lifecycle")
+local util = require("pide.util")
 
 local M = {}
 
@@ -9,6 +10,7 @@ M.normalize_command = config.normalize_command
 
 local runner = lifecycle.new()
 local registered = false
+local pr_disposables = util.new_disposables()
 
 local function register_module(name, mod_name, opts)
   opts = opts or {}
@@ -18,7 +20,11 @@ local function register_module(name, mod_name, opts)
       return opts.enable(require(mod_name), cfg)
     end or nil,
     reset = function()
-      require(mod_name).reset()
+      local mod = require(mod_name)
+      if opts.reset then
+        opts.reset(mod)
+      end
+      mod.reset()
     end,
   })
 end
@@ -39,6 +45,9 @@ local function configure_ui_actions()
     end,
     format_comments_badge = function(th)
       return require("pide.comments").winbar_segment(th)
+    end,
+    format_pr_badge = function(ws_id)
+      return require("pide.pr").format_tabline_badge(ws_id)
     end,
   })
 end
@@ -200,7 +209,20 @@ local function ensure_registered()
       m.enable()
     end,
   })
-  register_module("pr", "pide.pr")
+  register_module("pr", "pide.pr", {
+    enable = function(m, cfg)
+      pr_disposables.dispose()
+      m.setup(cfg.pr)
+      pr_disposables.add(m.on_event(function()
+        vim.schedule(function()
+          pcall(vim.cmd, "redrawtabline")
+        end)
+      end))
+    end,
+    reset = function()
+      pr_disposables.dispose()
+    end,
+  })
   register_module("menus", "pide.menus")
   register_module("keys", "pide.keys", {
     enable = function(m, cfg)

@@ -9,6 +9,7 @@ local M = {}
 ---| "open_merge"
 ---| "toggle_comments"
 ---| "format_comments_badge"
+---| "format_pr_badge"
 
 ---@class PideUiActions
 ---@field open_more_menu? fun(thread_id?: string): any
@@ -16,6 +17,7 @@ local M = {}
 ---@field open_merge? fun(): any
 ---@field toggle_comments? fun(): any
 ---@field format_comments_badge? fun(th: table): string
+---@field format_pr_badge? fun(ws_id: string): string
 
 local ALLOWED_FIELDS = {
   open_more_menu = true,
@@ -23,6 +25,7 @@ local ALLOWED_FIELDS = {
   open_merge = true,
   toggle_comments = true,
   format_comments_badge = true,
+  format_pr_badge = true,
 }
 
 ---@type PideUiActions

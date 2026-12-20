@@ -3,6 +3,7 @@ local pr_body = require("pide.pr.body")
 local pr_gh = require("pide.pr.gh")
 local pr_preflight = require("pide.pr.preflight")
 local pr_preview = require("pide.pr.preview")
+local pr_status = require("pide.pr.status")
 local pr_target = require("pide.pr.target")
 local util = require("pide.util")
 local workspace = require("pide.workspace")
@@ -16,11 +17,13 @@ local settings = nil
 ---@return table
 function M.setup(opts)
   settings = type(opts) == "table" and vim.deepcopy(opts) or {}
+  pr_status.setup(settings)
   return vim.deepcopy(settings)
 end
 
 function M.reset()
   settings = nil
+  pr_status.reset()
   pr_preview.reset()
   pr_gh.reset()
 end
@@ -28,6 +31,55 @@ end
 ---@param fn (fun(args: string[], opts: PideGhRunOpts): table)|nil
 function M.set_gh_runner(fn)
   pr_gh.set_runner(fn)
+end
+
+---@param fn PideGhAsyncRunner|nil
+function M.set_async_gh_runner(fn)
+  pr_gh.set_async_runner(fn)
+end
+
+---@param ws_id? string
+---@param opts? table
+---@return table
+function M.refresh_status(ws_id, opts)
+  return pr_status.refresh_status(ws_id, opts)
+end
+
+---@param ws_id? string
+---@return table|nil, string|nil
+function M.get_cached_status(ws_id)
+  return pr_status.get_cached_status(ws_id)
+end
+
+---@param ws_id? string
+---@return string
+function M.format_tabline_badge(ws_id)
+  return pr_status.format_tabline_badge(ws_id)
+end
+
+---@param fn fun(ev: table)
+---@return fun() unsubscribe
+function M.on_event(fn)
+  return pr_status.on_event(fn)
+end
+
+---@param ws_id? string
+---@param opts? table
+---@return boolean, string|nil
+function M.start_watch(ws_id, opts)
+  return pr_status.start_watch(ws_id, opts)
+end
+
+---@param ws_id? string
+---@return boolean, string|nil
+function M.stop_watch(ws_id)
+  return pr_status.stop_watch(ws_id)
+end
+
+---@param ws_id? string
+---@return boolean
+function M.is_watching(ws_id)
+  return pr_status.is_watching(ws_id)
 end
 
 ---@param fn (fun(args: string[], opts: PideGitPushOpts): table)|nil

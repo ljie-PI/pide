@@ -39,6 +39,9 @@ local defaults = {
   plans = {
     auto_commit = true,
   },
+  pr = {
+    watch_interval_ms = 30000,
+  },
 }
 
 local current = vim.deepcopy(defaults)
@@ -136,6 +139,19 @@ local function validate_plans(cfg)
   end
 end
 
+local function validate_pr(cfg)
+  validate_section("pr", cfg)
+  local v = cfg.watch_interval_ms
+  if type(v) ~= "number" or v < 5000 or v ~= math.floor(v) or v == math.huge then
+    error(
+      string.format(
+        "pide.config: pr.watch_interval_ms must be an integer >= 5000, got %s",
+        tostring(v)
+      )
+    )
+  end
+end
+
 ---@param command string|string[]|nil
 ---@return string[]
 function M.normalize_command(command)
@@ -161,6 +177,7 @@ function M.apply(opts)
   validate_subagents(merged.subagents)
   validate_background(merged.background)
   validate_plans(merged.plans)
+  validate_pr(merged.pr)
   -- Update in place so existing references such as `pide.config` stay in sync.
   for k in pairs(current) do
     current[k] = nil
