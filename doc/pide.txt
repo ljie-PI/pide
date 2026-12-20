@@ -108,7 +108,9 @@ COMMANDS                                                      *pide-commands*
     PR preview editor float for the active Workspace (also available via the
     Thread Actions `⋯` menu). Select repo-relative workspace image media,
     toggle `--draft` or `--ready`, and confirm push and PR creation in the
-    authorization prompt. Falls back to a GitHub compare URL if `gh` fails.
+    authorization prompt (defaults to Cancel). Keeps your edited draft open
+    and falls back to a GitHub compare URL if submission fails or requires a
+    fresh preview.
 
 :PideSubagent                                                 *:PideSubagent*
     Open the subagent task creation float to configure and spawn a subagent.
