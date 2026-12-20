@@ -78,45 +78,8 @@ local function normalize_optional_path(value)
   return util.normalize_path(s)
 end
 
----@param s string
----@return boolean
-local function is_remote_url(s)
-  return s:match("^[%a][%w+.-]*://") ~= nil or s:match("^[^@%s]+@[^:/%s]+:") ~= nil
-end
-
----@param value any
----@return string|nil
-function M.normalize_remote_url(value)
-  local s = clean_str(value)
-  if not s then
-    return nil
-  end
-  if not is_remote_url(s) and util.is_abs_path(s) then
-    return util.normalize_path(s)
-  end
-  return s
-end
-
----@param a any
----@param b any
----@return boolean
-function M.remote_url_eq(a, b)
-  if a == nil and b == nil then
-    return true
-  end
-  if type(a) ~= "string" or type(b) ~= "string" then
-    return false
-  end
-  if
-    not is_remote_url(a)
-    and not is_remote_url(b)
-    and util.is_abs_path(a)
-    and util.is_abs_path(b)
-  then
-    return util.path_eq(util.normalize_path(a), util.normalize_path(b))
-  end
-  return a == b
-end
+M.normalize_remote_url = util.normalize_remote_url
+M.remote_url_eq = util.remote_url_eq
 
 ---@param branch string|nil
 ---@return string|nil

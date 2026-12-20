@@ -126,6 +126,20 @@ end, {
   desc = "Rename the active Pide workspace display name",
 })
 
+vim.api.nvim_create_user_command("PideWorkspacePark", function(command)
+  require("pide.menus").workspace_park(command.args)
+end, {
+  nargs = "?",
+  desc = "Park (settle) the active or specified Managed Pide workspace without archiving",
+})
+
+vim.api.nvim_create_user_command("PideWorkspaceReactivate", function(command)
+  require("pide.menus").workspace_reactivate(command.args)
+end, {
+  nargs = "?",
+  desc = "Reactivate a settled Pide workspace by id, name, or picker",
+})
+
 vim.api.nvim_create_user_command("PideWorkspaceArchive", function(command)
   require("pide.menus").workspace_archive({ force = command.bang })
 end, {

@@ -1294,6 +1294,44 @@ function M.workspace_status(ws_id)
   }
 end
 
+---@param ws_id string
+---@return table[]
+function M.active_deliveries(ws_id)
+  local list = threads_in_workspace(ws_id)
+  local out = {}
+  local thread_ids = {}
+  for _, th in ipairs(list) do
+    thread_ids[th.id] = th
+    local rt = thread_runtime.get(th.id)
+    local client_id = rt and rt.client and rt.client.id or nil
+    if rt and (rt.in_flight_prompt ~= nil or rt.active_turn ~= nil or rt.pi_streaming == true) then
+      table.insert(out, {
+        thread_id = th.id,
+        title = th.title,
+        kind = "in_flight",
+      })
+    elseif thread_queue.has_active_user_items(th, client_id) then
+      table.insert(out, {
+        thread_id = th.id,
+        title = th.title,
+        kind = "queued",
+      })
+    end
+  end
+  for w in pairs(delivery_watchers) do
+    local th = thread_ids[w.thread_id]
+    if th then
+      table.insert(out, {
+        thread_id = th.id,
+        title = th.title,
+        delivery_id = w.delivery_id,
+        kind = "watching",
+      })
+    end
+  end
+  return out
+end
+
 ---@param thread_id string
 ---@return PidePlan|nil, string|nil
 function M.get_plan(thread_id)

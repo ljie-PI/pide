@@ -10,6 +10,9 @@ M.normalize_command = config.normalize_command
 
 local runner = lifecycle.new()
 local registered = false
+local bg_disposables = util.new_disposables()
+local subagent_disposables = util.new_disposables()
+local thread_disposables = util.new_disposables()
 local pr_disposables = util.new_disposables()
 
 local function register_module(name, mod_name, opts)
@@ -137,12 +140,16 @@ local function configure_workspace()
 
     return {
       threads = active_threads,
+      deliveries = thread.active_deliveries(ws_id),
       subagents = subagents.active_runs(ws_id),
       background = background.active_tasks(ws_id),
       thread_state = th_st.state,
       query_failed = #query_errors > 0,
       query_errors = query_errors,
     }
+  end)
+  workspace.set_pr_state_provider(function(ws_id)
+    return require("pide.pr").get_cached_status(ws_id)
   end)
 end
 
@@ -160,6 +167,108 @@ local function configure_comments()
   })
 end
 
+local function wire_background_events(m)
+  bg_disposables.dispose()
+  bg_disposables.add(m.on_event(function(ev)
+    if type(ev) ~= "table" or not ev.ws_id then
+      return
+    end
+    local workspace = require("pide.workspace")
+    if ev.type == "background_started" then
+      workspace.touch_activity(ev.ws_id, "background_started")
+    elseif ev.type == "background_result" then
+      workspace.evaluate_settled(ev.ws_id)
+    end
+  end))
+end
+
+local function wire_subagent_events(m)
+  subagent_disposables.dispose()
+  local active_statuses = {
+    queued = true,
+    running = true,
+    budget_summarizing = true,
+  }
+  local terminal_statuses = {
+    completed = true,
+    failed = true,
+    cancelled = true,
+    budget_exhausted = true,
+  }
+  subagent_disposables.add(m.on_event(function(ev)
+    if type(ev) ~= "table" or not ev.run_id then
+      return
+    end
+    local run = m.get(ev.run_id)
+    if type(run) ~= "table" then
+      return
+    end
+    local ws_ids = {}
+    if util.non_empty(run.execution_workspace_id) then
+      table.insert(ws_ids, run.execution_workspace_id)
+    end
+    if
+      util.non_empty(run.source_workspace_id)
+      and run.source_workspace_id ~= run.execution_workspace_id
+    then
+      table.insert(ws_ids, run.source_workspace_id)
+    end
+    if #ws_ids == 0 then
+      return
+    end
+    local workspace = require("pide.workspace")
+    if ev.type == "run_status" and active_statuses[ev.status] then
+      for _, ws_id in ipairs(ws_ids) do
+        workspace.touch_activity(ws_id, "subagent_started")
+      end
+    elseif
+      ev.type == "run_result" or (ev.type == "run_status" and terminal_statuses[ev.status])
+    then
+      for _, ws_id in ipairs(ws_ids) do
+        workspace.evaluate_settled(ws_id)
+      end
+    end
+  end))
+end
+
+local function wire_thread_events(m)
+  thread_disposables.dispose()
+  local idle_statuses = {
+    idle = true,
+    unread = true,
+    interrupted = true,
+    failed = true,
+  }
+  thread_disposables.add(m.on_event(function(ev)
+    if type(ev) ~= "table" or not ev.thread_id then
+      return
+    end
+    local th = m.get(ev.thread_id)
+    if not th or not th.ws_id then
+      return
+    end
+    local workspace = require("pide.workspace")
+    if
+      ev.type == "thread_created"
+      or ev.type == "agent_start"
+      or ev.type == "prompt_accepted"
+      or (ev.type == "status_changed" and (ev.status == "running" or ev.status == "needs_input"))
+    then
+      workspace.touch_activity(th.ws_id, ev.type)
+    elseif (ev.type == "status_changed" and idle_statuses[ev.status]) or ev.type == "aborted" then
+      workspace.evaluate_settled(th.ws_id)
+    end
+  end))
+  thread_disposables.add(m.on_delivery_outcome(function(th, ev)
+    local target = (type(th) == "table" and th.ws_id) and th
+      or (type(ev) == "table" and ev.thread_id and m.get(ev.thread_id))
+      or nil
+    if target and target.ws_id then
+      require("pide.workspace").evaluate_settled(target.ws_id)
+    end
+  end))
+end
+
 -- Register domains bottom-up so enable runs bottom-up and reset_all runs top-down in exact reverse.
 local function ensure_registered()
   if registered then
@@ -175,16 +284,28 @@ local function ensure_registered()
   register_module("background", "pide.background", {
     enable = function(m, cfg)
       m.setup(cfg.background)
+      wire_background_events(m)
+    end,
+    reset = function()
+      bg_disposables.dispose()
     end,
   })
   register_module("subagents", "pide.subagents", {
     enable = function(m, cfg)
       m.setup(cfg.subagents)
+      wire_subagent_events(m)
+    end,
+    reset = function()
+      subagent_disposables.dispose()
     end,
   })
   register_module("thread", "pide.thread", {
     enable = function(m)
       m.enable()
+      wire_thread_events(m)
+    end,
+    reset = function()
+      thread_disposables.dispose()
     end,
   })
   register_module("ui", "pide.ui", {
@@ -213,10 +334,13 @@ local function ensure_registered()
     enable = function(m, cfg)
       pr_disposables.dispose()
       m.setup(cfg.pr)
-      pr_disposables.add(m.on_event(function()
+      pr_disposables.add(m.on_event(function(ev)
         vim.schedule(function()
           pcall(vim.cmd, "redrawtabline")
         end)
+        if type(ev) == "table" and ev.type == "pr_status_changed" and ev.ws_id then
+          require("pide.workspace").evaluate_settled(ev.ws_id, { pr_state = ev.status })
+        end
       end))
     end,
     reset = function()

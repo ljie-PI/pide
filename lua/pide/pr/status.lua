@@ -1,7 +1,6 @@
 --- Async PR/CI status cache, target identity verification, badge formatter, and explicit Watch.
 local config = require("pide.config")
 local pr_gh = require("pide.pr.gh")
-local pr_target = require("pide.pr.target")
 local util = require("pide.util")
 local workspace = require("pide.workspace")
 
@@ -192,6 +191,7 @@ local function copy_snapshot(snap, watching_override)
     pr = copy_pr(snap.pr),
     checks = copy_checks(snap.checks),
     sampled_at = snap.sampled_at,
+    sampled_at_ms = snap.sampled_at_ms,
     stale = snap.stale == true,
     error = snap.error,
     error_kind = snap.error_kind,
@@ -261,52 +261,6 @@ local function cancel_job(job)
   end
 end
 
----@param cwd string
----@param branch string
----@param explicit_remote? string
----@return string remote, string|nil remote_url
-local function read_remote_info(cwd, branch, explicit_remote)
-  local cfg_out = util.run_git(cwd, {
-    "config",
-    "--get-regexp",
-    "^(branch\\..*\\.remote|remote\\..*\\.url)$",
-  })
-  local branch_remote = nil
-  local remote_urls = {}
-  local first_remote = nil
-  local branch_key = branch ~= "HEAD" and ("branch." .. branch .. ".remote") or nil
-
-  if type(cfg_out) == "string" and cfg_out ~= "" then
-    for line in cfg_out:gmatch("[^\r\n]+") do
-      local key, val = line:match("^(%S+)%s+(.*)$")
-      if key and val then
-        val = util.non_empty(vim.trim(val))
-        if val then
-          if branch_key and key == branch_key then
-            branch_remote = val
-          else
-            local rname = key:match("^remote%.(.+)%.url$")
-            if rname and not remote_urls[rname] then
-              remote_urls[rname] = val
-              if not first_remote then
-                first_remote = rname
-              end
-            end
-          end
-        end
-      end
-    end
-  end
-
-  local remote = util.non_empty(explicit_remote and vim.trim(explicit_remote) or nil)
-    or branch_remote
-    or (remote_urls["origin"] and "origin")
-    or first_remote
-    or "origin"
-
-  return remote, pr_target.normalize_remote_url(remote_urls[remote])
-end
-
 ---@param ws table
 ---@param opts? { remote?: string, repo?: string, pr_number?: integer }
 ---@return table
@@ -314,17 +268,17 @@ local function resolve_live_target(ws, opts)
   opts = opts or {}
   local cwd = util.normalize_path(ws.root)
 
-  local rev_out = util.run_git(cwd, { "rev-parse", "--abbrev-ref", "HEAD", "HEAD" })
+  local rev_out = util.run_git(cwd, { "rev-parse", "HEAD", "--abbrev-ref", "HEAD" })
   local branch = "HEAD"
   local head_sha = nil
   if type(rev_out) == "string" and rev_out ~= "" then
     local lines = vim.split(vim.trim(rev_out), "\n", { plain = true })
-    branch = util.non_empty(lines[1] and vim.trim(lines[1]) or nil) or "HEAD"
-    head_sha = util.non_empty(lines[2] and vim.trim(lines[2]) or nil)
+    head_sha = util.non_empty(lines[1] and vim.trim(lines[1]) or nil)
+    branch = util.non_empty(lines[2] and vim.trim(lines[2]) or nil) or "HEAD"
   end
 
-  local remote, remote_url = read_remote_info(cwd, branch, opts.remote)
-  local repo = util.non_empty(opts.repo) or pr_gh.parse_repo_slug(remote_url)
+  local remote, remote_url = util.read_git_remote(cwd, branch, opts.remote)
+  local repo = util.non_empty(opts.repo) or util.parse_repo_slug(remote_url)
 
   return {
     ws_id = ws.id,
@@ -358,7 +312,7 @@ local function same_target(a, b, opts)
   if a.remote ~= b.remote then
     return false
   end
-  if not pr_target.remote_url_eq(a.remote_url, b.remote_url) then
+  if not util.remote_url_eq(a.remote_url, b.remote_url) then
     return false
   end
   if not ci_eq(a.repo, b.repo) then

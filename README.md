@@ -99,6 +99,8 @@ workspace.switch(ws.id)
 | `:PideTab <n>` | Switch to peer tab `<n>` in the active Workspace (e.g., `:PideTab 1` to return to code). |
 | `:PideWorkspaceAttach [path]` | Attach an existing Git worktree or repository as an External Workspace (prompts for `[path]` when omitted). |
 | `:PideWorkspaceRename [name]` | Rename the active Workspace display name without moving its directory (prompts when `[name]` is omitted). |
+| `:PideWorkspacePark [id\|name]` | Park (settle) a Managed Workspace without archiving or deleting its worktree/history (Managed Workspaces also auto-settle on verified merged/closed PRs when idle and clean; Default and External cannot be parked). |
+| `:PideWorkspaceReactivate [id\|name]` | Reactivate a settled Workspace by id, display name, or picker without stealing focus (also reactivates automatically on switch, file save, new message, or task start). |
 | `:PideWorkspaceArchive[!]` | Archive the active Workspace and hide its tab; displays active tasks for confirmation unless `!` is passed. |
 | `:PideWorkspaceRestore [id\|name]` | Restore an archived Workspace by id, display name, or interactive picker. |
 | `:PideWorktreeHandoff [branch]` | Create a Managed worktree from the active Thread carrying a structured handoff context (summary, source links, plan, comments, conflicts, assumptions, acceptance criteria) and open a dedicated execution Thread. |
