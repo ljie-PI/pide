@@ -4,6 +4,7 @@ local util = require("pide.util")
 
 local M = {}
 
+local uv = vim.uv
 local DEFAULT_TIMEOUT_MS = 15000
 
 ---@class PideGhRunOpts
@@ -17,18 +18,28 @@ local DEFAULT_TIMEOUT_MS = 15000
 ---@field stdout string
 ---@field stderr string
 ---@field error string|nil
+---@field error_kind string|nil
 ---@field not_found boolean
 ---@field timed_out boolean
 ---@field unknown_outcome boolean
 
+---@alias PideGhAsyncCallback fun(res: PideGhResult)
+---@alias PideGhAsyncRunner fun(args: string[], opts: PideGhRunOpts, cb: PideGhAsyncCallback): any
+
 ---@type (fun(args: string[], opts: PideGhRunOpts): table)|nil
 local custom_runner = nil
+
+---@type PideGhAsyncRunner|nil
+local custom_async_runner = nil
 
 ---@type (fun(args: string[], opts: PideGitPushOpts): table)|nil
 local custom_push_runner = nil
 
 ---@type (fun(args: string[], opts: PideGitRemoteHeadOpts): table)|nil
 local custom_remote_head_runner = nil
+
+local active_cancels = {}
+local cancel_seq = 0
 
 local UNKNOWN_TRANSPORT_PATTERNS = {
   "timed out",
@@ -46,6 +57,95 @@ local UNKNOWN_TRANSPORT_PATTERNS = {
   "network error",
 }
 
+local UNAVAILABLE_PATTERNS = {
+  "executable not found",
+  "not found in path",
+  "command not found",
+  "enoent",
+}
+
+local UNAUTHENTICATED_PATTERNS = {
+  "not logged into",
+  "gh auth login",
+  "authentication failed",
+  "bad credentials",
+  "http 401",
+  "401 unauthorized",
+  "token expired",
+  "requires authentication",
+  "no oauth token",
+  "to get started with github cli",
+}
+
+local NO_PR_PATTERNS = {
+  "no pull requests found for branch",
+  "no pull request found",
+  "could not resolve to a pullrequest",
+  "not a pull request",
+}
+
+local NO_CHECKS_PATTERNS = {
+  "no checks reported",
+  "no check runs",
+}
+
+local PR_STATUS_VIEW_FIELDS = table.concat({
+  "number",
+  "url",
+  "title",
+  "body",
+  "state",
+  "isDraft",
+  "reviewDecision",
+  "mergeStateStatus",
+  "headRefName",
+  "headRefOid",
+  "headRepository",
+  "headRepositoryOwner",
+  "baseRefName",
+  "baseRefOid",
+  "mergedAt",
+  "closedAt",
+  "additions",
+  "deletions",
+  "changedFiles",
+  "statusCheckRollup",
+}, ",")
+
+local PR_CHECKS_FIELDS = table.concat({
+  "name",
+  "state",
+  "bucket",
+  "workflow",
+  "link",
+  "description",
+  "event",
+  "startedAt",
+  "completedAt",
+}, ",")
+
+---@param res table|nil
+---@param patterns string[]
+---@return boolean
+local function matches_error_patterns(res, patterns)
+  if type(res) ~= "table" then
+    return false
+  end
+  local combined = string.lower(
+    tostring(res.error or "")
+      .. "\n"
+      .. tostring(res.stderr or "")
+      .. "\n"
+      .. tostring(res.stdout or "")
+  )
+  for _, pat in ipairs(patterns) do
+    if combined:find(pat, 1, true) then
+      return true
+    end
+  end
+  return false
+end
+
 ---@param res table|nil
 ---@return boolean
 function M.is_unknown_transport_error(res)
@@ -55,19 +155,36 @@ function M.is_unknown_transport_error(res)
   if res.timed_out == true or res.unknown_outcome == true then
     return true
   end
-  local combined = string.lower(
-    tostring(res.error or "")
-      .. "\n"
-      .. tostring(res.stderr or "")
-      .. "\n"
-      .. tostring(res.stdout or "")
-  )
-  for _, pat in ipairs(UNKNOWN_TRANSPORT_PATTERNS) do
-    if combined:find(pat, 1, true) then
-      return true
-    end
+  return matches_error_patterns(res, UNKNOWN_TRANSPORT_PATTERNS)
+end
+
+---@param res table
+---@return string|nil
+local function classify_error_kind(res)
+  if res.ok then
+    return nil
   end
-  return false
+  if util.non_empty(res.error_kind) then
+    return res.error_kind
+  end
+  if res.not_found or matches_error_patterns(res, UNAVAILABLE_PATTERNS) then
+    return "unavailable"
+  end
+  if res.timed_out then
+    return "timeout"
+  end
+  if matches_error_patterns(res, UNAUTHENTICATED_PATTERNS) then
+    return "unauthenticated"
+  end
+  local combined = string.lower(tostring(res.error or "") .. "\n" .. tostring(res.stderr or ""))
+  if
+    combined:find("timed out", 1, true)
+    or combined:find("timeout", 1, true)
+    or combined:find("deadline exceeded", 1, true)
+  then
+    return "timeout"
+  end
+  return "command_failed"
 end
 
 ---@param raw any
@@ -80,6 +197,7 @@ local function normalize_result(raw)
       stdout = "",
       stderr = "",
       error = tostring(raw or "gh runner returned invalid result"),
+      error_kind = "command_failed",
       not_found = false,
       timed_out = false,
       unknown_outcome = false,
@@ -111,12 +229,19 @@ local function normalize_result(raw)
     stdout = stdout,
     stderr = stderr,
     error = err,
+    error_kind = util.non_empty(raw.error_kind),
     not_found = not_found,
     timed_out = timed_out,
     unknown_outcome = raw.unknown_outcome == true or timed_out,
   }
   if not ok and not normalized.unknown_outcome then
     normalized.unknown_outcome = M.is_unknown_transport_error(normalized)
+  end
+  normalized.error_kind = classify_error_kind(normalized)
+  if normalized.error_kind == "unavailable" then
+    normalized.not_found = true
+  elseif normalized.error_kind == "timeout" then
+    normalized.timed_out = true
   end
   return normalized
 end
@@ -125,6 +250,12 @@ end
 function M.set_runner(fn)
   assert(fn == nil or type(fn) == "function", "gh runner must be a function or nil")
   custom_runner = fn
+end
+
+---@param fn PideGhAsyncRunner|nil
+function M.set_async_runner(fn)
+  assert(fn == nil or type(fn) == "function", "async gh runner must be a function or nil")
+  custom_async_runner = fn
 end
 
 ---@class PideGitPushOpts
@@ -167,10 +298,204 @@ function M.has_custom_push_runner()
   return custom_push_runner ~= nil
 end
 
+---@param timer any
+local function close_timer(timer)
+  if timer and not timer:is_closing() then
+    pcall(timer.stop, timer)
+    pcall(timer.close, timer)
+  end
+end
+
+function M.cancel_all_async()
+  local pending = active_cancels
+  active_cancels = {}
+  for _, cancel_fn in pairs(pending) do
+    pcall(cancel_fn)
+  end
+end
+
 function M.reset()
+  M.cancel_all_async()
   custom_runner = nil
+  custom_async_runner = nil
   custom_push_runner = nil
   custom_remote_head_runner = nil
+end
+
+---@param args string[]
+---@param opts? PideGhRunOpts
+---@param on_done PideGhAsyncCallback
+---@return fun() cancel
+function M.run_async(args, opts, on_done)
+  assert(type(args) == "table", "gh args must be a list of strings")
+  assert(type(on_done) == "function", "on_done callback is required")
+  opts = opts or {}
+  local run_opts = {
+    cwd = util.non_empty(opts.cwd) or vim.fn.getcwd(),
+    env = opts.env,
+    timeout_ms = tonumber(opts.timeout_ms) or DEFAULT_TIMEOUT_MS,
+  }
+
+  cancel_seq = cancel_seq + 1
+  local token = cancel_seq
+  local done = false
+  local inner_cancel = nil
+
+  local function finish(raw)
+    if done then
+      return
+    end
+    done = true
+    active_cancels[token] = nil
+    inner_cancel = nil
+    on_done(normalize_result(raw))
+  end
+
+  local function cancel()
+    if done then
+      return
+    end
+    done = true
+    active_cancels[token] = nil
+    local fn = inner_cancel
+    inner_cancel = nil
+    if type(fn) == "function" then
+      pcall(fn)
+    end
+  end
+
+  active_cancels[token] = cancel
+
+  if custom_async_runner then
+    local ok_call, res_cancel = pcall(custom_async_runner, vim.list_slice(args), run_opts, finish)
+    if not ok_call then
+      finish({ ok = false, code = -1, error = tostring(res_cancel) })
+      return cancel
+    end
+    if done then
+      if type(res_cancel) == "function" then
+        pcall(res_cancel)
+      end
+      return cancel
+    end
+    if type(res_cancel) == "function" then
+      inner_cancel = res_cancel
+    end
+    return cancel
+  end
+
+  local cmd = { "gh" }
+  for _, arg in ipairs(args) do
+    table.insert(cmd, tostring(arg))
+  end
+  local plan, resolve_err = process.resolve_command(cmd)
+  if not plan then
+    vim.schedule(function()
+      finish({
+        ok = false,
+        code = 127,
+        stdout = "",
+        stderr = "",
+        error = resolve_err or "gh executable not found",
+        error_kind = "unavailable",
+        not_found = true,
+      })
+    end)
+    return cancel
+  end
+
+  local stdout_chunks = {}
+  local stderr_chunks = {}
+  local proc_exited = false
+  local timeout_timer = nil
+  local handle = nil
+
+  local function stop_proc()
+    close_timer(timeout_timer)
+    timeout_timer = nil
+    if handle and not proc_exited then
+      proc_exited = true
+      pcall(process.stop, handle, { grace_ms = 0, term_ms = 100, wait_ms = 500 })
+    end
+  end
+
+  inner_cancel = stop_proc
+
+  local spawned, spawn_err = process.spawn(plan, {
+    cwd = run_opts.cwd,
+    env = run_opts.env,
+    stdin = false,
+    text = true,
+    stdout = function(_, data)
+      if type(data) == "string" and data ~= "" then
+        table.insert(stdout_chunks, data)
+      end
+    end,
+    stderr = function(_, data)
+      if type(data) == "string" and data ~= "" then
+        table.insert(stderr_chunks, data)
+      end
+    end,
+    on_exit = function(res)
+      if proc_exited then
+        return
+      end
+      proc_exited = true
+      close_timer(timeout_timer)
+      timeout_timer = nil
+      local code = (res and tonumber(res.code)) or -1
+      finish({
+        ok = code == 0,
+        code = code,
+        stdout = table.concat(stdout_chunks),
+        stderr = table.concat(stderr_chunks),
+      })
+    end,
+  })
+  if not spawned then
+    inner_cancel = nil
+    vim.schedule(function()
+      finish({
+        ok = false,
+        code = -1,
+        stdout = "",
+        stderr = "",
+        error = spawn_err or "failed to spawn gh",
+      })
+    end)
+    return cancel
+  end
+  handle = spawned
+
+  if run_opts.timeout_ms and run_opts.timeout_ms > 0 then
+    timeout_timer = uv.new_timer()
+    if timeout_timer then
+      timeout_timer:start(
+        run_opts.timeout_ms,
+        0,
+        vim.schedule_wrap(function()
+          if done or proc_exited then
+            close_timer(timeout_timer)
+            timeout_timer = nil
+            return
+          end
+          stop_proc()
+          finish({
+            ok = false,
+            code = -1,
+            stdout = table.concat(stdout_chunks),
+            stderr = table.concat(stderr_chunks),
+            error = "gh command timed out",
+            error_kind = "timeout",
+            timed_out = true,
+            unknown_outcome = true,
+          })
+        end)
+      )
+    end
+  end
+
+  return cancel
 end
 
 ---@param args string[]
@@ -431,32 +756,237 @@ function M.parse_pr_url(url)
   }
 end
 
+local VALID_CHECK_BUCKETS = {
+  pass = true,
+  fail = true,
+  pending = true,
+  skipping = true,
+  cancel = true,
+}
+
+local CHECK_PENDING_STATUSES = {
+  QUEUED = true,
+  IN_PROGRESS = true,
+  PENDING = true,
+  WAITING = true,
+  REQUESTED = true,
+}
+
+local CHECK_CONCLUSION_BUCKETS = {
+  SUCCESS = "pass",
+  NEUTRAL = "skipping",
+  SKIPPED = "skipping",
+  CANCELLED = "cancel",
+  CANCELED = "cancel",
+  FAILURE = "fail",
+  TIMED_OUT = "fail",
+  ACTION_REQUIRED = "fail",
+  STARTUP_FAILURE = "fail",
+  STALE = "fail",
+  ERROR = "fail",
+}
+
+local CHECK_STATE_BUCKETS = {
+  SUCCESS = "pass",
+  PASS = "pass",
+  PASSED = "pass",
+  PENDING = "pending",
+  EXPECTED = "pending",
+  IN_PROGRESS = "pending",
+  QUEUED = "pending",
+  WAITING = "pending",
+  SKIPPED = "skipping",
+  SKIPPING = "skipping",
+  NEUTRAL = "skipping",
+  CANCEL = "cancel",
+  CANCELLED = "cancel",
+  CANCELED = "cancel",
+  FAILURE = "fail",
+  FAIL = "fail",
+  FAILED = "fail",
+  ERROR = "fail",
+  TIMED_OUT = "fail",
+  ACTION_REQUIRED = "fail",
+  STARTUP_FAILURE = "fail",
+}
+
+---@param item table
+---@return table|nil
+function M.normalize_check_item(item)
+  if type(item) ~= "table" then
+    return nil
+  end
+  local name = util.non_empty(item.name) or util.non_empty(item.context) or "check"
+  local workflow = util.non_empty(item.workflow) or util.non_empty(item.workflowName)
+  local url = util.non_empty(item.link)
+    or util.non_empty(item.detailsUrl)
+    or util.non_empty(item.targetUrl)
+  local description = util.non_empty(item.description)
+  local started_at = util.non_empty(item.startedAt) or util.non_empty(item.started_at)
+  local completed_at = util.non_empty(item.completedAt) or util.non_empty(item.completed_at)
+  local raw_status = util.non_empty(item.status)
+  local raw_conclusion = util.non_empty(item.conclusion)
+  local raw_state = util.non_empty(item.state)
+  local raw_bucket = util.non_empty(item.bucket)
+
+  local bucket
+  if raw_bucket then
+    local lb = raw_bucket:lower()
+    if VALID_CHECK_BUCKETS[lb] then
+      bucket = lb
+    end
+  end
+
+  if not bucket and (raw_status or raw_conclusion) then
+    local st = raw_status and raw_status:upper() or nil
+    local conc = raw_conclusion and raw_conclusion:upper() or nil
+    if st and CHECK_PENDING_STATUSES[st] then
+      bucket = "pending"
+    else
+      bucket = (conc and CHECK_CONCLUSION_BUCKETS[conc]) or "pending"
+    end
+  end
+
+  if not bucket and raw_state then
+    bucket = CHECK_STATE_BUCKETS[raw_state:upper()] or "pending"
+  end
+
+  bucket = bucket or "pending"
+
+  return {
+    name = name,
+    workflow = workflow,
+    bucket = bucket,
+    state = raw_state or raw_conclusion or raw_status or bucket:upper(),
+    conclusion = raw_conclusion,
+    url = url,
+    description = description,
+    started_at = started_at,
+    completed_at = completed_at,
+  }
+end
+
+---@param raw_items table[]|nil
+---@return table
+function M.summarize_checks(raw_items)
+  local items = {}
+  local passed = 0
+  local failed = 0
+  local pending = 0
+  local skipped = 0
+  local cancelled = 0
+
+  for _, raw in ipairs(raw_items or {}) do
+    local norm = M.normalize_check_item(raw)
+    if norm then
+      table.insert(items, norm)
+      if norm.bucket == "pass" then
+        passed = passed + 1
+      elseif norm.bucket == "fail" then
+        failed = failed + 1
+      elseif norm.bucket == "pending" then
+        pending = pending + 1
+      elseif norm.bucket == "skipping" then
+        skipped = skipped + 1
+      elseif norm.bucket == "cancel" then
+        cancelled = cancelled + 1
+      end
+    end
+  end
+
+  local total = #items
+  local state
+  if total == 0 then
+    state = "none"
+  elseif failed > 0 or cancelled > 0 then
+    state = "failed"
+  elseif pending > 0 then
+    state = "pending"
+  else
+    state = "passed"
+  end
+
+  return {
+    state = state,
+    total = total,
+    passed = passed,
+    failed = failed,
+    pending = pending,
+    skipped = skipped,
+    cancelled = cancelled,
+    items = items,
+  }
+end
+
 ---@param item table
 ---@return table
 local function normalize_pr_record(item)
   local url = util.non_empty(item.url)
   local parsed = M.parse_pr_url(url)
-  local repo = nil
+  local base_repo = nil
   if type(item.baseRepository) == "table" then
-    repo = util.non_empty(item.baseRepository.nameWithOwner)
+    base_repo = util.non_empty(item.baseRepository.nameWithOwner)
   end
-  if not repo and parsed then
-    repo = parsed.repo
+  if not base_repo and parsed then
+    base_repo = parsed.repo
   end
+
+  local head_repo = nil
+  if type(item.headRepository) == "table" then
+    head_repo = util.non_empty(item.headRepository.nameWithOwner)
+    if not head_repo then
+      local head_name = util.non_empty(item.headRepository.name)
+      local head_owner = type(item.headRepositoryOwner) == "table"
+          and util.non_empty(item.headRepositoryOwner.login)
+        or nil
+      if head_owner and head_name then
+        head_repo = head_owner .. "/" .. head_name
+      end
+    end
+  end
+  if not head_repo and base_repo and item.isCrossRepository == false then
+    head_repo = base_repo
+  end
+
   local draft = nil
-  if item.isDraft ~= nil then
+  if item.isDraft ~= nil and item.isDraft ~= vim.NIL then
     draft = item.isDraft == true
   end
+
+  local state = util.non_empty(item.state)
+  if state then
+    state = state:upper()
+  end
+
+  local body = type(item.body) == "string" and item.body or nil
+  local status_check_rollup = nil
+  if type(item.statusCheckRollup) == "table" then
+    status_check_rollup = M.summarize_checks(item.statusCheckRollup)
+  end
+
   return {
     number = tonumber(item.number) or (parsed and parsed.number) or nil,
     url = url,
-    state = util.non_empty(item.state),
+    title = util.non_empty(item.title),
+    body = body,
+    state = state,
+    draft = draft,
+    is_draft = draft == true,
+    review_decision = util.non_empty(item.reviewDecision),
+    merge_state_status = util.non_empty(item.mergeStateStatus),
     head_ref = util.non_empty(item.headRefName),
     head_sha = util.non_empty(item.headRefOid),
+    head_repo = head_repo,
     base_ref = util.non_empty(item.baseRefName),
-    draft = draft,
-    title = util.non_empty(item.title),
-    repo = repo,
+    base_sha = util.non_empty(item.baseRefOid),
+    base_repo = base_repo,
+    repo = base_repo,
+    merged_at = util.non_empty(item.mergedAt),
+    closed_at = util.non_empty(item.closedAt),
+    additions = tonumber(item.additions),
+    deletions = tonumber(item.deletions),
+    changed_files = tonumber(item.changedFiles),
+    status_check_rollup = status_check_rollup,
   }
 end
 
@@ -551,6 +1081,167 @@ function M.pr_view(cwd, ref_or_url, opts)
     }
   end
   return { ok = true, pr = normalize_pr_record(decoded), error = nil, not_found = false }
+end
+
+---@class PideGhPrViewAsyncResult
+---@field ok boolean
+---@field pr table|nil
+---@field error string|nil
+---@field error_kind string|nil
+---@field not_found boolean
+
+---@param cwd string
+---@param ref_or_url string|integer|nil
+---@param opts? { repo?: string, timeout_ms?: integer }
+---@param on_done fun(res: PideGhPrViewAsyncResult)
+---@return fun() cancel
+function M.pr_view_async(cwd, ref_or_url, opts, on_done)
+  opts = opts or {}
+  local args = { "pr", "view" }
+  if ref_or_url ~= nil and tostring(ref_or_url) ~= "" then
+    table.insert(args, tostring(ref_or_url))
+  end
+  if
+    util.non_empty(opts.repo)
+    and not (ref_or_url ~= nil and tostring(ref_or_url):match("^https?://"))
+  then
+    table.insert(args, "--repo")
+    table.insert(args, tostring(opts.repo))
+  end
+  table.insert(args, "--json")
+  table.insert(args, PR_STATUS_VIEW_FIELDS)
+
+  return M.run_async(args, { cwd = cwd, timeout_ms = opts.timeout_ms }, function(res)
+    if not res.ok then
+      local kind = matches_error_patterns(res, NO_PR_PATTERNS) and "no_pr" or res.error_kind
+      on_done({
+        ok = false,
+        pr = nil,
+        error = res.error,
+        error_kind = kind,
+        not_found = res.not_found,
+      })
+      return
+    end
+    local trimmed = vim.trim(res.stdout or "")
+    if trimmed == "" then
+      on_done({
+        ok = false,
+        pr = nil,
+        error = "empty gh pr view output",
+        error_kind = "parse_error",
+        not_found = false,
+      })
+      return
+    end
+    local ok_json, decoded = pcall(vim.json.decode, trimmed)
+    if not ok_json or not util.is_json_object(decoded) then
+      on_done({
+        ok = false,
+        pr = nil,
+        error = "failed to decode gh pr view JSON",
+        error_kind = "parse_error",
+        not_found = false,
+      })
+      return
+    end
+    on_done({
+      ok = true,
+      pr = normalize_pr_record(decoded),
+      error = nil,
+      error_kind = nil,
+      not_found = false,
+    })
+  end)
+end
+
+---@class PideGhPrChecksAsyncResult
+---@field ok boolean
+---@field checks table|nil
+---@field error string|nil
+---@field error_kind string|nil
+---@field not_found boolean
+
+---@param cwd string
+---@param ref_or_url string|integer
+---@param opts? { repo?: string, timeout_ms?: integer }
+---@param on_done fun(res: PideGhPrChecksAsyncResult)
+---@return fun() cancel
+function M.pr_checks_async(cwd, ref_or_url, opts, on_done)
+  opts = opts or {}
+  local args = { "pr", "checks", tostring(ref_or_url) }
+  if util.non_empty(opts.repo) and not tostring(ref_or_url):match("^https?://") then
+    table.insert(args, "--repo")
+    table.insert(args, tostring(opts.repo))
+  end
+  table.insert(args, "--json")
+  table.insert(args, PR_CHECKS_FIELDS)
+
+  return M.run_async(args, { cwd = cwd, timeout_ms = opts.timeout_ms }, function(res)
+    local trimmed = vim.trim(res.stdout or "")
+    if not res.ok then
+      if matches_error_patterns(res, NO_CHECKS_PATTERNS) then
+        on_done({
+          ok = true,
+          checks = M.summarize_checks({}),
+          error = nil,
+          error_kind = nil,
+          not_found = false,
+        })
+        return
+      end
+      -- `gh pr checks` may exit 1 (failed checks) or 8 (pending checks) while still emitting JSON.
+      if (res.code == 1 or res.code == 8) and trimmed ~= "" then
+        local ok_json, decoded = pcall(vim.json.decode, trimmed)
+        if ok_json and type(decoded) == "table" and vim.islist(decoded) then
+          on_done({
+            ok = true,
+            checks = M.summarize_checks(decoded),
+            error = nil,
+            error_kind = nil,
+            not_found = false,
+          })
+          return
+        end
+      end
+      on_done({
+        ok = false,
+        checks = nil,
+        error = res.error,
+        error_kind = res.error_kind,
+        not_found = res.not_found,
+      })
+      return
+    end
+    if trimmed == "" then
+      on_done({
+        ok = true,
+        checks = M.summarize_checks({}),
+        error = nil,
+        error_kind = nil,
+        not_found = false,
+      })
+      return
+    end
+    local ok_json, decoded = pcall(vim.json.decode, trimmed)
+    if not ok_json or type(decoded) ~= "table" or not vim.islist(decoded) then
+      on_done({
+        ok = false,
+        checks = nil,
+        error = "failed to decode gh pr checks JSON",
+        error_kind = "parse_error",
+        not_found = false,
+      })
+      return
+    end
+    on_done({
+      ok = true,
+      checks = M.summarize_checks(decoded),
+      error = nil,
+      error_kind = nil,
+      not_found = false,
+    })
+  end)
 end
 
 ---@param cwd string
@@ -919,6 +1610,17 @@ function M.parse_repo_web_url(remote_url)
   end
 
   return nil
+end
+
+---@param remote_url string|nil
+---@return string|nil
+function M.parse_repo_slug(remote_url)
+  local web = M.parse_repo_web_url(remote_url)
+  if not web then
+    return nil
+  end
+  local _, path = web:match("^https?://([^/%s]+)/(.+)$")
+  return util.non_empty(path)
 end
 
 ---@param ref string

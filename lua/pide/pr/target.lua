@@ -86,7 +86,7 @@ end
 
 ---@param value any
 ---@return string|nil
-local function normalize_push_url(value)
+function M.normalize_remote_url(value)
   local s = clean_str(value)
   if not s then
     return nil
@@ -95,6 +95,27 @@ local function normalize_push_url(value)
     return util.normalize_path(s)
   end
   return s
+end
+
+---@param a any
+---@param b any
+---@return boolean
+function M.remote_url_eq(a, b)
+  if a == nil and b == nil then
+    return true
+  end
+  if type(a) ~= "string" or type(b) ~= "string" then
+    return false
+  end
+  if
+    not is_remote_url(a)
+    and not is_remote_url(b)
+    and util.is_abs_path(a)
+    and util.is_abs_path(b)
+  then
+    return util.path_eq(util.normalize_path(a), util.normalize_path(b))
+  end
+  return a == b
 end
 
 ---@param branch string|nil
@@ -134,7 +155,7 @@ function M.build_snapshot(fields)
     ws_id = clean_str(fields.ws_id),
     root = normalize_optional_path(fields.root),
     remote = clean_str(fields.remote),
-    push_url = normalize_push_url(fields.push_url),
+    push_url = M.normalize_remote_url(fields.push_url),
     target_repo = clean_str(fields.target_repo),
     branch = branch,
     target_ref = target_ref,
@@ -170,18 +191,7 @@ local function values_equal(field, a, b)
     return util.path_eq(util.normalize_path(a), util.normalize_path(b))
   end
   if field == "push_url" then
-    if type(a) ~= "string" or type(b) ~= "string" then
-      return false
-    end
-    if
-      not is_remote_url(a)
-      and not is_remote_url(b)
-      and util.is_abs_path(a)
-      and util.is_abs_path(b)
-    then
-      return util.path_eq(util.normalize_path(a), util.normalize_path(b))
-    end
-    return a == b
+    return M.remote_url_eq(a, b)
   end
   if field == "head_sha" or field == "base_sha" then
     if type(a) ~= "string" or type(b) ~= "string" then

@@ -155,6 +155,28 @@ end, {
   desc = "Preview, authorize, push, and create a PR for active Pide Workspace",
 })
 
+vim.api.nvim_create_user_command("PidePrWatch", function()
+  local ok, err = require("pide.pr").start_watch()
+  if not ok then
+    require("pide.util").notify("PidePrWatch failed: " .. tostring(err), vim.log.levels.WARN)
+    return
+  end
+  require("pide.util").notify("PR Watch started for active workspace", vim.log.levels.INFO)
+end, {
+  desc = "Start explicit PR and CI status Watch for active Pide Workspace",
+})
+
+vim.api.nvim_create_user_command("PidePrWatchStop", function()
+  local stopped = require("pide.pr").stop_watch()
+  if stopped then
+    require("pide.util").notify("PR Watch stopped for active workspace", vim.log.levels.INFO)
+  else
+    require("pide.util").notify("No active PR Watch for current workspace", vim.log.levels.INFO)
+  end
+end, {
+  desc = "Stop active PR and CI status Watch for active Pide Workspace",
+})
+
 vim.api.nvim_create_user_command("PideBackground", function()
   require("pide.ui").open_background_shelf()
 end, {
