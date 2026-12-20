@@ -407,6 +407,27 @@ function M.is_json_map(v)
   return type(v) == "table" and (not vim.islist(v) or next(v) == nil)
 end
 
+---@param list string[]|nil
+---@param values string[]|nil
+---@return string[]
+function M.append_unique(list, values)
+  local out = {}
+  local seen = {}
+  for _, v in ipairs(list or {}) do
+    if type(v) == "string" and v ~= "" and not seen[v] then
+      seen[v] = true
+      table.insert(out, v)
+    end
+  end
+  for _, v in ipairs(values or {}) do
+    if type(v) == "string" and v ~= "" and not seen[v] then
+      seen[v] = true
+      table.insert(out, v)
+    end
+  end
+  return out
+end
+
 ---@param msg string
 ---@param level integer
 function M.notify(msg, level)

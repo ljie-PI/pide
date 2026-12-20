@@ -1,6 +1,7 @@
---- Step baseline snapshots, 5-source exclusivity checks, and fail-closed step commits.
+--- Step baseline snapshots, 5-source exclusivity checks, and fail-closed temp-index commits.
 local background = require("pide.background")
 local config = require("pide.config")
+local step_git = require("pide.thread.step_commit_git")
 local subagents = require("pide.subagents")
 local thread_plan = require("pide.thread.plan")
 local thread_plan_steps = require("pide.thread.plan_steps")
@@ -9,8 +10,6 @@ local util = require("pide.util")
 local workspace = require("pide.workspace")
 
 local M = {}
-
-local uv = vim.uv
 
 local READ_ONLY_TOOLS = { read = true, grep = true, find = true, ls = true }
 local ATTRIBUTABLE_WRITE_TOOLS = { write = true, edit = true }
@@ -23,9 +22,9 @@ local ACTOR_KIND_TO_REASON = {
   thread = "active_thread",
   active_thread = "active_thread",
 }
-local MISSING_FILE_HASH = "<missing>"
 
 local baselines = {}
+local baseline_missing_marks = {}
 
 ---@alias PideExclusivityReason
 ---| "background_task"
@@ -33,6 +32,7 @@ local baselines = {}
 ---| "active_thread"
 ---| "user_edit"
 ---| "dirty_baseline"
+---| "baseline_missing"
 ---| "external_change"
 ---| "external_modification_after_tool"
 ---| "unknown_write_set"
@@ -54,36 +54,22 @@ local baselines = {}
 
 ---@class PideStepCommitResult
 ---@field committed boolean
+---@field persisted? boolean
+---@field persist_error? string
+---@field reused_existing? boolean
+---@field needs_manual_review? boolean
 ---@field reason? string
 ---@field message? string
 ---@field sha? string
 ---@field short_sha? string
 ---@field step_id? string
+---@field step_revision? integer
 ---@field subject? string
 ---@field files? string[]
 ---@field committed_at? integer
 ---@field unknown_paths? string[]
 ---@field blockers? PideExclusivityBlocker[]
 ---@field delta_paths? string[]
-
-local function path_key(rel)
-  local normalized = tostring(rel):gsub("\\", "/")
-  return util.is_windows() and normalized:lower() or normalized
-end
-
-local function is_pide_rel_path(rel)
-  local key = path_key(rel)
-  return key == ".pide" or vim.startswith(key, ".pide/")
-end
-
-local function sorted_items(tbl, use_values)
-  local out = {}
-  for k, v in pairs(tbl) do
-    table.insert(out, use_values and v or k)
-  end
-  table.sort(out)
-  return out
-end
 
 local function add_blocker(blockers, reason, detail, path, id)
   table.insert(blockers, { reason = reason, detail = detail, path = path, id = id })
@@ -93,146 +79,42 @@ local function add_path_blocker(blockers, reason, prefix, path)
   add_blocker(blockers, reason, prefix .. ": " .. path, path)
 end
 
-local function append_unique(list, values)
-  local out = list and vim.deepcopy(list) or {}
-  for _, v in ipairs(values or {}) do
-    if type(v) == "string" and v ~= "" and not vim.tbl_contains(out, v) then
-      table.insert(out, v)
-    end
+local function buffer_content_snapshot(buf)
+  local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+  local ff = vim.bo[buf].fileformat
+  local sep = ff == "dos" and "\r\n" or (ff == "mac" and "\r" or "\n")
+  local eol = vim.bo[buf].endofline == true
+  local is_empty_single_line = #lines == 1 and lines[1] == ""
+  local text = table.concat(lines, sep)
+  if eol and not (is_empty_single_line and not vim.bo[buf].endofline) then
+    text = text .. sep
   end
-  return out
+  return vim.fn.sha256(text), is_empty_single_line
 end
 
-local function commit_fail(reason, message, extra)
-  return vim.tbl_extend("force", extra or {}, {
-    committed = false,
-    reason = reason,
-    message = message,
-  })
-end
-
-local function run_git_raw(cwd, args)
-  local cmd = vim.list_extend({ "git", "-C", cwd }, args)
-  local res = vim.system(cmd, { text = false }):wait()
-  if res.code ~= 0 then
-    return nil, vim.trim(res.stderr or res.stdout or "git command failed")
-  end
-  return res.stdout or "", nil
-end
-
-local function read_head_sha(root)
-  local out = util.run_git(root, { "rev-parse", "--verify", "HEAD^{commit}" })
-  return util.non_empty(type(out) == "string" and vim.trim(out) or nil)
-end
-
-local function normalize_workspace_rel_path(root, raw_path)
-  local trimmed = type(raw_path) == "string" and vim.trim(raw_path) or ""
-  if trimmed == "" or trimmed:find("%z") then
-    return nil
-  end
-  local rel = workspace.relative_path(root, (trimmed:gsub("\\", "/")))
-  rel = rel and rel ~= "" and rel:gsub("\\", "/") or nil
-  return rel and not is_pide_rel_path(rel) and rel or nil
-end
-
-local function fingerprint_file(root, rel_path)
-  local abs_path = root .. "/" .. rel_path
-  local stat = uv.fs_lstat(abs_path)
-  if not stat then
-    return { exists = false }
-  end
-  local sha = nil
-  if stat.type == "link" then
-    sha = vim.fn.sha256("link:" .. (uv.fs_readlink(abs_path) or ""))
-  elseif stat.type == "file" then
-    local fh = io.open(abs_path, "rb")
-    if fh then
-      sha = vim.fn.sha256(fh:read("*a") or "")
-      fh:close()
-    end
-  else
-    sha = vim.fn.sha256(tostring(stat.type) .. ":" .. tostring(stat.size))
-  end
-  return {
-    exists = true,
-    type = stat.type,
-    size = stat.size,
-    mtime_sec = stat.mtime and stat.mtime.sec or nil,
-    mtime_nsec = stat.mtime and stat.mtime.nsec or nil,
-    mode = stat.mode,
-    sha256 = sha,
-  }
-end
-
-local function fingerprints_equal(a, b)
-  if a == nil or b == nil then
-    return a == b
-  end
-  if a.exists ~= b.exists then
+local function buffer_matches_disk(buf_snap, disk_state)
+  if not disk_state or not disk_state.exists or disk_state.type ~= "file" then
     return false
   end
-  return not a.exists
-    or (a.type == b.type and a.size == b.size and a.mode == b.mode and a.sha256 == b.sha256)
+  if buf_snap.content_hash == disk_state.sha256 then
+    return true
+  end
+  if
+    buf_snap.is_empty_single_line
+    and disk_state.size == 0
+    and disk_state.sha256 == step_git.EMPTY_FILE_HASH
+  then
+    return true
+  end
+  return false
 end
 
-local function file_content_hash(root, rel_path)
-  local fp = fingerprint_file(root, rel_path)
-  if not fp.exists then
-    return MISSING_FILE_HASH
-  end
-  return fp.sha256
-end
-
-local function snapshot_git_state(root)
-  local inside = util.run_git(root, { "rev-parse", "--is-inside-work-tree" })
-  if type(inside) ~= "string" or vim.trim(inside) ~= "true" then
-    return nil, "not_git_repo"
-  end
-  local out, err = run_git_raw(root, { "status", "--porcelain=v1", "-z", "-uall" })
-  if not out then
-    return nil, "git status failed: " .. tostring(err)
-  end
-
-  local entries, staged_set = {}, {}
-  local parts = vim.split(out, "\0", { plain = true })
-  local i = 1
-  while i <= #parts do
-    local token = parts[i]
-    if token ~= "" and #token >= 4 then
-      local x, y = token:sub(1, 1), token:sub(2, 2)
-      local path = token:sub(4):gsub("\\", "/")
-      local orig_path = nil
-      if x == "R" or x == "C" or y == "R" or y == "C" then
-        i = i + 1
-        orig_path = parts[i] and parts[i] ~= "" and parts[i]:gsub("\\", "/") or nil
-      end
-      if path ~= "" and not is_pide_rel_path(path) then
-        local key = path_key(path)
-        entries[key] = {
-          path = path,
-          x = x,
-          y = y,
-          orig_path = orig_path,
-          fingerprint = fingerprint_file(root, path),
-        }
-        if x ~= " " and x ~= "?" and x ~= "!" then
-          staged_set[key] = path
-        end
-      end
-    end
-    i = i + 1
-  end
-
-  return {
-    head_sha = read_head_sha(root),
-    entries = entries,
-    staged_paths = sorted_items(staged_set, true),
-  },
-    nil
-end
-
-local function snapshot_workspace_buffers(root)
+local function snapshot_workspace_buffers(root, git_snap)
   local by_buf, by_path = {}, {}
+  local file_mode_tracked = git_snap and git_snap.file_mode_tracked
+    or step_git.is_file_mode_tracked(root)
+  local head_entries = git_snap and git_snap.head_entries or nil
+  local index_entries = git_snap and git_snap.index_entries or nil
   for _, buf in ipairs(vim.api.nvim_list_bufs()) do
     if
       vim.api.nvim_buf_is_valid(buf)
@@ -241,14 +123,24 @@ local function snapshot_workspace_buffers(root)
       and vim.b[buf].pide_diff_side ~= "base"
     then
       local name = vim.api.nvim_buf_get_name(buf)
-      local rel = name ~= "" and normalize_workspace_rel_path(root, name) or nil
+      local rel = name ~= "" and step_git.normalize_workspace_rel_path(root, name) or nil
       if rel then
-        local key = path_key(rel)
+        local key = step_git.path_key(rel)
+        local content_hash, is_empty_single_line = buffer_content_snapshot(buf)
         local snap = {
           bufnr = buf,
           rel_path = rel,
           changedtick = vim.api.nvim_buf_get_changedtick(buf),
           modified = vim.bo[buf].modified == true,
+          content_hash = content_hash,
+          is_empty_single_line = is_empty_single_line,
+          disk_state = step_git.capture_path_state(
+            root,
+            rel,
+            file_mode_tracked,
+            head_entries,
+            index_entries
+          ),
         }
         by_buf[buf] = snap
         by_path[key] = by_path[key] or {}
@@ -268,13 +160,76 @@ local function snapshot_path_buffer_ticks(root, target_key)
   return ticks
 end
 
+local function record_attribution_violation(baseline, key, path, reason, detail)
+  baseline.attribution_violations = baseline.attribution_violations or {}
+  baseline.attribution_violations[key] = {
+    path = path,
+    reason = reason,
+    detail = detail,
+  }
+end
+
 local function record_attributed_snapshot(baseline, rel)
-  local key = path_key(rel)
+  local key = step_git.path_key(rel)
+  local cur_index = step_git.read_index_entries(baseline.ws_root)
+  local state = step_git.capture_path_state(
+    baseline.ws_root,
+    rel,
+    baseline.file_mode_tracked,
+    baseline.head_entries,
+    cur_index
+  )
+
   baseline.attributed_writes[key] = rel
-  baseline.attributed_hashes = baseline.attributed_hashes or {}
+  baseline.attributed_states = baseline.attributed_states or {}
   baseline.attributed_buffers = baseline.attributed_buffers or {}
-  baseline.attributed_hashes[key] = file_content_hash(baseline.ws_root, rel)
+  baseline.attributed_states[key] = state
   baseline.attributed_buffers[key] = snapshot_path_buffer_ticks(baseline.ws_root, key)
+
+  local base_head = baseline.head_entries and baseline.head_entries[key] or nil
+  if base_head and base_head.mode == "120000" then
+    record_attribution_violation(
+      baseline,
+      key,
+      rel,
+      "external_change",
+      "attributed write targeted symlink path"
+    )
+  elseif state.exists and state.type == "link" then
+    record_attribution_violation(
+      baseline,
+      key,
+      rel,
+      "external_modification_after_tool",
+      "attributed path is a symlink"
+    )
+  elseif state.exists and state.type ~= "file" then
+    record_attribution_violation(
+      baseline,
+      key,
+      rel,
+      "external_change",
+      "attributed path is not a regular file"
+    )
+  elseif baseline.file_mode_tracked and state.exists and state.type == "file" then
+    local expected_mode = (base_head and (base_head.mode == "100755" or base_head.mode == "100644"))
+        and base_head.mode
+      or "100644"
+    if state.git_mode ~= expected_mode then
+      record_attribution_violation(
+        baseline,
+        key,
+        rel,
+        "external_modification_after_tool",
+        string.format(
+          "attributed file mode changed (%s -> %s)",
+          expected_mode,
+          tostring(state.git_mode)
+        )
+      )
+    end
+  end
+
   return rel
 end
 
@@ -323,6 +278,58 @@ local function check_concurrent_actors(ws_id, thread_id, baseline, opts, blocker
       local detail = string.format("other active thread in workspace: %s (%s)", th.id, th.status)
       add_blocker(blockers, "active_thread", detail, nil, th.id)
     end
+  end
+end
+
+---@param thread_id string
+---@param step_id string
+---@param info? table
+---@return table
+function M.mark_baseline_missing(thread_id, step_id, info)
+  info = info or {}
+  local rec = {
+    step_id = step_id,
+    step_revision = type(info.step_revision) == "number" and info.step_revision or nil,
+    reason = "baseline_missing",
+    status = "needs_manual_review",
+    message = util.non_empty(info.message) or string.format(
+      "Step %q was in_progress across restart without in-memory baseline evidence; "
+        .. "manual verification required before committing. "
+        .. "Start a fresh revision to capture a new baseline.",
+      tostring(step_id)
+    ),
+    marked_at = info.marked_at or os.time(),
+  }
+  baseline_missing_marks[thread_id] = baseline_missing_marks[thread_id] or {}
+  baseline_missing_marks[thread_id][step_id] = rec
+  return vim.deepcopy(rec)
+end
+
+---@param thread_id string
+---@param step_id string
+---@return table|nil
+function M.get_baseline_missing(thread_id, step_id)
+  local bucket = baseline_missing_marks[thread_id]
+  return bucket and bucket[step_id] and vim.deepcopy(bucket[step_id]) or nil
+end
+
+---@param thread_id string
+---@return table<string, table>
+function M.list_baseline_missing(thread_id)
+  local bucket = baseline_missing_marks[thread_id]
+  return bucket and vim.deepcopy(bucket) or {}
+end
+
+---@param thread_id string
+---@param step_id string
+function M.clear_baseline_missing(thread_id, step_id)
+  local bucket = baseline_missing_marks[thread_id]
+  if not bucket then
+    return
+  end
+  bucket[step_id] = nil
+  if next(bucket) == nil then
+    baseline_missing_marks[thread_id] = nil
   end
 end
 
@@ -384,7 +391,7 @@ end
 ---@param ws_id string
 ---@param thread_id string
 ---@param step_id string
----@param opts? { run_id?: string, threads?: table[], now?: integer }
+---@param opts? { run_id?: string, step_revision?: integer, threads?: table[], now?: integer }
 ---@return table|nil, string|nil
 function M.begin_step_baseline(ws_id, thread_id, step_id, opts)
   opts = opts or {}
@@ -399,27 +406,35 @@ function M.begin_step_baseline(ws_id, thread_id, step_id, opts)
     return nil, "unknown workspace: " .. tostring(ws_id)
   end
 
-  local git_snap, git_err = snapshot_git_state(ws.root)
+  local git_snap, git_err = step_git.snapshot_git_state(ws.root)
   if not git_snap then
     return nil, git_err
   end
-  local bufs_by_id, bufs_by_path = snapshot_workspace_buffers(ws.root)
+  local bufs_by_id, bufs_by_path = snapshot_workspace_buffers(ws.root, git_snap)
 
   local baseline = {
     ws_id = ws.id,
     ws_root = ws.root,
     thread_id = thread_id,
     step_id = step_id,
+    step_revision = type(opts.step_revision) == "number" and opts.step_revision or nil,
     run_id = util.non_empty(opts.run_id),
     head_sha = git_snap.head_sha,
+    head_ref = git_snap.head_ref,
+    file_mode_tracked = git_snap.file_mode_tracked,
+    head_entries = git_snap.head_entries,
+    index_entries = git_snap.index_entries,
+    index_conflicts = git_snap.index_conflicts,
     entries = git_snap.entries,
     staged_paths = git_snap.staged_paths,
     buffers = bufs_by_id,
     buffers_by_path = bufs_by_path,
     attributed_writes = {},
-    attributed_hashes = {},
+    attributed_states = {},
     attributed_buffers = {},
+    attribution_violations = {},
     pending_tool_calls = {},
+    committed_entry = nil,
     concurrent_actor_seen = nil,
     unknown_write_set = false,
     unknown_write_reasons = {},
@@ -437,6 +452,7 @@ function M.begin_step_baseline(ws_id, thread_id, step_id, opts)
     )
   end
 
+  M.clear_baseline_missing(thread_id, step_id)
   baselines[thread_id] = baselines[thread_id] or {}
   baselines[thread_id][step_id] = baseline
   return vim.deepcopy(baseline), nil
@@ -451,7 +467,7 @@ function M.record_step_write(thread_id, step_id, rel_path)
   if not baseline then
     return nil, string.format("no active step baseline for thread %s step %s", thread_id, step_id)
   end
-  local normalized = normalize_workspace_rel_path(baseline.ws_root, rel_path)
+  local normalized = step_git.normalize_workspace_rel_path(baseline.ws_root, rel_path)
   if not normalized then
     return nil, "path must stay inside workspace: " .. tostring(rel_path)
   end
@@ -468,7 +484,7 @@ function M.record_step_unknown_write(thread_id, step_id, reason)
     return false, string.format("no active step baseline for thread %s step %s", thread_id, step_id)
   end
   baseline.unknown_write_set = true
-  baseline.unknown_write_reasons = append_unique(
+  baseline.unknown_write_reasons = util.append_unique(
     baseline.unknown_write_reasons,
     { util.non_empty(reason) or "unattributable write operation" }
   )
@@ -488,12 +504,12 @@ local function extract_tool_path(ev)
 end
 
 local function record_tool_path(baseline, name, raw_path)
-  local rel = normalize_workspace_rel_path(baseline.ws_root, raw_path)
+  local rel = step_git.normalize_workspace_rel_path(baseline.ws_root, raw_path)
   if rel then
     return record_attributed_snapshot(baseline, rel)
   end
   baseline.unknown_write_set = true
-  baseline.unknown_write_reasons = append_unique(baseline.unknown_write_reasons, {
+  baseline.unknown_write_reasons = util.append_unique(baseline.unknown_write_reasons, {
     string.format("tool %q targeted path outside workspace: %s", name, tostring(raw_path)),
   })
   return nil
@@ -503,7 +519,7 @@ local function observe_attributable_write(baseline, ev, name, raw_path, call_id)
   baseline.pending_tool_calls = baseline.pending_tool_calls or {}
   if ev.type == "tool_execution_start" then
     if call_id and raw_path then
-      local rel = normalize_workspace_rel_path(baseline.ws_root, raw_path)
+      local rel = step_git.normalize_workspace_rel_path(baseline.ws_root, raw_path)
       baseline.pending_tool_calls[call_id] = rel and { rel_path = rel }
         or { outside = true, raw_path = raw_path }
     end
@@ -524,7 +540,7 @@ local function observe_attributable_write(baseline, ev, name, raw_path, call_id)
       record_attributed_snapshot(baseline, cached.rel_path)
     elseif cached.outside then
       baseline.unknown_write_set = true
-      baseline.unknown_write_reasons = append_unique(baseline.unknown_write_reasons, {
+      baseline.unknown_write_reasons = util.append_unique(baseline.unknown_write_reasons, {
         string.format(
           "tool %q targeted path outside workspace: %s",
           name,
@@ -534,7 +550,7 @@ local function observe_attributable_write(baseline, ev, name, raw_path, call_id)
     end
   else
     baseline.unknown_write_set = true
-    baseline.unknown_write_reasons = append_unique(baseline.unknown_write_reasons, {
+    baseline.unknown_write_reasons = util.append_unique(baseline.unknown_write_reasons, {
       string.format("tool %q completed without an attributable path", name),
     })
   end
@@ -571,7 +587,7 @@ function M.observe_tool_event(ev)
     string.format("unattributable tool %q executed during step", name ~= "" and name or "unknown")
   for _, baseline in pairs(bucket) do
     baseline.unknown_write_set = true
-    baseline.unknown_write_reasons = append_unique(baseline.unknown_write_reasons, { detail })
+    baseline.unknown_write_reasons = util.append_unique(baseline.unknown_write_reasons, { detail })
   end
 end
 
@@ -620,37 +636,102 @@ local function append_seen_concurrent_actors(baseline, blockers)
   end
 end
 
-local function check_attributed_file_hashes(ws_root, baseline, blockers)
-  if not baseline or type(baseline.attributed_hashes) ~= "table" then
+local function check_attributed_states(ws_root, baseline, cur_snap, blockers)
+  if not baseline then
     return
   end
+  local violations = baseline.attribution_violations or {}
+  for _, key in ipairs(step_git.sorted_items(violations, false)) do
+    local v = violations[key]
+    if v then
+      add_path_blocker(blockers, v.reason, v.detail, v.path)
+    end
+  end
+
+  local states = baseline.attributed_states or {}
   local attributed = baseline.attributed_writes or {}
-  for _, key in ipairs(sorted_items(baseline.attributed_hashes, false)) do
+  for _, key in ipairs(step_git.sorted_items(states, false)) do
     local rel = attributed[key]
-    if rel then
-      local expected_hash = baseline.attributed_hashes[key]
-      local live_hash = file_content_hash(ws_root, rel)
-      if live_hash ~= expected_hash then
-        add_path_blocker(
-          blockers,
-          "external_modification_after_tool",
-          "attributed file modified after tool execution",
-          rel
-        )
+    local expected = states[key]
+    if rel and expected and not violations[key] then
+      local live = step_git.capture_path_state(
+        ws_root,
+        rel,
+        baseline.file_mode_tracked,
+        cur_snap and cur_snap.head_entries or nil,
+        cur_snap and cur_snap.index_entries or nil
+      )
+      local drift = step_git.describe_state_drift(expected, live, baseline.file_mode_tracked)
+      if drift then
+        add_path_blocker(blockers, "external_modification_after_tool", drift, rel)
       end
     end
   end
 end
 
-local function check_buffer_edits(ws_root, baseline, blockers)
-  local cur_bufs = snapshot_workspace_buffers(ws_root)
+local function check_index_drift(baseline, cur_snap, allowed_staged, blockers)
+  for _, conflict_path in ipairs(cur_snap.index_conflicts or {}) do
+    add_path_blocker(blockers, "external_change", "unresolved git index conflict", conflict_path)
+  end
+
+  if not baseline then
+    for _, staged_path in ipairs(cur_snap.staged_paths) do
+      if not allowed_staged[step_git.path_key(staged_path)] then
+        add_path_blocker(blockers, "external_change", "pre-staged index entry present", staged_path)
+      end
+    end
+    return
+  end
+
+  local seen_keys = {}
+  local all_keys = {}
+  for k in pairs(baseline.index_entries or {}) do
+    seen_keys[k] = true
+    table.insert(all_keys, k)
+  end
+  for k in pairs(cur_snap.index_entries or {}) do
+    if not seen_keys[k] then
+      seen_keys[k] = true
+      table.insert(all_keys, k)
+    end
+  end
+  table.sort(all_keys)
+
+  local reported = {}
+  for _, key in ipairs(all_keys) do
+    if not allowed_staged[key] then
+      local base_idx = baseline.index_entries and baseline.index_entries[key] or nil
+      local cur_idx = cur_snap.index_entries and cur_snap.index_entries[key] or nil
+      if not step_git.index_entries_equal(base_idx, cur_idx) then
+        local path = (cur_idx and cur_idx.path) or (base_idx and base_idx.path) or key
+        reported[key] = true
+        add_path_blocker(blockers, "external_change", "pre-staged index entry in git index", path)
+      end
+    end
+  end
+
+  for _, staged_path in ipairs(cur_snap.staged_paths) do
+    local key = step_git.path_key(staged_path)
+    if not allowed_staged[key] and not reported[key] and not baseline.entries[key] then
+      add_path_blocker(
+        blockers,
+        "external_change",
+        "pre-staged index entry in git index",
+        staged_path
+      )
+    end
+  end
+end
+
+local function check_buffer_edits(ws_root, baseline, cur_snap, blockers)
+  local cur_bufs = snapshot_workspace_buffers(ws_root, cur_snap)
   local attributed = baseline and baseline.attributed_writes or {}
   local attributed_bufs = baseline and baseline.attributed_buffers or {}
   local base_bufs = baseline and baseline.buffers or {}
   local base_by_path = baseline and baseline.buffers_by_path or {}
 
   for bufnr, cur in pairs(cur_bufs) do
-    local key = path_key(cur.rel_path)
+    local key = step_git.path_key(cur.rel_path)
     if cur.modified then
       add_path_blocker(blockers, "user_edit", "unsaved modified Neovim buffer", cur.rel_path)
     elseif baseline then
@@ -666,20 +747,37 @@ local function check_buffer_edits(ws_root, baseline, blockers)
         local post_ticks = attributed_bufs[key]
         local expected_tick = post_ticks and post_ticks[bufnr] or nil
         if expected_tick ~= nil and cur.changedtick ~= expected_tick then
+          -- Allow benign reloads or edit+undo on an attributed buffer when disk still matches
+          -- the recorded post-tool snapshot and buffer content matches disk identically.
+          local expected_state = baseline.attributed_states and baseline.attributed_states[key]
+            or nil
+          local disk_unchanged =
+            step_git.path_states_equal(cur.disk_state, expected_state, baseline.file_mode_tracked)
+          local matches_disk = buffer_matches_disk(cur, cur.disk_state)
+          if not (disk_unchanged and matches_disk) then
+            add_path_blocker(
+              blockers,
+              "external_modification_after_tool",
+              "Neovim buffer changedtick advanced after attributed tool write",
+              cur.rel_path
+            )
+          end
+        end
+      elseif base and cur.changedtick ~= base.changedtick then
+        -- Use changedtick as a re-verification trigger: allow benign reloads or edit+undo
+        -- on unrelated files only when buffer and disk snapshots still match baseline identically.
+        local content_unchanged = cur.content_hash == base.content_hash
+        local disk_unchanged =
+          step_git.path_states_equal(cur.disk_state, base.disk_state, baseline.file_mode_tracked)
+        local matches_disk = buffer_matches_disk(cur, cur.disk_state)
+        if not (content_unchanged and disk_unchanged and matches_disk) then
           add_path_blocker(
             blockers,
-            "external_modification_after_tool",
-            "Neovim buffer changedtick advanced after attributed tool write",
+            "user_edit",
+            "Neovim buffer content changed without attributed write",
             cur.rel_path
           )
         end
-      elseif base and cur.changedtick ~= base.changedtick then
-        add_path_blocker(
-          blockers,
-          "user_edit",
-          "Neovim buffer changedtick advanced without attributed write",
-          cur.rel_path
-        )
       end
     end
   end
@@ -699,12 +797,13 @@ function M.check_exclusivity(ws_id, thread_id, baseline, opts)
     return exclusivity_result(blockers, {}, {}, nil)
   end
 
+  local cur_snap, git_err = step_git.snapshot_git_state(ws.root)
+
   check_concurrent_actors(ws.id, thread_id, baseline, opts, blockers)
   append_seen_concurrent_actors(baseline, blockers)
-  check_attributed_file_hashes(ws.root, baseline, blockers)
-  check_buffer_edits(ws.root, baseline, blockers)
+  check_attributed_states(ws.root, baseline, cur_snap, blockers)
+  check_buffer_edits(ws.root, baseline, cur_snap, blockers)
 
-  local cur_snap, git_err = snapshot_git_state(ws.root)
   if not cur_snap then
     add_blocker(blockers, "external_change", "unable to inspect git state: " .. tostring(git_err))
     return exclusivity_result(blockers, {}, {}, nil)
@@ -713,16 +812,12 @@ function M.check_exclusivity(ws_id, thread_id, baseline, opts)
   local allowed_staged = {}
   for p, v in pairs(opts.allowed_staged or {}) do
     if v then
-      allowed_staged[path_key(p)] = true
+      allowed_staged[step_git.path_key(p)] = true
     end
   end
 
   if not baseline then
-    for _, staged_path in ipairs(cur_snap.staged_paths) do
-      if not allowed_staged[path_key(staged_path)] then
-        add_path_blocker(blockers, "external_change", "pre-staged index entry present", staged_path)
-      end
-    end
+    check_index_drift(nil, cur_snap, allowed_staged, blockers)
     return exclusivity_result(blockers, {}, {}, cur_snap)
   end
 
@@ -733,6 +828,17 @@ function M.check_exclusivity(ws_id, thread_id, baseline, opts)
       tostring(cur_snap.head_sha or "unborn")
     )
     add_blocker(blockers, "external_change", detail)
+  elseif cur_snap.head_ref ~= baseline.head_ref then
+    local detail = string.format(
+      "HEAD branch changed externally (%s -> %s)",
+      tostring(baseline.head_ref or "detached"),
+      tostring(cur_snap.head_ref or "detached")
+    )
+    add_blocker(blockers, "external_change", detail)
+  end
+
+  if cur_snap.file_mode_tracked ~= baseline.file_mode_tracked then
+    add_blocker(blockers, "external_change", "git core.fileMode changed during step")
   end
 
   if next(baseline.entries) ~= nil then
@@ -749,21 +855,11 @@ function M.check_exclusivity(ws_id, thread_id, baseline, opts)
     )
   end
 
-  for _, staged_path in ipairs(cur_snap.staged_paths) do
-    local key = path_key(staged_path)
-    if not allowed_staged[key] and not baseline.entries[key] then
-      add_path_blocker(
-        blockers,
-        "external_change",
-        "pre-staged index entry in git index",
-        staged_path
-      )
-    end
-  end
+  check_index_drift(baseline, cur_snap, allowed_staged, blockers)
 
   local attributed = baseline.attributed_writes or {}
   local unknown_set, delta_set = {}, {}
-  for _, key in ipairs(sorted_items(cur_snap.entries, false)) do
+  for _, key in ipairs(step_git.sorted_items(cur_snap.entries, false)) do
     local cur_entry = cur_snap.entries[key]
     if not baseline.entries[key] then
       delta_set[key] = cur_entry.path
@@ -776,14 +872,18 @@ function M.check_exclusivity(ws_id, thread_id, baseline, opts)
           cur_entry.path
         )
       end
-      if cur_entry.orig_path and not attributed[path_key(cur_entry.orig_path)] then
-        unknown_set[path_key(cur_entry.orig_path)] = cur_entry.orig_path
-        add_path_blocker(
-          blockers,
-          "unknown_write_set",
-          "unattributed rename source path",
-          cur_entry.orig_path
-        )
+      if cur_entry.orig_path then
+        local orig_key = step_git.path_key(cur_entry.orig_path)
+        delta_set[orig_key] = cur_entry.orig_path
+        if not attributed[orig_key] then
+          unknown_set[orig_key] = cur_entry.orig_path
+          add_path_blocker(
+            blockers,
+            "unknown_write_set",
+            "unattributed rename source path",
+            cur_entry.orig_path
+          )
+        end
       end
     end
   end
@@ -797,8 +897,8 @@ function M.check_exclusivity(ws_id, thread_id, baseline, opts)
 
   return exclusivity_result(
     blockers,
-    sorted_items(unknown_set, true),
-    sorted_items(delta_set, true),
+    step_git.sorted_items(unknown_set, true),
+    step_git.sorted_items(delta_set, true),
     cur_snap
   )
 end
@@ -823,20 +923,23 @@ function M.workspace_busy(ws_id, opts)
   return not check.exclusive, check.reason, check
 end
 
-local function unstage_paths(root, head_sha, paths)
-  if #paths == 0 then
-    return
+local function resolve_step_revision(th, step_id, opts)
+  if type(opts.step_revision) == "number" then
+    return opts.step_revision
   end
-  local args = head_sha and { "reset", "-q", "HEAD", "--" } or { "rm", "--cached", "-q", "--" }
-  vim.list_extend(args, paths)
-  util.run_git(root, args)
+  local plan_raw = opts.candidate_plan ~= nil and opts.candidate_plan or (th and th.plan)
+  local plan = plan_raw ~= nil and thread_plan.normalize(plan_raw) or nil
+  local item = plan and thread_plan.find_item(plan, step_id) or nil
+  local latest = item and item.steps and item.steps[#item.steps] or nil
+  return latest and latest.revision or 1
 end
 
 local function resolve_commit_message(th, step_id, opts)
   if util.non_empty(opts.message) then
     return vim.trim(opts.message)
   end
-  local plan = th and th.plan ~= nil and thread_plan.normalize(th.plan) or nil
+  local plan_raw = opts.candidate_plan ~= nil and opts.candidate_plan or (th and th.plan)
+  local plan = plan_raw ~= nil and thread_plan.normalize(plan_raw) or nil
   local item = plan and thread_plan.find_item(plan, step_id) or nil
   if item then
     local latest = item.steps and item.steps[#item.steps] or nil
@@ -850,12 +953,21 @@ local function resolve_commit_message(th, step_id, opts)
   return string.format("step(%s): commit changes", step_id)
 end
 
-local function record_commit_on_thread(th, step_id, entry, hooks)
+local function apply_commit_to_thread(th, step_id, entry)
   if type(th) ~= "table" then
     return
   end
   th.step_commits = th.step_commits or {}
-  table.insert(th.step_commits, vim.deepcopy(entry))
+  local already = false
+  for _, sc in ipairs(th.step_commits) do
+    if type(sc) == "table" and sc.sha == entry.sha and sc.step_id == step_id then
+      already = true
+      break
+    end
+  end
+  if not already then
+    table.insert(th.step_commits, vim.deepcopy(entry))
+  end
 
   local plan = th.plan ~= nil and thread_plan.normalize(th.plan) or nil
   local item = plan and thread_plan.find_item(plan, step_id) or nil
@@ -865,8 +977,8 @@ local function record_commit_on_thread(th, step_id, entry, hooks)
     local record = {
       commit_subject = (latest and util.non_empty(latest.commit_subject)) or entry.subject,
       refs = {
-        files = append_unique(existing_refs.files, entry.files),
-        commits = append_unique(existing_refs.commits, { entry.sha }),
+        files = util.append_unique(existing_refs.files, entry.files),
+        commits = util.append_unique(existing_refs.commits, { entry.sha }),
       },
     }
     if not latest then
@@ -880,43 +992,60 @@ local function record_commit_on_thread(th, step_id, entry, hooks)
       th.plan = stored
     end
   end
+end
 
-  if hooks and type(hooks.on_persist) == "function" then
-    hooks.on_persist(th.ws_id)
+local function persist_and_emit_commit(th, step_id, entry, hooks)
+  local prev_step_commits = type(th) == "table" and vim.deepcopy(th.step_commits) or nil
+  local prev_plan = type(th) == "table" and vim.deepcopy(th.plan) or nil
+
+  apply_commit_to_thread(th, step_id, entry)
+
+  if hooks and type(hooks.on_persist) == "function" and type(th) == "table" then
+    local ok_save, save_err = hooks.on_persist(th.ws_id)
+    if ok_save == false then
+      th.step_commits = prev_step_commits
+      th.plan = prev_plan
+      return false, tostring(save_err or "persist failed")
+    end
   end
-  if hooks and type(hooks.on_event) == "function" then
+
+  if hooks and type(hooks.on_event) == "function" and type(th) == "table" then
     hooks.on_event({
       type = "step_committed",
       thread_id = th.id,
       step_id = step_id,
+      step_revision = entry.step_revision,
       sha = entry.sha,
       short_sha = entry.short_sha,
       message = entry.message,
       files = vim.deepcopy(entry.files),
     })
   end
+  return true, nil
 end
 
-local function find_drifted_staged_path(ws_root, post_snapshot, delta_paths, pre_fingerprints)
-  local staged_rename_sources = {}
-  for _, entry in pairs(post_snapshot.entries) do
-    if entry.x == "R" and entry.y == " " and entry.orig_path then
-      staged_rename_sources[path_key(entry.orig_path)] = entry
-    end
+local function finalize_commit(ws_id, thread_id, step_id, baseline, entry, opts, reused_existing)
+  baseline.committed_entry = vim.deepcopy(entry)
+  local result_base = { committed = true }
+  if reused_existing then
+    result_base.reused_existing = true
   end
-  for _, path in ipairs(delta_paths) do
-    local key = path_key(path)
-    local cur_entry = post_snapshot.entries[key]
-    local cur_fp = cur_entry and cur_entry.fingerprint or fingerprint_file(ws_root, path)
-    local ok_entry = cur_entry ~= nil and cur_entry.y == " "
-    local ok_rename_orig = cur_entry == nil and staged_rename_sources[key] ~= nil
-    if
-      not (ok_entry or ok_rename_orig) or not fingerprints_equal(pre_fingerprints[key], cur_fp)
-    then
-      return path
-    end
+  if opts.defer_persist then
+    return vim.tbl_extend("force", result_base, entry)
   end
-  return nil
+
+  local ok_persist, persist_err = persist_and_emit_commit(opts.thread, step_id, entry, opts.hooks)
+  if not ok_persist then
+    result_base.persisted = false
+    result_base.persist_error = persist_err
+    return vim.tbl_extend("force", result_base, entry)
+  end
+
+  M.clear_baseline(thread_id, step_id)
+  M.clear_baseline_missing(thread_id, step_id)
+  workspace.refresh_status_async(ws_id)
+  result_base.persisted = true
+  return vim.tbl_extend("force", result_base, entry)
 end
 
 ---@param ws_id string
@@ -930,7 +1059,7 @@ function M.commit_step(ws_id, thread_id, step_id, opts)
   if
     opts.auto_commit == false or (type(cfg_plans) == "table" and cfg_plans.auto_commit == false)
   then
-    return commit_fail(
+    return step_git.commit_fail(
       "auto_commit_disabled",
       "Auto-commit is disabled (plans.auto_commit = false or disabled for this call)."
     )
@@ -938,23 +1067,46 @@ function M.commit_step(ws_id, thread_id, step_id, opts)
 
   local ws = workspace.get(ws_id)
   if not ws then
-    return commit_fail("unknown_workspace", "Unknown workspace: " .. tostring(ws_id))
+    return step_git.commit_fail("unknown_workspace", "Unknown workspace: " .. tostring(ws_id))
   end
   if workspace.is_read_only(ws) or thread_store.is_workspace_read_only(ws.id) then
-    return commit_fail("read_only", "Workspace is read-only; refusing step commit.")
+    return step_git.commit_fail("read_only", "Workspace is read-only; refusing step commit.")
   end
 
   local baseline = M.get_baseline(thread_id, step_id)
   if not baseline or baseline.ws_id ~= ws.id then
-    return commit_fail(
-      "missing_baseline",
-      string.format("No active step baseline recorded for thread %s step %s.", thread_id, step_id)
-    )
+    local missing = M.get_baseline_missing(thread_id, step_id)
+    local msg = missing and missing.message
+      or string.format(
+        "No active step baseline recorded for thread %s step %s.",
+        thread_id,
+        step_id
+      )
+    return step_git.commit_fail("baseline_missing", msg, {
+      needs_manual_review = true,
+      blockers = { { reason = "baseline_missing", detail = msg } },
+    })
+  end
+
+  local step_revision = resolve_step_revision(opts.thread, step_id, opts)
+  local commit_message = resolve_commit_message(opts.thread, step_id, opts)
+
+  local existing = step_git.inspect_existing_commit(
+    ws.root,
+    opts.thread,
+    step_id,
+    step_revision,
+    baseline,
+    commit_message
+  )
+  if existing then
+    existing.step_revision = existing.step_revision or step_revision
+    return finalize_commit(ws.id, thread_id, step_id, baseline, existing, opts, true)
   end
 
   local pre_check = M.check_exclusivity(ws.id, thread_id, baseline, opts)
   if not pre_check.exclusive then
-    return commit_fail(pre_check.reason, pre_check.message, {
+    return step_git.commit_fail(pre_check.reason, pre_check.message, {
       unknown_paths = pre_check.unknown_paths,
       blockers = pre_check.blockers,
       delta_paths = pre_check.delta_paths,
@@ -963,77 +1115,60 @@ function M.commit_step(ws_id, thread_id, step_id, opts)
 
   local delta_paths = pre_check.delta_paths
   if #delta_paths == 0 then
-    return commit_fail("no_changes", "No step changes to commit.", { delta_paths = {} })
+    return step_git.commit_fail("no_changes", "No step changes to commit.", { delta_paths = {} })
   end
 
-  local allowed_staged, pre_fingerprints = {}, {}
-  local add_args = { "add", "--" }
-  for _, path in ipairs(delta_paths) do
-    local key = path_key(path)
-    allowed_staged[key] = true
-    local snap_entry = pre_check.snapshot and pre_check.snapshot.entries[key]
-    pre_fingerprints[key] = snap_entry and snap_entry.fingerprint or fingerprint_file(ws.root, path)
-    table.insert(add_args, path)
-  end
-
-  local _, add_err = util.run_git(ws.root, add_args)
-  if add_err then
-    unstage_paths(ws.root, baseline.head_sha, delta_paths)
-    return commit_fail(
-      "git_stage_failed",
-      "Failed to stage attributed step paths: " .. tostring(add_err)
-    )
-  end
-
-  local post_check = M.check_exclusivity(
-    ws.id,
-    thread_id,
+  local sha, fail_res = step_git.build_and_commit_via_temp_index(
+    ws.root,
     baseline,
-    vim.tbl_extend("force", opts, { allowed_staged = allowed_staged })
-  )
-  local drifted_path = post_check.exclusive
-      and post_check.snapshot
-      and find_drifted_staged_path(ws.root, post_check.snapshot, delta_paths, pre_fingerprints)
-    or nil
-  if not post_check.exclusive or drifted_path then
-    unstage_paths(ws.root, baseline.head_sha, delta_paths)
-    local blockers = post_check.blockers or {}
-    local message = post_check.message
-    if drifted_path then
-      add_path_blocker(
-        blockers,
-        "external_change",
-        "file changed between staging and commit",
-        drifted_path
-      )
-      message = format_blockers_message(blockers, post_check.unknown_paths or {})
+    delta_paths,
+    commit_message,
+    function(verified_list)
+      -- Re-verify exclusivity and live paths right before creating the commit and advancing HEAD.
+      local post_check = M.check_exclusivity(ws.id, thread_id, baseline, opts)
+      if not post_check.exclusive then
+        return step_git.commit_fail(post_check.reason, post_check.message, {
+          unknown_paths = post_check.unknown_paths,
+          blockers = post_check.blockers,
+          delta_paths = delta_paths,
+        })
+      end
+      for _, v in ipairs(verified_list) do
+        local live_again = step_git.capture_path_state(
+          ws.root,
+          v.path,
+          baseline.file_mode_tracked,
+          post_check.snapshot and post_check.snapshot.head_entries or nil,
+          post_check.snapshot and post_check.snapshot.index_entries or nil
+        )
+        local drift = step_git.describe_state_drift(v.state, live_again, baseline.file_mode_tracked)
+        if drift then
+          local blockers = {
+            {
+              reason = "external_modification_after_tool",
+              detail = drift .. ": " .. v.path,
+              path = v.path,
+            },
+          }
+          return step_git.commit_fail(
+            "external_modification_after_tool",
+            format_blockers_message(blockers, {}),
+            { blockers = blockers, delta_paths = delta_paths }
+          )
+        end
+      end
+      return nil
     end
-    return commit_fail(post_check.reason or "external_change", message, {
-      unknown_paths = post_check.unknown_paths or {},
-      blockers = blockers,
-      delta_paths = delta_paths,
-    })
-  end
-
-  local commit_message = resolve_commit_message(opts.thread, step_id, opts)
-  local commit_subject = util.split_lines(commit_message)[1] or commit_message
-  local commit_args = { "commit", "--only", "-m", commit_message, "--" }
-  vim.list_extend(commit_args, delta_paths)
-
-  local _, commit_err = util.run_git(ws.root, commit_args)
-  if commit_err then
-    unstage_paths(ws.root, baseline.head_sha, delta_paths)
-    return commit_fail("git_commit_failed", "Git commit failed: " .. tostring(commit_err))
-  end
-
-  local sha = read_head_sha(ws.root)
+  )
   if not sha then
-    return commit_fail("git_commit_failed", "Unable to read HEAD SHA after commit.")
+    return fail_res
   end
 
+  local commit_subject = util.split_lines(commit_message)[1] or commit_message
   local now = opts.now ~= nil and opts.now or os.time()
   local entry = {
     step_id = step_id,
+    step_revision = step_revision,
     sha = sha,
     short_sha = sha:sub(1, 7),
     message = commit_message,
@@ -1041,16 +1176,12 @@ function M.commit_step(ws_id, thread_id, step_id, opts)
     files = vim.deepcopy(delta_paths),
     committed_at = now,
   }
-
-  record_commit_on_thread(opts.thread, step_id, entry, opts.hooks)
-  M.clear_baseline(thread_id, step_id)
-  workspace.refresh_status_async(ws.id)
-
-  return vim.tbl_extend("force", { committed = true }, entry)
+  return finalize_commit(ws.id, thread_id, step_id, baseline, entry, opts, false)
 end
 
 function M.reset()
   baselines = {}
+  baseline_missing_marks = {}
 end
 
 return M

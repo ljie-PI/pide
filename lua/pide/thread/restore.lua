@@ -2,6 +2,8 @@
 local system_delivery = require("pide.thread.system_delivery")
 local thread_adopt = require("pide.thread.adopt")
 local thread_fork = require("pide.thread.fork")
+local thread_plan = require("pide.thread.plan")
+local thread_step_commit = require("pide.thread.step_commit")
 local thread_store = require("pide.thread.store")
 local transcript = require("pide.thread.transcript")
 local util = require("pide.util")
@@ -43,6 +45,31 @@ local function load_offline_messages(ws, th, rt, raw, read_only)
   local session_path = local_session_file or th.session_file
   if not read_only and util.non_empty(session_path) then
     system_delivery.reconcile_delivered(th, session_path)
+  end
+end
+
+local function flag_missing_plan_baselines(th)
+  if type(th) ~= "table" or th.plan == nil then
+    return
+  end
+  local plan = thread_plan.normalize(th.plan)
+  if not plan then
+    return
+  end
+  -- Active step baselines exist only in memory; never guess a baseline from the restored worktree.
+  for _, list in ipairs({ plan.items or {}, plan.loose or {} }) do
+    for _, item in ipairs(list) do
+      if
+        type(item) == "table"
+        and item.status == "in_progress"
+        and not thread_step_commit.get_baseline(th.id, item.id)
+      then
+        local latest = type(item.steps) == "table" and item.steps[#item.steps] or nil
+        thread_step_commit.mark_baseline_missing(th.id, item.id, {
+          step_revision = latest and latest.revision or nil,
+        })
+      end
+    end
   end
 end
 
@@ -140,6 +167,7 @@ function M.restore_workspace(ws, hooks)
         end
       end
 
+      flag_missing_plan_baselines(th)
       table.insert(restored, th)
       ::continue::
     end

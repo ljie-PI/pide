@@ -468,6 +468,9 @@ function M.build_thread(ws, spec, opts)
     step_commits = type(spec.step_commits) == "table" and vim.deepcopy(spec.step_commits) or {},
     plan_pr_report = type(spec.plan_pr_report) == "table" and vim.deepcopy(spec.plan_pr_report)
       or nil,
+    plan_pr_report_history = type(spec.plan_pr_report_history) == "table" and vim.deepcopy(
+      spec.plan_pr_report_history
+    ) or {},
     backend_session_id = spec.backend_session_id,
     session_file = spec.session_file,
     leaf_entry_id = spec.leaf_entry_id,
@@ -532,6 +535,11 @@ function M.serialize(th)
     plan_doc_history = th.plan_doc_history,
     step_commits = th.step_commits,
     plan_pr_report = th.plan_pr_report,
+    plan_pr_report_history = (
+      type(th.plan_pr_report_history) == "table" and #th.plan_pr_report_history > 0
+    )
+        and th.plan_pr_report_history
+      or nil,
     backend_session_id = th.backend_session_id,
     session_file = th.session_file,
     leaf_entry_id = th.leaf_entry_id,

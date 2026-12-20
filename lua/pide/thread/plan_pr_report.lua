@@ -13,24 +13,6 @@ local function sorted_keys(tbl)
   return keys
 end
 
-local function append_unique(list, values)
-  local out = {}
-  local seen = {}
-  for _, v in ipairs(list or {}) do
-    if type(v) == "string" and v ~= "" and not seen[v] then
-      seen[v] = true
-      table.insert(out, v)
-    end
-  end
-  for _, v in ipairs(values or {}) do
-    if type(v) == "string" and v ~= "" and not seen[v] then
-      seen[v] = true
-      table.insert(out, v)
-    end
-  end
-  return out
-end
-
 local function collect_plan_items(plan)
   local all = {}
   for _, list in ipairs({ plan.items or {}, plan.loose or {} }) do
@@ -65,26 +47,30 @@ local function collect_commits_for_report(th, items)
   local by_sha = {}
   local by_step = {}
 
-  local function add_commit(step_id, sha, subject, files)
+  local function add_commit(step_id, step_revision, sha, subject, files)
     if not util.non_empty(sha) then
       return
     end
     local existing = by_sha[sha]
     if existing then
       if files and #files > 0 then
-        existing.files = append_unique(existing.files, files)
+        existing.files = util.append_unique(existing.files, files)
       end
       if not util.non_empty(existing.subject) and util.non_empty(subject) then
         existing.subject = subject
+      end
+      if existing.step_revision == nil and type(step_revision) == "number" then
+        existing.step_revision = step_revision
       end
       return
     end
     local rec = {
       step_id = step_id,
+      step_revision = type(step_revision) == "number" and step_revision or nil,
       sha = sha,
       short_sha = sha:sub(1, 7),
       subject = util.non_empty(subject),
-      files = append_unique({}, files),
+      files = util.append_unique({}, files),
     }
     by_sha[sha] = rec
     table.insert(commits, rec)
@@ -96,7 +82,7 @@ local function collect_commits_for_report(th, items)
 
   for _, sc in ipairs(th.step_commits or {}) do
     if type(sc) == "table" then
-      add_commit(sc.step_id, sc.sha, sc.subject or sc.message, sc.files)
+      add_commit(sc.step_id, sc.step_revision, sc.sha, sc.subject or sc.message, sc.files)
     end
   end
 
@@ -105,7 +91,7 @@ local function collect_commits_for_report(th, items)
       local step_commits = type(step.refs) == "table" and step.refs.commits or nil
       local step_files = type(step.refs) == "table" and step.refs.files or nil
       for _, sha in ipairs(step_commits or {}) do
-        add_commit(item.id, sha, step.commit_subject, step_files)
+        add_commit(item.id, step.revision, sha, step.commit_subject, step_files)
       end
     end
   end
@@ -239,18 +225,34 @@ function M.build(th, opts)
 
   local step_deltas = {}
   local test_records = {}
+  local step_revisions = {}
 
   for _, item in ipairs(items) do
     local item_files = {}
-    local item_commits = commits_by_step[item.id] or {}
-    for _, c in ipairs(item_commits) do
-      item_files = append_unique(item_files, c.files)
-    end
+    local all_item_commits = commits_by_step[item.id] or {}
     local latest = item.steps and item.steps[#item.steps] or nil
+    local latest_rev = latest and latest.revision or nil
+    if latest_rev ~= nil then
+      step_revisions[item.id] = latest_rev
+    end
+    local current_commits = {}
+    local historical_commits = {}
+    for _, c in ipairs(all_item_commits) do
+      if
+        latest_rev == nil
+        or c.step_revision == latest_rev
+        or (c.step_revision == nil and #(item.steps or {}) <= 1)
+      then
+        table.insert(current_commits, c)
+      else
+        table.insert(historical_commits, c)
+      end
+      item_files = util.append_unique(item_files, c.files)
+    end
     for _, step in ipairs(item.steps or {}) do
       if type(step.refs) == "table" then
-        item_files = append_unique(item_files, step.refs.files)
-        item_files = append_unique(item_files, step.refs.changes)
+        item_files = util.append_unique(item_files, step.refs.files)
+        item_files = util.append_unique(item_files, step.refs.changes)
       end
       local ver = step.verification
       if
@@ -279,11 +281,17 @@ function M.build(th, opts)
     end
     table.insert(step_deltas, {
       step_id = item.id,
+      step_revision = latest_rev,
       title = item.title,
       status = item.status,
+      review_status = (latest and type(latest.review) == "table") and latest.review.status or nil,
+      attribution = latest and type(latest.attribution) == "table" and vim.deepcopy(
+        latest.attribution
+      ) or nil,
       summary = latest and latest.summary or nil,
       completion = (latest and latest.completion) or item.completion,
-      commits = vim.deepcopy(item_commits),
+      commits = vim.deepcopy(current_commits),
+      historical_commits = vim.deepcopy(historical_commits),
       files = item_files,
     })
   end
@@ -323,6 +331,7 @@ function M.build(th, opts)
   return {
     thread_id = th.id,
     plan_revision = plan.revision,
+    step_revisions = step_revisions,
     goal = plan.goal,
     completed = completed,
     counts = counts,

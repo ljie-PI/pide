@@ -215,48 +215,6 @@ local function fail(code, message, extra)
   return res
 end
 
-local function next_item_id(plan, prefix)
-  local used = {}
-  for _, list in ipairs({ plan.items or {}, plan.loose or {} }) do
-    for _, item in ipairs(list) do
-      if type(item) == "table" and type(item.id) == "string" then
-        used[item.id] = true
-      end
-    end
-  end
-  local n = 1
-  while used[prefix .. tostring(n)] do
-    n = n + 1
-  end
-  return prefix .. tostring(n)
-end
-
-local function classify_plan_validation_error(err)
-  local msg = tostring(err or "invalid plan")
-  if msg:find("cannot depend on itself", 1, true) or msg:find("cycle detected", 1, true) then
-    return "invalid_blocked_by_cycle"
-  end
-  if msg:find("unknown blocked_by", 1, true) then
-    return "unknown_blocked_by"
-  end
-  if msg:find("in_progress", 1, true) then
-    return "multiple_in_progress"
-  end
-  if msg:find("delegated item", 1, true) then
-    return "invalid_delegated_item"
-  end
-  if msg:find("duplicate plan item id", 1, true) then
-    return "duplicate_item_id"
-  end
-  if msg:find("invalid status", 1, true) then
-    return "invalid_status"
-  end
-  if msg:find("historical step", 1, true) or msg:find("finalized step", 1, true) then
-    return "invalid_step_history"
-  end
-  return "invalid_plan"
-end
-
 local function validate_nullable_string(val, label)
   if val == nil or val == vim.NIL then
     return true, nil, nil
@@ -310,7 +268,7 @@ local function apply_add_item(candidate, op, loc)
     end
     id = raw.id
   else
-    id = next_item_id(candidate, op.loose and "l" or "p")
+    id = thread_plan.next_item_id(candidate, { loose = op.loose == true })
   end
 
   local ok_comp, completion, comp_err =
@@ -759,7 +717,7 @@ function M.prepare_apply(prev_raw, patch, opts)
     updated_at = opts.updated_at,
   })
   if not stored then
-    return fail(classify_plan_validation_error(val_err), tostring(val_err), {
+    return fail(thread_plan.classify_validation_error(val_err), tostring(val_err), {
       expected_revision = exp,
       current_revision = cur_rev,
     })

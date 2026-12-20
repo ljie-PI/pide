@@ -49,11 +49,21 @@ local FINALIZED_STEP_STATUSES = {
   failed = true,
 }
 
+local OPEN_REOPEN_STATUSES = {
+  pending = true,
+  in_progress = true,
+  delegated = true,
+}
+
 local DIRECT_NUDGE_STATUSES = {
   idle = true,
   unread = true,
   interrupted = true,
 }
+
+local function is_step_approved(step)
+  return type(step) == "table" and type(step.review) == "table" and step.review.status == "approved"
+end
 
 local function is_non_empty_string(v)
   return type(v) == "string" and vim.trim(v) ~= ""
@@ -66,6 +76,7 @@ end
 local VERIFICATION_FIELDS = { "command", "result", "ok" }
 local REFS_FIELDS = { "files", "specs", "changes", "commits" }
 local REVIEW_FIELDS = { "review_run_id", "status", "feedback" }
+local ATTRIBUTION_FIELDS = { "status", "reason", "message", "paths", "commit_sha" }
 
 local function merge_table_fields(base, patch, fields)
   if patch == nil then
@@ -160,6 +171,7 @@ local function apply_step_fields(base, record, item, revision, is_append, now)
     commit_subject = record.commit_subject ~= nil and record.commit_subject or prev.commit_subject,
     refs = merge_table_fields(prev.refs, record.refs, REFS_FIELDS),
     review = merge_table_fields(prev.review, record.review, REVIEW_FIELDS),
+    attribution = merge_table_fields(prev.attribution, record.attribution, ATTRIBUTION_FIELDS),
     started_at = started_at,
     ended_at = ended_at,
   }
@@ -212,8 +224,24 @@ function M.prepare_record(prev_raw, item_id, record, opts)
 
   local is_append = (#steps == 0) or (record.revision ~= nil and record.revision == latest_rev + 1)
 
-  if not is_append and latest and FINALIZED_STEP_STATUSES[latest.status] then
-    if record.status ~= nil and record.status ~= latest.status then
+  if not is_append and latest then
+    local reopening = opts.item_status ~= nil
+      and OPEN_REOPEN_STATUSES[opts.item_status]
+      and (item.status == "done" or (is_step_approved(latest) and opts.item_status ~= item.status))
+    if reopening then
+      return nil,
+        nil,
+        string.format(
+          "step revision %d is finalized (%s); reopen step to create a new revision",
+          latest.revision,
+          is_step_approved(latest) and "approved" or latest.status
+        )
+    end
+    if
+      FINALIZED_STEP_STATUSES[latest.status]
+      and record.status ~= nil
+      and record.status ~= latest.status
+    then
       return nil,
         nil,
         string.format(
@@ -253,7 +281,8 @@ function M.prepare_reopen(prev_raw, item_id, opts)
   end
 
   local steps = item.steps or {}
-  if #steps == 0 then
+  item.steps = steps
+  if #steps == 0 and opts.allow_initial ~= true then
     return nil, nil, string.format("item %q has no step record to reopen", item_id)
   end
 
@@ -266,20 +295,22 @@ function M.prepare_reopen(prev_raw, item_id, opts)
   local prev_step = steps[#steps]
   local completion = opts.completion
   if completion == nil then
-    completion = item.completion ~= nil and item.completion or prev_step.completion
+    completion = item.completion ~= nil and item.completion
+      or (prev_step and prev_step.completion or nil)
   end
 
   local new_step = {
-    revision = prev_step.revision + 1,
+    revision = prev_step and (prev_step.revision + 1) or 1,
     status = next_status,
-    owner = opts.owner ~= nil and opts.owner or prev_step.owner,
-    brief = opts.brief ~= nil and opts.brief or prev_step.brief,
+    owner = opts.owner ~= nil and opts.owner or (prev_step and prev_step.owner or nil),
+    brief = opts.brief ~= nil and opts.brief or (prev_step and prev_step.brief or nil),
     completion = completion,
     summary = opts.summary,
     verification = nil,
     commit_subject = nil,
     refs = opts.refs and vim.deepcopy(opts.refs) or nil,
     review = nil,
+    attribution = nil,
     started_at = opts.started_at ~= nil and opts.started_at
       or (next_status == "running" and now or nil),
     ended_at = nil,
