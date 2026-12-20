@@ -1,6 +1,5 @@
 --- Explicit Thread Fork (current and historical nodes) via offline JSONL session truncation.
 local transcript = require("pide.thread.transcript")
-local util = require("pide.util")
 local workspace = require("pide.workspace")
 
 local uv = vim.uv
@@ -63,21 +62,11 @@ local function format_timestamps()
   return os.date("!%Y-%m-%dT%H:%M:%SZ", now), os.date("!%Y-%m-%dT%H-%M-%SZ", now)
 end
 
-local function write_jsonl_atomic(path, lines)
-  local dir = vim.fn.fnamemodify(path, ":h")
-  if vim.fn.mkdir(dir, "p") ~= 1 and vim.fn.isdirectory(dir) ~= 1 then
-    return false, "failed to create sessions directory: " .. dir
-  end
-  local tmp_path = path .. ".tmp." .. util.unique_token()
-  local ok_write, write_res = pcall(vim.fn.writefile, lines, tmp_path)
-  if not ok_write or write_res ~= 0 then
-    pcall(uv.fs_unlink, tmp_path)
-    return false, "failed to write forked session file"
-  end
-  local ok_ren, ren_err = uv.fs_rename(tmp_path, path)
-  if not ok_ren then
-    pcall(uv.fs_unlink, tmp_path)
-    return false, "failed to finalize forked session file: " .. tostring(ren_err)
+local function write_jsonl_atomic(target_ws, rel_path, lines)
+  local content = table.concat(lines, "\n") .. "\n"
+  local ok_write, write_err = target_ws.store:write_text(rel_path, content, { sync = true })
+  if not ok_write then
+    return false, "failed to write forked session file: " .. tostring(write_err)
   end
   return true, nil
 end
@@ -284,7 +273,7 @@ end
 local function truncate_session_jsonl(
   source_session_file,
   target_entry_id,
-  ws_root,
+  target_ws,
   explicit_target
 )
   local parsed, read_err = read_session_jsonl(source_session_file)
@@ -299,6 +288,7 @@ local function truncate_session_jsonl(
     effective_target_id = resolve_non_label_leaf(parsed, target_entry_id)
   end
 
+  local ws_root = target_ws.root
   local iso_ts, file_ts = format_timestamps()
   local new_uuid = generate_uuid()
   local header = {
@@ -309,10 +299,11 @@ local function truncate_session_jsonl(
     cwd = ws_root,
     parentSession = source_session_file,
   }
-  local out_path = string.format("%s/.pide/sessions/%s_%s.jsonl", ws_root, file_ts, new_uuid)
+  local rel_path = string.format("sessions/%s_%s.jsonl", file_ts, new_uuid)
+  local out_path = string.format("%s/.pide/%s", ws_root, rel_path)
 
   if effective_target_id == nil and not explicit_target and #parsed.entries == 0 then
-    local ok_w, w_err = write_jsonl_atomic(out_path, { vim.json.encode(header) })
+    local ok_w, w_err = write_jsonl_atomic(target_ws, rel_path, { vim.json.encode(header) })
     if not ok_w then
       return nil, w_err
     end
@@ -391,7 +382,7 @@ local function truncate_session_jsonl(
     table.insert(lines, vim.json.encode(entry))
   end
 
-  local ok_w, w_err = write_jsonl_atomic(out_path, lines)
+  local ok_w, w_err = write_jsonl_atomic(target_ws, rel_path, lines)
   if not ok_w then
     return nil, w_err
   end
@@ -714,7 +705,7 @@ function M.execute(source, opts, hooks)
     local truncated, err = truncate_session_jsonl(
       source_session_file,
       target_entry_id,
-      target_ws.root,
+      target_ws,
       requested_entry_id ~= nil
     )
     if not truncated then

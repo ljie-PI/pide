@@ -9,15 +9,17 @@ local uv = vim.uv
 
 local SUBDIRS = { "artifacts", "plans", "sessions" }
 local EXCLUDE_ENTRY = ".pide/"
+local SWEEP_RULES = {
+  { subdir = nil, target_pattern = "^.+%.json$" },
+  { subdir = "artifacts", target_pattern = "^.+%.json$" },
+  { subdir = "plans", target_pattern = "^.+%.md$" },
+  { subdir = "sessions", target_pattern = "^.+%.jsonl$" },
+}
 
 local active_stores = {}
 local leave_autocmd_id = nil
 
-local function is_storage_tmp(name)
-  return vim.endswith(name, ".tmp") or name:find("%.tmp%.") ~= nil
-end
-
-local function sweep_tmp_files(dir)
+local function sweep_dir_tmp_files(dir, target_pattern)
   local handle = uv.fs_scandir(dir)
   if not handle then
     return
@@ -27,12 +29,28 @@ local function sweep_tmp_files(dir)
     if not name then
       break
     end
-    local full = dir .. "/" .. name
-    if kind == "directory" then
-      sweep_tmp_files(full)
-    elseif kind == "file" and is_storage_tmp(name) then
-      uv.fs_unlink(full)
+    if kind == nil or kind == "file" then
+      local target_name, pid = fs.parse_atomic_tmp_name(name)
+      if
+        target_name
+        and pid
+        and target_name:match(target_pattern)
+        and lock.is_pid_confirmed_dead(pid)
+      then
+        local full = dir .. "/" .. name
+        local lstat = uv.fs_lstat(full)
+        if lstat and lstat.type == "file" then
+          uv.fs_unlink(full)
+        end
+      end
     end
+  end
+end
+
+local function sweep_tmp_files(pide_dir)
+  for _, rule in ipairs(SWEEP_RULES) do
+    local dir = rule.subdir and (pide_dir .. "/" .. rule.subdir) or pide_dir
+    sweep_dir_tmp_files(dir, rule.target_pattern)
   end
 end
 
@@ -386,8 +404,13 @@ local function open_read_only(real_root, owner, reason, silent)
   })
 end
 
+---@class PideStorageOpenOpts
+---@field silent? boolean
+---@field on_before_reclaim? fun(info: table)
+---@field on_reclaim_acquired? fun(info: table)
+
 ---@param root string
----@param opts? { silent?: boolean }
+---@param opts? PideStorageOpenOpts
 ---@return table
 function M.open(root, opts)
   opts = opts or {}
@@ -398,7 +421,10 @@ function M.open(root, opts)
     return active_stores[pide_dir]
   end
 
-  local acquired = lock.acquire(pide_dir)
+  local acquired = lock.acquire(pide_dir, {
+    on_before_reclaim = opts.on_before_reclaim,
+    on_reclaim_acquired = opts.on_reclaim_acquired,
+  })
   if not acquired.handle then
     return open_read_only(real_root, acquired.owner, acquired.reason, opts.silent)
   end
