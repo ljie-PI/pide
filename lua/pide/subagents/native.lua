@@ -13,6 +13,7 @@ local workspace_select = require("pide.subagents.workspace_select")
 local M = {}
 
 local DEFAULT_TIMEOUT_MS = 5000
+local DEFAULT_PROMPT_ACK_MS = 150
 local DEFAULT_STOP_OPTS = { grace_ms = 50, term_ms = 100 }
 local EXCLUDED_SUBAGENT_TOOLS = {
   "subagent*",
@@ -339,25 +340,96 @@ local function schedule_client_stop(client)
   end)
 end
 
+local function sync_pending_ui_head(run, handle)
+  run.pending_ui_request = handle and handle.ui_queue and handle.ui_queue:head() or nil
+  return run.pending_ui_request
+end
+
+local function prune_pending_ui(run, handle)
+  local q = handle and handle.ui_queue or nil
+  if not q or q:count() == 0 then
+    run.pending_ui_request = nil
+    return 0
+  end
+  local removed = q:prune(function(entry)
+    return entry.client ~= handle.client or not handle.client or not handle.client:is_alive()
+  end)
+
+  local next_head = sync_pending_ui_head(run, handle)
+  if #removed > 0 then
+    run.updated_at = os.time()
+    local remaining = q:count()
+    for _, item in ipairs(removed) do
+      registry.emit_event({
+        type = "run_confirmation_resolved",
+        run_id = run.run_id,
+        request_id = item.entry.request_id,
+        request_key = item.entry.key,
+        client_id = item.entry.client_id,
+        method = item.entry.method,
+        reason = item.reason,
+        remaining = remaining,
+        next_request = next_head and vim.deepcopy(next_head) or nil,
+      })
+    end
+  end
+  return #removed
+end
+
+local function clear_pending_ui(run, handle, reason, opts)
+  opts = opts or {}
+  local q = handle and handle.ui_queue or nil
+  if not q or q:count() == 0 then
+    run.pending_ui_request = nil
+    return
+  end
+  local removed = q:clear(reason, {
+    cancel_remote = opts.cancel_remote,
+    active_client = handle.client,
+  })
+  run.pending_ui_request = nil
+
+  if opts.emit == false then
+    return
+  end
+  for _, item in ipairs(removed) do
+    registry.emit_event({
+      type = "run_confirmation_resolved",
+      run_id = run.run_id,
+      request_id = item.entry.request_id,
+      request_key = item.entry.key,
+      client_id = item.entry.client_id,
+      method = item.entry.method,
+      reason = item.reason,
+      terminal = opts.terminal == true or nil,
+      remaining = 0,
+      next_request = nil,
+    })
+  end
+end
+
 local function finalize_run(run, handle, status, reason, opts, before_emit)
   if handle.terminal then
     return
   end
   handle.terminal = true
   handles[run.run_id] = nil
+  if handle.tracker then
+    handle.tracker:mark_settled()
+  end
 
   if handle.budget_monitor then
     handle.budget_monitor:dispose()
     handle.budget_monitor = nil
   end
 
+  clear_pending_ui(run, handle, status, { cancel_remote = false, emit = true, terminal = true })
+
   if handle.unsub then
     local unsub = handle.unsub
     handle.unsub = nil
     pcall(unsub)
   end
-
-  run.pending_ui_request = nil
 
   local ok_tr = registry.transition(run, status, {
     reason = reason,
@@ -441,7 +513,20 @@ local function finalize_agent_end(run, handle)
   end
 end
 
+local function finalize_settled(run, handle)
+  if handle.stop_requested or handle.failed_error or handle.aborted then
+    finalize_agent_end(run, handle)
+  elseif handle.budget_monitor and handle.budget_monitor:on_agent_end() then
+    return
+  else
+    finalize_agent_end(run, handle)
+  end
+end
+
 local function handle_extension_ui_request(run, handle, ev)
+  local req_id = util.non_empty(ev.id)
+  local client_id = handle.client and handle.client.id or "unknown"
+  local req_key = req_id and agent.make_ui_request_key(client_id, "run", run.run_id, req_id) or nil
   local eval = autonomy.evaluate_request(ev)
   if eval.action == "notification" then
     registry.emit_event({
@@ -449,13 +534,16 @@ local function handle_extension_ui_request(run, handle, ev)
       run_id = run.run_id,
       method = ev.method,
       request = vim.deepcopy(ev),
+      request_id = req_id,
+      request_key = req_key,
+      client_id = client_id,
     })
     return
   end
 
   if eval.action == "auto_respond" then
-    if type(ev.id) == "string" and ev.id ~= "" and handle.client and handle.client:is_alive() then
-      pcall(handle.client.extension_ui_response, handle.client, ev.id, eval.reply)
+    if req_id and handle.client and handle.client:is_alive() then
+      pcall(handle.client.extension_ui_response, handle.client, req_id, eval.reply, ev.method)
     end
     local decision = autonomy.build_decision_record(ev, eval)
     run.autonomous_decisions = run.autonomous_decisions or {}
@@ -469,29 +557,49 @@ local function handle_extension_ui_request(run, handle, ev)
     return
   end
 
-  if eval.action == "confirm_required" then
-    run.pending_ui_request = vim.deepcopy(ev)
+  if eval.action == "confirm_required" and req_id then
+    prune_pending_ui(run, handle)
+    local req_copy = vim.deepcopy(ev)
+    req_copy.request_key = req_key
+    local _, added = handle.ui_queue:enqueue({
+      key = req_key,
+      request_id = req_id,
+      method = ev.method,
+      client = handle.client,
+      client_id = client_id,
+      request = req_copy,
+      timeout_ms = ev.timeout,
+    })
+    if not added then
+      return
+    end
+
+    sync_pending_ui_head(run, handle)
     run.updated_at = os.time()
     registry.emit_event({
       type = "run_needs_confirmation",
       run_id = run.run_id,
-      request = vim.deepcopy(ev),
+      request = vim.deepcopy(req_copy),
+      request_id = req_id,
+      request_key = req_key,
+      client_id = client_id,
       reason = eval.reason,
       risk_reason = eval.risk_reason,
+      pending_count = handle.ui_queue:count(),
     })
   end
 end
 
 local function attach_client_events(run, handle, exec_root)
-  handle.unsub = handle.client:subscribe({
+  local client = handle.client
+  handle.unsub = client:subscribe({
     on_event = function(ev)
-      if handle.terminal or type(ev) ~= "table" then
+      if handle.terminal or handle.client ~= client or type(ev) ~= "table" then
         return
       end
-      if ev.aborted == true then
-        handle.aborted = true
-      end
-      if ev.type == "message_start" then
+      if ev.type == "agent_start" then
+        handle.last_turn_error = false
+      elseif ev.type == "message_start" then
         if type(ev.message) == "table" then
           if ev.message.role == "assistant" then
             handle.stream_text = {}
@@ -518,48 +626,46 @@ local function attach_client_events(run, handle, exec_root)
       elseif ev.type == "message_end" then
         if type(ev.message) == "table" then
           if ev.message.role == "assistant" then
-            local text = extract_assistant_text(ev.message, handle.stream_text)
-            if text ~= "" then
-              handle.last_assistant_text = text
-              for _, cite in ipairs(workspace.extract_citations(text, exec_root)) do
-                add_evidence(handle, cite.label or cite.path)
-              end
-            end
             if ev.message.stopReason == "error" then
-              handle.failed_error = util.non_empty(ev.message.errorMessage) or "assistant error"
-            elseif ev.message.stopReason == "aborted" then
-              handle.aborted = true
+              handle.last_turn_error = true
+            else
+              handle.last_turn_error = false
+              local text = extract_assistant_text(ev.message, handle.stream_text)
+              if text ~= "" then
+                handle.last_assistant_text = text
+                for _, cite in ipairs(workspace.extract_citations(text, exec_root)) do
+                  add_evidence(handle, cite.label or cite.path)
+                end
+              end
             end
           elseif handle.budget_monitor then
             handle.budget_monitor:on_message(ev.message)
           end
         end
       elseif ev.type == "turn_end" then
-        if handle.budget_monitor then
+        if not handle.last_turn_error and handle.budget_monitor then
           handle.budget_monitor:on_turn_end()
         end
       elseif ev.type == "extension_ui_request" then
         handle_extension_ui_request(run, handle, ev)
-      elseif ev.type == "aborted" then
-        handle.aborted = true
-      elseif ev.type == "error" then
-        handle.failed_error = util.non_empty(ev.error) or util.non_empty(ev.message) or "pi error"
-        finalize_deferred(run, handle, "failed", handle.failed_error)
-      elseif ev.type == "agent_end" then
-        if handle.stop_requested or handle.failed_error or handle.aborted then
-          finalize_agent_end(run, handle)
-        elseif handle.budget_monitor and handle.budget_monitor:on_agent_end() then
-          return
-        else
-          finalize_agent_end(run, handle)
-        end
+        return
+      end
+
+      local obs = handle.tracker:observe(ev)
+      if obs.settled then
+        handle.aborted = obs.aborted == true
+        handle.failed_error = obs.error
+        finalize_settled(run, handle)
       end
     end,
     on_error = function(msg)
+      if handle.terminal or handle.client ~= client then
+        return
+      end
       handle.last_transport_error = tostring(msg)
     end,
     on_exit = function(res)
-      if handle.terminal then
+      if handle.terminal or handle.client ~= client then
         return
       end
       if handle.stop_requested then
@@ -571,6 +677,7 @@ local function attach_client_events(run, handle, exec_root)
         )
       else
         local reason = handle.failed_error
+          or (handle.tracker and handle.tracker.pending_error)
           or handle.last_transport_error
           or string.format("agent exited (code=%s)", tostring(res and res.code))
         finalize_run(run, handle, "failed", reason)
@@ -739,13 +846,23 @@ local function start_prepared(prepared, is_queued)
     or run.session_file
   run.updated_at = os.time()
 
-  local handle = {
+  local handle
+  handle = {
     run_id = run.run_id,
     client = client,
     unsub = nil,
     budget_monitor = nil,
+    tracker = agent.new_settlement_tracker({ active = true }),
+    ui_queue = agent.new_ui_request_queue({
+      on_timeout = function()
+        if not handle.terminal then
+          prune_pending_ui(run, handle)
+        end
+      end,
+    }),
     stream_text = {},
     last_assistant_text = nil,
+    last_turn_error = false,
     evidence = {},
     evidence_seen = {},
     stop_requested = false,
@@ -754,6 +871,8 @@ local function start_prepared(prepared, is_queued)
     aborted = false,
     failed_error = nil,
     last_transport_error = nil,
+    prompt_state = "submitted",
+    prompt_error = nil,
     rpc_in_flight = 0,
     terminal = false,
   }
@@ -809,10 +928,41 @@ local function start_prepared(prepared, is_queued)
   handle.budget_monitor:start()
   registry.emit_status(run)
 
-  local ok_prompt, rpc_err = call_client_sync(handle, "prompt", timeout_ms, prepared.prompt_text)
-  if not ok_prompt then
-    finalize_and_stop(run, handle, "failed", tostring(rpc_err))
-    return nil, rpc_err
+  local req_id, write_err = client:prompt(prepared.prompt_text, function(ok, data, rpc_err)
+    if handle.terminal or handle.client ~= client then
+      return
+    end
+    if not ok then
+      handle.prompt_state = "rejected"
+      handle.prompt_error = tostring(rpc_err or "prompt failed")
+      finalize_and_stop(run, handle, "failed", handle.prompt_error)
+      return
+    end
+    local disp = agent.prompt_disposition(data)
+    if disp == "handled" then
+      handle.prompt_state = "handled"
+      handle.tracker:mark_settled()
+      finalize_deferred(run, handle, "completed", nil)
+      return
+    end
+    handle.prompt_state = "accepted"
+    if disp == "started" or disp == "queued" then
+      handle.tracker:mark_expects_agent_settled()
+    end
+  end)
+  if not req_id then
+    finalize_and_stop(run, handle, "failed", tostring(write_err))
+    return nil, write_err
+  end
+
+  local ack_ms = math.min(timeout_ms, DEFAULT_PROMPT_ACK_MS)
+  if ack_ms > 0 and handle.prompt_state == "submitted" then
+    vim.wait(ack_ms, function()
+      return handle.prompt_state ~= "submitted" or handle.terminal or handle.ui_queue:count() > 0
+    end, 5)
+  end
+  if handle.prompt_state == "rejected" then
+    return nil, handle.prompt_error
   end
 
   return run, nil
@@ -976,28 +1126,69 @@ function M.steer(run_id, text)
 end
 
 ---@param run_id string|nil
+---@return table|nil
+function M.pending_ui_request(run_id)
+  local run = registry.get(run_id)
+  if not run then
+    return nil
+  end
+  local handle = handles[run.run_id]
+  if handle and not handle.terminal then
+    prune_pending_ui(run, handle)
+  end
+  return run.pending_ui_request
+end
+
+---@param run_id string|nil
 ---@param reply { value?: string, confirmed?: boolean, cancelled?: boolean }
+---@param request_key? string|table
 ---@return boolean, string|nil
-function M.respond_ui(run_id, reply)
+function M.respond_ui(run_id, reply, request_key)
   local run, handle, err = resolve_active_handle(run_id)
   if not handle then
     return false, err
   end
-  local req = run.pending_ui_request
-  if type(req) ~= "table" or type(req.id) ~= "string" or req.id == "" then
-    return false, "no pending ui request"
+  prune_pending_ui(run, handle)
+
+  local entry, find_err = handle.ui_queue:lookup(request_key, handle.client)
+  if not entry then
+    return false, find_err
   end
-  local ok, send_err = handle.client:extension_ui_response(req.id, reply)
+
+  if entry.client ~= handle.client or not handle.client or not handle.client:is_alive() then
+    prune_pending_ui(run, handle)
+    return false, "run process is not alive"
+  end
+
+  if handle.ui_queue:is_entry_expired(entry) then
+    prune_pending_ui(run, handle)
+    return false, "ui request expired: " .. entry.key
+  end
+
+  local valid, val_err = agent.validate_ui_reply(reply, entry.method)
+  if not valid then
+    return false, val_err
+  end
+
+  local ok, send_err = handle.client:extension_ui_response(entry.request_id, reply, entry.method)
   if not ok then
     return false, send_err
   end
-  run.pending_ui_request = nil
+
+  handle.ui_queue:mark_resolved(entry)
+  local next_head = sync_pending_ui_head(run, handle)
   run.updated_at = os.time()
   registry.emit_event({
     type = "run_confirmation_resolved",
     run_id = run.run_id,
-    request_id = req.id,
+    request_id = entry.request_id,
+    request_key = entry.key,
+    client_id = entry.client_id,
+    method = entry.method,
     reply = vim.deepcopy(reply),
+    reason = "responded",
+    remaining = handle.ui_queue:count(),
+    next_request = next_head and vim.deepcopy(next_head) or nil,
   })
   return true, nil
 end
@@ -1005,13 +1196,33 @@ end
 ---@param run_id string|nil
 ---@return boolean, string|nil
 function M.interrupt(run_id)
-  local _, handle, err = resolve_active_handle(run_id)
+  local run, handle, err = resolve_active_handle(run_id)
   if not handle then
     return false, err
   end
-  local ok, rpc_err = call_client_sync(handle, "abort", DEFAULT_TIMEOUT_MS)
-  if not ok then
-    return false, rpc_err
+  handle.rpc_in_flight = handle.rpc_in_flight + 1
+  local done = false
+  local out_ok, out_err = false, "rpc timeout"
+  handle.client:abort(function(ok, _, rpc_err)
+    out_ok = ok
+    out_err = rpc_err
+    done = true
+  end)
+  clear_pending_ui(run, handle, "interrupted", { cancel_remote = true })
+  vim.wait(DEFAULT_TIMEOUT_MS, function()
+    return done
+  end, 10)
+  handle.rpc_in_flight = handle.rpc_in_flight - 1
+  if
+    handle.rpc_in_flight == 0
+    and handle.terminal
+    and handle.client
+    and handle.client:is_alive()
+  then
+    schedule_client_stop(handle.client)
+  end
+  if not done or not out_ok then
+    return false, out_err or "rpc timeout"
   end
   return true, nil
 end
@@ -1059,6 +1270,9 @@ end
 
 function M.reset()
   for _, handle in pairs(handles) do
+    if handle.ui_queue then
+      handle.ui_queue:dispose()
+    end
     if handle.budget_monitor then
       handle.budget_monitor:dispose()
       handle.budget_monitor = nil

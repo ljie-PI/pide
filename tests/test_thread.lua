@@ -2829,6 +2829,495 @@ test(
   end
 )
 
+local RETRY_OK_RULE = {
+  contains = "retry-ok",
+  attempts = {
+    {
+      error = "529 overloaded",
+      will_retry = true,
+      after_events = {
+        {
+          type = "auto_retry_start",
+          attempt = 1,
+          maxAttempts = 2,
+          errorMessage = "529 overloaded",
+        },
+      },
+    },
+    {
+      reply = "recovered after retry",
+      mid_events = {
+        { type = "auto_retry_end", success = true, attempt = 1 },
+      },
+      will_retry = false,
+    },
+  },
+}
+
+local RETRY_FAIL_RULE = {
+  contains = "retry-fail",
+  attempts = {
+    {
+      error = "529 overloaded",
+      will_retry = true,
+      after_events = {
+        {
+          type = "auto_retry_start",
+          attempt = 1,
+          maxAttempts = 1,
+          errorMessage = "529 overloaded",
+        },
+      },
+    },
+    {
+      error = "still overloaded",
+      will_retry = false,
+      after_events = {
+        {
+          type = "auto_retry_end",
+          success = false,
+          attempt = 1,
+          finalError = "retries exhausted",
+        },
+      },
+    },
+  },
+}
+
+local COMPACT_CONTINUE_RULE = {
+  contains = "compact-continue",
+  attempts = {
+    {
+      error = "context overflow",
+      will_retry = false,
+      after_events = {
+        { type = "compaction_start", reason = "overflow" },
+        {
+          type = "compaction_end",
+          reason = "overflow",
+          result = { summary = "compacted" },
+          aborted = false,
+          willRetry = true,
+        },
+      },
+    },
+    {
+      reply = "continued after compaction",
+      will_retry = false,
+    },
+  },
+}
+
+test("thread settles once across auto-retry recovery and exhaustion", function()
+  helpers.with_workspace({
+    prefix = "th-settle-retry",
+    reply_rules = {
+      emit_agent_settled = true,
+      rules = { RETRY_OK_RULE, RETRY_FAIL_RULE },
+    },
+  }, function(ctx)
+    local thread = require("pide.thread")
+    local th = assert(thread.create({ ws_id = ctx.ws.id, title = "RetrySettle" }))
+
+    local settled_count = 0
+    local error_events = {}
+    local unsub = thread.on_event(function(ev)
+      if ev.thread_id ~= th.id then
+        return
+      end
+      if ev.type == "agent_settled" then
+        settled_count = settled_count + 1
+      elseif ev.type == "error" then
+        table.insert(error_events, ev.error)
+      end
+    end)
+
+    assert(thread.send(th.id, "retry-ok"))
+    helpers.wait_for(function()
+      return th.status == "idle" and settled_count == 1
+    end, 4000, "retry-ok should settle once as idle")
+    assert(#error_events == 0)
+    assert(th.messages[#th.messages].text == "recovered after retry")
+
+    settled_count = 0
+    error_events = {}
+    assert(thread.send(th.id, "retry-fail"))
+    helpers.wait_for(function()
+      return th.status == "failed" and settled_count == 1
+    end, 4000, "retry-fail should settle once as failed")
+    assert(#error_events == 1 and error_events[1] == "retries exhausted")
+    unsub()
+  end)
+end)
+
+test("thread settles once across overflow compaction recovery", function()
+  helpers.with_workspace({
+    prefix = "th-settle-compact",
+    reply_rules = {
+      emit_agent_settled = true,
+      rules = { COMPACT_CONTINUE_RULE },
+    },
+  }, function(ctx)
+    local thread = require("pide.thread")
+    local th = assert(thread.create({ ws_id = ctx.ws.id, title = "CompactSettle" }))
+
+    local settled_count = 0
+    local error_events = {}
+    local unsub = thread.on_event(function(ev)
+      if ev.thread_id ~= th.id then
+        return
+      end
+      if ev.type == "agent_settled" then
+        settled_count = settled_count + 1
+      elseif ev.type == "error" then
+        table.insert(error_events, ev.error)
+      end
+    end)
+
+    assert(thread.send(th.id, "compact-continue"))
+    helpers.wait_for(function()
+      return th.status == "idle" and settled_count == 1
+    end, 4000, "compact-continue should settle once as idle")
+    assert(#error_events == 0)
+    assert(th.messages[#th.messages].text == "continued after compaction")
+    unsub()
+  end)
+end)
+
+test("thread settles handled disposition, explicit stop, and process exit cleanly", function()
+  helpers.with_workspace({
+    prefix = "th-settle-terminal",
+    reply_rules = {
+      emit_agent_settled = true,
+      rules = {
+        { contains = "/handled-cmd", disposition = "handled" },
+      },
+    },
+  }, function(ctx)
+    local thread = require("pide.thread")
+    local agent = require("pide.transport_pi")
+    local th = assert(thread.create({ ws_id = ctx.ws.id, title = "TerminalSettle" }))
+
+    local settled_count = 0
+    local status_history = {}
+    local unsub = thread.on_event(function(ev)
+      if ev.thread_id ~= th.id then
+        return
+      end
+      if ev.type == "agent_settled" then
+        settled_count = settled_count + 1
+      elseif ev.type == "status_changed" then
+        table.insert(status_history, ev.status)
+      end
+    end)
+
+    local msgs_before = #th.messages
+    local h_res = assert(thread.send(th.id, "/handled-cmd"))
+    assert(h_res.disposition == "handled" and h_res.accepted == true)
+    assert(th.status == "idle" and #th.messages == msgs_before and settled_count == 0)
+
+    assert(thread.send(th.id, "HOLD:stop-settle"))
+    assert(thread.stop(th.id))
+    assert(th.status == "idle")
+
+    status_history = {}
+    assert(thread.send(th.id, "HOLD:exit-settle"))
+    agent.stop_all({ grace_ms = 20, term_ms = 50 })
+    helpers.wait_for(function()
+      return th.status == "interrupted" or th.status == "failed"
+    end, 3000, "exit should transition running thread out once")
+    local terminal_transitions = 0
+    for _, st in ipairs(status_history) do
+      if st == "interrupted" or st == "failed" then
+        terminal_transitions = terminal_transitions + 1
+      end
+    end
+    assert(terminal_transitions == 1)
+    unsub()
+  end)
+end)
+
+test(
+  "run_ephemeral preserves output across retry and compaction and surfaces finalError",
+  function()
+    helpers.with_workspace({
+      prefix = "th-ephemeral-settle",
+      reply_rules = {
+        emit_agent_settled = true,
+        rules = { RETRY_OK_RULE, RETRY_FAIL_RULE, COMPACT_CONTINUE_RULE },
+      },
+    }, function(ctx)
+      local thread = require("pide.thread")
+
+      local eph_retry = thread.run_ephemeral({
+        prompt = "retry-ok",
+        cwd = ctx.repo,
+        command = ctx.cmd,
+        timeout_ms = 4000,
+      })
+      assert(eph_retry.ok == true and eph_retry.text == "recovered after retry")
+
+      local eph_compact = thread.run_ephemeral({
+        prompt = "compact-continue",
+        cwd = ctx.repo,
+        command = ctx.cmd,
+        timeout_ms = 4000,
+      })
+      assert(eph_compact.ok == true and eph_compact.text == "continued after compaction")
+
+      local eph_fail = thread.run_ephemeral({
+        prompt = "retry-fail",
+        cwd = ctx.repo,
+        command = ctx.cmd,
+        timeout_ms = 4000,
+      })
+      assert(eph_fail.ok == false and eph_fail.error == "retries exhausted")
+    end)
+  end
+)
+
+test("thread disposition=queued settles via agent_settled and returns queued status", function()
+  helpers.with_workspace({
+    prefix = "th-queued-disp",
+    reply_rules = {
+      emit_agent_settled = true,
+      rules = {
+        {
+          contains = "queued-settle",
+          disposition = "queued",
+          run_turn = true,
+          attempts = RETRY_OK_RULE.attempts,
+        },
+      },
+    },
+  }, function(ctx)
+    local thread = require("pide.thread")
+    local th = assert(thread.create({ ws_id = ctx.ws.id, title = "QueuedDisp" }))
+
+    local settled_count = 0
+    local unsub = thread.on_event(function(ev)
+      if ev.thread_id == th.id and ev.type == "agent_settled" then
+        settled_count = settled_count + 1
+      end
+    end)
+
+    local res = assert(thread.send(th.id, "queued-settle"))
+    assert(res.accepted == true and res.disposition == "queued")
+    assert(res.queued == true and res.immediate == false and res.status == "queued")
+
+    helpers.wait_for(function()
+      return th.status == "idle" and settled_count == 1
+    end, 4000, "queued disposition should defer until agent_settled and settle once")
+    assert(th.messages[#th.messages].text == "recovered after retry")
+    unsub()
+  end)
+end)
+
+test("idle thread UI request resumes to idle after prior prompt completion", function()
+  helpers.with_workspace({
+    prefix = "th-idle-ui-resume",
+    reply_rules = {
+      emit_agent_settled = true,
+      rules = {
+        {
+          contains = "idle-ui-after",
+          reply = "first turn done",
+          after_settled_events = {
+            {
+              delay_ms = 120,
+              type = "extension_ui_request",
+              id = "idle-req-1",
+              method = "confirm",
+              title = "Confirm idle action?",
+            },
+          },
+        },
+      },
+    },
+  }, function(ctx)
+    local thread = require("pide.thread")
+    local th = assert(thread.create({ ws_id = ctx.ws.id, title = "IdleUiResume" }))
+
+    local saw_idle = false
+    local unsub = thread.on_event(function(ev)
+      if ev.thread_id == th.id and ev.type == "status_changed" and ev.status == "idle" then
+        saw_idle = true
+      end
+    end)
+
+    assert(thread.send(th.id, "idle-ui-after"))
+    helpers.wait_for(function()
+      local head = thread.pending_ui_request(th.id)
+      return saw_idle
+        and #th.messages >= 2
+        and th.status == "needs_input"
+        and head ~= nil
+        and head.id == "idle-req-1"
+    end, 3000, "first turn should settle to idle then receive idle UI request")
+
+    local req = assert(thread.pending_ui_request(th.id))
+    assert(thread.respond_ui(th.id, { confirmed = true }, req.request_key))
+    assert(th.status == "idle", "answering idle UI request must return to idle, not running")
+    assert(thread.pending_ui_request(th.id) == nil)
+    unsub()
+  end)
+end)
+
+test("concurrent UI requests survive >5s prompt wait with request_key routing", function()
+  helpers.with_workspace({
+    prefix = "th-concurrent-ui-wait",
+    trace_log = true,
+    reply_rules = {
+      emit_agent_settled = true,
+      rules = {
+        {
+          contains = "dual-long-wait",
+          disposition = "started",
+          prompt_dialogs = {
+            { id = "ui-a", method = "confirm", title = "Allow step A?" },
+            {
+              id = "ui-b",
+              method = "select",
+              title = "Pick mode B",
+              options = { "allow", "deny" },
+            },
+          },
+        },
+      },
+    },
+  }, function(ctx)
+    local thread = require("pide.thread")
+    local th = assert(thread.create({ ws_id = ctx.ws.id, title = "ConcurrentUIWait" }))
+
+    local needs_events = {}
+    local unsub = thread.on_event(function(ev)
+      if ev.thread_id == th.id and ev.type == "needs_input" then
+        table.insert(needs_events, ev)
+      end
+    end)
+
+    local send_res = assert(thread.send(th.id, "dual-long-wait"))
+    assert(send_res.submitted == true and send_res.accepted == false)
+    helpers.wait_for(function()
+      return #needs_events == 2 and th.status == "needs_input"
+    end, 3000, "expected both concurrent UI requests A and B")
+
+    local req_a = thread.pending_ui_request(th.id)
+    assert(req_a ~= nil and req_a.id == "ui-a" and th.pending_ui_request == req_a)
+    assert(type(req_a.request_key) == "string" and req_a.request_key == needs_events[1].request_key)
+    local key_b = needs_events[2].request_key
+    assert(type(key_b) == "string" and key_b ~= req_a.request_key)
+
+    local ok_amb, err_amb = thread.respond_ui(th.id, { confirmed = true })
+    assert(ok_amb == false and err_amb:find("multiple", 1, true))
+
+    local ok_bad_m, err_bad_m =
+      thread.extension_ui_response(th.id, { value = "nope" }, req_a.request_key)
+    assert(ok_bad_m == false and err_bad_m:find("confirm", 1, true))
+
+    vim.wait(5100, function()
+      return th.status ~= "needs_input"
+    end, 50)
+    assert(th.status == "needs_input", "thread must stay in needs_input after >5s wait")
+    assert(thread.pending_ui_request(th.id).id == "ui-a")
+
+    assert(thread.extension_ui_response(th.id, { confirmed = true }, req_a.request_key))
+    assert(th.status == "needs_input")
+    local next_req = thread.pending_ui_request(th.id)
+    assert(next_req ~= nil and next_req.id == "ui-b" and next_req.request_key == key_b)
+
+    assert(thread.respond_ui(th.id, { value = "allow" }, key_b))
+    helpers.wait_for(function()
+      return th.status == "idle" and #th.messages >= 2
+    end, 4000, "dual-long-wait should complete after answering A and B")
+    assert(
+      th.messages[#th.messages].text == "concurrent:ui-a=ui:confirmed:true,ui-b=ui:value:allow"
+    )
+    assert(thread.pending_ui_request(th.id) == nil)
+
+    local trace = helpers.read_jsonl(ctx.trace_log)
+    local ui_frames = {}
+    for _, rec in ipairs(trace) do
+      if rec.kind == "command" and rec.type == "extension_ui_response" then
+        table.insert(ui_frames, rec)
+      end
+    end
+    assert(#ui_frames == 2, "expected exactly 2 extension_ui_response frames, got " .. #ui_frames)
+    assert(ui_frames[1].id == "ui-a" and ui_frames[1].confirmed == true)
+    assert(ui_frames[2].id == "ui-b" and ui_frames[2].value == "allow")
+    unsub()
+  end)
+end)
+
+test("expired concurrent UI request rejects late replies without affecting peers", function()
+  helpers.with_workspace({
+    prefix = "th-concurrent-ui-expiry",
+    trace_log = true,
+    reply_rules = {
+      emit_agent_settled = true,
+      rules = {
+        {
+          contains = "dual-expiry",
+          concurrent_ui_requests = {
+            { id = "ui-exp-a", method = "confirm", title = "Expiring A?", timeout = 250 },
+            { id = "ui-keep-b", method = "confirm", title = "Keep B?" },
+          },
+        },
+      },
+    },
+  }, function(ctx)
+    local thread = require("pide.thread")
+    local th = assert(thread.create({ ws_id = ctx.ws.id, title = "ConcurrentUIExpiry" }))
+
+    local needs_events = {}
+    local unsub = thread.on_event(function(ev)
+      if ev.thread_id == th.id and ev.type == "needs_input" then
+        table.insert(needs_events, ev)
+      end
+    end)
+
+    assert(thread.send(th.id, "dual-expiry"))
+    helpers.wait_for(function()
+      return #needs_events == 2 and th.status == "needs_input"
+    end, 3000, "expected expiring A and pending B")
+
+    local exp_key_a = needs_events[1].request_key
+    local keep_key_b = needs_events[2].request_key
+    assert(thread.pending_ui_request(th.id).id == "ui-exp-a")
+
+    helpers.wait_for(function()
+      local head = thread.pending_ui_request(th.id)
+      return head ~= nil and head.id == "ui-keep-b"
+    end, 2000, "expired A should advance pending_ui_request to B")
+
+    local ok_late1, err_late1 =
+      thread.extension_ui_response(th.id, { confirmed = false }, exp_key_a)
+    assert(ok_late1 == false and err_late1:find("expired", 1, true))
+    local ok_late2, err_late2 = thread.respond_ui(th.id, { confirmed = false }, "ui-exp-a")
+    assert(ok_late2 == false and err_late2:find("expired", 1, true))
+    assert(th.status == "needs_input" and thread.pending_ui_request(th.id).id == "ui-keep-b")
+
+    assert(thread.respond_ui(th.id, { confirmed = true }, keep_key_b))
+    helpers.wait_for(function()
+      return th.status == "idle" and #th.messages >= 2
+    end, 4000, "dual-expiry should finish with B answered and A expired")
+    assert(
+      th.messages[#th.messages].text == "concurrent:ui-exp-a=expired,ui-keep-b=ui:confirmed:true"
+    )
+
+    local trace = helpers.read_jsonl(ctx.trace_log)
+    local ui_frames = {}
+    for _, rec in ipairs(trace) do
+      if rec.kind == "command" and rec.type == "extension_ui_response" then
+        table.insert(ui_frames, rec)
+      end
+    end
+    assert(#ui_frames == 1, "expected exactly 1 extension_ui_response frame, got " .. #ui_frames)
+    assert(ui_frames[1].id == "ui-keep-b" and ui_frames[1].confirmed == true)
+    unsub()
+  end)
+end)
+
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)
   if not ok then

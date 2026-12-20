@@ -1160,21 +1160,32 @@ local function execute_handoff(source_thread, source_ws, opts, cb)
   end
 
   local started = false
+  local start_pending = false
+  local start_status = nil
   local send_res = nil
   if should_start then
     local start_prompt = task_text
       or util.non_empty(opts.reason)
       or util.non_empty(opts.goal)
       or ("Execute handoff task from " .. (source_thread.title or source_thread.id))
-    local s_res, s_err = thread.send(exec_thread.id, start_prompt)
+    local s_res, s_err = thread.send(exec_thread.id, start_prompt, {
+      ack_timeout_ms = opts.ack_timeout_ms,
+    })
     if not s_res then
       return finish(cb, nil, s_err)
     end
-    started = true
     send_res = s_res
+    if s_res.accepted == true then
+      started = true
+      start_status = s_res.status or "accepted"
+    else
+      started = false
+      start_pending = true
+      start_status = s_res.status or "submitted"
+    end
   end
 
-  return finish(cb, {
+  local result = {
     worktree = {
       path = managed_ws.root,
       branch = managed_ws.branch,
@@ -1186,8 +1197,39 @@ local function execute_handoff(source_thread, source_ws, opts, cb)
     handoff_text = handoff_text,
     handoff_path = managed_ws.root .. "/.pide/" .. M.HANDOFF_ARTIFACT_PATH,
     started = started,
+    start_pending = start_pending,
+    start_status = start_status,
+    start_error = nil,
     send_result = send_res,
-  }, nil)
+  }
+
+  if start_pending and send_res and send_res.delivery_id then
+    thread.watch_delivery(exec_thread.id, send_res.delivery_id, {
+      queued = send_res.queued == true,
+      on_accepted = function(ev)
+        result.started = true
+        result.start_pending = false
+        result.start_status = ev.disposition == "handled" and "handled" or "accepted"
+      end,
+      on_rejected = function(ev)
+        result.started = false
+        result.start_pending = false
+        result.start_status = "rejected"
+        result.start_error = ev.error or "prompt rejected"
+        if opts.silent ~= true then
+          util.notify(
+            "Worktree handoff prompt rejected: " .. tostring(result.start_error),
+            vim.log.levels.WARN
+          )
+        end
+      end,
+      on_settled = function()
+        result.start_pending = false
+      end,
+    })
+  end
+
+  return finish(cb, result, nil)
 end
 
 ---@param opts? table

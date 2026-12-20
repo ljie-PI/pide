@@ -144,6 +144,10 @@ local function build_entry_lineage(opts, parent_thread)
 end
 
 local function build_controller(run_id)
+  local function handle_respond_ui(reply, opts)
+    local req_key = type(opts) == "table" and opts.request_key or opts
+    return subagents.respond_ui(run_id, reply, req_key)
+  end
   return {
     steer = function(payload)
       local text = type(payload) == "table" and payload.text or payload
@@ -158,9 +162,8 @@ local function build_controller(run_id)
     stop = function()
       return subagents.stop(run_id)
     end,
-    respond_ui = function(reply)
-      return subagents.respond_ui(run_id, reply)
-    end,
+    respond_ui = handle_respond_ui,
+    extension_ui_response = handle_respond_ui,
   }
 end
 
@@ -297,7 +300,8 @@ function M.adopt_run(run_id, opts, hooks)
     or string.format("Subagent (%s)", util.non_empty(run.role) or "worker")
   local initial_status = M.map_run_status(run.status) or "idle"
   local is_active = ACTIVE_RUN_STATUSES[run.status] == true
-  local has_pending_ui = is_active and type(run.pending_ui_request) == "table"
+  local initial_pending_ui = is_active and subagents.pending_ui_request(run_id) or nil
+  local has_pending_ui = type(initial_pending_ui) == "table"
   if has_pending_ui then
     initial_status = "needs_input"
   end
@@ -333,23 +337,50 @@ function M.adopt_run(run_id, opts, hooks)
         local cur_th = hooks.get_thread(th.id)
         if ev.type == "run_needs_confirmation" then
           if cur_th then
-            cur_th.pending_ui_request = vim.deepcopy(ev.request)
+            local head = subagents.pending_ui_request(run_id)
+            cur_th.pending_ui_request = head and vim.deepcopy(head) or vim.deepcopy(ev.request)
             hooks.runtime_for(cur_th):set_status("needs_input")
             if type(hooks.emit_event) == "function" then
               hooks.emit_event({
                 type = "needs_input",
                 thread_id = cur_th.id,
                 request = vim.deepcopy(ev.request),
+                request_id = ev.request_id
+                  or (type(ev.request) == "table" and ev.request.id or nil),
+                request_key = ev.request_key
+                  or (type(ev.request) == "table" and ev.request.request_key or nil),
+                client_id = ev.client_id,
                 run_id = run_id,
                 reason = ev.reason,
+                pending_count = ev.pending_count,
               })
             end
           end
           return
         elseif ev.type == "run_confirmation_resolved" then
           if cur_th then
-            cur_th.pending_ui_request = nil
-            if cur_th.status == "needs_input" then
+            local next_head = subagents.pending_ui_request(run_id)
+            cur_th.pending_ui_request = next_head and vim.deepcopy(next_head) or nil
+            if type(hooks.emit_event) == "function" then
+              hooks.emit_event({
+                type = "ui_request_resolved",
+                thread_id = cur_th.id,
+                run_id = run_id,
+                request_id = ev.request_id,
+                request_key = ev.request_key,
+                client_id = ev.client_id,
+                method = ev.method,
+                reply = ev.reply and vim.deepcopy(ev.reply) or nil,
+                reason = ev.reason,
+                remaining = ev.remaining,
+              })
+            end
+            if
+              cur_th.pending_ui_request == nil
+              and cur_th.status == "needs_input"
+              and ev.terminal ~= true
+              and not TERMINAL_RUN_STATUSES[ev.reason]
+            then
               hooks.runtime_for(cur_th):set_status("running")
             end
           end
@@ -361,6 +392,9 @@ function M.adopt_run(run_id, opts, hooks)
               thread_id = cur_th.id,
               method = ev.method,
               request = vim.deepcopy(ev.request),
+              request_id = ev.request_id or (type(ev.request) == "table" and ev.request.id or nil),
+              request_key = ev.request_key,
+              client_id = ev.client_id,
               run_id = run_id,
             })
           end
@@ -411,7 +445,7 @@ function M.adopt_run(run_id, opts, hooks)
       error(bind_err, 0)
     end
     if has_pending_ui then
-      th.pending_ui_request = vim.deepcopy(run.pending_ui_request)
+      th.pending_ui_request = vim.deepcopy(initial_pending_ui)
     end
     M.sync_transcript(th, hooks, {
       session_file = run.session_file,

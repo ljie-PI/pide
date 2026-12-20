@@ -482,19 +482,38 @@ function M.route_rework(ws_id, review_run_id, opts)
     local send_res, send_err = thread.send(decision.thread_id, {
       text = prompt,
       dedupe_key = opts.dedupe_key,
-    }, { steer = false })
+    }, { steer = false, ack_timeout_ms = opts.ack_timeout_ms })
     if not send_res then
       return nil, send_err or "failed to send rework follow-up"
     end
 
-    local updated_run, upd_err = review_run.update_review_run(rev_run.review_run_id, {
+    local rework_patch = {
       rework_route = "follow_up",
       rework_thread_id = decision.thread_id,
       rework_run_id = false,
       rework_finding_ids = finding_ids,
-    }, ws.id)
-    if not updated_run then
-      return nil, upd_err
+    }
+    local updated_run = rev_run
+    if send_res.accepted == true then
+      local upd_err
+      updated_run, upd_err =
+        review_run.update_review_run(rev_run.review_run_id, rework_patch, ws.id)
+      if not updated_run then
+        return nil, upd_err
+      end
+    elseif send_res.delivery_id then
+      local target_tid = decision.thread_id
+      local run_id_key = rev_run.review_run_id
+      local ws_key = ws.id
+      thread.watch_delivery(target_tid, send_res.delivery_id, {
+        queued = send_res.queued == true,
+        on_accepted = function()
+          review_run.update_review_run(run_id_key, rework_patch, ws_key)
+        end,
+        on_rejected = function(ev)
+          util.notify("Rework prompt rejected: " .. tostring(ev.error), vim.log.levels.WARN)
+        end,
+      })
     end
 
     return {

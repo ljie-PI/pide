@@ -352,16 +352,39 @@ function M.send_comments(opts)
   end
 
   finalize_sent_batch(sendable, target, res.queued == true)
-  local final_status = res.queued and "queued" or "processing"
+  if res.disposition == "handled" then
+    for _, cid in ipairs(ids) do
+      comment_state.clear_runtime_flags(cid, ws.id)
+    end
+  end
+  local final_status = res.queued and "queued"
+    or (res.disposition == "handled" and "cleared" or "processing")
   status_emitter.emit({
     type = final_status,
     thread_id = target.id,
     comment_ids = ids,
   })
 
+  if res.delivery_id and res.accepted ~= true then
+    thread.watch_delivery(target.id, res.delivery_id, {
+      queued = res.queued == true,
+      on_rejected = function(ev)
+        warn("Comment send failed: " .. tostring(ev.error or "prompt rejected"))
+      end,
+    })
+  end
+
   if should_notify then
-    local mode_label = res.queued and (res.lane == "steering" and "queued (steer)" or "queued")
-      or "running"
+    local mode_label
+    if res.disposition == "handled" then
+      mode_label = "handled"
+    elseif res.accepted == false then
+      mode_label = "submitted"
+    elseif res.queued then
+      mode_label = res.lane == "steering" and "queued (steer)" or "queued"
+    else
+      mode_label = "running"
+    end
     util.notify(
       string.format("Sent %d comment(s) to %s (%s)", #ids, target.title, mode_label),
       vim.log.levels.INFO
@@ -374,6 +397,8 @@ function M.send_comments(opts)
     dispatches = dispatches,
     queued = res.queued == true,
     lane = res.lane,
+    delivery_id = res.delivery_id,
+    accepted = res.accepted == true,
     dedupe_key = dedupe_key,
   },
     nil

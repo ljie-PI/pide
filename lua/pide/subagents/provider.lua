@@ -35,6 +35,7 @@ M.OPTIONAL_METHODS = {
   "resume",
   "prepare",
   "respond_ui",
+  "pending_ui_request",
 }
 
 local providers = {

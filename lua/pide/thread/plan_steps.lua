@@ -468,6 +468,9 @@ function M.route_nudge(th, plan, opts, send_fn)
     item_id = item.id,
     revision = plan.revision,
     prompt = prompt,
+    delivery_id = type(sent) == "table" and sent.delivery_id or nil,
+    submitted = type(sent) == "table" and sent.submitted or nil,
+    accepted = type(sent) == "table" and sent.accepted or nil,
     send_result = sent,
   },
     nil

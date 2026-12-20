@@ -6026,6 +6026,458 @@ test("restore_workspace propagates runs-index.json flush error", function()
   end)
 end)
 
+test(
+  "subagent settles once across auto-retry recovery and exhaustion without burning max_turns",
+  function()
+    helpers.with_workspace({
+      prefix = "subagent-settle-retry",
+      reply_rules = {
+        emit_agent_settled = true,
+        rules = {
+          {
+            contains = "retry-ok",
+            attempts = {
+              {
+                error = "529 overloaded",
+                will_retry = true,
+                after_events = {
+                  {
+                    type = "auto_retry_start",
+                    attempt = 1,
+                    maxAttempts = 2,
+                    errorMessage = "529 overloaded",
+                  },
+                },
+              },
+              {
+                reply = "subagent retry recovered",
+                mid_events = {
+                  { type = "auto_retry_end", success = true, attempt = 1 },
+                },
+                will_retry = false,
+              },
+            },
+          },
+          {
+            contains = "retry-fail",
+            attempts = {
+              {
+                error = "529 overloaded",
+                will_retry = true,
+                after_events = {
+                  {
+                    type = "auto_retry_start",
+                    attempt = 1,
+                    maxAttempts = 1,
+                    errorMessage = "529 overloaded",
+                  },
+                },
+              },
+              {
+                error = "529 overloaded",
+                will_retry = false,
+                after_events = {
+                  {
+                    type = "auto_retry_end",
+                    success = false,
+                    attempt = 1,
+                    finalError = "subagent retries exhausted",
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    }, function(ctx)
+      local ws = ctx.ws
+      local parent = assert(thread.create({ ws_id = ws.id, title = "RetryParent" }))
+      local result_counts = {}
+      local unsub = subagents.on_event(function(ev)
+        if ev.type == "run_result" and ev.run_id then
+          result_counts[ev.run_id] = (result_counts[ev.run_id] or 0) + 1
+        end
+      end)
+
+      local r_ok = assert(subagents.spawn({
+        goal = "retry-ok",
+        workspace = { mode = "current" },
+      }, {
+        source_workspace_id = ws.id,
+        execution_workspace_id = ws.id,
+        parent_thread_id = parent.id,
+        budget = { max_turns = 1 },
+      }))
+      wait_status(r_ok.run_id, "completed")
+      assert(subagents.result(r_ok.run_id).summary == "subagent retry recovered")
+      assert(result_counts[r_ok.run_id] == 1)
+
+      local r_fail = assert(subagents.spawn({
+        goal = "retry-fail",
+        workspace = { mode = "current" },
+      }, {
+        source_workspace_id = ws.id,
+        execution_workspace_id = ws.id,
+        parent_thread_id = parent.id,
+      }))
+      wait_status(r_fail.run_id, "failed")
+      assert(subagents.get(r_fail.run_id).reason == "subagent retries exhausted")
+      assert(result_counts[r_fail.run_id] == 1)
+      unsub()
+    end)
+  end
+)
+
+test("subagent settles once across overflow compaction and handled disposition", function()
+  helpers.with_workspace({
+    prefix = "subagent-settle-compact",
+    reply_rules = {
+      emit_agent_settled = true,
+      rules = {
+        {
+          contains = "compact-continue",
+          attempts = {
+            {
+              error = "context overflow",
+              will_retry = false,
+              after_events = {
+                { type = "compaction_start", reason = "overflow" },
+                {
+                  type = "compaction_end",
+                  reason = "overflow",
+                  result = { summary = "compacted" },
+                  aborted = false,
+                  willRetry = true,
+                },
+              },
+            },
+            {
+              reply = "subagent after compaction",
+              will_retry = false,
+            },
+          },
+        },
+        {
+          contains = "ext-handled",
+          disposition = "handled",
+        },
+      },
+    },
+  }, function(ctx)
+    local ws = ctx.ws
+    local parent = assert(thread.create({ ws_id = ws.id, title = "CompactParent" }))
+    local result_counts = {}
+    local unsub = subagents.on_event(function(ev)
+      if ev.type == "run_result" and ev.run_id then
+        result_counts[ev.run_id] = (result_counts[ev.run_id] or 0) + 1
+      end
+    end)
+
+    local r_cmp = assert(subagents.spawn({
+      goal = "compact-continue",
+      workspace = { mode = "current" },
+    }, {
+      source_workspace_id = ws.id,
+      execution_workspace_id = ws.id,
+      parent_thread_id = parent.id,
+    }))
+    wait_status(r_cmp.run_id, "completed")
+    assert(subagents.result(r_cmp.run_id).summary == "subagent after compaction")
+    assert(result_counts[r_cmp.run_id] == 1)
+
+    local r_ext = assert(subagents.spawn({
+      goal = "ext-handled",
+      workspace = { mode = "current" },
+    }, {
+      source_workspace_id = ws.id,
+      execution_workspace_id = ws.id,
+      parent_thread_id = parent.id,
+    }))
+    wait_status(r_ext.run_id, "completed")
+    assert(result_counts[r_ext.run_id] == 1)
+    unsub()
+  end)
+end)
+
+test("subagent stop and process exit settle once and emit confirmation resolution", function()
+  helpers.with_workspace({
+    prefix = "subagent-settle-terminal",
+    reply_rules = {
+      emit_agent_settled = true,
+      rules = {
+        {
+          contains = "stop-pending-ui",
+          prompt_dialogs = {
+            {
+              id = "sub-stop-ui",
+              method = "confirm",
+              title = "Run git push --force to origin/main?",
+              irreversible = true,
+            },
+          },
+        },
+      },
+    },
+  }, function(ctx)
+    local ws = ctx.ws
+    local parent = assert(thread.create({ ws_id = ws.id, title = "TerminalParent" }))
+    local result_counts = {}
+    local resolved_sub_events = {}
+    local resolved_thread_events = {}
+    local unsub_sub = subagents.on_event(function(ev)
+      if ev.type == "run_result" and ev.run_id then
+        result_counts[ev.run_id] = (result_counts[ev.run_id] or 0) + 1
+      elseif ev.type == "run_confirmation_resolved" then
+        table.insert(resolved_sub_events, ev)
+      end
+    end)
+    local unsub_th = thread.on_event(function(ev)
+      if ev.type == "ui_request_resolved" then
+        table.insert(resolved_thread_events, ev)
+      end
+    end)
+
+    local r_stop = assert(subagents.spawn({
+      goal = "stop-pending-ui",
+      workspace = { mode = "current" },
+    }, {
+      source_workspace_id = ws.id,
+      execution_workspace_id = ws.id,
+      parent_thread_id = parent.id,
+    }))
+    local child = assert(thread.adopt_run(r_stop.run_id, {
+      parent_thread_id = parent.id,
+      execution_workspace_id = ws.id,
+    }))
+    helpers.wait_for(function()
+      return child.status == "needs_input" and thread.pending_ui_request(child.id) ~= nil
+    end, 3000, "adopted child should hold pending confirmation before stop")
+
+    assert(subagents.stop(r_stop.run_id))
+    wait_status(r_stop.run_id, "cancelled")
+    assert(result_counts[r_stop.run_id] == 1)
+    assert(#resolved_sub_events == 1 and resolved_sub_events[1].request_id == "sub-stop-ui")
+    assert(#resolved_thread_events == 1 and resolved_thread_events[1].request_id == "sub-stop-ui")
+    assert(thread.pending_ui_request(child.id) == nil)
+
+    local r_exit = assert(subagents.spawn({
+      goal = "HOLD:exit-once",
+      workspace = { mode = "current" },
+    }, {
+      source_workspace_id = ws.id,
+      execution_workspace_id = ws.id,
+      parent_thread_id = parent.id,
+    }))
+    require("pide.transport_pi").stop_all({ grace_ms = 20, term_ms = 50 })
+    wait_status(r_exit.run_id, "failed")
+    assert(result_counts[r_exit.run_id] == 1)
+
+    unsub_sub()
+    unsub_th()
+  end)
+end)
+
+test("controlled subagent concurrent prompt_dialogs survive >5s wait across APIs", function()
+  helpers.with_workspace({
+    prefix = "subagent-concurrent-ui-wait",
+    trace_log = true,
+    reply_rules = {
+      emit_agent_settled = true,
+      rules = {
+        {
+          contains = "dual-risk-ok",
+          disposition = "started",
+          prompt_dialogs = {
+            {
+              id = "sub-ui-a",
+              method = "confirm",
+              title = "Run git push --force to origin/main?",
+              irreversible = true,
+            },
+            {
+              id = "sub-ui-b",
+              method = "confirm",
+              title = "Delete branch release?",
+              irreversible = true,
+            },
+          },
+        },
+      },
+    },
+  }, function(ctx)
+    local ws = ctx.ws
+    local parent = assert(thread.create({ ws_id = ws.id, title = "DualParentWait" }))
+
+    local confirm_events = {}
+    local resolved_events = {}
+    local unsub_sub = subagents.on_event(function(ev)
+      if ev.type == "run_needs_confirmation" then
+        table.insert(confirm_events, ev)
+      end
+    end)
+    local unsub_th = thread.on_event(function(ev)
+      if ev.type == "ui_request_resolved" then
+        table.insert(resolved_events, ev)
+      end
+    end)
+
+    local run1 = assert(subagents.spawn({
+      goal = "dual-risk-ok",
+      workspace = { mode = "current" },
+    }, {
+      source_workspace_id = ws.id,
+      execution_workspace_id = ws.id,
+      parent_thread_id = parent.id,
+    }))
+    local child1 = assert(thread.adopt_run(run1.run_id, {
+      parent_thread_id = parent.id,
+      execution_workspace_id = ws.id,
+    }))
+
+    helpers.wait_for(function()
+      return #confirm_events == 2 and child1.status == "needs_input"
+    end, 3000, "expected both high-risk prompt_dialogs on controlled subagent")
+
+    local head1 = thread.pending_ui_request(child1.id)
+    assert(head1 ~= nil and head1.id == "sub-ui-a")
+    assert(subagents.pending_ui_request(run1.run_id).id == "sub-ui-a")
+    local key_a = confirm_events[1].request_key
+    local key_b = confirm_events[2].request_key
+    assert(type(key_a) == "string" and type(key_b) == "string" and key_a ~= key_b)
+
+    local ok_amb1, err_amb1 = thread.extension_ui_response(child1.id, { confirmed = true })
+    assert(ok_amb1 == false and err_amb1:find("multiple", 1, true))
+    local ok_amb2, err_amb2 = thread.respond_ui(child1.id, { confirmed = true })
+    assert(ok_amb2 == false and err_amb2:find("multiple", 1, true))
+
+    -- Wait >5s before answering to prove controlled prompt_dialogs have no 5s RPC timeout.
+    vim.wait(5100, function()
+      return child1.status ~= "needs_input" or subagents.status(run1.run_id) ~= "running"
+    end, 50)
+    assert(child1.status == "needs_input" and subagents.status(run1.run_id) == "running")
+    assert(thread.pending_ui_request(child1.id).id == "sub-ui-a")
+
+    assert(thread.extension_ui_response(child1.id, { confirmed = true }, key_a))
+    assert(child1.status == "needs_input")
+    assert(thread.pending_ui_request(child1.id).id == "sub-ui-b")
+    assert(subagents.pending_ui_request(run1.run_id).id == "sub-ui-b")
+
+    assert(thread.respond_ui(child1.id, { confirmed = false }, key_b))
+    wait_status(run1.run_id, "completed")
+    assert(
+      subagents.result(run1.run_id).summary
+        == "concurrent:sub-ui-a=ui:confirmed:true,sub-ui-b=ui:confirmed:false"
+    )
+    assert(thread.pending_ui_request(child1.id) == nil)
+    assert(#resolved_events == 2 and resolved_events[1].request_key == key_a)
+    assert(resolved_events[2].request_key == key_b)
+
+    local trace = helpers.read_jsonl(ctx.trace_log)
+    local ui_frames = {}
+    for _, rec in ipairs(trace) do
+      if rec.kind == "command" and rec.type == "extension_ui_response" then
+        table.insert(ui_frames, rec)
+      end
+    end
+    assert(#ui_frames == 2, "expected exactly 2 extension_ui_response frames, got " .. #ui_frames)
+    assert(ui_frames[1].id == "sub-ui-a" and ui_frames[1].confirmed == true)
+    assert(ui_frames[2].id == "sub-ui-b" and ui_frames[2].confirmed == false)
+    unsub_sub()
+    unsub_th()
+  end)
+end)
+
+test("controlled subagent expired UI request rejects late replies without hitting peers", function()
+  helpers.with_workspace({
+    prefix = "subagent-concurrent-ui-expiry",
+    trace_log = true,
+    reply_rules = {
+      emit_agent_settled = true,
+      rules = {
+        {
+          contains = "dual-risk-expire",
+          concurrent_ui_requests = {
+            {
+              id = "sub-exp-a",
+              method = "confirm",
+              title = "Run git push --force to origin/main?",
+              irreversible = true,
+              timeout = 250,
+            },
+            {
+              id = "sub-keep-b",
+              method = "confirm",
+              title = "Delete branch release?",
+              irreversible = true,
+            },
+          },
+        },
+      },
+    },
+  }, function(ctx)
+    local ws = ctx.ws
+    local parent = assert(thread.create({ ws_id = ws.id, title = "DualParentExpiry" }))
+
+    local confirm_events = {}
+    local unsub = subagents.on_event(function(ev)
+      if ev.type == "run_needs_confirmation" then
+        table.insert(confirm_events, ev)
+      end
+    end)
+
+    local run2 = assert(subagents.spawn({
+      goal = "dual-risk-expire",
+      workspace = { mode = "current" },
+    }, {
+      source_workspace_id = ws.id,
+      execution_workspace_id = ws.id,
+      parent_thread_id = parent.id,
+    }))
+    local child2 = assert(thread.adopt_run(run2.run_id, {
+      parent_thread_id = parent.id,
+      execution_workspace_id = ws.id,
+    }))
+
+    helpers.wait_for(function()
+      return #confirm_events == 2 and child2.status == "needs_input"
+    end, 3000, "expected expiring A and pending B on controlled subagent")
+
+    local exp_key_a = confirm_events[1].request_key
+    local keep_key_b = confirm_events[2].request_key
+
+    helpers.wait_for(function()
+      local head = thread.pending_ui_request(child2.id)
+      return head ~= nil and head.id == "sub-keep-b"
+    end, 2000, "expired A should advance controlled child pending_ui_request to B")
+
+    local ok_l1, err_l1 = thread.extension_ui_response(child2.id, { confirmed = false }, exp_key_a)
+    assert(ok_l1 == false and err_l1:find("expired", 1, true))
+    local ok_l2, err_l2 = subagents.respond_ui(run2.run_id, { confirmed = false }, exp_key_a)
+    assert(ok_l2 == false and err_l2:find("expired", 1, true))
+    assert(
+      child2.status == "needs_input" and thread.pending_ui_request(child2.id).id == "sub-keep-b"
+    )
+
+    assert(subagents.respond_ui(run2.run_id, { confirmed = true }, keep_key_b))
+    wait_status(run2.run_id, "completed")
+    assert(
+      subagents.result(run2.run_id).summary
+        == "concurrent:sub-exp-a=expired,sub-keep-b=ui:confirmed:true"
+    )
+
+    local trace = helpers.read_jsonl(ctx.trace_log)
+    local ui_frames = {}
+    for _, rec in ipairs(trace) do
+      if rec.kind == "command" and rec.type == "extension_ui_response" then
+        table.insert(ui_frames, rec)
+      end
+    end
+    assert(#ui_frames == 1, "expected exactly 1 extension_ui_response frame, got " .. #ui_frames)
+    assert(ui_frames[1].id == "sub-keep-b" and ui_frames[1].confirmed == true)
+    unsub()
+  end)
+end)
+
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)
   if not ok then

@@ -2880,6 +2880,163 @@ test(
   end
 )
 
+test(
+  "handoff_to_worktree stays pending before confirmation and fails on late prompt rejection",
+  function()
+    helpers.with_workspace({
+      prefix = "merge-late-reject",
+      external_temp = true,
+      reply_rules = {
+        command_faults = {
+          prompt = {
+            { action = "reject", delay_ms = 250, error = "late handoff deny" },
+          },
+        },
+      },
+    }, function(ctx)
+      local merge = require("pide.merge")
+      local thread = require("pide.thread")
+      local wt_base = ctx.track_path(helpers.make_external_temp_dir("merge-late-reject-wt"))
+
+      local src = assert(thread.create({ ws_id = ctx.ws.id, title = "LateRejectSrc" }))
+      local res = assert(merge.handoff_to_worktree({
+        source_thread_id = src.id,
+        branch = "feat/late-reject-1",
+        worktree_base = wt_base,
+        start = true,
+        initial_prompt = "execute handoff",
+        ack_timeout_ms = 50,
+        open = false,
+        silent = true,
+      }))
+      assert(res.started == false and res.start_pending == true)
+      assert(res.thread.handoff_injected ~= true)
+
+      helpers.wait_for(function()
+        return res.start_status == "rejected" and res.thread.status == "failed"
+      end, 3000, "late prompt rejection must transition handoff thread to failed")
+      assert(res.started == false and res.start_pending == false)
+      assert(res.start_error:find("late handoff deny", 1, true))
+      assert(res.thread.handoff_injected ~= true)
+    end)
+  end
+)
+
+test("menus.worktree_handoff notifies late prompt rejection reason", function()
+  helpers.with_workspace({
+    prefix = "merge-menu-late-reject",
+    external_temp = true,
+    reply_rules = {
+      command_faults = {
+        prompt = {
+          { action = "reject", delay_ms = 250, error = "late menu handoff deny" },
+        },
+      },
+    },
+  }, function(ctx)
+    local menus = require("pide.menus")
+    local thread = require("pide.thread")
+    local wt_base = ctx.track_path(helpers.make_external_temp_dir("merge-menu-late-reject-wt"))
+
+    local src = assert(thread.create({ ws_id = ctx.ws.id, title = "MenuLateRejectSrc" }))
+    local warnings = {}
+    local orig_notify = vim.notify
+    vim.notify = function(msg, level)
+      if level == vim.log.levels.WARN then
+        table.insert(warnings, tostring(msg))
+      end
+    end
+    ctx.on_cleanup("restore vim.notify", function()
+      vim.notify = orig_notify
+    end)
+
+    local m_res = assert(menus.worktree_handoff("feat/late-reject-2", {
+      source_thread_id = src.id,
+      worktree_base = wt_base,
+      start = true,
+      initial_prompt = "execute menu handoff",
+      ack_timeout_ms = 50,
+      open = false,
+    }))
+    assert(m_res.started == false and m_res.start_pending == true)
+    helpers.wait_for(function()
+      for _, w in ipairs(warnings) do
+        if w:find("late menu handoff deny", 1, true) then
+          return true
+        end
+      end
+      return false
+    end, 3000, "menus.worktree_handoff must notify late rejection reason")
+    assert(m_res.started == false and m_res.thread.status == "failed")
+  end)
+end)
+
+test("menus Steer action reports late steer rejection reason and drops rejected item", function()
+  helpers.with_workspace({
+    prefix = "merge-menu-steer-reject",
+    reply_rules = {
+      command_faults = {
+        steer = {
+          { action = "reject", delay_ms = 250, error = "late steer deny" },
+        },
+      },
+    },
+  }, function(ctx)
+    local menus = require("pide.menus")
+    local thread = require("pide.thread")
+    local ui = require("pide.ui")
+
+    local warnings = {}
+    local orig_notify = vim.notify
+    vim.notify = function(msg, level)
+      if level == vim.log.levels.WARN then
+        table.insert(warnings, tostring(msg))
+      end
+    end
+    ctx.on_cleanup("restore vim.notify", function()
+      vim.notify = orig_notify
+    end)
+
+    local live_th = assert(thread.create({ ws_id = ctx.ws.id, title = "MenuSteerReject" }))
+    assert(ui.open_thread(live_th.id))
+    assert(thread.send(live_th.id, "HOLD:steer-target"))
+    helpers.wait_for(function()
+      return live_th.status == "running"
+    end, 2000, "steer target must be running")
+
+    local items = menus.list_items({ thread_id = live_th.id, thread = live_th, ws_id = ctx.ws.id })
+    local steer_idx = nil
+    for i, item in ipairs(items) do
+      if item.id == "steer" then
+        steer_idx = i
+        break
+      end
+    end
+    assert(steer_idx ~= nil)
+
+    local picker = assert(menus.open_more_menu(live_th.id))
+    if steer_idx > 1 then
+      picker.move(steer_idx - 1)
+    end
+    picker.confirm()
+
+    local input_float = assert(ui.floats.active_floats()[1], "expected active steer input float")
+    vim.api.nvim_buf_set_lines(input_float.buf, 0, -1, false, { "late steer instruction" })
+    input_float.submit()
+
+    helpers.wait_for(function()
+      for _, w in ipairs(warnings) do
+        if w:find("late steer deny", 1, true) then
+          return true
+        end
+      end
+      return false
+    end, 3000, "menus Steer action must notify late rejection reason")
+    assert(#live_th.queue.steering == 0)
+    assert(thread.stop(live_th.id))
+  end)
+end)
+
 for _, item in ipairs(tests) do
   local ok, err = pcall(item.fn)
   if not ok then
