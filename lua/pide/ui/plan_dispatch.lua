@@ -446,7 +446,7 @@ function M.dispatch_unblocked(thread_id, opts)
     return nil, open_err
   end
   if opts.confirm == true then
-    return handle.submit()
+    return handle.submit({ interactive = false })
   end
   return handle, nil
 end

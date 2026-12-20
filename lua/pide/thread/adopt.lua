@@ -469,6 +469,191 @@ function M.adopt_run(run_id, opts, hooks)
   return th_or_err, nil
 end
 
+local function split_model_spec(model)
+  if type(model) ~= "string" or model == "" then
+    return nil, nil
+  end
+  local slash = model:find("/", 1, true)
+  if slash then
+    return model:sub(1, slash - 1), model:sub(slash + 1)
+  end
+  return nil, model
+end
+
+local function derive_task_title(pkg)
+  local role = type(pkg) == "table" and util.non_empty(pkg.role) or "worker"
+  local prefix = role == "reviewer" and "Reviewer: " or "Subagent: "
+  local goal = type(pkg) == "table" and util.non_empty(pkg.goal) or nil
+  local summary = goal and util.truncate_display_width(goal, 40) or ""
+  return prefix .. (summary ~= "" and summary or role)
+end
+
+---@param task_package table
+---@param opts? table
+---@param hooks table
+---@return table|nil, table|string|nil
+function M.spawn_and_adopt(task_package, opts, hooks)
+  opts = opts or {}
+  local spawn_opts =
+    vim.tbl_extend("force", {}, type(opts.spawn_opts) == "table" and opts.spawn_opts or {})
+  if opts.parent_thread_id ~= nil and spawn_opts.parent_thread_id == nil then
+    spawn_opts.parent_thread_id = opts.parent_thread_id
+  end
+  if opts.source_workspace_id ~= nil and spawn_opts.source_workspace_id == nil then
+    spawn_opts.source_workspace_id = opts.source_workspace_id
+  end
+  if opts.execution_workspace_id ~= nil and spawn_opts.execution_workspace_id == nil then
+    spawn_opts.execution_workspace_id = opts.execution_workspace_id
+  end
+
+  local run, spawn_err = subagents.spawn(task_package, spawn_opts)
+  if not run then
+    return nil, spawn_err
+  end
+
+  local model_provider, model_id = split_model_spec(task_package and task_package.model or nil)
+  local adopt_opts = {
+    parent_thread_id = opts.parent_thread_id or spawn_opts.parent_thread_id,
+    fork_entry_id = opts.fork_entry_id,
+    entry_lineage = opts.entry_lineage,
+    title = util.non_empty(opts.title) or derive_task_title(task_package),
+    execution_workspace_id = run.execution_workspace_id,
+    provider = util.non_empty(opts.provider) or model_provider,
+    model = util.non_empty(opts.model) or model_id,
+    thinking = util.non_empty(opts.thinking)
+      or (type(task_package) == "table" and util.non_empty(task_package.thinking) or nil),
+  }
+
+  local child, adopt_err = M.adopt_run(run.run_id, adopt_opts, hooks)
+  if not child then
+    return nil, adopt_err
+  end
+
+  return {
+    run = run,
+    thread = child,
+    task_package = task_package,
+  }, nil
+end
+
+---@param items table[]
+---@param opts? table
+---@param hooks table
+---@return table|nil, table|string|nil
+function M.spawn_fanout_and_adopt(items, opts, hooks)
+  opts = opts or {}
+  if type(items) ~= "table" or #items == 0 then
+    return nil, "task_packages must be a non-empty list"
+  end
+
+  local normalized_items = {}
+  local packages = {}
+  for idx, item in ipairs(items) do
+    if type(item) ~= "table" then
+      return nil, string.format("items[%d] must be a table", idx)
+    end
+    local pkg = type(item.task_package) == "table" and item.task_package or item
+    table.insert(normalized_items, {
+      task_package = pkg,
+      title = item.title,
+      fork_entry_id = item.fork_entry_id,
+      entry_lineage = item.entry_lineage,
+      meta = item.meta,
+    })
+    table.insert(packages, pkg)
+  end
+
+  local spawn_opts =
+    vim.tbl_extend("force", {}, type(opts.spawn_opts) == "table" and opts.spawn_opts or {})
+  if opts.parent_thread_id ~= nil and spawn_opts.parent_thread_id == nil then
+    spawn_opts.parent_thread_id = opts.parent_thread_id
+  end
+  if opts.source_workspace_id ~= nil and spawn_opts.source_workspace_id == nil then
+    spawn_opts.source_workspace_id = opts.source_workspace_id
+  end
+
+  local runs, spawn_errs = subagents.spawn_fanout(packages, spawn_opts)
+  if not runs then
+    return nil, spawn_errs
+  end
+
+  local failed_by_idx = {}
+  if type(spawn_errs) == "table" then
+    for _, e in ipairs(spawn_errs) do
+      if type(e) == "table" and type(e.index) == "number" then
+        failed_by_idx[e.index] = e.error
+      end
+    end
+  end
+
+  local spawned = {}
+  local adopted_runs = {}
+  local adopted_threads = {}
+  local errors = {}
+  local run_cursor = 1
+  local parent_thread_id = opts.parent_thread_id or spawn_opts.parent_thread_id
+
+  for idx, entry in ipairs(normalized_items) do
+    local pkg = entry.task_package
+    if failed_by_idx[idx] ~= nil then
+      table.insert(errors, {
+        index = idx,
+        meta = entry.meta,
+        error = failed_by_idx[idx],
+      })
+    else
+      local run = runs[run_cursor]
+      run_cursor = run_cursor + 1
+      if not run then
+        table.insert(errors, {
+          index = idx,
+          meta = entry.meta,
+          error = "missing spawned run",
+        })
+      else
+        local model_provider, model_id = split_model_spec(pkg.model)
+        local child, adopt_err = M.adopt_run(run.run_id, {
+          parent_thread_id = parent_thread_id,
+          fork_entry_id = entry.fork_entry_id or pkg.fork_entry_id,
+          entry_lineage = entry.entry_lineage or opts.entry_lineage,
+          title = util.non_empty(entry.title) or derive_task_title(pkg),
+          execution_workspace_id = run.execution_workspace_id,
+          provider = model_provider,
+          model = model_id,
+          thinking = pkg.thinking,
+        }, hooks)
+        if not child then
+          table.insert(errors, {
+            index = idx,
+            run_id = run.run_id,
+            meta = entry.meta,
+            error = adopt_err,
+          })
+        else
+          table.insert(adopted_runs, run)
+          table.insert(adopted_threads, child)
+          table.insert(spawned, {
+            index = idx,
+            run = run,
+            thread = child,
+            task_package = pkg,
+            meta = entry.meta,
+          })
+        end
+      end
+    end
+  end
+
+  return {
+    spawned = spawned,
+    runs = adopted_runs,
+    threads = adopted_threads,
+    errors = errors,
+    count = #spawned,
+  },
+    nil
+end
+
 function M.reset()
   local ids = {}
   for run_id in pairs(adopted_unsubs) do

@@ -17,6 +17,7 @@ M.on_buffer_refresh = buffer_guard.on_refresh
 M.close_all_stores = storage.close_all
 M.new_index_guard = index_guard.new
 M.format_active_tasks_summary = lifecycle.format_active_tasks_summary
+M.parse_git_porcelain = lifecycle.parse_porcelain_changes
 
 M.EMPTY_TREE_SHA = workspace_source.EMPTY_TREE_SHA
 M.read_file = workspace_source.read_file
@@ -836,6 +837,17 @@ function M.get_status(ws_id)
     return nil, err
   end
   return lifecycle.get_status(ws)
+end
+
+--- Read-only Git working tree file changes parsed from `--porcelain=v1 -uall`.
+---@param ws_id? string
+---@return PideGitChangeEntry[]|nil, string|nil
+function M.list_git_changes(ws_id)
+  local ws, err = M.resolve(ws_id, { allow_archived = true })
+  if not ws then
+    return nil, err
+  end
+  return lifecycle.list_git_changes(ws)
 end
 
 --- Pure cache-only display read. Never runs Git or authorizes commit/push/merge.

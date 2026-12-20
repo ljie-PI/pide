@@ -96,40 +96,33 @@ local function collect_sendable_comments(ws, comment_ids)
   return refreshed, nil
 end
 
-local function parse_porcelain_path(x, raw)
-  local path = raw
-  if x == "R" or x == "C" then
-    local renamed = raw:match(" -> (.+)$")
-    if renamed then
-      path = renamed
-    end
+local function rel_key(rel)
+  if type(rel) ~= "string" then
+    return nil
   end
-  if #path >= 2 and path:sub(1, 1) == '"' and path:sub(-1) == '"' then
-    path = path:sub(2, -2):gsub('\\"', '"'):gsub("\\\\", "\\")
-  end
-  path = path:gsub("\\", "/")
-  return util.non_empty(path)
+  return util.is_windows() and rel:lower() or rel
 end
 
-local function read_git_status_sets(root)
-  local out, git_err =
-    util.run_git(root, { "-c", "core.quotepath=false", "status", "--porcelain=v1", "-uall" })
-  if not out then
-    return nil, nil, "git status failed: " .. tostring(git_err or "unknown error")
+local function read_git_status_sets(ws_id)
+  local changes, git_err = workspace.list_git_changes(ws_id)
+  if not changes then
+    return nil, nil, tostring(git_err or "git status failed")
   end
   local untracked = {}
   local uncommitted = {}
-  for line in out:gmatch("[^\r\n]+") do
-    if #line >= 4 then
-      local x = line:sub(1, 1)
-      local y = line:sub(2, 2)
-      local rel = parse_porcelain_path(x, line:sub(4))
-      if rel then
-        if x == "?" and y == "?" then
-          untracked[rel] = true
-        elseif not (x == "!" and y == "!") then
-          uncommitted[rel] = true
-        end
+  for _, entry in ipairs(changes) do
+    local key = rel_key(entry.path)
+    if key then
+      if entry.untracked then
+        untracked[key] = true
+      else
+        uncommitted[key] = true
+      end
+    end
+    if entry.orig_path then
+      local orig_key = rel_key(entry.orig_path)
+      if orig_key then
+        uncommitted[orig_key] = true
       end
     end
   end
@@ -160,7 +153,7 @@ local function inspect_file_states(source_ws, comments, overrides)
       is_uncommitted = ov.uncommitted == true
     else
       if not untracked_set then
-        local u_set, m_set, git_err = read_git_status_sets(source_ws.root)
+        local u_set, m_set, git_err = read_git_status_sets(source_ws.id)
         if not u_set then
           return nil, nil, git_err
         end
@@ -177,9 +170,10 @@ local function inspect_file_states(source_ws, comments, overrides)
       then
         dirty = true
       end
-      if untracked_set[rel] then
+      local key = rel_key(rel)
+      if key and untracked_set[key] then
         is_untracked = true
-      elseif uncommitted_set[rel] then
+      elseif key and uncommitted_set[key] then
         is_uncommitted = true
       elseif c.source_type == "plan" or vim.startswith(rel, ".pide/plans/") then
         local in_head = util.run_git(source_ws.root, { "cat-file", "-e", "HEAD:" .. rel }) ~= nil
@@ -281,9 +275,6 @@ local function resolve_pre_spawn_target(source_ws, ws_spec, exec_ws_id, isolatio
     local _, rel_err = comment_fanout.resolve_workspaces(source_ws, exec_ws)
     if rel_err then
       return nil, nil, rel_err
-    end
-    if isolation.effective_mode == comment_fanout.WORKSPACE_MODES.CURRENT then
-      return source_ws, nil, nil
     end
     return exec_ws, nil, nil
   end
@@ -923,11 +914,21 @@ function M.dispatch_subagent(ws_id, comment_ids, opts)
       return nil, nil, m_err
     end
 
+    local is_explicit_distinct_exec = req_mode ~= comment_fanout.WORKSPACE_MODES.CURRENT
+      and target_ws.id ~= source_ws.id
+      and target_ws.id ~= "__pending_worktree__"
+
     local prepared = vim.deepcopy(pkg)
     prepared.comment_ids = vim.deepcopy(all_ids)
     prepared.comment_block = comment_protocol.format_batch_prompt(prompt_comments, nil)
     prepared.attachments = build_attachments(sendable, rel_by_id)
-    prepared.isolation_policy = decision
+    if is_explicit_distinct_exec then
+      -- Explicit execution workspace B never silently downgrades to A; let workspace_select
+      -- evaluate required comment attachments against B and return a structured conflict if needed.
+      prepared.isolation_policy = nil
+    else
+      prepared.isolation_policy = decision
+    end
     if not util.non_empty(prepared.dedupe_key) then
       prepared.dedupe_key =
         comment_protocol.build_dedupe_key("subagent:combined:" .. source_ws.id, sendable)
@@ -936,11 +937,34 @@ function M.dispatch_subagent(ws_id, comment_ids, opts)
     if not validated then
       return nil, nil, val_err
     end
+
+    local extra_spawn_opts = nil
+    if is_explicit_distinct_exec and type(opts.file_states) == "table" then
+      local dirty_files, untracked_files, uncommitted_files = {}, {}, {}
+      for _, st in ipairs(file_states) do
+        if st.dirty_buffer then
+          table.insert(dirty_files, st.file)
+        elseif st.untracked then
+          table.insert(untracked_files, st.file)
+        elseif st.uncommitted then
+          table.insert(uncommitted_files, st.file)
+        end
+      end
+      if #dirty_files > 0 or #untracked_files > 0 or #uncommitted_files > 0 then
+        extra_spawn_opts = {
+          dirty_files = #dirty_files > 0 and dirty_files or nil,
+          untracked_files = #untracked_files > 0 and untracked_files or nil,
+          uncommitted_files = #uncommitted_files > 0 and uncommitted_files or nil,
+        }
+      end
+    end
+
     return validated,
       {
         comments = sendable,
         mappings = mappings,
         isolation = decision,
+        spawn_opts = extra_spawn_opts,
       },
       nil
   end
@@ -1058,7 +1082,7 @@ function M.dispatch_subagent(ws_id, comment_ids, opts)
     return form, nil
   end
 
-  local res, submit_err = form.submit()
+  local res, submit_err = form.submit({ interactive = false })
   if not res then
     if form.is_open() then
       form.close({ restore_focus = true })

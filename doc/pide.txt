@@ -314,6 +314,12 @@ Subagent creation float (`:PideSubagent`):
     <C-CR>          Spawn subagent (`<C-x><CR>` and `<C-s>` also submit)
     q / <Esc>       Cancel and restore focus
 
+Context modes offered in `:PideSubagent` follow the active provider's
+capabilities (native `"pide"` supports `"fresh"`). When an explicit execution
+workspace is missing required task inputs or has unsaved target buffers, the
+form prompts to continue in that execution workspace, explicitly share the
+source workspace, or cancel.
+
 ==============================================================================
 CONFIGURATION                                                    *pide-config*
 

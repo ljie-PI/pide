@@ -3328,6 +3328,55 @@ test(
   end
 )
 
+test(
+  "workspace.list_git_changes parses renames with spaces, quoted paths, and Windows separators",
+  function()
+    helpers.with_workspace({
+      prefix = "ws-git-changes",
+      files = {
+        ["app.lua"] = { "return 1" },
+        ["dir one/old name.lua"] = { "return 'old'" },
+      },
+    }, function(ctx)
+      local workspace = require("pide.workspace")
+      local ws = ctx.ws
+      assert(util.run_git(ws.root, { "mv", "dir one/old name.lua", "dir one/new name.lua" }))
+      vim.fn.mkdir(ws.root .. "/notes", "p")
+      vim.fn.writefile({ "scratch" }, ws.root .. "/notes/my note.md")
+      vim.fn.writefile({ "return 2" }, ws.root .. "/app.lua")
+
+      local changes, err = workspace.list_git_changes(ws.id)
+      assert(changes ~= nil and err == nil, tostring(err))
+
+      local by_path = {}
+      for _, entry in ipairs(changes) do
+        by_path[entry.path] = entry
+      end
+
+      local renamed = by_path["dir one/new name.lua"]
+      assert(renamed ~= nil, "expected renamed path with spaces")
+      assert(renamed.orig_path == "dir one/old name.lua")
+      assert(renamed.staged == true and renamed.untracked == false)
+
+      local untracked = by_path["notes/my note.md"]
+      assert(untracked ~= nil and untracked.untracked == true)
+
+      local modified = by_path["app.lua"]
+      assert(modified ~= nil and modified.unstaged == true and modified.untracked == false)
+
+      local parsed = workspace.parse_git_porcelain(table.concat({
+        'R  "dir\\\\old \\"a\\".lua" -> "dir\\\\new \\"b\\".lua"',
+        "?? notes\\win path.md",
+        "!! ignored.tmp",
+      }, "\n"))
+      assert(#parsed == 2)
+      assert(parsed[1].orig_path == 'dir/old "a".lua')
+      assert(parsed[1].path == 'dir/new "b".lua')
+      assert(parsed[2].path == "notes/win path.md" and parsed[2].untracked == true)
+    end)
+  end
+)
+
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)
   if not ok then

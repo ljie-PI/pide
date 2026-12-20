@@ -1046,7 +1046,7 @@ function M.prepare(task_package, opts, ctx)
     execution_workspace_root = util.normalize_path(exec_ws.root),
     workspace_resolution = workspace_select.snapshot(resolution),
     depth = tonumber(ctx.depth) or tonumber(opts.depth) or 1,
-    parent_run_id = opts.parent_run_id,
+    parent_run_id = ctx.parent_run_id or opts.parent_run_id,
     session_file = opts.session_file,
     pid = nil,
     pgid = nil,

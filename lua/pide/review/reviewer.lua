@@ -945,6 +945,8 @@ function M.start_reviewer_run(opts)
   local spawn_opts = {
     run_id = pre_run_id,
     parent_thread_id = thread_id,
+    parent_run_id = opts.parent_run_id,
+    depth = opts.depth,
     source_workspace_id = ws.id,
     execution_workspace_id = opts.execution_workspace_id,
     provider = opts.provider,
@@ -954,28 +956,30 @@ function M.start_reviewer_run(opts)
     silent = opts.silent,
   }
 
-  local run, spawn_err = subagents.spawn(task_package, spawn_opts)
-  if not run then
-    active_runs[pre_run_id] = nil
-    pcall(review_run.update_review_run, rev_run.review_run_id, { status = "failed" }, ws.id)
-    return nil, spawn_err
-  end
-
+  local run = nil
   local child_thread = nil
+  local launch_err = nil
   if opts.adopt ~= false then
-    local adopted, adopt_err = thread.adopt_run(run.run_id, {
+    local launched, err = thread.spawn_subagent(task_package, {
+      spawn_opts = spawn_opts,
       parent_thread_id = thread_id,
       title = trim_non_empty(opts.title) or ("Reviewer · " .. rev_run.review_run_id),
-      execution_workspace_id = run.execution_workspace_id,
       model = task_package.model,
       thinking = task_package.thinking,
     })
-    if not adopted then
-      active_runs[pre_run_id] = nil
-      pcall(review_run.update_review_run, rev_run.review_run_id, { status = "failed" }, ws.id)
-      return nil, adopt_err
+    if not launched then
+      launch_err = err
+    else
+      run = launched.run
+      child_thread = launched.thread
     end
-    child_thread = adopted
+  else
+    run, launch_err = subagents.spawn(task_package, spawn_opts)
+  end
+  if not run then
+    active_runs[pre_run_id] = nil
+    pcall(review_run.update_review_run, rev_run.review_run_id, { status = "failed" }, ws.id)
+    return nil, launch_err
   end
 
   local latest_run = review_run.get_review_run(rev_run.review_run_id, ws.id) or rev_run
