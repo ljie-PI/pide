@@ -739,6 +739,76 @@ function M.resolve(ws_id, opts)
   return ws, nil
 end
 
+---@class PideWorkspaceOrigin
+---@field project_id string
+---@field root string
+
+local function normalize_origin(raw)
+  if type(raw) ~= "table" then
+    return nil
+  end
+  local project_id = util.non_empty(raw.project_id)
+  local root = util.non_empty(raw.root)
+  if not project_id or not root then
+    return nil
+  end
+  if not util.is_abs_path(project_id) or not util.is_abs_path(root) then
+    return nil
+  end
+  return {
+    project_id = util.normalize_path(project_id),
+    root = util.normalize_path(root),
+  }
+end
+
+---@param ws_or_id table|string|nil
+---@return PideWorkspaceOrigin|nil
+function M.origin_of(ws_or_id)
+  if type(ws_or_id) == "string" then
+    return normalize_origin(workspaces[ws_or_id])
+  end
+  return normalize_origin(ws_or_id)
+end
+
+---@param a table|string|nil
+---@param b table|string|nil
+---@return boolean
+function M.same_origin(a, b)
+  local oa = M.origin_of(a)
+  local ob = M.origin_of(b)
+  if not oa or not ob then
+    return false
+  end
+  return util.path_eq(oa.project_id, ob.project_id) and util.path_eq(oa.root, ob.root)
+end
+
+---@param origin PideWorkspaceOrigin|table|nil
+---@param opts? { writable?: boolean, allow_archived?: boolean }
+---@return table|nil, string|nil
+function M.resolve_origin(origin, opts)
+  opts = opts or {}
+  local target = normalize_origin(origin)
+  if not target then
+    return nil, "invalid workspace origin"
+  end
+  for _, id in ipairs(workspace_order) do
+    local ws = workspaces[id]
+    if ws and M.same_origin(ws, target) then
+      if ws.archived and opts.allow_archived ~= true then
+        return nil, "workspace is archived: " .. tostring(ws.id)
+      end
+      if not ws.store or ws.store.closed == true then
+        return nil, "workspace store is closed: " .. tostring(ws.id)
+      end
+      if opts.writable and M.is_read_only(ws) then
+        return nil, "read_only"
+      end
+      return ws, nil
+    end
+  end
+  return nil, "workspace origin not open"
+end
+
 ---@return table[]
 function M.list()
   local out = {}

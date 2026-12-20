@@ -293,10 +293,16 @@ function M.resolve_workspaces(source_ws, execution_ws)
   end
 
   local cross_workspace = source_ws.id ~= exec_ws.id
+  local src_proj = util.non_empty(source_ws.project_id)
+  local exec_proj = util.non_empty(exec_ws.project_id)
+  local canon_src_proj = src_proj and (canonicalize_abs_path(src_proj) or src_proj) or nil
+  local canon_exec_proj = exec_proj and (canonicalize_abs_path(exec_proj) or exec_proj) or nil
   if cross_workspace then
-    local src_proj = util.non_empty(source_ws.project_id)
-    local exec_proj = util.non_empty(exec_ws.project_id)
-    if not src_proj or not exec_proj or src_proj ~= exec_proj then
+    if
+      not canon_src_proj
+      or not canon_exec_proj
+      or not util.path_eq(canon_src_proj, canon_exec_proj)
+    then
       return nil, "cross_project_workspace"
     end
   end
@@ -312,7 +318,7 @@ function M.resolve_workspaces(source_ws, execution_ws)
     execution_base_ref = pinned_ref(exec_ws.base_ref),
     reply_target_workspace_id = source_ws.id,
     reply_target_root = source_root,
-    project_id = util.non_empty(source_ws.project_id) or util.non_empty(exec_ws.project_id),
+    project_id = canon_src_proj or canon_exec_proj,
     cross_workspace = cross_workspace,
   },
     nil
@@ -394,6 +400,22 @@ function M.map_comment(comment, source_ws, execution_ws, opts)
     and comment.workspace_id ~= relation.source_workspace_id
   then
     return nil, "comment_workspace_mismatch"
+  end
+
+  if type(comment.source_origin) == "table" then
+    local c_proj = util.non_empty(comment.source_origin.project_id)
+    local c_root = util.non_empty(comment.source_origin.root)
+    local canon_c_proj = c_proj and (canonicalize_abs_path(c_proj) or c_proj) or nil
+    local canon_c_root = c_root and (canonicalize_abs_path(c_root) or c_root) or nil
+    if
+      not canon_c_proj
+      or not canon_c_root
+      or not relation.project_id
+      or not util.path_eq(canon_c_proj, relation.project_id)
+      or not util.path_eq(canon_c_root, relation.source_root)
+    then
+      return nil, "comment_workspace_mismatch"
+    end
   end
 
   local rel_path, path_err = M.normalize_relative_path(comment.file, relation.source_root)

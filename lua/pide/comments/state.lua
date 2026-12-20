@@ -12,6 +12,8 @@
 ---@field execution_workspace_root string|nil
 ---@field execution_workspace_name string|nil
 ---@field execution_branch string|nil
+---@field execution_origin? PideWorkspaceOrigin|nil
+---@field execution_origin_unverified? boolean|nil
 ---@field execution_file string
 ---@field execution_range PideCommentRange
 ---@field base_ref string|nil
@@ -30,10 +32,13 @@
 ---@field child_thread_id? string|nil
 ---@field execution_workspace_id? string|nil
 ---@field execution_workspace_root? string|nil
+---@field execution_origin? PideWorkspaceOrigin|nil
 
 ---@class PideComment
 ---@field id string
 ---@field workspace_id string
+---@field source_origin PideWorkspaceOrigin|nil
+---@field origin_unverified? boolean|nil
 ---@field file string
 ---@field source_type "file"|"diff"|"plan"
 ---@field side "modified"|"base"
@@ -59,25 +64,32 @@
 ---@field selected boolean
 ---@field target_thread_id string|nil
 ---@field target_label string|nil
+---@field target_origin? PideWorkspaceOrigin|nil
 ---@field review_closure PideCommentReviewClosure|nil
 
 ---@class PideCommentMarkSentOpts
 ---@field target_thread_id? string
 ---@field target_label? string
+---@field target_origin? PideWorkspaceOrigin|false
 ---@field turn_ref? string
 ---@field ts? integer
 ---@field ws_id? string
+---@field source_origin? PideWorkspaceOrigin
 ---@field await_reply? boolean
 ---@field review_closure? PideCommentReviewClosure|false
 
 ---@class PideCommentRollbackDispatch
 ---@field id string
 ---@field ws_id? string
+---@field source_origin? PideWorkspaceOrigin|nil
+---@field origin_unverified? boolean|nil
 ---@field mode? "initial"|"follow_up"
 ---@field prev_text? string
+---@field prev_persisted? "draft"|"sent"|"dismissed"|nil
 ---@field prev_confirmation? "pending"|"resolved"|nil
 ---@field prev_target_thread_id? string|nil
 ---@field prev_target_label? string|nil
+---@field prev_target_origin? PideWorkspaceOrigin|nil
 ---@field prev_review_closure? PideCommentReviewClosure|nil
 
 ---@class PideCommentFindOpts
@@ -95,6 +107,7 @@
 
 ---@class PideBatchRelocationOpts
 ---@field sync? boolean
+---@field persist? boolean
 
 ---@alias PideReviewOpenResult { win: integer, buf: integer }|boolean|nil
 ---@alias PideReviewOpener fun(c: PideComment, ws?: table): PideReviewOpenResult, string|nil
@@ -107,6 +120,7 @@
 ---@field format_review_badge? PideReviewBadgeFormatter
 
 --- Per-workspace `[C-<id>]` comment state, in-flight tracking, CRUD mutations, and change events.
+local comment_origin = require("pide.comments.origin")
 local comment_store = require("pide.comments.store")
 local util = require("pide.util")
 local workspace = require("pide.workspace")
@@ -167,11 +181,27 @@ end
 
 ---@param thread_id string
 ---@param comment_ids string[]
+---@param comment_dispatches? table[]
+---@param fallback_ws_id? string
 ---@return boolean
-function M.mark_thread_queued_processing(thread_id, comment_ids)
+function M.mark_thread_queued_processing(thread_id, comment_ids, comment_dispatches, fallback_ws_id)
   local changed = false
-  for _, cid in ipairs(comment_ids) do
-    local c = M.get(cid)
+  if type(comment_dispatches) == "table" and #comment_dispatches > 0 then
+    for _, d in ipairs(comment_dispatches) do
+      if type(d) == "table" and type(d.id) == "string" and not d.origin_unverified then
+        local origin = comment_origin.resolve_dispatch_origin(d, fallback_ws_id)
+        local c = origin and M.get_by_origin(origin, d.id) or nil
+        if c and c.target_thread_id == thread_id and c.queued then
+          c.queued = false
+          c.processing = true
+          changed = true
+        end
+      end
+    end
+    return changed
+  end
+  for _, cid in ipairs(comment_ids or {}) do
+    local c = M.get(cid, fallback_ws_id)
     if c and c.target_thread_id == thread_id and c.queued then
       c.queued = false
       c.processing = true
@@ -358,14 +388,38 @@ local function wire_ws_close_hook(ws)
   comment_store.wire_close_hook(ws, flush_workspace_if_dirty)
 end
 
-local function resolve_writable_comment(id, ws_id)
-  local c = M.get(id, ws_id)
+local function resolve_writable_comment(id, ws_id_or_origin)
+  if type(ws_id_or_origin) == "table" then
+    local origin = comment_origin.normalize_origin(ws_id_or_origin)
+    if not origin then
+      return nil, nil, "invalid workspace origin"
+    end
+    local ws, ws_err = workspace.resolve_origin(origin, { writable = true, allow_archived = true })
+    if not ws then
+      return nil, nil, ws_err
+    end
+    local ws_store = store_by_ws[ws.id]
+    local c = ws_store and ws_store.by_id[id] or nil
+    if not c then
+      return nil, nil, "unknown comment: " .. tostring(id)
+    end
+    if c.origin_unverified or not workspace.same_origin(c.source_origin, origin) then
+      return nil, nil, "unverified comment origin"
+    end
+    return c, ws, nil
+  end
+  local c = M.get(id, ws_id_or_origin)
   if not c then
     return nil, nil, "unknown comment: " .. tostring(id)
   end
   local ws, ws_err = workspace.resolve(c.workspace_id, { writable = true, allow_archived = true })
   if not ws then
     return nil, nil, ws_err
+  end
+  if
+    c.origin_unverified or (c.source_origin and not workspace.same_origin(c.source_origin, ws))
+  then
+    return nil, nil, "unverified comment origin"
   end
   return c, ws, nil
 end
@@ -406,7 +460,12 @@ function M.is_sendable(c)
   if type(c) ~= "table" then
     return false
   end
-  if c.persisted == "dismissed" or c.confirmation == "resolved" or is_inflight(c) then
+  if
+    c.persisted == "dismissed"
+    or c.confirmation == "resolved"
+    or c.origin_unverified == true
+    or is_inflight(c)
+  then
     return false
   end
   if c.persisted == "draft" then
@@ -535,6 +594,7 @@ function M.create_comment(opts)
   local comment = {
     id = id,
     workspace_id = ws.id,
+    source_origin = workspace.origin_of(ws),
     file = rel_file,
     source_type = source_type,
     side = side,
@@ -567,6 +627,7 @@ function M.create_comment(opts)
     selected = selected,
     target_thread_id = opts.target_thread_id,
     target_label = opts.target_label,
+    target_origin = comment_origin.normalize_origin(opts.target_origin),
   }
 
   local ok_write, write_err = persist_workspace(ws.id, nil, next_seq, comment)
@@ -688,6 +749,7 @@ local function append_message_internal(id, role, msg, ws_id, event_type)
       child_thread_id = util.non_empty(msg.child_thread_id),
       execution_workspace_id = util.non_empty(msg.execution_workspace_id),
       execution_workspace_root = util.non_empty(msg.execution_workspace_root),
+      execution_origin = comment_origin.normalize_origin(msg.execution_origin),
     })
     if msg.review_closure == false then
       c.review_closure = nil
@@ -737,7 +799,24 @@ function M.rollback_dispatch(dispatch)
   if type(dispatch) ~= "table" or type(dispatch.id) ~= "string" then
     return nil, "invalid rollback dispatch"
   end
-  return mutate_comment(dispatch.id, dispatch.ws_id, "rolled_back", function(c)
+  if dispatch.origin_unverified == true then
+    return nil, "unverified comment origin"
+  end
+  local lookup_key
+  if dispatch.source_origin ~= nil and dispatch.source_origin ~= vim.NIL then
+    local origin = comment_origin.normalize_origin(dispatch.source_origin)
+    if not origin then
+      return nil, "invalid comment source_origin"
+    end
+    lookup_key = origin
+  elseif dispatch.ws_id ~= nil then
+    lookup_key = dispatch.ws_id
+  else
+    return nil, "unverified comment origin"
+  end
+
+  local has_full_snapshot = dispatch.prev_persisted ~= nil
+  return mutate_comment(dispatch.id, lookup_key, "rolled_back", function(c)
     if c.persisted == "dismissed" or c.confirmation == "resolved" then
       return false, "cannot roll back closed comment"
     end
@@ -756,24 +835,43 @@ function M.rollback_dispatch(dispatch)
         popped_text = table.remove(c.messages).text
       end
       local restored = expected ~= "" and expected or popped_text or c.draft_follow_up
+      c.persisted = VALID_PERSISTED[dispatch.prev_persisted] and dispatch.prev_persisted or "sent"
       c.draft_follow_up = restored
       c.selected = restored ~= nil and vim.trim(restored) ~= ""
-      c.confirmation = dispatch.prev_confirmation or "pending"
-      if dispatch.prev_target_thread_id ~= nil then
+      if has_full_snapshot then
+        c.confirmation = dispatch.prev_confirmation
         c.target_thread_id = dispatch.prev_target_thread_id
-      end
-      if dispatch.prev_target_label ~= nil then
         c.target_label = dispatch.prev_target_label
+        c.target_origin = comment_origin.normalize_origin(dispatch.prev_target_origin)
+      else
+        c.confirmation = dispatch.prev_confirmation or "pending"
+        if dispatch.prev_target_thread_id ~= nil then
+          c.target_thread_id = dispatch.prev_target_thread_id
+        end
+        if dispatch.prev_target_label ~= nil then
+          c.target_label = dispatch.prev_target_label
+        end
+        if dispatch.prev_target_origin ~= nil then
+          c.target_origin = comment_origin.normalize_origin(dispatch.prev_target_origin)
+        end
       end
       c.review_closure = type(dispatch.prev_review_closure) == "table"
           and vim.deepcopy(dispatch.prev_review_closure)
         or nil
     else
-      c.persisted = "draft"
+      c.persisted = VALID_PERSISTED[dispatch.prev_persisted] and dispatch.prev_persisted or "draft"
       c.selected = true
-      c.confirmation = nil
+      c.confirmation = has_full_snapshot and dispatch.prev_confirmation or nil
+      if
+        type(dispatch.prev_text) == "string"
+        and vim.trim(dispatch.prev_text) ~= ""
+        and type(c.messages[1]) == "table"
+      then
+        c.messages[1].text = vim.trim(dispatch.prev_text)
+      end
       c.target_thread_id = dispatch.prev_target_thread_id
       c.target_label = dispatch.prev_target_label
+      c.target_origin = comment_origin.normalize_origin(dispatch.prev_target_origin)
       c.review_closure = type(dispatch.prev_review_closure) == "table"
           and vim.deepcopy(dispatch.prev_review_closure)
         or nil
@@ -784,16 +882,16 @@ end
 
 ---@param id string
 ---@param opts? PideCommentMarkSentOpts
----@param ws_id? string
+---@param ws_id_or_origin? string|PideWorkspaceOrigin
 ---@return PideComment|nil, string|nil
-function M.mark_sent(id, opts, ws_id)
+function M.mark_sent(id, opts, ws_id_or_origin)
   opts = opts or {}
-  local target_ws_id = ws_id or opts.ws_id
+  local target_key = ws_id_or_origin or opts.source_origin or opts.ws_id
   local next_confirmation = "pending"
   if opts.await_reply == true then
     next_confirmation = nil
   end
-  return mutate_comment(id, target_ws_id, "sent", function(c)
+  return mutate_comment(id, target_key, "sent", function(c)
     if not M.is_sendable(c) then
       return false, "comment is not sendable"
     end
@@ -820,6 +918,11 @@ function M.mark_sent(id, opts, ws_id)
     end
     if opts.target_label ~= nil then
       c.target_label = opts.target_label
+    end
+    if opts.target_origin == false then
+      c.target_origin = nil
+    elseif opts.target_origin ~= nil then
+      c.target_origin = comment_origin.normalize_origin(opts.target_origin)
     end
     if opts.review_closure == false then
       c.review_closure = nil
@@ -927,12 +1030,13 @@ function M.batch_update_relocations(ws_id, patches, opts)
   if type(patches) ~= "table" then
     return nil, "invalid relocation patches"
   end
-  local ws, ws_err = workspace.resolve(ws_id, { writable = true, allow_archived = true })
+  opts = opts or {}
+  local should_write = opts.persist ~= false
+  local ws, ws_err = workspace.resolve(ws_id, { writable = should_write, allow_archived = true })
   if not ws then
     return nil, ws_err
   end
 
-  opts = opts or {}
   local sync = opts.sync == true
   local ws_store = ensure_ws_store(ws.id)
   local overrides = {}
@@ -977,16 +1081,18 @@ function M.batch_update_relocations(ws_id, patches, opts)
   end
 
   local has_changes = #updated_ids > 0
-  -- Skip disk I/O during non-sync typing ticks when only `basis` changed;
-  -- flush deferred `basis` updates on the next structural/pre-send `sync = true` save.
-  local should_persist = has_structural_change or (sync and (has_changes or ws_store.unflushed))
-  if should_persist then
-    local ok_write, write_err = persist_workspace(ws.id, overrides, nil, nil, { sync = sync })
-    if not ok_write then
-      return nil, write_err
+  if should_write then
+    -- Skip disk I/O during non-sync typing ticks when only `basis` changed;
+    -- flush deferred `basis` updates on the next structural/pre-send `sync = true` save.
+    local should_persist = has_structural_change or (sync and (has_changes or ws_store.unflushed))
+    if should_persist then
+      local ok_write, write_err = persist_workspace(ws.id, overrides, nil, nil, { sync = sync })
+      if not ok_write then
+        return nil, write_err
+      end
+    elseif has_changes then
+      ws_store.unflushed = true
     end
-  elseif has_changes then
-    ws_store.unflushed = true
   end
 
   local updated = {}
@@ -1068,12 +1174,38 @@ function M.update_live_range(id, range, basis, ws_id)
   return true
 end
 
+---@param source_origin PideWorkspaceOrigin|table|nil
 ---@param id string
----@param ws_id? string
 ---@return PideComment|nil
-function M.get(id, ws_id)
-  if ws_id ~= nil then
-    local ws_store = store_by_ws[ws_id]
+function M.get_by_origin(source_origin, id)
+  if type(id) ~= "string" or id == "" then
+    return nil
+  end
+  local origin = comment_origin.normalize_origin(source_origin)
+  if not origin then
+    return nil
+  end
+  local ws = workspace.resolve_origin(origin, { allow_archived = true })
+  if not ws then
+    return nil
+  end
+  local ws_store = store_by_ws[ws.id]
+  local c = ws_store and ws_store.by_id[id] or nil
+  if not c or c.origin_unverified or not workspace.same_origin(c.source_origin, origin) then
+    return nil
+  end
+  return c
+end
+
+---@param id string
+---@param ws_id_or_origin? string|PideWorkspaceOrigin
+---@return PideComment|nil
+function M.get(id, ws_id_or_origin)
+  if type(ws_id_or_origin) == "table" then
+    return M.get_by_origin(ws_id_or_origin, id)
+  end
+  if ws_id_or_origin ~= nil then
+    local ws_store = store_by_ws[ws_id_or_origin]
     return ws_store and ws_store.by_id[id] or nil
   end
   local cur_ws = workspace.current()

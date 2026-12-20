@@ -276,6 +276,7 @@ function Runtime:handle_message_event(ev)
             type = "queue_changed",
             thread_id = th.id,
             consumed_comment_ids = consumed.comment_ids,
+            consumed_comment_dispatches = consumed.comment_dispatches,
           })
         end
       end
@@ -568,7 +569,9 @@ function Runtime:ensure_client(opts)
   thread_pi_subagents.probe_client(th, ws.root, client, function()
     return self.client == client
   end, self.hooks.on_event)
-  self.hooks.on_persist(th.ws_id)
+  if opts.persist ~= false then
+    self.hooks.on_persist(th.ws_id)
+  end
   return client, nil
 end
 

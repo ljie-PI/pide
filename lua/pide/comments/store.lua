@@ -1,4 +1,5 @@
 --- Comment snapshot assembly and `.pide/comments.json` serialization.
+local comment_origin = require("pide.comments.origin")
 local util = require("pide.util")
 local workspace = require("pide.workspace")
 
@@ -177,7 +178,7 @@ function M.capture_source(
   }
 end
 
-local function normalize_review_closure(raw)
+local function normalize_review_closure(raw, ws)
   if type(raw) ~= "table" then
     return nil
   end
@@ -197,11 +198,49 @@ local function normalize_review_closure(raw)
   if not VALID_ANCHORS[anchor] then
     anchor = nil
   end
+
+  local raw_exec_root = util.non_empty(nil_if_json_null(raw.execution_workspace_root))
+  local norm_exec_root = (raw_exec_root and util.is_abs_path(raw_exec_root))
+      and util.normalize_path(raw_exec_root)
+    or raw_exec_root
+  local exec_origin = comment_origin.normalize_origin(nil_if_json_null(raw.execution_origin))
+  local exec_origin_unverified = raw.execution_origin_unverified == true or nil
+  local ws_origin = ws and workspace.origin_of(ws) or nil
+
+  if exec_origin then
+    if ws and workspace.same_origin(exec_origin, ws) then
+      exec_ws_id = ws.id
+    else
+      local open_exec = workspace.resolve_origin(exec_origin, { allow_archived = true })
+      if open_exec then
+        exec_ws_id = open_exec.id
+      end
+    end
+    exec_origin_unverified = nil
+  elseif ws_origin then
+    if
+      raw.cross_workspace ~= true
+      and norm_exec_root
+      and util.is_abs_path(norm_exec_root)
+      and util.path_eq(norm_exec_root, ws_origin.root)
+    then
+      exec_origin = vim.deepcopy(ws_origin)
+      exec_ws_id = ws.id
+      exec_origin_unverified = nil
+    else
+      -- Legacy closure without verified execution_origin cannot be rebound across workspaces.
+      exec_origin = nil
+      exec_origin_unverified = true
+    end
+  end
+
   return {
     execution_workspace_id = exec_ws_id,
-    execution_workspace_root = util.non_empty(nil_if_json_null(raw.execution_workspace_root)),
+    execution_workspace_root = norm_exec_root,
     execution_workspace_name = util.non_empty(nil_if_json_null(raw.execution_workspace_name)),
     execution_branch = util.non_empty(nil_if_json_null(raw.execution_branch)),
+    execution_origin = exec_origin,
+    execution_origin_unverified = exec_origin_unverified,
     execution_file = exec_file,
     execution_range = { start_line = s, end_line = e },
     base_ref = base_ref,
@@ -227,11 +266,20 @@ function M.serialize(c)
       child_thread_id = msg.child_thread_id,
       execution_workspace_id = msg.execution_workspace_id,
       execution_workspace_root = msg.execution_workspace_root,
+      execution_origin = comment_origin.normalize_origin(msg.execution_origin),
     })
+  end
+  local source_origin
+  if c.origin_unverified then
+    source_origin = comment_origin.normalize_origin(c.source_origin)
+  else
+    source_origin = comment_origin.origin_of_comment(c)
   end
   return {
     id = c.id,
     workspace_id = c.workspace_id,
+    source_origin = source_origin,
+    origin_unverified = c.origin_unverified == true or nil,
     file = c.file,
     source_type = c.source_type,
     side = c.side,
@@ -261,6 +309,7 @@ function M.serialize(c)
     selected = c.selected == true,
     target_thread_id = c.target_thread_id,
     target_label = c.target_label,
+    target_origin = comment_origin.normalize_origin(c.target_origin),
     review_closure = normalize_review_closure(c.review_closure),
   }
 end
@@ -324,6 +373,7 @@ function M.normalize_restored(ws, raw)
           child_thread_id = util.non_empty(nil_if_json_null(m.child_thread_id)),
           execution_workspace_id = util.non_empty(nil_if_json_null(m.execution_workspace_id)),
           execution_workspace_root = util.non_empty(nil_if_json_null(m.execution_workspace_root)),
+          execution_origin = comment_origin.normalize_origin(nil_if_json_null(m.execution_origin)),
         })
       end
     end
@@ -353,9 +403,47 @@ function M.normalize_restored(ws, raw)
     confirmation = nil
   end
 
+  local ws_origin = workspace.origin_of(ws)
+  local raw_source_origin = nil_if_json_null(raw.source_origin)
+  local source_origin
+  local origin_unverified = raw.origin_unverified == true or nil
+  if raw_source_origin == nil then
+    if not origin_unverified then
+      source_origin = ws_origin
+    end
+  else
+    local parsed_origin = comment_origin.normalize_origin(raw_source_origin)
+    if
+      not origin_unverified
+      and parsed_origin
+      and ws_origin
+      and workspace.same_origin(parsed_origin, ws_origin)
+    then
+      source_origin = ws_origin
+      origin_unverified = nil
+    else
+      -- Keep mismatched persisted origin unverified rather than auto-claiming a moved directory.
+      source_origin = parsed_origin
+      origin_unverified = true
+    end
+  end
+
+  local review_closure = normalize_review_closure(nil_if_json_null(raw.review_closure), ws)
+  local target_thread_id = nil_if_json_null(raw.target_thread_id)
+  local target_origin = comment_origin.normalize_origin(nil_if_json_null(raw.target_origin))
+  if target_origin == nil and target_thread_id ~= nil then
+    if review_closure and review_closure.execution_origin then
+      target_origin = vim.deepcopy(review_closure.execution_origin)
+    elseif review_closure == nil and not origin_unverified then
+      target_origin = ws_origin and vim.deepcopy(ws_origin) or nil
+    end
+  end
+
   return {
     id = raw.id,
     workspace_id = ws.id,
+    source_origin = source_origin,
+    origin_unverified = origin_unverified,
     file = type(raw.file) == "string" and raw.file or "",
     source_type = VALID_SOURCE_TYPES[raw.source_type] and raw.source_type or "file",
     side = VALID_SIDES[raw.side] and raw.side or "modified",
@@ -379,9 +467,10 @@ function M.normalize_restored(ws, raw)
     messages = msgs,
     draft_follow_up = nil_if_json_null(raw.draft_follow_up),
     selected = raw.selected == true,
-    target_thread_id = nil_if_json_null(raw.target_thread_id),
+    target_thread_id = target_thread_id,
     target_label = nil_if_json_null(raw.target_label),
-    review_closure = normalize_review_closure(nil_if_json_null(raw.review_closure)),
+    target_origin = target_origin,
+    review_closure = review_closure,
   }
 end
 

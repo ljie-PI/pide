@@ -67,16 +67,176 @@ function M.check_writable(ws_id)
   return true, nil
 end
 
-local function clone_user_queue(items)
+local function nil_if_json_null(v)
+  if v == nil or v == vim.NIL then
+    return nil
+  end
+  return v
+end
+
+local function is_positive_int(v)
+  return type(v) == "number" and v >= 1 and math.floor(v) == v and v ~= math.huge
+end
+
+local function resolve_thread_origin_fields(spec, ws, opts)
+  local ws_origin = workspace.origin_of(ws)
+  local restored = type(opts) == "table" and opts.restored == true
+  if not restored then
+    return ws_origin, nil, ws_origin ~= nil
+  end
+
+  local raw_ws_origin = nil_if_json_null(spec.workspace_origin)
+  local raw_project_id = util.non_empty(nil_if_json_null(spec.project_id))
+  local raw_unverified = spec.workspace_origin_unverified == true
+  local project_mismatch = raw_project_id ~= nil
+    and ws_origin ~= nil
+    and raw_project_id ~= ws_origin.project_id
+
+  if raw_ws_origin ~= nil then
+    local parsed = workspace.origin_of(raw_ws_origin)
+    if
+      parsed
+      and ws_origin
+      and workspace.same_origin(parsed, ws_origin)
+      and not project_mismatch
+      and not raw_unverified
+    then
+      return ws_origin, nil, true
+    end
+    return parsed, true, false
+  end
+
+  if project_mismatch or raw_unverified then
+    return nil, true, false
+  end
+  return ws_origin, nil, ws_origin ~= nil
+end
+
+local function normalize_restored_dispatch(
+  raw_dispatch,
+  ws,
+  raw_thread_ws_id,
+  thread_origin_verified
+)
+  local d = vim.deepcopy(raw_dispatch)
+  local ws_origin = ws and workspace.origin_of(ws) or nil
+  local raw_origin = nil_if_json_null(d.source_origin)
+
+  if raw_origin ~= nil then
+    local parsed = workspace.origin_of(raw_origin)
+    if parsed then
+      d.source_origin = parsed
+      d.origin_unverified = nil
+      if ws and workspace.same_origin(parsed, ws) then
+        d.ws_id = ws.id
+      else
+        -- Never keep a stale ephemeral ws_id across restarts; resolve by source_origin instead.
+        d.ws_id = nil
+      end
+    else
+      d.source_origin = nil
+      d.ws_id = nil
+      d.origin_unverified = true
+    end
+  else
+    local raw_d_ws_id = util.non_empty(nil_if_json_null(d.ws_id))
+    local same_ws_provable = thread_origin_verified
+      and ws_origin ~= nil
+      and d.origin_unverified ~= true
+      and (raw_d_ws_id == nil or (raw_thread_ws_id ~= nil and raw_d_ws_id == raw_thread_ws_id))
+    if same_ws_provable then
+      d.source_origin = vim.deepcopy(ws_origin)
+      d.ws_id = ws.id
+      d.origin_unverified = nil
+    else
+      d.legacy_ws_id = util.non_empty(nil_if_json_null(d.legacy_ws_id)) or raw_d_ws_id
+      d.ws_id = nil
+      d.source_origin = nil
+      d.origin_unverified = true
+    end
+  end
+
+  d.prev_target_origin = workspace.origin_of(nil_if_json_null(d.prev_target_origin))
+  d.prev_review_closure = nil_if_json_null(d.prev_review_closure)
+  return d
+end
+
+local function clone_user_queue(items, opts)
+  local restored = type(opts) == "table" and opts.restored == true
+  local ws = type(opts) == "table" and opts.ws or nil
+  local raw_ws_id = type(opts) == "table" and opts.raw_ws_id or nil
+  local origin_verified = type(opts) == "table" and opts.origin_verified == true
   local out = {}
   for _, item in ipairs(items or {}) do
     if type(item) == "table" then
       local copy = vim.deepcopy(item)
       copy.attachments = thread_attachments.clone_metadata_list(item.attachments)
+      if restored then
+        copy.historical = true
+        if type(copy.comment_dispatches) == "table" then
+          local normalized = {}
+          for _, d in ipairs(copy.comment_dispatches) do
+            if type(d) == "table" then
+              table.insert(
+                normalized,
+                normalize_restored_dispatch(d, ws, raw_ws_id, origin_verified)
+              )
+            end
+          end
+          copy.comment_dispatches = normalized
+        end
+      else
+        copy.historical = item.historical == true or nil
+      end
       table.insert(out, copy)
     end
   end
   return out
+end
+
+local function resolve_target_workspace_fields(spec, ws, opts, thread_origin_verified)
+  local restored = type(opts) == "table" and opts.restored == true
+  local raw_ws_id = type(opts) == "table" and opts.raw_ws_id or nil
+  local ws_origin = workspace.origin_of(ws)
+  local raw_target_id = util.non_empty(nil_if_json_null(spec.target_workspace_id))
+  local raw_target_origin = nil_if_json_null(spec.target_workspace_origin)
+
+  if not restored then
+    local origin = workspace.origin_of(raw_target_origin)
+      or (raw_target_id and workspace.origin_of(raw_target_id))
+      or nil
+    return raw_target_id,
+      origin,
+      spec.target_workspace_unverified == true or nil,
+      util.non_empty(nil_if_json_null(spec.legacy_target_workspace_id))
+  end
+
+  if raw_target_origin ~= nil then
+    local parsed = workspace.origin_of(raw_target_origin)
+    if parsed then
+      if ws_origin and workspace.same_origin(parsed, ws_origin) then
+        return ws.id, parsed, nil, nil
+      end
+      local open_target = workspace.resolve_origin(parsed, { allow_archived = true })
+      return open_target and open_target.id or nil, parsed, nil, nil
+    end
+    return nil, nil, true, raw_target_id
+  end
+
+  if raw_target_id ~= nil then
+    if thread_origin_verified and raw_ws_id ~= nil and raw_target_id == raw_ws_id and ws_origin then
+      return ws.id, vim.deepcopy(ws_origin), nil, nil
+    end
+    return nil,
+      nil,
+      true,
+      util.non_empty(nil_if_json_null(spec.legacy_target_workspace_id)) or raw_target_id
+  end
+
+  return nil,
+    nil,
+    spec.target_workspace_unverified == true or nil,
+    util.non_empty(nil_if_json_null(spec.legacy_target_workspace_id))
 end
 
 ---@param ws_id string
@@ -88,9 +248,21 @@ end
 
 ---@param ws table
 ---@param spec table
+---@param opts? { restored?: boolean, raw_ws_id?: string|nil }
 ---@return table
-function M.build_thread(ws, spec)
+function M.build_thread(ws, spec, opts)
+  local ws_origin_val, ws_origin_unverified, thread_origin_verified =
+    resolve_thread_origin_fields(spec, ws, opts)
   local queue_in = spec.queue or {}
+  local queue_opts = type(opts) == "table"
+      and opts.restored
+      and {
+        restored = true,
+        ws = ws,
+        raw_ws_id = opts.raw_ws_id,
+        origin_verified = thread_origin_verified,
+      }
+    or nil
   local handoff_injected = nil
   if spec.handoff_context ~= nil then
     handoff_injected = spec.handoff_injected == true
@@ -100,10 +272,14 @@ function M.build_thread(ws, spec)
     plan_val = thread_plan.is_structured(spec.plan) and thread_plan.normalize(spec.plan)
       or vim.deepcopy(spec.plan)
   end
+  local target_ws_id, target_ws_origin, target_ws_unverified, legacy_target_ws_id =
+    resolve_target_workspace_fields(spec, ws, opts, thread_origin_verified)
   return {
     id = spec.id,
     ws_id = ws.id,
     project_id = spec.project_id or ws.project_id,
+    workspace_origin = ws_origin_val,
+    workspace_origin_unverified = ws_origin_unverified,
     title = spec.title or spec.id,
     status = spec.status or "idle",
     parent_id = spec.parent_id,
@@ -118,7 +294,10 @@ function M.build_thread(ws, spec)
     strategy = spec.strategy,
     source_refs = spec.source_refs and vim.deepcopy(spec.source_refs) or nil,
     included_summary = spec.included_summary,
-    target_workspace_id = spec.target_workspace_id,
+    target_workspace_id = target_ws_id,
+    target_workspace_origin = target_ws_origin,
+    target_workspace_unverified = target_ws_unverified,
+    legacy_target_workspace_id = legacy_target_ws_id,
     handoff_context = spec.handoff_context,
     handoff_injected = handoff_injected,
     handoff_package = spec.handoff_package and vim.deepcopy(spec.handoff_package) or nil,
@@ -128,10 +307,11 @@ function M.build_thread(ws, spec)
     thinking = spec.thinking,
     messages = spec.messages and vim.deepcopy(spec.messages) or {},
     queue = {
-      steering = clone_user_queue(queue_in.steering),
-      follow_up = clone_user_queue(queue_in.follow_up),
+      steering = clone_user_queue(queue_in.steering, queue_opts),
+      follow_up = clone_user_queue(queue_in.follow_up, queue_opts),
       system = queue_in.system and vim.deepcopy(queue_in.system) or {},
     },
+    last_queue_seq = is_positive_int(spec.last_queue_seq) and spec.last_queue_seq or nil,
     composer_draft = spec.composer_draft or "",
     composer_refs = spec.composer_refs and vim.deepcopy(spec.composer_refs) or {},
     draft_attachments = thread_attachments.clone_metadata_list(spec.draft_attachments),
@@ -164,6 +344,9 @@ function M.serialize(th)
     id = th.id,
     ws_id = th.ws_id,
     project_id = th.project_id,
+    workspace_origin = th.workspace_origin_unverified and workspace.origin_of(th.workspace_origin)
+      or (workspace.origin_of(th.workspace_origin) or workspace.origin_of(th.ws_id)),
+    workspace_origin_unverified = th.workspace_origin_unverified == true or nil,
     title = th.title,
     status = th.status,
     parent_id = th.parent_id,
@@ -178,6 +361,9 @@ function M.serialize(th)
     source_refs = th.source_refs,
     included_summary = th.included_summary,
     target_workspace_id = th.target_workspace_id,
+    target_workspace_origin = workspace.origin_of(th.target_workspace_origin),
+    target_workspace_unverified = th.target_workspace_unverified == true or nil,
+    legacy_target_workspace_id = th.legacy_target_workspace_id,
     handoff_context = th.handoff_context,
     handoff_injected = th.handoff_injected,
     handoff_package = th.handoff_package,
@@ -191,6 +377,7 @@ function M.serialize(th)
       follow_up = clone_user_queue(th.queue and th.queue.follow_up),
       system = th.queue and th.queue.system or {},
     },
+    last_queue_seq = is_positive_int(th.last_queue_seq) and th.last_queue_seq or nil,
     composer_draft = th.composer_draft,
     composer_refs = th.composer_refs,
     draft_attachments = thread_attachments.clone_metadata_list(th.draft_attachments),

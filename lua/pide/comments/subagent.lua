@@ -1,6 +1,7 @@
 --- Comment-batch subagent dispatch (combined & per-comment fan-out), B0-3 mapping,
 --- reply write-back on `run_result`, and cross-workspace jump actions.
 local comment_fanout = require("pide.comments.fanout")
+local comment_origin = require("pide.comments.origin")
 local comment_protocol = require("pide.comments.protocol")
 local comment_relocate = require("pide.comments.relocate")
 local comment_state = require("pide.comments.state")
@@ -311,11 +312,16 @@ end
 
 local function build_persisted_closure(mapping, run, child_thread_id, turn_ref)
   local ws_rel = mapping.workspaces
+  local exec_origin = workspace.origin_of({
+    project_id = ws_rel.project_id,
+    root = ws_rel.execution_root,
+  })
   return {
     execution_workspace_id = ws_rel.execution_workspace_id,
     execution_workspace_root = ws_rel.execution_root,
     execution_workspace_name = ws_rel.execution_name,
     execution_branch = ws_rel.execution_branch,
+    execution_origin = exec_origin,
     execution_file = mapping.relative_path,
     execution_range = {
       start_line = mapping.range.start_line,
@@ -328,27 +334,6 @@ local function build_persisted_closure(mapping, run, child_thread_id, turn_ref)
     run_id = run and util.non_empty(run.run_id) or nil,
     reply_turn_ref = util.non_empty(turn_ref),
   }
-end
-
-local function build_dispatch_records(comments)
-  local ids = {}
-  local dispatches = {}
-  for _, c in ipairs(comments) do
-    local is_follow_up = c.persisted == "sent"
-    table.insert(ids, c.id)
-    table.insert(dispatches, {
-      id = c.id,
-      ws_id = c.workspace_id,
-      mode = is_follow_up and "follow_up" or "initial",
-      prev_text = comment_protocol.pending_text(c),
-      prev_confirmation = c.confirmation,
-      prev_target_thread_id = c.target_thread_id,
-      prev_target_label = c.target_label,
-      prev_review_closure = type(c.review_closure) == "table" and vim.deepcopy(c.review_closure)
-        or nil,
-    })
-  end
-  return ids, dispatches
 end
 
 local function build_attachments(comments, rel_by_id)
@@ -425,8 +410,10 @@ local function handle_run_status(ev)
   end
   if ev.status == "running" or ev.status == "budget_summarizing" then
     tracked.started = true
-    for _, cid in ipairs(tracked.comment_ids) do
-      comment_state.mark_processing(cid, tracked.ws_id)
+    if tracked.source_origin then
+      for _, cid in ipairs(tracked.comment_ids) do
+        comment_state.mark_processing(cid, tracked.source_origin)
+      end
     end
     status_emitter.emit({
       type = "processing",
@@ -445,20 +432,25 @@ local function handle_run_result(ev)
   tracked.handled = true
   tracked_runs[ev.run_id] = nil
 
-  for _, cid in ipairs(tracked.comment_ids) do
-    comment_state.clear_runtime_flags(cid, tracked.ws_id)
+  if tracked.source_origin then
+    for _, cid in ipairs(tracked.comment_ids) do
+      comment_state.clear_runtime_flags(cid, tracked.source_origin)
+    end
   end
 
   if ev.status == "failed" or ev.status == "cancelled" then
     if ev.status == "cancelled" and not tracked.started and type(tracked.dispatches) == "table" then
+      local rolled_ids = {}
       for _, d in ipairs(tracked.dispatches) do
-        comment_state.rollback_dispatch(d)
+        if comment_state.rollback_dispatch(d) then
+          table.insert(rolled_ids, d.id)
+        end
       end
       status_emitter.emit({
         type = "rolled_back",
         run_id = ev.run_id,
         thread_id = tracked.child_thread_id,
-        comment_ids = tracked.comment_ids,
+        comment_ids = rolled_ids,
       })
     else
       status_emitter.emit({
@@ -482,7 +474,9 @@ local function handle_run_result(ev)
     return
   end
 
-  local source_ws = workspace.get(tracked.ws_id)
+  local source_ws = tracked.source_origin
+      and workspace.resolve_origin(tracked.source_origin, { allow_archived = true })
+    or nil
   if not source_ws or workspace.is_read_only(source_ws) then
     status_emitter.emit({
       type = "cleared",
@@ -491,10 +485,12 @@ local function handle_run_result(ev)
       comment_ids = tracked.comment_ids,
     })
     if tracked.notify ~= false then
+      local reason = source_ws and "source workspace is read-only" or "source workspace is not open"
       util.notify(
         string.format(
-          "Skipped subagent reply write-back for %s: source workspace is read-only",
-          table.concat(tracked.comment_ids, ", ")
+          "Skipped subagent reply write-back for %s: %s",
+          table.concat(tracked.comment_ids, ", "),
+          reason
         ),
         vim.log.levels.WARN
       )
@@ -504,7 +500,7 @@ local function handle_run_result(ev)
 
   local eligible = {}
   for _, cid in ipairs(tracked.comment_ids) do
-    local c = comment_state.get(cid, source_ws.id)
+    local c = comment_state.get_by_origin(tracked.source_origin, cid)
     if c and c.persisted ~= "dismissed" and c.confirmation ~= "resolved" then
       table.insert(eligible, cid)
     end
@@ -525,8 +521,12 @@ local function handle_run_result(ev)
     thread_id = tracked.child_thread_id,
   })
   local run = subagents.get(ev.run_id)
-  local exec_ws_id = (run and run.execution_workspace_id) or tracked.execution_workspace_id
-  local exec_ws = exec_ws_id and workspace.get(exec_ws_id) or nil
+  local exec_ws = tracked.execution_origin
+      and workspace.resolve_origin(tracked.execution_origin, { allow_archived = true })
+    or nil
+  local exec_ws_id = (exec_ws and exec_ws.id)
+    or (run and run.execution_workspace_id)
+    or tracked.execution_workspace_id
   local exec_available = is_exec_workspace_available(exec_ws)
   local turn_ref = tostring(tracked.child_thread_id or ev.run_id) .. ":" .. tostring(ev.run_id)
   local now = os.time()
@@ -536,7 +536,7 @@ local function handle_run_result(ev)
   local any_cross = false
 
   for _, cid in ipairs(eligible) do
-    local c = comment_state.get(cid, source_ws.id)
+    local c = comment_state.get_by_origin(tracked.source_origin, cid)
     if c then
       local pre_mapping = tracked.mappings and tracked.mappings[cid] or nil
       local mapping = nil
@@ -597,8 +597,10 @@ local function handle_run_result(ev)
           or exec_ws_id,
         execution_workspace_root = persisted_closure and persisted_closure.execution_workspace_root
           or (exec_ws and exec_ws.root or nil),
+        execution_origin = persisted_closure and persisted_closure.execution_origin
+          or tracked.execution_origin,
         review_closure = persisted_closure,
-      }, source_ws.id)
+      }, tracked.source_origin)
       if updated then
         table.insert(replied_ids, cid)
       end
@@ -640,23 +642,32 @@ end
 
 local function register_spawned_unit(source_ws, comments, run, child_thread, notify)
   local exec_ws = workspace.get(run.execution_workspace_id) or source_ws
+  local source_origin = workspace.origin_of(source_ws)
+  local execution_origin = workspace.origin_of(exec_ws)
+  local target_origin = workspace.origin_of(child_thread and child_thread.ws_id or exec_ws)
   local mappings = map_comments(comments, source_ws, exec_ws, nil) or {}
-  local ids, dispatches = build_dispatch_records(comments)
+  local ids, dispatches = comment_origin.build_dispatch_records(comments, {
+    source_ws = source_ws,
+  })
 
   for _, c in ipairs(comments) do
     comment_state.mark_sent(c.id, {
       ws_id = source_ws.id,
+      source_origin = source_origin,
       target_thread_id = child_thread and child_thread.id or nil,
       target_label = child_thread and child_thread.title or nil,
+      target_origin = target_origin,
       await_reply = true,
       review_closure = false,
-    }, source_ws.id)
+    }, source_origin or source_ws.id)
   end
 
   tracked_runs[run.run_id] = {
     run_id = run.run_id,
     ws_id = source_ws.id,
+    source_origin = source_origin,
     execution_workspace_id = run.execution_workspace_id,
+    execution_origin = execution_origin,
     child_thread_id = child_thread and child_thread.id or nil,
     child_thread_title = child_thread and child_thread.title or nil,
     comment_ids = ids,
@@ -681,7 +692,7 @@ local function register_spawned_unit(source_ws, comments, run, child_thread, not
     })
   elseif cur_run.status == "queued" then
     for _, cid in ipairs(ids) do
-      comment_state.mark_queued(cid, source_ws.id)
+      comment_state.mark_queued(cid, source_origin or source_ws.id)
     end
     status_emitter.emit({
       type = "queued",
@@ -691,7 +702,7 @@ local function register_spawned_unit(source_ws, comments, run, child_thread, not
     })
   else
     for _, cid in ipairs(ids) do
-      comment_state.mark_processing(cid, source_ws.id)
+      comment_state.mark_processing(cid, source_origin or source_ws.id)
     end
     status_emitter.emit({
       type = "processing",
@@ -1070,12 +1081,17 @@ function M.get_review_closure(ws_id, comment_id)
     return nil, "no review closure"
   end
 
-  local source_ws = workspace.get(c.workspace_id)
+  local source_ws = c.source_origin
+      and workspace.resolve_origin(c.source_origin, { allow_archived = true })
+    or workspace.get(c.workspace_id)
   if not source_ws then
     return nil, "unknown source workspace"
   end
 
-  local exec_ws = rc.execution_workspace_id and workspace.get(rc.execution_workspace_id) or nil
+  local exec_ws = nil
+  if not rc.execution_origin_unverified and rc.execution_origin ~= nil then
+    exec_ws = workspace.resolve_origin(rc.execution_origin, { allow_archived = true })
+  end
   local exec_available = is_exec_workspace_available(exec_ws)
   local exec_spec = exec_ws
     or {

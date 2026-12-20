@@ -1,8 +1,12 @@
 --- Pure `[C-<id>]` batch prompt assembly, dedupe hashing, and UTF-8-safe reply parsing.
 local comment_format = require("pide.comments.format")
+local comment_origin = require("pide.comments.origin")
 local util = require("pide.util")
 
 local M = {}
+
+M.pending_text = comment_origin.pending_text
+M.split_batches_by_origin = comment_origin.split_batches_by_origin
 
 local FALLBACK_MAX_WIDTH = 160
 local PRIOR_CONTEXT_MAX_WIDTH = 180
@@ -15,54 +19,65 @@ local UTF8_SEPARATORS = {
   "：",
 }
 
---- Single validation point for the references a turn carries: dispatches carry
---- per-comment cancel context, bare ids are fallbacks.
+---@class PideTurnCommentRef
+---@field id string
+---@field source_origin PideWorkspaceOrigin|nil
+---@field origin_unverified boolean|nil
+---@field dispatch table|nil
+
+--- Single validation point for the references a turn carries, deduplicated jointly by
+--- `(source_origin, id)` so same-ID comments across origins never overwrite each other.
 ---@param turn_info table
----@param fallback_ws_id? string
----@return string[] ids
----@return table<string, string> ws_by_id
----@return table<string, table> dispatches_by_id
-function M.parse_turn_comment_ids(turn_info, fallback_ws_id)
-  local ids = {}
-  local ws_by_id = {}
-  local dispatches_by_id = {}
+---@param fallback_ws_or_origin? table|string|nil
+---@return PideTurnCommentRef[]
+function M.parse_turn_comment_refs(turn_info, fallback_ws_or_origin)
+  local refs = {}
   local seen = {}
+  local dispatched_ids = {}
   if type(turn_info) ~= "table" then
-    return ids, ws_by_id, dispatches_by_id
+    return refs
   end
+
   local raw_dispatches = type(turn_info.comment_dispatches) == "table"
       and turn_info.comment_dispatches
     or {}
-  for _, d in ipairs(raw_dispatches) do
-    if type(d) == "table" and type(d.id) == "string" and not seen[d.id] then
-      seen[d.id] = true
-      table.insert(ids, d.id)
-      ws_by_id[d.id] = d.ws_id or fallback_ws_id
-      dispatches_by_id[d.id] = d
+  for idx, d in ipairs(raw_dispatches) do
+    if type(d) == "table" and type(d.id) == "string" and d.id ~= "" then
+      dispatched_ids[d.id] = true
+      local origin, origin_err = comment_origin.resolve_dispatch_origin(d, fallback_ws_or_origin)
+      local key = origin and comment_origin.comment_key(origin, d.id)
+        or ("__unverified__:" .. tostring(idx) .. "\0" .. d.id)
+      if not seen[key] then
+        seen[key] = true
+        table.insert(refs, {
+          id = d.id,
+          source_origin = origin,
+          origin_unverified = origin_err ~= nil or nil,
+          dispatch = d,
+        })
+      end
     end
   end
-  local raw_ids = type(turn_info.comment_ids) == "table" and turn_info.comment_ids or {}
-  for _, cid in ipairs(raw_ids) do
-    if type(cid) == "string" and not seen[cid] then
-      seen[cid] = true
-      table.insert(ids, cid)
-      ws_by_id[cid] = fallback_ws_id
-    end
-  end
-  return ids, ws_by_id, dispatches_by_id
-end
 
----@param c PideComment|nil
----@return string
-function M.pending_text(c)
-  if c.persisted == "draft" then
-    local first = type(c.messages) == "table" and c.messages[1] or nil
-    return first and vim.trim(first.text or "") or ""
+  local fb_origin = comment_origin.normalize_origin(fallback_ws_or_origin)
+  local raw_ids = type(turn_info.comment_ids) == "table" and turn_info.comment_ids or {}
+  for idx, cid in ipairs(raw_ids) do
+    if type(cid) == "string" and cid ~= "" and not dispatched_ids[cid] then
+      local key = fb_origin and comment_origin.comment_key(fb_origin, cid)
+        or ("__bare_unverified__:" .. tostring(idx) .. "\0" .. cid)
+      if not seen[key] then
+        seen[key] = true
+        table.insert(refs, {
+          id = cid,
+          source_origin = fb_origin,
+          origin_unverified = fb_origin == nil or nil,
+          dispatch = nil,
+        })
+      end
+    end
   end
-  if c.persisted == "sent" and type(c.draft_follow_up) == "string" then
-    return vim.trim(c.draft_follow_up)
-  end
-  return ""
+
+  return refs
 end
 
 ---@param target_thread_id string
@@ -71,7 +86,10 @@ end
 function M.build_dedupe_key(target_thread_id, comment_list)
   local entries = {}
   for _, c in ipairs(comment_list or {}) do
+    local origin = comment_origin.origin_of_comment(c)
+    local origin_tag = comment_origin.origin_key(origin) or tostring(c.workspace_id or "")
     local payload = table.concat({
+      origin_tag,
       c.file or "",
       tostring(c.range and c.range.start_line or 0),
       tostring(c.range and c.range.end_line or 0),
@@ -80,12 +98,13 @@ function M.build_dedupe_key(target_thread_id, comment_list)
       M.pending_text(c),
     }, "|")
     table.insert(entries, {
+      sort_key = origin_tag .. "\0" .. tostring(c.id or ""),
       id = c.id,
       digest = vim.fn.sha256(payload):sub(1, 16),
     })
   end
   table.sort(entries, function(a, b)
-    return a.id < b.id
+    return a.sort_key < b.sort_key
   end)
   local parts = {}
   for _, item in ipairs(entries) do

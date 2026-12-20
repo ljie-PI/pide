@@ -54,6 +54,7 @@ M.attachments = {
 local threads = {}
 local thread_order = {}
 local thread_seq = 0
+local touched_workspaces = {}
 local event_emitter = util.new_emitter()
 local turn_complete_emitter = util.new_emitter()
 local comment_rollback_emitter = util.new_emitter()
@@ -89,6 +90,7 @@ local function threads_in_workspace(ws_id)
 end
 
 local function persist_workspace(ws_id)
+  touched_workspaces[ws_id] = true
   return thread_store.save_workspace(ws_id, threads_in_workspace(ws_id))
 end
 
@@ -234,7 +236,7 @@ local function maybe_resync_running_client(th, opts)
   then
     return nil, nil
   end
-  if opts.require_user_items and #th.queue.steering == 0 and #th.queue.follow_up == 0 then
+  if opts.require_user_items and not thread_queue.has_active_user_items(th) then
     return nil, nil
   end
   if opts.require_non_slash_user_items and not thread_queue.has_non_slash_user_items(th) then
@@ -324,6 +326,17 @@ local function runtime_for(th)
   return thread_runtime.for_thread(th, runtime_hooks)
 end
 
+local function flush_workspace_on_close(ws_id)
+  if touched_workspaces[ws_id] then
+    persist_workspace(ws_id)
+    return
+  end
+  local ws = workspace.get(ws_id)
+  if ws and ws.store and not ws.store.closed and not ws.store.read_only then
+    ws.store:flush("threads.json")
+  end
+end
+
 local function wire_workspace_hooks(ws)
   if not provider_wired then
     provider_wired = true
@@ -337,7 +350,7 @@ local function wire_workspace_hooks(ws)
       return out
     end)
   end
-  thread_store.wire_close_hook(ws, persist_workspace)
+  thread_store.wire_close_hook(ws, flush_workspace_on_close)
 end
 
 local function require_writable_thread(thread_id)
@@ -389,7 +402,7 @@ local function stop_and_drain(th, rt)
     rolled.queue_clear_failed = true
     rolled.queue_clear_status = clear_res.status
     rolled.queue_clear_error = clear_res.message
-    local has_local_queue = #th.queue.steering > 0 or #th.queue.follow_up > 0
+    local has_local_queue = thread_queue.has_active_user_items(th)
     local prefix = has_local_queue
         and "Stopped active turn, but queued prompts were not confirmed withdrawn ("
       or "Stopped active turn, but remote queue clear was not confirmed ("
@@ -705,7 +718,7 @@ function M.send(thread_id, input, opts)
     thread_ui_requests.prune(th, rt, { resume_if_empty = true, run_resume_hook = true })
   end
   if th.status == "needs_input" then
-    had_queued_on_override = #th.queue.steering > 0 or #th.queue.follow_up > 0
+    had_queued_on_override = thread_queue.has_active_user_items(th)
     if had_queued_on_override and rt.client then
       local clear_res = thread_queue.clear_remote_queue(rt.client, { require_client = true })
       if not clear_res.ok then
@@ -984,7 +997,7 @@ function M.withdraw_queue_item(thread_id, lane, index_or_id)
   if not th then
     return gate_res, err
   end
-  local target, _, find_err = thread_queue.find_item(th, lane, index_or_id)
+  local target, _, find_err = thread_queue.find_item(th, lane, index_or_id, { active_only = true })
   if not target then
     return nil, find_err
   end
@@ -1001,7 +1014,7 @@ function M.withdraw_queue_item(thread_id, lane, index_or_id)
     end
   end
 
-  local removed, rem_err = thread_queue.remove_item(th, lane, target_id)
+  local removed, rem_err = thread_queue.remove_item(th, lane, target_id, { active_only = true })
   local replay_failed = nil
   if needs_remote_clear then
     replay_failed = thread_queue.replay_client(th, rt, comment_rollback_emitter.emit)
@@ -1291,17 +1304,18 @@ function M.get_available_thinking_levels(thread_id)
 end
 
 ---@param thread_id string
----@param opts? { full?: boolean }
+---@param opts? { full?: boolean, persist?: boolean }
 ---@return boolean, string|nil
 function M.reconcile(thread_id, opts)
   local th, rt, err = require_writable_thread(thread_id)
   if not th then
     return false, err
   end
+  local should_persist = not opts or opts.persist ~= false
   if thread_adopt.is_subagent_thread(th) then
     thread_adopt.sync_transcript(th, adopt_hooks(), {
       session_file = th.session_file,
-      persist = true,
+      persist = should_persist,
       emit = true,
     })
     return true, nil
@@ -1309,7 +1323,7 @@ function M.reconcile(thread_id, opts)
   if not th.backend_session_id and not th.session_file then
     return true, nil
   end
-  local client, client_err = rt:ensure_client()
+  local client, client_err = rt:ensure_client({ persist = should_persist })
   if not client then
     return false, client_err
   end
@@ -1324,7 +1338,9 @@ function M.reconcile(thread_id, opts)
   if system_delivery.has_undelivered(th) and th.session_file then
     system_delivery.reconcile_delivered(th, th.session_file)
   end
-  persist_workspace(th.ws_id)
+  if should_persist then
+    persist_workspace(th.ws_id)
+  end
   return true, nil
 end
 
@@ -1360,7 +1376,11 @@ function M.restore_workspace(ws)
           id = restored_id,
           status = (not read_only and was_active) and "interrupted" or (raw.status or "idle"),
           messages = {},
-        })
+        }),
+        {
+          restored = true,
+          raw_ws_id = util.non_empty(raw.ws_id),
+        }
       )
       th.leaf_entry_id = nil
 
@@ -1380,7 +1400,7 @@ function M.restore_workspace(ws)
       else
         local reconciled = false
         if not read_only and (th.backend_session_id or th.session_file) then
-          reconciled = M.reconcile(th.id, { full = true })
+          reconciled = M.reconcile(th.id, { full = true, persist = false })
         end
         if not reconciled then
           transcript.load_fallback_messages(th, rt.seen_entries, raw.messages)
@@ -1404,9 +1424,6 @@ function M.restore_workspace(ws)
     end
   end
 
-  if not read_only and #restored > 0 then
-    persist_workspace(ws.id)
-  end
   workspace.refresh_external_changes(ws.root)
   return restored, nil
 end
@@ -2043,11 +2060,14 @@ function M.withdraw_head_queue_item(thread_id)
   if not th then
     return nil, "unknown thread: " .. tostring(thread_id)
   end
-  local lane = #th.queue.steering > 0 and "steering" or (#th.queue.follow_up > 0 and "follow_up")
-  if not lane then
-    return nil, "queue empty"
+  for _, lane in ipairs({ "steering", "follow_up" }) do
+    for idx, item in ipairs(th.queue[lane] or {}) do
+      if not thread_queue.is_historical(item) then
+        return M.withdraw_queue_item(thread_id, lane, item.id or idx)
+      end
+    end
   end
-  return M.withdraw_queue_item(thread_id, lane, 1)
+  return nil, "queue empty"
 end
 
 ---@param thread_id string
@@ -2057,7 +2077,15 @@ function M.user_queue_count(thread_id)
   if not th then
     return 0
   end
-  return #th.queue.steering + #th.queue.follow_up
+  local count = 0
+  for _, lane in ipairs({ "steering", "follow_up" }) do
+    for _, item in ipairs(th.queue[lane] or {}) do
+      if not thread_queue.is_historical(item) then
+        count = count + 1
+      end
+    end
+  end
+  return count
 end
 
 ---@param thread_id string
@@ -2335,6 +2363,7 @@ function M.reset()
   threads = {}
   thread_order = {}
   thread_seq = 0
+  touched_workspaces = {}
   event_emitter.clear()
   turn_complete_emitter.clear()
   comment_rollback_emitter.clear()

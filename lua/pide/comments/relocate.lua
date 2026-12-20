@@ -293,11 +293,12 @@ local function collect_file_patches(ws, rel, id_set, base_cache, patches, result
   return true
 end
 
-local function commit_relocation_batch(ws_id, patches, results_by_id, sync)
+local function commit_relocation_batch(ws_id, patches, results_by_id, sync, persist)
   if #patches == 0 and not sync then
     return {}
   end
-  local saved_list = comment_state.batch_update_relocations(ws_id, patches, { sync = sync })
+  local saved_list =
+    comment_state.batch_update_relocations(ws_id, patches, { sync = sync, persist = persist })
   if not saved_list then
     return {}
   end
@@ -348,13 +349,13 @@ end
 
 ---@param ws_id string
 ---@param comment_ids? string[]|table
----@param opts? { sync?: boolean }
+---@param opts? { sync?: boolean, persist?: boolean }
 ---@return table[]
 function M.relocate_workspace(ws_id, comment_ids, opts)
   if
     opts == nil
     and type(comment_ids) == "table"
-    and comment_ids.sync ~= nil
+    and (comment_ids.sync ~= nil or comment_ids.persist ~= nil)
     and comment_ids[1] == nil
   then
     opts = comment_ids
@@ -386,7 +387,7 @@ function M.relocate_workspace(ws_id, comment_ids, opts)
   for _, rel in ipairs(files) do
     collect_file_patches(ws, rel, id_set, base_cache, all_patches, results_by_id)
   end
-  return commit_relocation_batch(ws.id, all_patches, results_by_id, opts.sync == true)
+  return commit_relocation_batch(ws.id, all_patches, results_by_id, opts.sync == true, opts.persist)
 end
 
 local function relocate_buf_now(buf, sync)
@@ -481,7 +482,8 @@ function M.enable()
   listener_disposables.add({
     comment_state.on_change(function(ev)
       if ev and ev.type == "restored" and ev.ws_id and (ev.count or 0) > 0 then
-        M.relocate_workspace(ev.ws_id, nil, { sync = true })
+        -- Relocate in memory on open without rewriting legacy comments.json files.
+        M.relocate_workspace(ev.ws_id, nil, { persist = false })
       end
     end),
     workspace.on_buffer_refresh(function(target)

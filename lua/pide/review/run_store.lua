@@ -67,6 +67,8 @@ M.SEVERITIES = { "must_fix", "should_fix", "nit" }
 ---@class PideReviewRun
 ---@field review_run_id string
 ---@field ws_id string
+---@field source_origin? PideWorkspaceOrigin|nil
+---@field source_origin_unverified? boolean|nil
 ---@field thread_id string
 ---@field target_thread_id string|nil
 ---@field run_id string|nil
@@ -85,6 +87,8 @@ M.SEVERITIES = { "must_fix", "should_fix", "nit" }
 ---@field rework_thread_id string|nil
 ---@field rework_run_id string|nil
 ---@field rework_finding_ids string[]|nil
+---@field rework_target_origin? PideWorkspaceOrigin|nil
+---@field rework_target_unverified? boolean|nil
 ---@field status "running"|"completed"|"failed"|"cancelled"
 ---@field created_at integer
 ---@field updated_at integer
@@ -99,6 +103,7 @@ M.SEVERITIES = { "must_fix", "should_fix", "nit" }
 ---@field thread_id string|nil
 ---@field role string|nil
 ---@field created_at integer
+---@field execution_origin? PideWorkspaceOrigin|nil
 
 ---@class PideFinding
 ---@field finding_id string
@@ -322,11 +327,13 @@ function M.validate_dispatch(dispatch, fallback_ts)
     end
   end
   local created_at = math.floor(tonumber(dispatch.created_at) or fallback_ts or os.time())
+  local execution_origin = workspace.origin_of(M.nil_if_json_null(dispatch.execution_origin))
   return {
     run_id = run_id,
     thread_id = thread_id,
     role = role,
     created_at = created_at,
+    execution_origin = execution_origin,
   },
     nil
 end
@@ -639,11 +646,54 @@ local function normalize_restored_run(ws, id, raw)
   if rework_finding_ids and #rework_finding_ids == 0 then
     rework_finding_ids = nil
   end
+  local ws_origin = workspace.origin_of(ws)
+  local raw_source_origin = M.nil_if_json_null(raw.source_origin)
+  local source_origin
+  local source_origin_unverified = raw.source_origin_unverified == true or nil
+  local source_verified
+  if raw_source_origin == nil then
+    source_origin = ws_origin
+    source_verified = ws_origin ~= nil and source_origin_unverified ~= true
+  else
+    local parsed_source = workspace.origin_of(raw_source_origin)
+    if
+      parsed_source
+      and ws_origin
+      and workspace.same_origin(parsed_source, ws_origin)
+      and source_origin_unverified ~= true
+    then
+      source_origin = ws_origin
+      source_origin_unverified = nil
+      source_verified = true
+    else
+      source_origin = parsed_source
+      source_origin_unverified = true
+      source_verified = false
+    end
+  end
+
+  local rework_route = M.VALID_REWORK_ROUTES[raw.rework_route] and raw.rework_route or nil
+  local rework_target_origin = workspace.origin_of(M.nil_if_json_null(raw.rework_target_origin))
+  local rework_target_unverified = raw.rework_target_unverified == true or nil
+  if rework_target_origin ~= nil then
+    rework_target_unverified = nil
+  elseif rework_route ~= nil then
+    -- Follow-up rework targets the review workspace only when source_origin is verified;
+    -- subagent rework or moved-directory runs stay unverified without persisted origin.
+    if rework_route == "follow_up" and source_verified then
+      rework_target_origin = vim.deepcopy(ws_origin)
+      rework_target_unverified = nil
+    else
+      rework_target_unverified = true
+    end
+  end
   local snapshot_sha = M.trim_non_empty(raw.snapshot_sha) or scope.head_snapshot
   local head_sha = M.trim_non_empty(raw.head_sha) or scope.head_ref
   return {
     review_run_id = id,
     ws_id = ws.id,
+    source_origin = source_origin,
+    source_origin_unverified = source_origin_unverified,
     thread_id = M.trim_non_empty(raw.thread_id) or "",
     target_thread_id = M.trim_non_empty(raw.target_thread_id),
     run_id = M.trim_non_empty(raw.run_id),
@@ -658,10 +708,12 @@ local function normalize_restored_run(ws, id, raw)
     parent_review_run_id = M.trim_non_empty(raw.parent_review_run_id),
     incremental = raw.incremental == true or nil,
     blast_radius = blast_radius,
-    rework_route = M.VALID_REWORK_ROUTES[raw.rework_route] and raw.rework_route or nil,
+    rework_route = rework_route,
     rework_thread_id = M.trim_non_empty(raw.rework_thread_id),
     rework_run_id = M.trim_non_empty(raw.rework_run_id),
     rework_finding_ids = rework_finding_ids,
+    rework_target_origin = rework_target_origin,
+    rework_target_unverified = rework_target_unverified,
     status = M.VALID_RUN_STATUSES[raw.status] and raw.status or "failed",
     created_at = created_at,
     updated_at = math.floor(tonumber(raw.updated_at) or created_at),
@@ -683,6 +735,7 @@ local function normalize_restored_dispatches(raw)
             thread_id = M.trim_non_empty(item.thread_id),
             role = M.trim_non_empty(item.role),
             created_at = math.floor(tonumber(item.created_at) or 0),
+            execution_origin = workspace.origin_of(M.nil_if_json_null(item.execution_origin)),
           })
         end
       end
