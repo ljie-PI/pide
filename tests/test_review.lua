@@ -3236,6 +3236,810 @@ test("pre-landing evidence rejects spec_clause when requirement is unversioned",
   end)
 end)
 
+test(
+  "restarting running ReviewRun with lost executor marks failed and allows manual restart",
+  function()
+    local review_output = table.concat({
+      "```pide-review-findings",
+      vim.json.encode({
+        version = 1,
+        findings = {
+          {
+            axis = "standards",
+            severity = "must_fix",
+            file = "app.lua",
+            side = "modified",
+            range = { start_line = 2, end_line = 2 },
+            summary = "Guard b before return",
+            evidence = { kind = "file_line", ref = "app.lua:2", text = "local b = 2" },
+          },
+        },
+      }),
+      "```",
+    }, "\n")
+
+    with_workspace("rev-restart-lost", {
+      rules = {
+        { contains = "first-slow-pass", delay_ms = 5000, reply = review_output },
+        { contains = "Review changes", reply = review_output },
+      },
+    }, function(ws, repo, ctx)
+      local review = require("pide.review")
+      local subagents = require("pide.subagents")
+      local thread = require("pide.thread")
+      local workspace = require("pide.workspace")
+
+      local th = assert(thread.create({ ws_id = ws.id, title = "RestartLostThread" }))
+      local started = assert(review.start_reviewer_run({
+        ws_id = ws.id,
+        thread_id = th.id,
+        axes = { standards = true, spec = false },
+        extra_sections = "first-slow-pass",
+        workspace = { mode = "current", ws_id = ws.id },
+        silent = true,
+      }))
+      local first_id = started.review_run.review_run_id
+      local first_sub_id = started.run.run_id
+      assert(started.review_run.status == "running")
+
+      -- Simulate abrupt exit while executor was still running (dead PID in runs.json).
+      ctx.restart()
+      local runs_path = repo .. "/.pide/runs.json"
+      local runs_disk = vim.json.decode(table.concat(vim.fn.readfile(runs_path), "\n"))
+      runs_disk.runs[first_sub_id].status = "running"
+      runs_disk.runs[first_sub_id].pid = 99999999
+      runs_disk.runs[first_sub_id].ended_at = nil
+      runs_disk.runs[first_sub_id].reason = nil
+      vim.fn.writefile({ vim.json.encode(runs_disk) }, runs_path)
+
+      local ws2 = assert(workspace.open_default(repo, { silent = true }))
+      local restored = assert(review.get_review_run(first_id, ws2.id))
+      assert(restored.status == "failed")
+      assert(restored.interrupted == true)
+      assert(restored.failure_reason == "interrupted_after_restart")
+      assert(#review.list_review_runs(ws2.id) == 1, "restart must never auto-rerun ReviewRun")
+      assert(#subagents.active_runs(ws2.id) == 0, "restart must never spawn new subagent runs")
+
+      local restarted = assert(review.restart_review_run(first_id, {
+        ws_id = ws2.id,
+        workspace = { mode = "current", ws_id = ws2.id },
+        silent = true,
+      }))
+      assert(restarted.review_run.review_run_id ~= first_id)
+      assert(restarted.review_run.parent_review_run_id == first_id)
+      wait_for(function()
+        local cur = review.get_review_run(restarted.review_run.review_run_id, ws2.id)
+        return cur and cur.status == "completed"
+      end, 5000)
+
+      local old_after = assert(review.get_review_run(first_id, ws2.id))
+      assert(old_after.status == "failed" and old_after.interrupted == true)
+      assert(#review.list_review_runs(ws2.id) == 2)
+    end)
+  end
+)
+
+test(
+  "restarting a running ReviewRun with partial results preserves findings without auto-rerunning",
+  function()
+    with_workspace("rev-restart-partial", function(ws, repo, ctx)
+      local review = require("pide.review")
+      local subagents = require("pide.subagents")
+      local thread = require("pide.thread")
+      local workspace = require("pide.workspace")
+
+      local th = assert(thread.create({ ws_id = ws.id, title = "PartialRestartThread" }))
+      local rev_run = assert(review.create_review_run({
+        ws_id = ws.id,
+        thread_id = th.id,
+        run_id = "run-missing-partial",
+        axes = { standards = true, spec = false },
+        status = "running",
+      }))
+      local partial_finding = assert(review.add_finding(rev_run.review_run_id, {
+        file = "app.lua",
+        side = "modified",
+        range = { start_line = 2, end_line = 2 },
+        axis = "standards",
+        severity = "should_fix",
+        summary = "Partial finding landed before disconnect",
+        evidence = { kind = "file_line", ref = "app.lua:2", text = "local b = 2" },
+      }, ws.id))
+      assert(review.update_review_run(rev_run.review_run_id, {
+        unverified_observations = {
+          { reason = "unverified_observation", detail = "kept across restart" },
+        },
+      }, ws.id))
+
+      ctx.restart()
+      local ws2 = assert(workspace.open_default(repo, { silent = true }))
+      local restored = assert(review.get_review_run(rev_run.review_run_id, ws2.id))
+      assert(restored.status == "failed")
+      assert(restored.interrupted == true)
+      assert(restored.failure_reason == "executor_lost_after_restart")
+      assert(type(restored.unverified_observations) == "table")
+      assert(#restored.unverified_observations == 1)
+
+      local findings = review.list_findings(rev_run.review_run_id, ws2.id)
+      assert(#findings == 1 and findings[1].finding_id == partial_finding.finding_id)
+      assert(#review.list_review_runs(ws2.id) == 1)
+      assert(#subagents.active_runs(ws2.id) == 0)
+    end)
+  end
+)
+
+test(
+  "restarting after executor completion finalizes idempotently without duplicate comments",
+  function()
+    local review_output = table.concat({
+      "```pide-review-findings",
+      vim.json.encode({
+        version = 1,
+        findings = {
+          {
+            axis = "standards",
+            severity = "must_fix",
+            file = "app.lua",
+            side = "modified",
+            range = { start_line = 2, end_line = 2 },
+            summary = "Idempotent landing check",
+            evidence = { kind = "file_line", ref = "app.lua:2", text = "local b = 2" },
+          },
+        },
+      }),
+      "```",
+    }, "\n")
+
+    with_workspace("rev-restart-complete", {
+      rules = {
+        { contains = "Review changes", reply = review_output },
+      },
+    }, function(ws, repo, ctx)
+      local comments = require("pide.comments")
+      local review = require("pide.review")
+      local thread = require("pide.thread")
+      local workspace = require("pide.workspace")
+
+      local th = assert(thread.create({ ws_id = ws.id, title = "CompleteRestartThread" }))
+      local started = assert(review.start_reviewer_run({
+        ws_id = ws.id,
+        thread_id = th.id,
+        axes = { standards = true, spec = false },
+        workspace = { mode = "current", ws_id = ws.id },
+        silent = true,
+      }))
+      local rev_id = started.review_run.review_run_id
+      wait_for(function()
+        local cur = review.get_review_run(rev_id, ws.id)
+        return cur and cur.status == "completed"
+      end, 5000)
+      assert(#review.list_findings(rev_id, ws.id) == 1)
+      assert(#comments.list(ws.id) == 1)
+
+      -- Re-landing on the same revision is idempotent.
+      local again = assert(review.land_findings(rev_id, review_output, { ws_id = ws.id }))
+      assert(again.already_finalized == true)
+      assert(#review.list_findings(rev_id, ws.id) == 1)
+      assert(#comments.list(ws.id) == 1)
+
+      -- Simulate crash after executor completed in runs.json and comment landed, while reviews.json
+      -- still showed running without finalized_revision or finding link.
+      local reviews_path = repo .. "/.pide/reviews.json"
+      local disk = vim.json.decode(table.concat(vim.fn.readfile(reviews_path), "\n"))
+      disk.review_runs[rev_id].status = "running"
+      disk.review_runs[rev_id].finalized_revision = nil
+      disk.review_runs[rev_id].verdict = nil
+      disk.findings = vim.empty_dict()
+      vim.fn.writefile({ vim.json.encode(disk) }, reviews_path)
+
+      ctx.restart()
+      local ws2 = assert(workspace.open_default(repo, { silent = true }))
+      local restored = assert(review.get_review_run(rev_id, ws2.id))
+      assert(restored.status == "completed")
+      assert(restored.finalized_revision ~= nil)
+      assert(#review.list_findings(rev_id, ws2.id) == 1)
+      assert(#comments.list(ws2.id) == 1, "must reuse existing comment without duplicates")
+
+      -- A second restart keeps the exact same single finding and comment.
+      ctx.restart()
+      local ws3 = assert(workspace.open_default(repo, { silent = true }))
+      local restored2 = assert(review.get_review_run(rev_id, ws3.id))
+      assert(restored2.status == "completed")
+      assert(#review.list_findings(rev_id, ws3.id) == 1)
+      assert(#comments.list(ws3.id) == 1)
+    end)
+  end
+)
+
+test(
+  "restoring workspace with a live subscribable executor re-binds and settles cleanly",
+  function()
+    local review_output = table.concat({
+      "```pide-review-findings",
+      vim.json.encode({
+        version = 1,
+        findings = {
+          {
+            axis = "standards",
+            severity = "must_fix",
+            file = "app.lua",
+            side = "modified",
+            range = { start_line = 2, end_line = 2 },
+            summary = "Live rebind finding",
+            evidence = { kind = "file_line", ref = "app.lua:2", text = "local b = 2" },
+          },
+        },
+      }),
+      "```",
+    }, "\n")
+
+    with_workspace("rev-live-rebind", {
+      rules = {
+        { contains = "Review changes", delay_ms = 700, reply = review_output },
+      },
+    }, function(ws)
+      local comments = require("pide.comments")
+      local review = require("pide.review")
+      local subagents = require("pide.subagents")
+      local thread = require("pide.thread")
+
+      local th = assert(thread.create({ ws_id = ws.id, title = "LiveRebindThread" }))
+      local started = assert(review.start_reviewer_run({
+        ws_id = ws.id,
+        thread_id = th.id,
+        axes = { standards = true, spec = false },
+        workspace = { mode = "current", ws_id = ws.id },
+        silent = true,
+      }))
+      local rev_id = started.review_run.review_run_id
+      assert(subagents.is_live_run(started.run.run_id) == true)
+
+      review.reset()
+      assert(subagents.is_live_run(started.run.run_id) == true)
+      assert(review.restore_workspace(ws))
+
+      local mid = assert(review.get_review_run(rev_id, ws.id))
+      assert(mid.status == "running")
+
+      wait_for(function()
+        local cur = review.get_review_run(rev_id, ws.id)
+        return cur and cur.status == "completed"
+      end, 5000)
+      assert(#review.list_findings(rev_id, ws.id) == 1)
+      assert(#comments.list(ws.id) == 1)
+    end)
+  end
+)
+
+test(
+  "read-only workspace restore adjusts running ReviewRun display state without writing disk",
+  function()
+    with_workspace("rev-restart-readonly", function(ws, repo, ctx)
+      local review = require("pide.review")
+      local thread = require("pide.thread")
+      local workspace = require("pide.workspace")
+
+      local th = assert(thread.create({ ws_id = ws.id, title = "ReadOnlyRestartThread" }))
+      local rev_run = assert(review.create_review_run({
+        ws_id = ws.id,
+        thread_id = th.id,
+        run_id = "run-ro-lost",
+        axes = { standards = true, spec = false },
+        status = "running",
+      }))
+      local reviews_path = repo .. "/.pide/reviews.json"
+      local before_bytes = table.concat(vim.fn.readfile(reviews_path), "\n")
+
+      ctx.restart()
+      local lock_path = repo .. "/.pide/lock"
+      vim.fn.writefile({
+        vim.json.encode({
+          pid = vim.fn.getpid(),
+          host = vim.fn.hostname(),
+          nonce = "ro-restart-lock",
+        }),
+      }, lock_path)
+      local ws2 = assert(workspace.open_default(repo, { silent = true }))
+      assert(workspace.is_read_only(ws2) == true)
+
+      local restored = assert(review.get_review_run(rev_run.review_run_id, ws2.id))
+      assert(restored.status == "failed")
+      assert(restored.interrupted == true)
+      assert(restored.recovered_state == "readonly_adjusted")
+      assert(type(restored.failure_reason) == "string" and restored.failure_reason ~= "")
+
+      local after_bytes = table.concat(vim.fn.readfile(reviews_path), "\n")
+      assert(after_bytes == before_bytes, "read-only restore must never rewrite reviews.json")
+
+      local rr, rr_err = review.restart_review_run(rev_run.review_run_id, { ws_id = ws2.id })
+      assert(rr == nil and rr_err == "workspace is read-only")
+    end)
+  end
+)
+
+test(
+  "rework selection rejects resolved, cross-run, stale revision, and invalid findings until reopen",
+  function()
+    with_workspace("rev-rework-validate", {
+      rules = {
+        { contains = "Rework requested for ReviewRun", reply = "Rework applied." },
+      },
+    }, function(ws)
+      local comments = require("pide.comments")
+      local review = require("pide.review")
+      local thread = require("pide.thread")
+
+      local th = assert(thread.create({ ws_id = ws.id, title = "ValidateReworkThread" }))
+      local rev_run = assert(review.create_review_run({
+        ws_id = ws.id,
+        thread_id = th.id,
+        axes = { standards = true, spec = false },
+      }))
+      local other_run = assert(review.create_review_run({
+        ws_id = ws.id,
+        thread_id = th.id,
+        axes = { standards = true, spec = false },
+      }))
+
+      local landed = assert(review.land_findings(rev_run.review_run_id, {
+        {
+          axis = "standards",
+          severity = "must_fix",
+          file = "app.lua",
+          range = { start_line = 1, end_line = 1 },
+          summary = "Finding one",
+          evidence = { kind = "file_line", ref = "app.lua:1", text = "local a = 1" },
+        },
+        {
+          axis = "standards",
+          severity = "should_fix",
+          file = "app.lua",
+          range = { start_line = 2, end_line = 2 },
+          summary = "Finding two",
+          evidence = { kind = "file_line", ref = "app.lua:2", text = "local b = 2" },
+        },
+      }, { ws_id = ws.id }))
+      local f1, f2 = landed.findings[1], landed.findings[2]
+      local c1, c2 = landed.comments[1], landed.comments[2]
+
+      local other_finding = assert(review.add_finding(other_run.review_run_id, {
+        file = "app.lua",
+        side = "modified",
+        range = { start_line = 1, end_line = 1 },
+        axis = "standards",
+        severity = "nit",
+        summary = "Other run finding",
+        evidence = { kind = "file_line", ref = "app.lua:1", text = "local a = 1" },
+      }, ws.id))
+
+      local bad_ev_finding = assert(review.add_finding(rev_run.review_run_id, {
+        file = "app.lua",
+        side = "modified",
+        range = { start_line = 99, end_line = 99 },
+        axis = "standards",
+        severity = "must_fix",
+        summary = "Out of bounds line",
+        evidence = { kind = "file_line", ref = "app.lua:99", text = "missing" },
+      }, ws.id))
+
+      assert(comments.set_resolved(c1.id, ws.id))
+      local partial_def = assert(review.route_rework(ws.id, rev_run.review_run_id, {
+        thread_id = th.id,
+      }))
+      assert(vim.deep_equal(partial_def.finding_ids, { f2.finding_id }))
+      wait_for(function()
+        return th.status == "idle"
+      end, 5000)
+
+      assert(comments.set_resolved(c2.id, ws.id))
+
+      local def_res, def_err = review.route_rework(ws.id, rev_run.review_run_id, {
+        thread_id = th.id,
+      })
+      assert(def_res == nil and def_err:find("no open findings", 1, true))
+
+      local exp_res, exp_err = review.route_rework(ws.id, rev_run.review_run_id, {
+        thread_id = th.id,
+        finding_ids = { f1.finding_id },
+      })
+      assert(exp_res == nil and exp_err:find("resolved", 1, true))
+
+      local cross_res, cross_err = review.route_rework(ws.id, rev_run.review_run_id, {
+        thread_id = th.id,
+        finding_ids = { other_finding.finding_id },
+      })
+      assert(cross_res == nil and cross_err:find("does not belong to review run", 1, true))
+
+      local bad_ev_res, bad_ev_err = review.route_rework(ws.id, rev_run.review_run_id, {
+        thread_id = th.id,
+        finding_ids = { bad_ev_finding.finding_id },
+      })
+      assert(bad_ev_res == nil and bad_ev_err:find("evidence invalid", 1, true))
+
+      assert(comments.reopen(c1.id, ws.id))
+
+      local rev_mismatch, rev_err = review.route_rework(ws.id, rev_run.review_run_id, {
+        thread_id = th.id,
+        finding_ids = { f1.finding_id },
+        revision = "deadbeef",
+      })
+      assert(rev_mismatch == nil and rev_err:find("revision mismatch", 1, true))
+
+      local empty_res, empty_err = review.route_rework(ws.id, rev_run.review_run_id, {
+        thread_id = th.id,
+        finding_ids = {},
+      })
+      assert(empty_res == nil and empty_err:find("non-empty list", 1, true))
+
+      local nonlist_res, nonlist_err = review.route_rework(ws.id, rev_run.review_run_id, {
+        thread_id = th.id,
+        finding_ids = { [f1.finding_id] = true },
+      })
+      assert(nonlist_res == nil and nonlist_err:find("non-empty list", 1, true))
+
+      local ok_res, ok_err = review.route_rework(ws.id, rev_run.review_run_id, {
+        thread_id = th.id,
+        finding_ids = { f1.finding_id },
+      })
+      assert(ok_res ~= nil, tostring(ok_err))
+      assert(vim.deep_equal(ok_res.finding_ids, { f1.finding_id }))
+      wait_for(function()
+        return th.status == "idle"
+      end, 5000)
+    end)
+  end
+)
+
+test(
+  "rework follow-up withdraw rolls back active rework and send rejection records history",
+  function()
+    helpers.with_workspace({
+      prefix = "rev-rework-wd-rej",
+      reply_rules = {
+        rules = {
+          { contains = "active-hold", delay_ms = 2200, reply = "busy-done" },
+          { contains = "Rework requested for ReviewRun", reply = "Rework finished." },
+        },
+        command_faults = {
+          follow_up = {
+            { action = "ok" },
+            { action = "reject", error = "queue full" },
+          },
+        },
+      },
+    }, function(ctx)
+      local review = require("pide.review")
+      local thread = require("pide.thread")
+
+      local ws = ctx.ws
+      local th = assert(thread.create({ ws_id = ws.id, title = "ReworkWdRejThread" }))
+      local rev_run = assert(review.create_review_run({
+        ws_id = ws.id,
+        thread_id = th.id,
+        axes = { standards = true, spec = false },
+      }))
+      local landed = assert(review.land_findings(rev_run.review_run_id, {
+        {
+          axis = "standards",
+          severity = "must_fix",
+          file = "app.lua",
+          range = { start_line = 2, end_line = 2 },
+          summary = "Withdraw and reject finding",
+          evidence = { kind = "file_line", ref = "app.lua:2", text = "local b = 2" },
+        },
+      }, { ws_id = ws.id }))
+      local f1 = assert(landed.findings[1])
+
+      assert(thread.send(th.id, "active-hold"))
+      wait_for(function()
+        return th.status == "running"
+      end, 3000)
+
+      local rw1 = assert(review.route_rework(ws.id, rev_run.review_run_id, {
+        thread_id = th.id,
+        finding_ids = { f1.finding_id },
+      }))
+      assert(rw1.review_run.rework_status == "queued")
+      assert(rw1.review_run.rework_delivery_id == rw1.delivery_id)
+      assert(thread.withdraw_queue_item(th.id, "follow_up", rw1.send_result.item.id))
+
+      local after_withdraw = assert(review.get_review_run(rev_run.review_run_id, ws.id))
+      assert(after_withdraw.rework_route == nil and after_withdraw.rework_status == nil)
+      assert(after_withdraw.rework_delivery_id == nil)
+      local hist1 = review.get_rework_dispatches(ws.id, rev_run.review_run_id)
+      assert(#hist1 == 1 and hist1[1].delivery_id == rw1.delivery_id)
+      assert(hist1[1].status == "withdrawn")
+
+      local rej_res, rej_err = review.route_rework(ws.id, rev_run.review_run_id, {
+        thread_id = th.id,
+        finding_ids = { f1.finding_id },
+      })
+      assert(rej_res == nil and tostring(rej_err):find("queue full", 1, true))
+      local after_rej = assert(review.get_review_run(rev_run.review_run_id, ws.id))
+      assert(after_rej.rework_route == nil and after_rej.rework_status == nil)
+      local hist2 = review.get_rework_dispatches(ws.id, rev_run.review_run_id)
+      assert(#hist2 == 2 and hist2[2].status == "rejected")
+    end)
+  end
+)
+
+test("rework follow-up redispatch isolates stale withdraw and settles consumed", function()
+  helpers.with_workspace({
+    prefix = "rev-rework-redisp",
+    reply_rules = {
+      rules = {
+        { contains = "active-hold", delay_ms = 1200, reply = "busy-done" },
+        { contains = "Rework requested for ReviewRun", reply = "Rework finished." },
+      },
+    },
+  }, function(ctx)
+    local review = require("pide.review")
+    local thread = require("pide.thread")
+
+    local ws = ctx.ws
+    local th = assert(thread.create({ ws_id = ws.id, title = "ReworkRedispThread" }))
+    local rev_run = assert(review.create_review_run({
+      ws_id = ws.id,
+      thread_id = th.id,
+      axes = { standards = true, spec = false },
+    }))
+    local landed = assert(review.land_findings(rev_run.review_run_id, {
+      {
+        axis = "standards",
+        severity = "must_fix",
+        file = "app.lua",
+        range = { start_line = 2, end_line = 2 },
+        summary = "Redispatch finding",
+        evidence = { kind = "file_line", ref = "app.lua:2", text = "local b = 2" },
+      },
+    }, { ws_id = ws.id }))
+    local f1 = assert(landed.findings[1])
+
+    assert(thread.send(th.id, "active-hold"))
+    wait_for(function()
+      return th.status == "running"
+    end, 3000)
+
+    local rw1 = assert(review.route_rework(ws.id, rev_run.review_run_id, {
+      thread_id = th.id,
+      finding_ids = { f1.finding_id },
+      instructions = "attempt one",
+    }))
+    local rw2 = assert(review.route_rework(ws.id, rev_run.review_run_id, {
+      thread_id = th.id,
+      finding_ids = { f1.finding_id },
+      instructions = "attempt two",
+    }))
+    assert(rw2.review_run.rework_delivery_id == rw2.delivery_id)
+    assert(rw2.review_run.rework_status == "queued")
+
+    assert(thread.withdraw_queue_item(th.id, "follow_up", rw1.send_result.item.id))
+    local after_old_wd = assert(review.get_review_run(rev_run.review_run_id, ws.id))
+    assert(after_old_wd.rework_delivery_id == rw2.delivery_id)
+    assert(after_old_wd.rework_status == "queued")
+
+    wait_for(function()
+      local cur = review.get_review_run(rev_run.review_run_id, ws.id)
+      return cur and cur.rework_status == "consumed"
+    end, 5000)
+
+    local final_hist = review.get_rework_dispatches(ws.id, rev_run.review_run_id)
+    assert(#final_hist == 2)
+    assert(final_hist[1].status == "withdrawn")
+    assert(final_hist[2].status == "consumed")
+  end)
+end)
+
+test(
+  "rework follow-up replay timeout marks unknown without rollback and settles consumed",
+  function()
+    helpers.with_workspace({
+      prefix = "rev-rework-unknown",
+      reply_rules = {
+        rules = {
+          { contains = "active-hold", delay_ms = 1400, reply = "busy-done" },
+          { contains = "Rework requested for ReviewRun", reply = "Rework finished." },
+        },
+        command_faults = {
+          follow_up = {
+            { action = "ok" },
+            { action = "ok" },
+            { action = "drop_response" },
+          },
+        },
+      },
+    }, function(ctx)
+      local review = require("pide.review")
+      local thread = require("pide.thread")
+
+      local ws = ctx.ws
+      local th = assert(thread.create({ ws_id = ws.id, title = "ReworkUnknownThread" }))
+      local rev_run = assert(review.create_review_run({
+        ws_id = ws.id,
+        thread_id = th.id,
+        axes = { standards = true, spec = false },
+      }))
+      local landed = assert(review.land_findings(rev_run.review_run_id, {
+        {
+          axis = "standards",
+          severity = "must_fix",
+          file = "app.lua",
+          range = { start_line = 2, end_line = 2 },
+          summary = "Unknown outcome finding",
+          evidence = { kind = "file_line", ref = "app.lua:2", text = "local b = 2" },
+        },
+      }, { ws_id = ws.id }))
+      local f1 = assert(landed.findings[1])
+
+      assert(thread.send(th.id, "active-hold"))
+      wait_for(function()
+        return th.status == "running"
+      end, 3000)
+
+      local other = assert(thread.send(th.id, { text = "other-follow-up" }))
+      local rw = assert(review.route_rework(ws.id, rev_run.review_run_id, {
+        thread_id = th.id,
+        finding_ids = { f1.finding_id },
+      }))
+      assert(rw.review_run.rework_status == "queued")
+
+      assert(
+        thread.withdraw_queue_item(th.id, "follow_up", other.item.id, { replay_timeout_ms = 80 })
+      )
+
+      local after_unk = assert(review.get_review_run(rev_run.review_run_id, ws.id))
+      assert(after_unk.rework_route == "follow_up")
+      assert(after_unk.rework_delivery_id == rw.delivery_id)
+      assert(after_unk.rework_status == "unknown")
+      assert(type(after_unk.rework_reason) == "string" and after_unk.rework_reason ~= "")
+
+      wait_for(function()
+        local cur = review.get_review_run(rev_run.review_run_id, ws.id)
+        return cur and cur.rework_status == "consumed"
+      end, 5000)
+      local final_hist = review.get_rework_dispatches(ws.id, rev_run.review_run_id)
+      assert(#final_hist == 1 and final_hist[1].status == "consumed")
+    end)
+  end
+)
+
+test(
+  "restarting review run reconciles superseded and active in-flight follow-up dispatches",
+  function()
+    helpers.with_workspace({
+      prefix = "rev-rework-restart-all",
+      reply_rules = {
+        rules = {
+          { contains = "active-hold", delay_ms = 3000, reply = "busy-done" },
+          { contains = "Rework requested for ReviewRun", reply = "Rework finished." },
+        },
+      },
+    }, function(ctx)
+      local review = require("pide.review")
+      local thread = require("pide.thread")
+      local workspace = require("pide.workspace")
+
+      local ws = ctx.ws
+      local th = assert(thread.create({ ws_id = ws.id, title = "ReworkRestartAllThread" }))
+
+      -- Run A: superseded in-flight follow-up + active in-flight follow-up.
+      local run_a = assert(review.create_review_run({
+        ws_id = ws.id,
+        thread_id = th.id,
+        axes = { standards = true, spec = false },
+      }))
+      local landed_a = assert(review.land_findings(run_a.review_run_id, {
+        {
+          axis = "standards",
+          severity = "must_fix",
+          file = "app.lua",
+          range = { start_line = 2, end_line = 2 },
+          summary = "Run A finding",
+          evidence = { kind = "file_line", ref = "app.lua:2", text = "local b = 2" },
+        },
+      }, { ws_id = ws.id }))
+      local fa = assert(landed_a.findings[1])
+
+      -- Run B: superseded in-flight follow-up + active subagent rework.
+      local run_b = assert(review.create_review_run({
+        ws_id = ws.id,
+        thread_id = th.id,
+        axes = { standards = true, spec = false },
+      }))
+      local landed_b = assert(review.land_findings(run_b.review_run_id, {
+        {
+          axis = "standards",
+          severity = "should_fix",
+          file = "app.lua",
+          range = { start_line = 1, end_line = 1 },
+          summary = "Run B finding",
+          evidence = { kind = "file_line", ref = "app.lua:1", text = "local a = 1" },
+        },
+      }, { ws_id = ws.id }))
+      local fb = assert(landed_b.findings[1])
+
+      assert(thread.send(th.id, "active-hold"))
+      wait_for(function()
+        return th.status == "running"
+      end, 3000)
+
+      local rw_a1 = assert(review.route_rework(ws.id, run_a.review_run_id, {
+        thread_id = th.id,
+        finding_ids = { fa.finding_id },
+        instructions = "superseded follow-up",
+      }))
+      local rw_a2 = assert(review.route_rework(ws.id, run_a.review_run_id, {
+        thread_id = th.id,
+        finding_ids = { fa.finding_id },
+        instructions = "active follow-up",
+      }))
+      assert(rw_a1.delivery_id ~= rw_a2.delivery_id)
+
+      assert(review.route_rework(ws.id, run_b.review_run_id, {
+        thread_id = th.id,
+        finding_ids = { fb.finding_id },
+        instructions = "superseded by subagent",
+      }))
+      assert(review.route_rework(ws.id, run_b.review_run_id, {
+        mode = "subagent",
+        finding_ids = { fb.finding_id },
+        workspace = { mode = "current", ws_id = ws.id },
+        silent = true,
+      }))
+
+      pide.reset_all()
+      pide.setup({ agent = { command = ctx.cmd } })
+      local ws2 = assert(workspace.open_default(ctx.repo, { silent = true }))
+
+      local restored_a = assert(review.get_review_run(run_a.review_run_id, ws2.id))
+      assert(restored_a.rework_status == "unknown")
+      assert(restored_a.rework_reason == "interrupted_after_restart")
+      local hist_a = review.get_rework_dispatches(ws2.id, run_a.review_run_id)
+      assert(#hist_a == 2)
+      assert(hist_a[1].status == "unknown" and hist_a[1].reason == "interrupted_after_restart")
+      assert(hist_a[2].status == "unknown" and hist_a[2].reason == "interrupted_after_restart")
+
+      local restored_b = assert(review.get_review_run(run_b.review_run_id, ws2.id))
+      assert(restored_b.rework_route == "subagent")
+      assert(restored_b.rework_status == "dispatched")
+      local hist_b = review.get_rework_dispatches(ws2.id, run_b.review_run_id)
+      assert(#hist_b == 2)
+      assert(hist_b[1].status == "unknown" and hist_b[1].reason == "interrupted_after_restart")
+      assert(hist_b[2].route == "subagent" and hist_b[2].status == "dispatched")
+    end)
+  end
+)
+
+test("unknown future reviews.json version fails closed and preserves original file", function()
+  with_workspace("rev-future-version", function(_, repo, ctx)
+    local review = require("pide.review")
+    local workspace = require("pide.workspace")
+
+    local reviews_path = repo .. "/.pide/reviews.json"
+    local future_payload = vim.json.encode({
+      version = 99,
+      review_runs = { ["revrun-future"] = { review_run_id = "revrun-future", status = "running" } },
+      findings = vim.empty_dict(),
+    })
+    vim.fn.writefile({ future_payload }, reviews_path)
+
+    ctx.restart()
+    local ws2 = assert(workspace.open_default(repo, { silent = true }))
+    local _, rerr = review.restore_workspace(ws2)
+    assert(rerr ~= nil and rerr:find("unsupported reviews.json version", 1, true))
+
+    local created, cerr = review.create_review_run({
+      ws_id = ws2.id,
+      thread_id = "th-1",
+      axes = { standards = true, spec = false },
+    })
+    assert(created == nil and cerr ~= nil)
+
+    local disk_after = table.concat(vim.fn.readfile(reviews_path), "\n")
+    assert(disk_after == future_payload, "unknown future reviews.json must remain untouched")
+  end)
+end)
+
 local ok_all = true
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)

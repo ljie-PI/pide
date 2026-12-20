@@ -15,6 +15,21 @@ M.VALID_EVIDENCE_KINDS = { file_line = true, command_output = true, spec_clause 
 M.VALID_SIDES = { base = true, modified = true }
 M.VALID_BASELINE_KINDS = { commit = true, snapshot = true }
 M.VALID_REWORK_ROUTES = { follow_up = true, subagent = true }
+M.VALID_REWORK_STATUSES = {
+  submitted = true,
+  queued = true,
+  accepted = true,
+  consumed = true,
+  handled = true,
+  withdrawn = true,
+  drained = true,
+  rejected = true,
+  failed = true,
+  unknown = true,
+  terminated = true,
+  preempted = true,
+  dispatched = true,
+}
 M.VALID_VERDICTS = { pass = true, incomplete = true, findings_found = true }
 M.VALID_COVERAGE_STATUSES = { full = true, partial = true }
 M.VALID_FROZEN_SOURCES = { git_refs = true, worktree_snapshot = true, snapshot = true }
@@ -67,6 +82,25 @@ M.SEVERITIES = { "must_fix", "should_fix", "nit" }
 ---@field grep_hits PideBlastRadiusGrepHit[]
 ---@field finding_evidence PideBlastRadiusFindingEvidence[]
 
+---@class PideReworkDispatchTarget
+---@field kind "thread"|"subagent"
+---@field thread_id string|nil
+---@field run_id string|nil
+---@field origin? PideWorkspaceOrigin|nil
+
+---@class PideReworkDispatch
+---@field dispatch_id string
+---@field review_run_id string
+---@field revision string|nil
+---@field finding_ids string[]
+---@field route "follow_up"|"subagent"
+---@field target PideReworkDispatchTarget
+---@field delivery_id string|nil
+---@field status string
+---@field reason string|nil
+---@field created_at integer
+---@field updated_at integer
+
 ---@class PideReviewRun
 ---@field review_run_id string
 ---@field ws_id string
@@ -92,6 +126,15 @@ M.SEVERITIES = { "must_fix", "should_fix", "nit" }
 ---@field rework_finding_ids string[]|nil
 ---@field rework_target_origin? PideWorkspaceOrigin|nil
 ---@field rework_target_unverified? boolean|nil
+---@field rework_delivery_id string|nil
+---@field rework_revision string|nil
+---@field rework_status string|nil
+---@field rework_reason string|nil
+---@field rework_dispatches PideReworkDispatch[]|nil
+---@field failure_reason string|nil
+---@field interrupted boolean|nil
+---@field recovered_state string|nil
+---@field finalized_revision string|nil
 ---@field status "running"|"completed"|"failed"|"cancelled"
 ---@field created_at integer
 ---@field updated_at integer
@@ -643,6 +686,124 @@ function M.validate_unverified_observations(list)
   return out, nil
 end
 
+---@param rev_run table|nil
+---@return string|nil
+function M.run_revision(rev_run)
+  if type(rev_run) ~= "table" then
+    return nil
+  end
+  local bl = type(rev_run.baseline) == "table" and rev_run.baseline or nil
+  local scope = type(rev_run.scope) == "table" and rev_run.scope or nil
+  return M.trim_non_empty(rev_run.snapshot_sha)
+    or M.trim_non_empty(rev_run.head_sha)
+    or (bl and M.trim_non_empty(bl.ref))
+    or (scope and (M.trim_non_empty(scope.head_snapshot) or M.trim_non_empty(scope.head_ref)))
+    or nil
+end
+
+---@param raw any
+---@param fallback_ts? integer
+---@return PideReworkDispatch|nil, string|nil
+function M.validate_rework_dispatch(raw, fallback_ts)
+  raw = M.nil_if_json_null(raw)
+  if type(raw) ~= "table" then
+    return nil, "rework dispatch must be a table"
+  end
+  local route = M.trim_non_empty(raw.route)
+  if not route or not M.VALID_REWORK_ROUTES[route] then
+    return nil, "invalid rework dispatch route: " .. tostring(raw.route)
+  end
+  local status = M.trim_non_empty(raw.status)
+  if not status or not M.VALID_REWORK_STATUSES[status] then
+    return nil, "invalid rework dispatch status: " .. tostring(raw.status)
+  end
+  local fids, fid_err = M.validate_string_list(raw.finding_ids)
+  if fid_err then
+    return nil, "rework dispatch finding_ids: " .. fid_err
+  end
+  local raw_target = M.nil_if_json_null(raw.target)
+  local target_kind = route == "subagent" and "subagent" or "thread"
+  local target_thread_id = nil
+  local target_run_id = nil
+  local target_origin = nil
+  if type(raw_target) == "table" then
+    local tk = M.trim_non_empty(raw_target.kind)
+    if tk == "thread" or tk == "subagent" then
+      target_kind = tk
+    end
+    target_thread_id = M.trim_non_empty(raw_target.thread_id)
+    target_run_id = M.trim_non_empty(raw_target.run_id)
+    target_origin = workspace.origin_of(M.nil_if_json_null(raw_target.origin))
+  end
+  local delivery_id = M.trim_non_empty(raw.delivery_id)
+  local dispatch_id = M.trim_non_empty(raw.dispatch_id)
+    or delivery_id
+    or target_run_id
+    or ("rw-" .. util.unique_token())
+  local now = math.floor(tonumber(M.nil_if_json_null(raw.created_at)) or fallback_ts or os.time())
+  local updated = math.floor(tonumber(M.nil_if_json_null(raw.updated_at)) or now)
+  return {
+    dispatch_id = dispatch_id,
+    review_run_id = M.trim_non_empty(raw.review_run_id) or "",
+    revision = M.trim_non_empty(raw.revision),
+    finding_ids = fids or {},
+    route = route,
+    target = {
+      kind = target_kind,
+      thread_id = target_thread_id,
+      run_id = target_run_id,
+      origin = target_origin,
+    },
+    delivery_id = delivery_id,
+    status = status,
+    reason = M.trim_non_empty(raw.reason),
+    created_at = now,
+    updated_at = updated,
+  },
+    nil
+end
+
+---@param list any
+---@return PideReworkDispatch[]|nil, string|nil
+function M.validate_rework_dispatches(list)
+  list = M.nil_if_json_null(list)
+  if list == nil then
+    return nil, nil
+  end
+  if type(list) ~= "table" or not vim.islist(list) then
+    return nil, "rework_dispatches must be a list"
+  end
+  local out = {}
+  for _, item in ipairs(list) do
+    local entry, err = M.validate_rework_dispatch(item)
+    if not entry then
+      return nil, err
+    end
+    table.insert(out, entry)
+  end
+  return #out > 0 and out or nil, nil
+end
+
+---@param ws_id string
+---@param review_run_id string
+---@param fields table
+---@return PideReviewRun|nil
+function M.apply_in_memory_run_patch(ws_id, review_run_id, fields)
+  local st = stores_by_ws[ws_id]
+  local run = st and st.runs[review_run_id] or nil
+  if not run or type(fields) ~= "table" then
+    return nil
+  end
+  for k, v in pairs(fields) do
+    if v == false and k ~= "full_pass" and k ~= "partial_coverage" and k ~= "incremental" then
+      run[k] = nil
+    else
+      run[k] = type(v) == "table" and vim.deepcopy(v) or v
+    end
+  end
+  return vim.deepcopy(run)
+end
+
 ---@param ws_id string
 ---@return PideReviewRunStore
 function M.ensure_ws_store(ws_id)
@@ -904,6 +1065,24 @@ local function normalize_restored_run(ws, id, raw)
   if raw.full_pass ~= nil and raw.full_pass ~= vim.NIL then
     full_pass = raw.full_pass == true and partial_coverage ~= true
   end
+  local rework_dispatches = nil
+  local raw_dispatches = M.nil_if_json_null(raw.rework_dispatches)
+  if type(raw_dispatches) == "table" and vim.islist(raw_dispatches) then
+    local parsed_list = {}
+    for _, item in ipairs(raw_dispatches) do
+      local entry = M.validate_rework_dispatch(item, created_at)
+      if entry then
+        if entry.review_run_id == "" then
+          entry.review_run_id = id
+        end
+        table.insert(parsed_list, entry)
+      end
+    end
+    if #parsed_list > 0 then
+      rework_dispatches = parsed_list
+    end
+  end
+  local rework_status = M.VALID_REWORK_STATUSES[raw.rework_status] and raw.rework_status or nil
   return {
     review_run_id = id,
     ws_id = ws.id,
@@ -938,6 +1117,15 @@ local function normalize_restored_run(ws, id, raw)
     rework_finding_ids = rework_finding_ids,
     rework_target_origin = rework_target_origin,
     rework_target_unverified = rework_target_unverified,
+    rework_delivery_id = M.trim_non_empty(raw.rework_delivery_id),
+    rework_revision = M.trim_non_empty(raw.rework_revision),
+    rework_status = rework_status,
+    rework_reason = M.trim_non_empty(raw.rework_reason),
+    rework_dispatches = rework_dispatches,
+    failure_reason = M.trim_non_empty(raw.failure_reason),
+    interrupted = raw.interrupted == true or nil,
+    recovered_state = M.trim_non_empty(raw.recovered_state),
+    finalized_revision = M.trim_non_empty(raw.finalized_revision),
     status = M.VALID_RUN_STATUSES[raw.status] and raw.status or "failed",
     created_at = created_at,
     updated_at = math.floor(tonumber(raw.updated_at) or created_at),

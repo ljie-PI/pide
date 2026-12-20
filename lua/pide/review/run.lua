@@ -244,6 +244,51 @@ function M.list_review_runs(ws_id, opts)
   return out
 end
 
+local function apply_non_empty_string_patch(target, patch, field)
+  local val = patch[field]
+  if val == nil then
+    return true
+  end
+  if val == false then
+    target[field] = nil
+    return true
+  end
+  local trimmed = trim_non_empty(val)
+  if not trimmed then
+    return false, field .. " must be a non-empty string"
+  end
+  target[field] = trimmed
+  return true
+end
+
+local function apply_optional_string_patch(target, patch, field)
+  local val = patch[field]
+  if val == nil then
+    return
+  end
+  if val == false then
+    target[field] = nil
+  else
+    target[field] = trim_non_empty(val)
+  end
+end
+
+local function apply_enum_patch(target, patch, field, valid_set)
+  local val = patch[field]
+  if val == nil then
+    return true
+  end
+  if val == false then
+    target[field] = nil
+    return true
+  end
+  if not valid_set[val] then
+    return false, string.format("invalid %s: %s", field, tostring(val))
+  end
+  target[field] = val
+  return true
+end
+
 ---@param review_run_id string
 ---@param patch table
 ---@param ws_id? string
@@ -277,16 +322,9 @@ function M.update_review_run(review_run_id, patch, ws_id)
     next_run.status = patch.status
   end
 
-  if patch.run_id ~= nil then
-    if patch.run_id == false then
-      next_run.run_id = nil
-    else
-      local rid = trim_non_empty(patch.run_id)
-      if not rid then
-        return nil, "run_id must be a non-empty string"
-      end
-      next_run.run_id = rid
-    end
+  local ok_run_id, run_id_err = apply_non_empty_string_patch(next_run, patch, "run_id")
+  if not ok_run_id then
+    return nil, run_id_err
   end
 
   if patch.axes ~= nil then
@@ -355,27 +393,17 @@ function M.update_review_run(review_run_id, patch, ws_id)
     end
   end
 
-  if patch.verdict ~= nil then
-    if patch.verdict == false then
-      next_run.verdict = nil
-    elseif not run_store.VALID_VERDICTS[patch.verdict] then
-      return nil, "invalid verdict: " .. tostring(patch.verdict)
-    else
-      next_run.verdict = patch.verdict
-    end
+  local ok_verdict, verdict_err =
+    apply_enum_patch(next_run, patch, "verdict", run_store.VALID_VERDICTS)
+  if not ok_verdict then
+    return nil, verdict_err
   end
 
   if patch.full_pass ~= nil then
     next_run.full_pass = patch.full_pass == true and next_run.partial_coverage ~= true
   end
 
-  if patch.requirement_text ~= nil then
-    if patch.requirement_text == false then
-      next_run.requirement_text = nil
-    else
-      next_run.requirement_text = trim_non_empty(patch.requirement_text)
-    end
-  end
+  apply_optional_string_patch(next_run, patch, "requirement_text")
 
   if patch.command_outputs ~= nil then
     if patch.command_outputs == false then
@@ -413,49 +441,41 @@ function M.update_review_run(review_run_id, patch, ws_id)
     end
   end
 
-  if patch.target_thread_id ~= nil then
-    if patch.target_thread_id == false then
-      next_run.target_thread_id = nil
-    else
-      local tid = trim_non_empty(patch.target_thread_id)
-      if not tid then
-        return nil, "target_thread_id must be a non-empty string"
-      end
-      next_run.target_thread_id = tid
-    end
+  local ok_target_tid, target_tid_err =
+    apply_non_empty_string_patch(next_run, patch, "target_thread_id")
+  if not ok_target_tid then
+    return nil, target_tid_err
   end
 
-  if patch.rework_route ~= nil then
-    if patch.rework_route == false then
-      next_run.rework_route = nil
-    elseif not run_store.VALID_REWORK_ROUTES[patch.rework_route] then
-      return nil, "invalid rework_route: " .. tostring(patch.rework_route)
-    else
-      next_run.rework_route = patch.rework_route
-    end
+  if patch.clear_active_rework == true then
+    next_run.rework_route = nil
+    next_run.rework_thread_id = nil
+    next_run.rework_run_id = nil
+    next_run.rework_finding_ids = nil
+    next_run.rework_target_origin = nil
+    next_run.rework_target_unverified = nil
+    next_run.rework_delivery_id = nil
+    next_run.rework_revision = nil
+    next_run.rework_status = nil
+    next_run.rework_reason = nil
   end
 
-  if patch.rework_thread_id ~= nil then
-    if patch.rework_thread_id == false then
-      next_run.rework_thread_id = nil
-    else
-      local rtid = trim_non_empty(patch.rework_thread_id)
-      if not rtid then
-        return nil, "rework_thread_id must be a non-empty string"
-      end
-      next_run.rework_thread_id = rtid
-    end
+  local ok_rw_route, rw_route_err =
+    apply_enum_patch(next_run, patch, "rework_route", run_store.VALID_REWORK_ROUTES)
+  if not ok_rw_route then
+    return nil, rw_route_err
   end
 
-  if patch.rework_run_id ~= nil then
-    if patch.rework_run_id == false then
-      next_run.rework_run_id = nil
-    else
-      local rrid = trim_non_empty(patch.rework_run_id)
-      if not rrid then
-        return nil, "rework_run_id must be a non-empty string"
-      end
-      next_run.rework_run_id = rrid
+  for _, field in ipairs({
+    "rework_thread_id",
+    "rework_run_id",
+    "rework_delivery_id",
+    "rework_revision",
+    "finalized_revision",
+  }) do
+    local ok_field, field_err = apply_non_empty_string_patch(next_run, patch, field)
+    if not ok_field then
+      return nil, field_err
     end
   end
 
@@ -483,6 +503,32 @@ function M.update_review_run(review_run_id, patch, ws_id)
       next_run.rework_target_origin = origin
       next_run.rework_target_unverified = nil
     end
+  end
+
+  local ok_rw_status, rw_status_err =
+    apply_enum_patch(next_run, patch, "rework_status", run_store.VALID_REWORK_STATUSES)
+  if not ok_rw_status then
+    return nil, rw_status_err
+  end
+
+  for _, field in ipairs({ "rework_reason", "failure_reason", "recovered_state" }) do
+    apply_optional_string_patch(next_run, patch, field)
+  end
+
+  if patch.rework_dispatches ~= nil then
+    if patch.rework_dispatches == false then
+      next_run.rework_dispatches = nil
+    else
+      local dispatches, disp_err = run_store.validate_rework_dispatches(patch.rework_dispatches)
+      if disp_err then
+        return nil, disp_err
+      end
+      next_run.rework_dispatches = dispatches
+    end
+  end
+
+  if patch.interrupted ~= nil then
+    next_run.interrupted = patch.interrupted == true or nil
   end
 
   if patch.blast_radius ~= nil then
@@ -781,6 +827,17 @@ function M.record_finding_dispatch(ws_id, review_run_id, finding_id, dispatch)
   end
 
   return vim.deepcopy(next_finding), nil
+end
+
+---@param ws_id string|nil
+---@param review_run_id string
+---@return PideReworkDispatch[]
+function M.get_rework_dispatches(ws_id, review_run_id)
+  local run = run_store.find_run_location(review_run_id, ws_id)
+  if not run or type(run.rework_dispatches) ~= "table" then
+    return {}
+  end
+  return vim.deepcopy(run.rework_dispatches)
 end
 
 ---@param ws_id string|nil

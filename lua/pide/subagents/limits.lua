@@ -352,6 +352,12 @@ end
 
 ---@param run_id string|nil
 ---@return boolean
+function M.is_queued(run_id)
+  return type(run_id) == "string" and queued_by_id[run_id] ~= nil
+end
+
+---@param run_id string|nil
+---@return boolean
 function M.remove_queued(run_id)
   if not run_id or not queued_by_id[run_id] then
     return false

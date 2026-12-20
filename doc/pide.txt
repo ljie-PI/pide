@@ -82,10 +82,19 @@ COMMANDS                                                      *pide-commands*
     single-column `Base ⇄ Modified` layout below 78 columns. Reviewer runs
     (`require("pide.review").start_reviewer_run(...)`) review a fixed diff
     across Standards and Spec axes, reporting partial coverage when files are
-    omitted and landing verified findings as pending `[C-<id>]` comments.
-    Open findings can be routed back as Follow-up messages or a new subagent
-    Thread (`require("pide.review").route_rework(...)`) and verified via
-    incremental re-review
+    omitted and landing verified findings as pending `[C-<id>]` comments. On
+    restart, running Reviewer runs reconcile against their executor without
+    auto-rerunning: live executors re-bind, completed runs finalize
+    idempotently, lost runs become `failed` with an interrupted reason
+    (preserving partial results and supporting manual restart via
+    `require("pide.review").restart_review_run(...)`), and read-only
+    Workspaces adjust display state without writing disk. Open findings can be
+    routed back as Follow-up messages or a new subagent Thread
+    (`require("pide.review").route_rework(...)`), re-verifying open status,
+    revision, and evidence before dispatch, recording dispatch history
+    (`require("pide.review").get_rework_dispatches(...)`), and rolling back
+    active rework state only on confirmed withdrawal or send failure. Fixes
+    can then be verified via incremental re-review
     (`require("pide.review").start_incremental_rereview(...)`) over committed
     or uncommitted fixes.
 

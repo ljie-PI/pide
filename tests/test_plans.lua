@@ -4646,6 +4646,280 @@ test("rejected clear_queue isolates queue_resync failure from plan and git commi
   end)
 end)
 
+test(
+  "nudge_plan rejects steer, closed explicit items, and revision conflicts until reopened",
+  function()
+    with_workspace("plan-nudge-validate", function(ws)
+      local th = assert(thread.create({ ws_id = ws.id, title = "NudgeValidate" }))
+      assert(thread.set_plan(
+        th.id,
+        thread.new_plan({
+          goal = "Validate plan nudge targets",
+          items = {
+            { id = "p1", title = "Completed step", status = "done" },
+            { id = "p2", title = "Dropped step", status = "dropped" },
+            { id = "p3", title = "Open step", status = "pending" },
+          },
+        })
+      ))
+
+      local steer_res, steer_err = thread.nudge_plan(th.id, { steer = true })
+      assert(steer_res == nil and tostring(steer_err):find("steer", 1, true))
+      local mode_res, mode_err = thread.nudge_plan(th.id, { mode = "steer" })
+      assert(mode_res == nil and tostring(mode_err):find("steer", 1, true))
+
+      local done_res, done_err = thread.nudge_plan(th.id, { item_id = "p1" })
+      assert(done_res == nil and tostring(done_err):find("closed", 1, true))
+      local drop_res, drop_err = thread.nudge_plan(th.id, { item_id = "p2" })
+      assert(drop_res == nil and tostring(drop_err):find("closed", 1, true))
+
+      local rev_res, rev_err = thread.nudge_plan(th.id, { item_id = "p3", expected_revision = 99 })
+      assert(rev_res == nil and tostring(rev_err):find("revision conflict", 1, true))
+
+      assert(thread.reopen_plan_step(th.id, "p1", {
+        allow_initial = true,
+        item_status = "pending",
+      }))
+      local ok_res, ok_err = thread.nudge_plan(th.id, { item_id = "p1", expected_revision = 2 })
+      assert(ok_res ~= nil, tostring(ok_err))
+      assert(ok_res.item_id == "p1" and ok_res.revision == 2)
+      assert(vim.wait(3000, function()
+        return th.status == "idle"
+      end))
+    end)
+  end
+)
+
+test("transition_delivery_status guards all terminal states against late callbacks", function()
+  local all_outcomes = {
+    { outcome = "accepted", lane = "follow_up" },
+    { outcome = "replay_confirmed", disposition = "queued" },
+    { outcome = "consumed" },
+    { outcome = "handled" },
+    { outcome = "unknown", reason = "late timeout" },
+    { outcome = "terminated", reason = "late term" },
+    { outcome = "preempted", reason = "late preempt" },
+    { outcome = "withdrawn", reason = "late withdraw" },
+    { outcome = "drained", reason = "late drain" },
+    { outcome = "rejected", reason = "late reject" },
+    { outcome = "replay_failed", reason = "late replay fail" },
+    { outcome = "failed", reason = "late fail" },
+  }
+
+  for _, terminal in ipairs({
+    "consumed",
+    "handled",
+    "withdrawn",
+    "drained",
+    "rejected",
+    "failed",
+  }) do
+    for _, ev in ipairs(all_outcomes) do
+      assert(
+        thread.transition_delivery_status(terminal, ev) == nil,
+        string.format("terminal status %s must ignore late outcome %s", terminal, ev.outcome)
+      )
+    end
+  end
+
+  local from_unknown_consumed =
+    thread.transition_delivery_status("unknown", { outcome = "consumed" })
+  assert(
+    from_unknown_consumed
+      and from_unknown_consumed.status == "consumed"
+      and not from_unknown_consumed.rollback
+  )
+
+  local from_unknown_handled = thread.transition_delivery_status("unknown", { outcome = "handled" })
+  assert(
+    from_unknown_handled
+      and from_unknown_handled.status == "handled"
+      and not from_unknown_handled.rollback
+  )
+
+  local from_unknown_withdrawn = thread.transition_delivery_status("unknown", {
+    outcome = "withdrawn",
+    reason = "confirmed withdraw",
+  })
+  assert(
+    from_unknown_withdrawn
+      and from_unknown_withdrawn.status == "withdrawn"
+      and from_unknown_withdrawn.reason == "confirmed withdraw"
+      and from_unknown_withdrawn.rollback == true
+  )
+
+  local from_queued_replay_fail = thread.transition_delivery_status("queued", {
+    outcome = "replay_failed",
+    reason = "broken pipe",
+  })
+  assert(
+    from_queued_replay_fail
+      and from_queued_replay_fail.status == "failed"
+      and from_queued_replay_fail.reason == "broken pipe"
+      and from_queued_replay_fail.rollback == true
+  )
+end)
+
+test("plan nudge withdraw rolls back active dispatch and send rejection records history", function()
+  helpers.with_workspace({
+    prefix = "plan-nudge-wd-rej",
+    reply_rules = {
+      rules = {
+        { contains = "active-hold", delay_ms = 2200, reply = "busy-done" },
+        { contains = "Continue plan item", reply = "Plan step continued." },
+      },
+      command_faults = {
+        follow_up = {
+          { action = "ok" },
+          { action = "reject", error = "queue full" },
+        },
+      },
+    },
+  }, function(ctx)
+    local th = assert(thread.create({ ws_id = ctx.ws.id, title = "PlanWdRej" }))
+    assert(thread.set_plan(
+      th.id,
+      thread.new_plan({
+        goal = "Track plan nudge withdraw and reject",
+        items = {
+          { id = "p1", title = "Active step", status = "in_progress" },
+        },
+      })
+    ))
+
+    assert(thread.send(th.id, "active-hold"))
+    helpers.wait_for(function()
+      return th.status == "running"
+    end, 3000)
+
+    local n1 = assert(thread.nudge_plan(th.id, { item_id = "p1", reason = "first attempt" }))
+    local d1 = assert(thread.get_plan_dispatch(th.id))
+    assert(d1.delivery_id == n1.delivery_id and d1.status == "queued" and d1.plan_revision == 1)
+
+    assert(thread.withdraw_queue_item(th.id, "follow_up", n1.send_result.item.id))
+    assert(thread.get_plan_dispatch(th.id) == nil)
+    local hist1 = assert(thread.get_plan_dispatches(th.id))
+    assert(#hist1 == 1 and hist1[1].status == "withdrawn")
+    assert(assert(thread.get_plan(th.id)).revision == 1)
+
+    local rej_res, rej_err = thread.nudge_plan(th.id, { item_id = "p1", reason = "will reject" })
+    assert(rej_res == nil and tostring(rej_err):find("queue full", 1, true))
+    assert(thread.get_plan_dispatch(th.id) == nil)
+    local hist2 = assert(thread.get_plan_dispatches(th.id))
+    assert(#hist2 == 2 and hist2[2].status == "rejected")
+  end)
+end)
+
+test("plan nudge redispatch isolates stale withdraw and settles consumed", function()
+  helpers.with_workspace({
+    prefix = "plan-nudge-redisp",
+    reply_rules = {
+      rules = {
+        { contains = "active-hold", delay_ms = 1200, reply = "busy-done" },
+        { contains = "Continue plan item", reply = "Plan step continued." },
+      },
+    },
+  }, function(ctx)
+    local th = assert(thread.create({ ws_id = ctx.ws.id, title = "PlanRedisp" }))
+    assert(thread.set_plan(
+      th.id,
+      thread.new_plan({
+        goal = "Track plan nudge redispatch",
+        items = {
+          { id = "p1", title = "Active step", status = "in_progress" },
+        },
+      })
+    ))
+
+    assert(thread.send(th.id, "active-hold"))
+    helpers.wait_for(function()
+      return th.status == "running"
+    end, 3000)
+
+    local n1 = assert(thread.nudge_plan(th.id, { item_id = "p1", reason = "rev1 attempt" }))
+    assert(thread.set_plan(
+      th.id,
+      thread.new_plan({
+        goal = "Track plan nudge redispatch (v2)",
+        items = {
+          { id = "p1", title = "Active step", status = "in_progress" },
+        },
+      }),
+      { expected_revision = 1 }
+    ))
+    local n2 = assert(thread.nudge_plan(th.id, { item_id = "p1", reason = "rev2 attempt" }))
+    local d2 = assert(thread.get_plan_dispatch(th.id))
+    assert(d2.delivery_id == n2.delivery_id and d2.plan_revision == 2 and d2.status == "queued")
+
+    assert(thread.withdraw_queue_item(th.id, "follow_up", n1.send_result.item.id))
+    local after_old_wd = assert(thread.get_plan_dispatch(th.id))
+    assert(after_old_wd.delivery_id == n2.delivery_id and after_old_wd.plan_revision == 2)
+    assert(after_old_wd.status == "queued")
+
+    helpers.wait_for(function()
+      local cur = thread.get_plan_dispatch(th.id)
+      return cur and cur.status == "consumed"
+    end, 5000)
+    local hist = assert(thread.get_plan_dispatches(th.id))
+    assert(#hist == 2 and hist[1].status == "withdrawn" and hist[2].status == "consumed")
+    assert(assert(thread.get_plan(th.id)).revision == 2)
+  end)
+end)
+
+test(
+  "plan nudge restart marks in-flight dispatch unknown while preserving terminal history",
+  function()
+    helpers.with_workspace({
+      prefix = "plan-nudge-restart",
+      reply_rules = {
+        rules = {
+          { contains = "active-hold", delay_ms = 2200, reply = "busy-done" },
+          { contains = "Continue plan item", reply = "Plan step continued." },
+        },
+      },
+    }, function(ctx)
+      local pide = require("pide")
+      local th = assert(thread.create({ ws_id = ctx.ws.id, title = "PlanRestart" }))
+      assert(thread.set_plan(
+        th.id,
+        thread.new_plan({
+          goal = "Track plan nudge restart",
+          items = {
+            { id = "p1", title = "Active step", status = "in_progress" },
+          },
+        })
+      ))
+
+      assert(thread.send(th.id, "active-hold"))
+      helpers.wait_for(function()
+        return th.status == "running"
+      end, 3000)
+
+      local n1 = assert(thread.nudge_plan(th.id, { item_id = "p1", reason = "withdrawn" }))
+      assert(thread.withdraw_queue_item(th.id, "follow_up", n1.send_result.item.id))
+      local n2 = assert(thread.nudge_plan(th.id, { item_id = "p1", reason = "before restart" }))
+      assert(assert(thread.get_plan_dispatch(th.id)).delivery_id == n2.delivery_id)
+
+      pide.reset_all()
+      pide.setup({ agent = { command = ctx.cmd } })
+      local ws2 = assert(workspace.open_default(ctx.repo, { silent = true }))
+      local th2 = assert(thread.get(th.id))
+      assert(th2.ws_id == ws2.id)
+
+      local restored_active = assert(thread.get_plan_dispatch(th2.id))
+      assert(restored_active.delivery_id == n2.delivery_id)
+      assert(restored_active.status == "unknown")
+      assert(restored_active.reason == "interrupted_after_restart")
+
+      local restored_hist = assert(thread.get_plan_dispatches(th2.id))
+      assert(#restored_hist == 2)
+      assert(restored_hist[1].status == "withdrawn")
+      assert(restored_hist[2].status == "unknown")
+      assert(assert(thread.get_plan(th2.id)).revision == 1)
+    end)
+  end
+)
+
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)
   if not ok then
