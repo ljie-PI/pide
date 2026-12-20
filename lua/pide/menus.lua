@@ -292,7 +292,8 @@ function M.workspace_archive(opts)
     util.notify("Archive workspace failed: " .. tostring(prev_err), vim.log.levels.WARN)
     return nil, prev_err
   end
-  if preview.has_active and opts.force ~= true then
+  local needs_confirm = preview.has_active or preview.query_failed
+  if needs_confirm and opts.force ~= true then
     util.notify(
       string.format(
         "Workspace %q has active tasks: %s",
@@ -315,7 +316,7 @@ function M.workspace_archive(opts)
       nil
   end
 
-  if preview.has_active then
+  if needs_confirm then
     util.notify(
       string.format(
         "Force-archiving %q with active tasks: %s",

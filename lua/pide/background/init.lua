@@ -53,6 +53,8 @@ function M.stop_all(opts)
   return supervisor.stop_all(opts)
 end
 
+M.index_state = supervisor.index_state
+
 ---@param ws table
 ---@return table[], string|nil
 function M.restore_workspace(ws)

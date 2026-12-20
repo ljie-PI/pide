@@ -574,6 +574,9 @@ sys.stdout.flush()
         }),
       }, bg_json_path) == 0)
 
+      background.reset()
+      thread.enable()
+
       local received = {}
       local unsub = background.on_event(function(ev)
         if ev.type == "background_result" and ev.task_id == task_id then

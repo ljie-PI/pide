@@ -2450,6 +2450,415 @@ test("workspace origin facade matches only normalized project_id and root", func
   end)
 end)
 
+test(
+  "sequential processes auto-restore threads, drafts, and comments with zero Pi spawns",
+  function()
+    with_repo("ws-reopen-seq", function(repo, _, ctx)
+      local norm_repo = util.normalize_path(repo)
+      local p1_trace = util.normalize_path(ctx.run_dir .. "/p1-trace.jsonl")
+      local reopen_trace = util.normalize_path(ctx.run_dir .. "/reopen-trace.jsonl")
+      local p1_cmd = vim.json.encode({
+        helpers.PYTHON,
+        "-u",
+        helpers.MOCK_PI,
+        "--trace-log",
+        p1_trace,
+      })
+      local reopen_cmd = vim.json.encode({
+        helpers.PYTHON,
+        "-u",
+        helpers.MOCK_PI,
+        "--trace-log",
+        reopen_trace,
+      })
+
+      helpers.run_child_nvim(string.format(
+        [[
+        local pide = require("pide")
+        local workspace = require("pide.workspace")
+        local thread = require("pide.thread")
+        local comments = require("pide.comments")
+
+        pide.setup({ agent = { command = vim.json.decode(%q) } })
+        local ws = assert(workspace.open_default(%q, { silent = true }))
+        local t1 = assert(thread.create({ ws_id = ws.id, title = "Alpha" }))
+        assert(thread.send(t1.id, "seed alpha turn"))
+        assert(vim.wait(3000, function()
+          return t1.status == "idle"
+        end))
+        assert(thread.update_draft(t1.id, "unsent alpha draft"))
+        assert(thread.create({ ws_id = ws.id, title = "Beta" }))
+        local c1 = assert(comments.create_comment({
+          ws_id = ws.id,
+          file = "README.md",
+          side = "modified",
+          start_line = 1,
+          end_line = 1,
+          text = "first comment",
+        }))
+        assert(c1.id == "C-1")
+        pide.reset_all()
+        ]],
+        p1_cmd,
+        norm_repo
+      ))
+
+      local p1_entries = helpers.read_jsonl(p1_trace)
+      local p1_spawns = 0
+      for _, rec in ipairs(p1_entries) do
+        if rec.kind == "spawn" then
+          p1_spawns = p1_spawns + 1
+        end
+      end
+      assert(p1_spawns == 1, "expected 1 Pi spawn in process 1, got " .. p1_spawns)
+
+      helpers.run_child_nvim(string.format(
+        [[
+        local pide = require("pide")
+        local util = require("pide.util")
+        local workspace = require("pide.workspace")
+        local thread = require("pide.thread")
+        local comments = require("pide.comments")
+
+        local function read_bytes(path)
+          local fd = assert(vim.uv.fs_open(path, "r", 420))
+          local stat = assert(vim.uv.fs_fstat(fd))
+          local data = assert(vim.uv.fs_read(fd, stat.size, 0))
+          vim.uv.fs_close(fd)
+          return data
+        end
+        local threads_path = %q .. "/.pide/threads.json"
+        local comments_path = %q .. "/.pide/comments.json"
+        local before_threads = read_bytes(threads_path)
+        local before_comments = read_bytes(comments_path)
+
+        pide.setup({ agent = { command = vim.json.decode(%q) } })
+        local ws = assert(workspace.open_default(%q, { silent = true }))
+        assert(util.path_eq(ws.root, util.normalize_path(%q)))
+        assert(ws.restore_result and ws.restore_result.ok == true)
+        assert(
+          read_bytes(threads_path) == before_threads,
+          "open_default must not rewrite threads.json"
+        )
+        assert(
+          read_bytes(comments_path) == before_comments,
+          "open_default must not rewrite comments.json"
+        )
+
+        local list = thread.list(ws.id)
+        assert(#list == 2, "expected 2 auto-restored threads, got " .. #list)
+        local by_title = {}
+        for _, th in ipairs(list) do
+          by_title[th.title] = th
+        end
+        assert(by_title.Alpha and by_title.Beta)
+        assert(#by_title.Alpha.messages == 2)
+        assert(by_title.Alpha.composer_draft == "unsent alpha draft")
+
+        local clist = comments.list(ws.id)
+        assert(
+          #clist == 1
+            and clist[1].id == "C-1"
+            and clist[1].messages[1].text == "first comment"
+        )
+
+        assert(thread.create({ ws_id = ws.id, title = "Gamma" }))
+        local c2 = assert(comments.create_comment({
+          ws_id = ws.id,
+          file = "README.md",
+          side = "modified",
+          start_line = 1,
+          end_line = 1,
+          text = "second comment",
+        }))
+        assert(c2.id == "C-2")
+        pide.reset_all()
+        ]],
+        norm_repo,
+        norm_repo,
+        reopen_cmd,
+        norm_repo,
+        norm_repo
+      ))
+
+      assert(#helpers.read_jsonl(reopen_trace) == 0, "process 2 must not spawn Pi")
+
+      helpers.run_child_nvim(string.format(
+        [[
+        local pide = require("pide")
+        local util = require("pide.util")
+        local workspace = require("pide.workspace")
+        local thread = require("pide.thread")
+        local comments = require("pide.comments")
+
+        local function read_bytes(path)
+          local fd = assert(vim.uv.fs_open(path, "r", 420))
+          local stat = assert(vim.uv.fs_fstat(fd))
+          local data = assert(vim.uv.fs_read(fd, stat.size, 0))
+          vim.uv.fs_close(fd)
+          return data
+        end
+        local threads_path = %q .. "/.pide/threads.json"
+        local comments_path = %q .. "/.pide/comments.json"
+        local before_threads = read_bytes(threads_path)
+        local before_comments = read_bytes(comments_path)
+
+        pide.setup({ agent = { command = vim.json.decode(%q) } })
+        local ws = assert(workspace.open_default(%q, { silent = true }))
+        assert(util.path_eq(ws.root, util.normalize_path(%q)))
+        assert(
+          read_bytes(threads_path) == before_threads,
+          "open_default must not rewrite threads.json"
+        )
+        assert(
+          read_bytes(comments_path) == before_comments,
+          "open_default must not rewrite comments.json"
+        )
+
+        local list = thread.list(ws.id)
+        assert(#list == 3, "expected 3 threads in process 3, got " .. #list)
+        local by_title = {}
+        for _, th in ipairs(list) do
+          by_title[th.title] = th
+        end
+        assert(by_title.Alpha and by_title.Beta and by_title.Gamma)
+        assert(by_title.Alpha.composer_draft == "unsent alpha draft")
+
+        local clist = comments.list(ws.id)
+        assert(#clist == 2)
+        local c_by_id = {}
+        for _, c in ipairs(clist) do
+          c_by_id[c.id] = c
+        end
+        assert(c_by_id["C-1"] and c_by_id["C-1"].messages[1].text == "first comment")
+        assert(c_by_id["C-2"] and c_by_id["C-2"].messages[1].text == "second comment")
+        pide.reset_all()
+        ]],
+        norm_repo,
+        norm_repo,
+        reopen_cmd,
+        norm_repo,
+        norm_repo
+      ))
+
+      assert(#helpers.read_jsonl(reopen_trace) == 0, "process 3 must not spawn Pi")
+    end)
+  end
+)
+
+test("workspace status isolates thread history counts across workspaces after setup", function()
+  with_repo("ws-status-iso-a", function(repo_a, track, ctx)
+    local pide = require("pide")
+    local workspace = require("pide.workspace")
+    local thread = require("pide.thread")
+    local repo_b = make_extra_repo("ws-status-iso-b", track)
+
+    pide.setup({ agent = { command = ctx.cmd } })
+    local seed_b = assert(workspace.open_default(repo_b, { silent = true }))
+    assert(thread.create({ ws_id = seed_b.id, title = "B-Idle" }))
+    local b_unread = assert(thread.create({ ws_id = seed_b.id, title = "B-Unread" }))
+    assert(thread.set_viewed(b_unread.id, false))
+    assert(thread.send(b_unread.id, "mark unread in B"))
+    assert(vim.wait(3000, function()
+      return b_unread.status == "unread"
+    end))
+    pide.reset_all()
+
+    pide.setup({ agent = { command = ctx.cmd } })
+    local ws_a = assert(workspace.open_default(repo_a, { silent = true }))
+    local ws_b = assert(workspace.open_default(repo_b, { silent = true }))
+
+    local st_a = assert(workspace.status(ws_a.id))
+    local st_b = assert(workspace.status(ws_b.id))
+    assert(st_a.thread_status.state == "empty" and st_a.thread_status.total == 0)
+    assert(#st_a.active_threads == 0)
+    assert(st_b.thread_status.state == "loaded" and st_b.thread_status.total == 2)
+    assert(#st_b.thread_status.unread == 1 and #st_b.active_threads == 1)
+
+    assert(thread.create({ ws_id = ws_a.id, title = "A-First" }))
+
+    local st_a2 = assert(workspace.status(ws_a.id))
+    local st_b2 = assert(workspace.status(ws_b.id))
+    assert(st_a2.thread_status.state == "loaded" and st_a2.thread_status.total == 1)
+    assert(st_b2.thread_status.state == "loaded" and st_b2.thread_status.total == 2)
+    assert(#st_b2.thread_status.unread == 1 and #st_b2.active_threads == 1)
+  end)
+end)
+
+test("corrupt or unloaded workspace status never reports empty or no active tasks", function()
+  with_repo("ws-status-corrupt", function(repo_corrupt, track, ctx)
+    local pide = require("pide")
+    local workspace = require("pide.workspace")
+    local thread = require("pide.thread")
+    local repo_unloaded = make_extra_repo("ws-status-unloaded", track)
+
+    mkdir_p(repo_corrupt .. "/.pide")
+    vim.fn.writefile({ "{corrupt-threads-json" }, repo_corrupt .. "/.pide/threads.json")
+
+    pide.setup({ agent = { command = ctx.cmd } })
+    local ws_corrupt = assert(workspace.open_default(repo_corrupt, { silent = true }))
+    assert(ws_corrupt.restore_result and ws_corrupt.restore_result.ok == false)
+    assert(type(ws_corrupt.restore_result.errors.thread) == "string")
+
+    local st_c = assert(workspace.status(ws_corrupt.id))
+    assert(st_c.thread_status.state == "load_failed")
+    assert(type(st_c.thread_status.error) == "string")
+
+    local prev_c = assert(workspace.preview_archive(ws_corrupt.id))
+    assert(prev_c.query_failed == true and #prev_c.query_errors >= 1)
+    local sum_c = workspace.format_active_tasks_summary(prev_c)
+    assert(sum_c ~= "no active tasks" and sum_c:find("unavailable", 1, true) ~= nil)
+    local arch_c, arch_c_err = workspace.archive(ws_corrupt.id)
+    assert(arch_c == nil and type(arch_c_err) == "string")
+
+    local menus = require("pide.menus")
+    local confirm_picker = assert(menus.workspace_archive({ ws_id = ws_corrupt.id }))
+    assert(type(confirm_picker.close) == "function", "query_failed must open confirmation picker")
+    confirm_picker.close()
+
+    local seed_u = assert(workspace.open_default(repo_unloaded, { silent = true }))
+    assert(thread.create({ ws_id = seed_u.id, title = "PersistedThread" }))
+    pide.reset_all()
+
+    -- Verify persisted fallback validation when no live thread_status_provider is registered.
+    local ws_u = assert(workspace.open_default(repo_unloaded, { silent = true }))
+    vim.fn.writefile(
+      { vim.json.encode({ version = 2, threads = {} }) },
+      repo_unloaded .. "/.pide/threads.json"
+    )
+    assert(assert(workspace.status(ws_u.id)).thread_status.state == "load_failed")
+    vim.fn.writefile(
+      { vim.json.encode({ version = 1, threads = { { id = "" } } }) },
+      repo_unloaded .. "/.pide/threads.json"
+    )
+    assert(assert(workspace.status(ws_u.id)).thread_status.state == "load_failed")
+
+    -- Open without pide.setup() so threads remain unloaded while status provider is queried.
+    workspace.set_thread_status_provider(thread.workspace_status)
+    local st_u = assert(workspace.status(ws_u.id))
+    assert(st_u.thread_status.state == "unloaded")
+
+    local prev_u = assert(workspace.preview_archive(ws_u.id))
+    assert(prev_u.query_failed == true and #prev_u.query_errors >= 1)
+    local sum_u = workspace.format_active_tasks_summary(prev_u)
+    assert(sum_u ~= "no active tasks" and sum_u:find("unavailable", 1, true) ~= nil)
+    local arch_u, arch_u_err = workspace.archive(ws_u.id)
+    assert(arch_u == nil and type(arch_u_err) == "string")
+  end)
+end)
+
+test(
+  "repeated open_default and restore_workspace load each domain once without duplicates",
+  function()
+    with_repo("ws-single-load", function(repo, _, ctx)
+      local pide = require("pide")
+      local workspace = require("pide.workspace")
+      local thread = require("pide.thread")
+      local comments = require("pide.comments")
+      local review = require("pide.review")
+      local background = require("pide.background")
+      local subagents = require("pide.subagents")
+
+      pide.setup({ agent = { command = ctx.cmd } })
+      local ws = assert(workspace.open_default(repo, { silent = true }))
+      local th = assert(thread.create({ ws_id = ws.id, title = "Idempotent" }))
+      assert(thread.send(th.id, "HOLD:seed-single-load"))
+      assert(thread.send(th.id, "hist-steer-once", { steer = true }))
+      assert(thread.send(th.id, "hist-follow-once"))
+      assert(comments.create_comment({
+        ws_id = ws.id,
+        file = "README.md",
+        side = "modified",
+        start_line = 1,
+        end_line = 1,
+        text = "comment-once",
+      }))
+      assert(review.create_review_run({
+        ws_id = ws.id,
+        thread_id = th.id,
+        requirement = { kind = "issue", ref = "#237" },
+      }))
+      pide.reset_all()
+
+      local reopen_trace = util.normalize_path(ctx.run_dir .. "/single-load-trace.jsonl")
+      local reopen_cmd = { helpers.PYTHON, "-u", helpers.MOCK_PI, "--trace-log", reopen_trace }
+      pide.setup({ agent = { command = reopen_cmd } })
+
+      local ws1 = assert(workspace.open_default(repo, { silent = true }))
+      local extra_reads = 0
+      local orig_read_json = ws1.store.read_json
+      ws1.store.read_json = function(self, ...)
+        extra_reads = extra_reads + 1
+        return orig_read_json(self, ...)
+      end
+
+      local ws2 = assert(workspace.open_default(repo, { silent = true }))
+      assert(ws1.id == ws2.id)
+
+      assert(pide.restore_workspace(ws1).ok == true)
+      assert(thread.restore_workspace(ws1))
+      assert(comments.restore_workspace(ws1))
+      assert(review.restore_workspace(ws1))
+      assert(background.restore_workspace(ws1))
+      assert(subagents.restore_workspace(ws1))
+
+      ws1.store.read_json = nil
+      assert(extra_reads == 0, "expected 0 additional store reads, got " .. extra_reads)
+
+      local restored_threads = thread.list(ws1.id)
+      assert(#restored_threads == 1)
+      assert(#thread.historical_queue(restored_threads[1].id) == 2)
+      assert(#comments.list(ws1.id) == 1)
+      assert(#review.list_review_runs(ws1.id) == 1)
+      assert(#helpers.read_jsonl(reopen_trace) == 0)
+    end)
+  end
+)
+
+test("explicit restore_workspace without setup loads offline and allows new thread send", function()
+  with_repo("ws-no-setup-restore", function(repo, _, ctx)
+    local config = require("pide.config")
+    local pide = require("pide")
+    local workspace = require("pide.workspace")
+    local thread = require("pide.thread")
+
+    pide.setup({ agent = { command = ctx.cmd } })
+    local ws = assert(workspace.open_default(repo, { silent = true }))
+    local th = assert(thread.create({ ws_id = ws.id, title = "PriorThread" }))
+    assert(thread.send(th.id, "prior turn"))
+    assert(vim.wait(3000, function()
+      return th.status == "idle"
+    end))
+    pide.reset_all()
+
+    local reopen_trace = util.normalize_path(ctx.run_dir .. "/no-setup-trace.jsonl")
+    local reopen_cmd = { helpers.PYTHON, "-u", helpers.MOCK_PI, "--trace-log", reopen_trace }
+    config.apply({ agent = { command = reopen_cmd } })
+
+    local ws2 = assert(workspace.open_default(repo, { silent = true }))
+    assert(thread.index_state(ws2.id) == "unloaded")
+
+    local restored = assert(thread.restore_workspace(ws2))
+    assert(#restored == 1 and #restored[1].messages == 2)
+    assert(#helpers.read_jsonl(reopen_trace) == 0, "offline restore must spawn 0 Pi processes")
+
+    local t_new = assert(thread.create({ ws_id = ws2.id, title = "FreshThread" }))
+    assert(thread.send(t_new.id, "fresh offline-restored send"))
+    assert(vim.wait(3000, function()
+      return t_new.status == "idle"
+    end))
+    assert(#t_new.messages == 2 and t_new.messages[2].text == "echo:fresh offline-restored send")
+
+    local spawns = 0
+    for _, rec in ipairs(helpers.read_jsonl(reopen_trace)) do
+      if rec.kind == "spawn" then
+        spawns = spawns + 1
+      end
+    end
+    assert(spawns == 1, "expected 1 Pi spawn only for new thread send, got " .. spawns)
+  end)
+end)
+
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)
   if not ok then

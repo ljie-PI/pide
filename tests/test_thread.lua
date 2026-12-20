@@ -292,7 +292,13 @@ test("detach keeps Pi alive; restart reconciles entries and marks interrupted", 
       rth.messages[2].role == "assistant" and rth.messages[2].text == "echo:first completed turn"
     )
     assert(rth.messages[3].role == "user" and rth.messages[3].text == "HANG:crash-mid-turn")
-    assert(#rth.queue.follow_up == 1 and rth.queue.follow_up[1].text == "survives crash")
+    assert(#rth.queue.follow_up == 0 and #rth.queue.steering == 0)
+    assert(
+      #rth.historical_queue == 1
+        and rth.historical_queue[1].lane == "follow_up"
+        and rth.historical_queue[1].text == "survives crash"
+        and rth.historical_queue[1].historical == true
+    )
     assert(#rth.queue.system == 1 and rth.queue.system[1].id == "sys-crash")
     assert(rth.composer_draft == "unsent draft")
 
@@ -325,6 +331,7 @@ test("restore silently ignores legacy merge-produced metadata fields", function(
         },
       },
     }))
+    thread.reset()
     local restored = assert(thread.restore_workspace(ws))
     assert(#restored == 1)
     assert(
@@ -1414,11 +1421,12 @@ test(
           and rth.draft_attachments[1].name == "draft.png"
           and rth.draft_attachments[1].mime_type == "image/png"
       )
+      assert(#rth.queue.follow_up == 0 and #rth.queue.steering == 0)
       assert(
-        #rth.queue.follow_up == 1
-          and #rth.queue.follow_up[1].attachments == 1
-          and rth.queue.follow_up[1].attachments[1].name == "queued.webp"
-          and rth.queue.follow_up[1].attachments[1].mime_type == "image/webp"
+        #rth.historical_queue == 1
+          and #rth.historical_queue[1].attachments == 1
+          and rth.historical_queue[1].attachments[1].name == "queued.webp"
+          and rth.historical_queue[1].attachments[1].mime_type == "image/webp"
       )
     end)
   end
@@ -2104,19 +2112,19 @@ test(
 )
 
 test("unloaded threads.json blocks writes until restore_workspace succeeds", function()
-  with_workspace("th-unloaded-guard", function(ws, repo, _, _, ctx)
+  with_workspace("th-unloaded-guard", function(ws, repo)
     local pide = require("pide")
     local thread = require("pide.thread")
     local workspace = require("pide.workspace")
 
-    assert(thread.index_state(ws.id) == "unloaded")
+    assert(thread.index_state(ws.id) == "empty")
     local t1 = assert(thread.create({ ws_id = ws.id, title = "PersistedOne" }))
     assert(thread.index_state(ws.id) == "loaded")
     local saved_raw = helpers.read_file(repo .. "/.pide/threads.json")
     assert(saved_raw and saved_raw:find("PersistedOne", 1, true))
 
+    -- Without pide.setup(), workspace open leaves threads unloaded and write-protected.
     pide.reset_all()
-    pide.setup({ agent = { command = ctx.cmd } })
     local ws2 = assert(workspace.open_default(repo, { silent = true }))
     assert(thread.index_state(ws2.id) == "unloaded")
     local blocked, block_err = thread.create({ ws_id = ws2.id, title = "ClobberAttempt" })
@@ -3113,8 +3121,14 @@ test(
 
       -- Restart 1: q1/q2 become historical and cannot be withdrawn; new follow_up/steer get q3/q4.
       local _, th2 = restart()
-      assert(#th2.queue.steering == 1 and th2.queue.steering[1].historical == true)
-      assert(#th2.queue.follow_up == 1 and th2.queue.follow_up[1].historical == true)
+      assert(#th2.queue.steering == 0 and #th2.queue.follow_up == 0)
+      assert(
+        #th2.historical_queue == 2
+          and th2.historical_queue[1].id == "q1"
+          and th2.historical_queue[1].historical == true
+          and th2.historical_queue[2].id == "q2"
+          and th2.historical_queue[2].historical == true
+      )
 
       local raw_after_r1 = helpers.read_file(ctx.repo .. "/.pide/threads.json")
       local hw1, he1 = thread.withdraw_queue_item(th2.id, "steering", "q1")
@@ -3137,24 +3151,29 @@ test(
 
       local w3 = assert(thread.withdraw_queue_item(th2.id, "follow_up", q3.item.id))
       assert(w3.count == 1)
-      assert(#th2.queue.follow_up == 1 and th2.queue.follow_up[1].id == "q2")
-      assert(th2.queue.follow_up[1].text == "s1-follow" and th2.queue.follow_up[1].refs[1] == "r2")
+      assert(#th2.queue.follow_up == 0)
+      assert(#th2.queue.steering == 1 and th2.queue.steering[1].id == "q4")
       assert(
-        #th2.queue.steering == 2
-          and th2.queue.steering[1].id == "q1"
-          and th2.queue.steering[2].id == "q4"
+        #th2.historical_queue == 2
+          and th2.historical_queue[2].id == "q2"
+          and th2.historical_queue[2].text == "s1-follow"
+          and th2.historical_queue[2].refs[1] == "r2"
       )
       assert(th2.composer_draft:find("s2-follow", 1, true) ~= nil)
       assert(#th2.queue.system == 2)
 
       -- Restart 2: q1, q2, q4 are all historical; new steer/follow_up get q5/q6.
       local _, th3 = restart()
+      assert(#th3.queue.steering == 0 and #th3.queue.follow_up == 0)
       assert(
-        #th3.queue.steering == 2
-          and th3.queue.steering[1].historical
-          and th3.queue.steering[2].historical
+        #th3.historical_queue == 3
+          and th3.historical_queue[1].id == "q1"
+          and th3.historical_queue[1].historical
+          and th3.historical_queue[2].id == "q2"
+          and th3.historical_queue[2].historical
+          and th3.historical_queue[3].id == "q4"
+          and th3.historical_queue[3].historical
       )
-      assert(#th3.queue.follow_up == 1 and th3.queue.follow_up[1].historical)
 
       assert(thread.send(th3.id, "HOLD:r2"))
       local q5 =
@@ -3164,17 +3183,13 @@ test(
 
       local w5 = assert(thread.withdraw_queue_item(th3.id, "steering", q5.item.id))
       assert(w5.count == 1)
+      assert(#th3.queue.steering == 0)
+      assert(#th3.queue.follow_up == 1 and th3.queue.follow_up[1].id == "q6")
       assert(
-        #th3.queue.steering == 2
-          and th3.queue.steering[1].id == "q1"
-          and th3.queue.steering[2].id == "q4"
+        #th3.historical_queue == 3
+          and th3.historical_queue[1].text == "s1-steer"
+          and th3.historical_queue[3].text == "s2-steer"
       )
-      assert(
-        #th3.queue.follow_up == 2
-          and th3.queue.follow_up[1].id == "q2"
-          and th3.queue.follow_up[2].id == "q6"
-      )
-      assert(th3.queue.steering[1].text == "s1-steer" and th3.queue.steering[2].text == "s2-steer")
       assert(thread.stop(th3.id))
     end)
   end
@@ -3559,8 +3574,9 @@ test("legacy threads.json normalizes nested refs without rewriting on open", fun
     assert(workspace.same_origin(t_same.target_workspace_origin, ws2))
     assert(t_cross.target_workspace_id == nil and t_cross.target_workspace_unverified == true)
 
-    local q1 = t_same.queue.follow_up[1]
-    assert(q1.historical == true)
+    assert(#t_same.queue.follow_up == 0 and #t_same.queue.steering == 0)
+    local q1 = t_same.historical_queue[1]
+    assert(q1.historical == true and q1.lane == "follow_up")
     local d_same = q1.comment_dispatches[1]
     local d_cross = q1.comment_dispatches[2]
     assert(workspace.same_origin(d_same.source_origin, ws2) and d_same.ws_id == ws2.id)
@@ -3667,7 +3683,8 @@ test(
       assert(th.target_workspace_id == nil and th.target_workspace_origin == nil)
       assert(th.target_workspace_unverified == true and th.legacy_target_workspace_id == old_ws_id)
 
-      local d = assert(th.queue.follow_up[1].comment_dispatches[1])
+      assert(#th.queue.follow_up == 0 and #th.queue.steering == 0)
+      local d = assert(th.historical_queue[1].comment_dispatches[1])
       assert(d.source_origin == nil and d.ws_id == nil)
       assert(d.origin_unverified == true and d.legacy_ws_id == old_ws_id)
       assert(vim.deep_equal(d.prev_review_closure, opaque_closure))
@@ -3694,8 +3711,12 @@ test("withdraw_head_queue_item and user_queue_count skip historical queue items"
     local ws2 = assert(workspace.open_default(ctx.repo, { silent = true }))
     local restored = assert(thread.restore_workspace(ws2))
     local th2 = assert(restored[1])
-    assert(#th2.queue.steering == 1 and th2.queue.steering[1].historical == true)
-    assert(#th2.queue.follow_up == 1 and th2.queue.follow_up[1].historical == true)
+    assert(#th2.queue.steering == 0 and #th2.queue.follow_up == 0)
+    assert(
+      #th2.historical_queue == 2
+        and th2.historical_queue[1].historical == true
+        and th2.historical_queue[2].historical == true
+    )
 
     assert(thread.user_queue_count(th2.id) == 0)
     local empty_w, empty_err = thread.withdraw_head_queue_item(th2.id)
@@ -3719,11 +3740,431 @@ test("withdraw_head_queue_item and user_queue_count skip historical queue items"
 
     local w3, w3_err = thread.withdraw_head_queue_item(th2.id)
     assert(w3 == nil and w3_err == "queue empty")
-    assert(#th2.queue.steering == 1 and th2.queue.steering[1].historical == true)
-    assert(#th2.queue.follow_up == 1 and th2.queue.follow_up[1].historical == true)
+    assert(#th2.queue.steering == 0 and #th2.queue.follow_up == 0)
+    assert(#th2.historical_queue == 2)
     assert(thread.stop(th2.id))
   end)
 end)
+
+local function trace_contains_text(trace, needle)
+  for _, rec in ipairs(trace) do
+    if type(rec.message) == "string" and rec.message:find(needle, 1, true) then
+      return true
+    end
+  end
+  return false
+end
+
+local function count_trace_commands(trace, cmd_type)
+  local n = 0
+  for _, rec in ipairs(trace) do
+    if rec.kind == "command" and rec.type == cmd_type then
+      n = n + 1
+    end
+  end
+  return n
+end
+
+test(
+  "stop, compact, interrupt, and old-id withdraw leave historical queue items untouched",
+  function()
+    helpers.with_workspace({ prefix = "th-hist-ctrl-iso" }, function(ctx)
+      local pide = require("pide")
+      local thread = require("pide.thread")
+      local util = require("pide.util")
+      local workspace = require("pide.workspace")
+
+      local th = assert(thread.create({ ws_id = ctx.ws.id, title = "HistCtrl" }))
+      assert(thread.send(th.id, "HOLD:seed-hist-ctrl"))
+      local q_steer = assert(thread.send(th.id, "HIST-STEER-NO-REPLAY", { steer = true }))
+      local q_follow = assert(thread.send(th.id, "HIST-FOLLOW-NO-REPLAY"))
+      assert(thread.update_draft(th.id, "keep-unsent-draft"))
+
+      pide.reset_all()
+
+      local reopen_trace = util.normalize_path(ctx.run_dir .. "/hist-ctrl-reopen.jsonl")
+      local reopen_cmd = { helpers.PYTHON, "-u", helpers.MOCK_PI, "--trace-log", reopen_trace }
+      pide.setup({ agent = { command = reopen_cmd } })
+
+      local ws2 = assert(workspace.open_default(ctx.repo, { silent = true }))
+      assert(util.path_eq(ws2.root, util.normalize_path(ctx.repo)))
+      assert(#helpers.read_jsonl(reopen_trace) == 0, "auto-restore must not spawn Pi")
+
+      local th2 = assert(thread.get(th.id))
+      assert(#th2.queue.steering == 0 and #th2.queue.follow_up == 0)
+      assert(#thread.historical_queue(th2.id) == 2)
+      assert(th2.composer_draft == "keep-unsent-draft")
+
+      local ws_res, ws_err = thread.withdraw_queue_item(th2.id, "steering", q_steer.item.id)
+      assert(ws_res == nil and ws_err:find("cannot withdraw historical queue item", 1, true))
+      local wf_res, wf_err = thread.withdraw_queue_item(th2.id, "follow_up", q_follow.item.id)
+      assert(wf_res == nil and wf_err:find("cannot withdraw historical queue item", 1, true))
+      local wh_res, wh_err = thread.withdraw_head_queue_item(th2.id)
+      assert(wh_res == nil and wh_err == "queue empty")
+
+      local stop_res = assert(thread.stop(th2.id))
+      assert(
+        stop_res.count == 0 and stop_res.active == false and stop_res.reason == "no_active_run"
+      )
+      assert(
+        #helpers.read_jsonl(reopen_trace) == 0,
+        "stop on idle restored thread must not spawn Pi"
+      )
+      assert(th2.composer_draft == "keep-unsent-draft" and #thread.historical_queue(th2.id) == 2)
+
+      local cmp_res = assert(thread.compact(th2.id))
+      assert(cmp_res.compacted == true and cmp_res.rolled.count == 0)
+      assert(th2.composer_draft == "keep-unsent-draft" and #thread.historical_queue(th2.id) == 2)
+
+      local int_res = assert(thread.interrupt(th2.id, "fresh-interrupt-turn"))
+      assert(int_res.rolled.count == 0)
+      helpers.wait_for(function()
+        return th2.status == "idle"
+      end, 3000, "interrupt turn should finish")
+
+      local stop_live = assert(thread.stop(th2.id))
+      assert(
+        stop_live.count == 0 and stop_live.active == false and stop_live.reason == "no_active_run"
+      )
+      local cmp_live = assert(thread.compact(th2.id))
+      assert(cmp_live.compacted == true and cmp_live.rolled.count == 0)
+
+      assert(th2.composer_draft == "keep-unsent-draft")
+      local hist = thread.historical_queue(th2.id)
+      assert(#hist == 2 and hist[1].id == q_steer.item.id and hist[2].id == q_follow.item.id)
+
+      local trace = helpers.read_jsonl(reopen_trace)
+      assert(
+        count_trace_commands(trace, "clear_queue") == 0,
+        "idle stop/compact/interrupt with only historical items must send 0 clear_queue"
+      )
+      assert(not trace_contains_text(trace, "HIST-STEER-NO-REPLAY"))
+      assert(not trace_contains_text(trace, "HIST-FOLLOW-NO-REPLAY"))
+      assert(trace_contains_text(trace, "fresh-interrupt-turn"))
+    end)
+  end
+)
+
+test(
+  "ui resume with historical queue items never replays them or triggers old rollbacks",
+  function()
+    helpers.with_workspace({ prefix = "th-hist-ui-iso" }, function(ctx)
+      local pide = require("pide")
+      local thread = require("pide.thread")
+      local util = require("pide.util")
+      local workspace = require("pide.workspace")
+
+      local th = assert(thread.create({ ws_id = ctx.ws.id, title = "HistUi" }))
+      assert(thread.send(th.id, "HOLD:seed-hist-ui"))
+      assert(thread.send(th.id, "HIST-UI-STEER", { steer = true }))
+      assert(thread.send(th.id, {
+        text = "HIST-UI-FOLLOW",
+        refs = { "app.lua:1" },
+        dedupe_key = "old-ui-dedupe-key",
+        comment_ids = { "C-OLD" },
+        comment_dispatches = { { id = "C-OLD", is_follow_up = false, text = "old comment" } },
+        rework = { review_run_id = "rev-old", finding_ids = { "F-OLD" } },
+      }))
+      pide.reset_all()
+
+      local reopen_trace = util.normalize_path(ctx.run_dir .. "/hist-ui-reopen.jsonl")
+      local reopen_cmd = { helpers.PYTHON, "-u", helpers.MOCK_PI, "--trace-log", reopen_trace }
+      pide.setup({ agent = { command = reopen_cmd } })
+
+      local ws2 = assert(workspace.open_default(ctx.repo, { silent = true }))
+      assert(util.path_eq(ws2.root, util.normalize_path(ctx.repo)))
+      local th2 = assert(thread.get(th.id))
+
+      local rolled_dispatches = {}
+      local unsub = thread.on_comment_rollback(function(_, dispatches)
+        for _, d in ipairs(dispatches) do
+          table.insert(rolled_dispatches, d)
+        end
+      end)
+
+      assert(thread.send(th2.id, "NEEDS_INPUT:confirm"))
+      helpers.wait_for(function()
+        return th2.status == "needs_input"
+      end, 3000, "thread should enter needs_input")
+
+      assert(thread.enqueue_system(th2.id, {
+        kind = "notice",
+        text = "system-notice-during-ui",
+        source = { domain = "thread", thread_id = th2.id },
+        dedupe_key = "sys-ui-resume-1",
+      }))
+      assert(thread.respond_ui(th2.id, { confirmed = true }))
+      helpers.wait_for(function()
+        return th2.status == "idle"
+      end, 3000, "ui resume turn should complete")
+
+      local trace_after_ui = helpers.read_jsonl(reopen_trace)
+      assert(count_trace_commands(trace_after_ui, "clear_queue") == 0)
+      assert(not trace_contains_text(trace_after_ui, "HIST-UI-STEER"))
+      assert(not trace_contains_text(trace_after_ui, "HIST-UI-FOLLOW"))
+      assert(#rolled_dispatches == 0 and #thread.historical_queue(th2.id) == 2)
+      unsub()
+    end)
+  end
+)
+
+test(
+  "copied historical prompt sends as fresh live item without inheriting old rollbacks",
+  function()
+    helpers.with_workspace({ prefix = "th-hist-copy" }, function(ctx)
+      local pide = require("pide")
+      local thread = require("pide.thread")
+      local util = require("pide.util")
+      local workspace = require("pide.workspace")
+
+      local th = assert(thread.create({ ws_id = ctx.ws.id, title = "HistCopy" }))
+      assert(thread.send(th.id, "HOLD:seed-hist-copy"))
+      local q_old = assert(thread.send(th.id, {
+        text = "HIST-COPY-FOLLOW",
+        refs = { "app.lua:1" },
+        dedupe_key = "old-copy-dedupe-key",
+        comment_ids = { "C-OLD" },
+        comment_dispatches = { { id = "C-OLD", is_follow_up = false, text = "old comment" } },
+        rework = { review_run_id = "rev-old", finding_ids = { "F-OLD" } },
+      }))
+      pide.reset_all()
+
+      local reopen_trace = util.normalize_path(ctx.run_dir .. "/hist-copy-reopen.jsonl")
+      local reopen_cmd = { helpers.PYTHON, "-u", helpers.MOCK_PI, "--trace-log", reopen_trace }
+      pide.setup({ agent = { command = reopen_cmd } })
+
+      local ws2 = assert(workspace.open_default(ctx.repo, { silent = true }))
+      assert(util.path_eq(ws2.root, util.normalize_path(ctx.repo)))
+      local th2 = assert(thread.get(th.id))
+
+      local rolled_dispatches = {}
+      local unsub = thread.on_comment_rollback(function(_, dispatches)
+        for _, d in ipairs(dispatches) do
+          table.insert(rolled_dispatches, d)
+        end
+      end)
+
+      local copied = assert(thread.copy_historical_queue_item(th2.id, q_old.item.id))
+      assert(copied.text == "HIST-COPY-FOLLOW" and copied.refs[1] == "app.lua:1")
+      assert(copied.id == nil and copied.dedupe_key == nil)
+      assert(copied.comment_dispatches == nil and copied.rework == nil)
+
+      assert(thread.send(th2.id, "HOLD:copy-live"))
+      local fresh = assert(thread.send(th2.id, {
+        text = copied.text .. " (edited)",
+        refs = copied.refs,
+        attachments = copied.attachments,
+      }))
+      assert(fresh.queued == true)
+      assert(fresh.item.id ~= q_old.item.id)
+      assert(fresh.item.delivery_id ~= q_old.item.delivery_id)
+      assert(#(fresh.item.comment_dispatches or {}) == 0 and fresh.item.rework == nil)
+
+      local w = assert(thread.withdraw_queue_item(th2.id, "follow_up", fresh.item.id))
+      assert(w.count == 1 and #rolled_dispatches == 0)
+      assert(#thread.historical_queue(th2.id) == 1)
+      assert(thread.stop(th2.id))
+      unsub()
+    end)
+  end
+)
+
+test(
+  "set_plan and apply_plan_patch ignore historical queue items and reconcile only live items",
+  function()
+    helpers.with_workspace({ prefix = "th-hist-plan-iso" }, function(ctx)
+      local pide = require("pide")
+      local thread = require("pide.thread")
+      local util = require("pide.util")
+      local workspace = require("pide.workspace")
+
+      local th = assert(thread.create({ ws_id = ctx.ws.id, title = "HistPlan" }))
+      assert(thread.send(th.id, "HOLD:seed-hist-plan"))
+      assert(thread.send(th.id, "HIST-PLAN-STEER", { steer = true }))
+      assert(thread.send(th.id, "HIST-PLAN-FOLLOW"))
+      pide.reset_all()
+
+      local reopen_trace = util.normalize_path(ctx.run_dir .. "/hist-plan-reopen.jsonl")
+      local reopen_cmd = { helpers.PYTHON, "-u", helpers.MOCK_PI, "--trace-log", reopen_trace }
+      pide.setup({ agent = { command = reopen_cmd } })
+
+      local ws2 = assert(workspace.open_default(ctx.repo, { silent = true }))
+      assert(util.path_eq(ws2.root, util.normalize_path(ctx.repo)))
+      local th2 = assert(thread.get(th.id))
+      assert(#thread.historical_queue(th2.id) == 2)
+
+      assert(thread.send(th2.id, "HOLD:plan-live"))
+      helpers.wait_for(function()
+        return th2.status == "running"
+      end, 3000, "thread should be running")
+
+      assert(thread.set_plan(
+        th2.id,
+        thread.new_plan({
+          goal = "Plan without live queue",
+          items = { { id = "S1", title = "First step", status = "pending" } },
+        })
+      ))
+      local trace_only_hist = helpers.read_jsonl(reopen_trace)
+      assert(
+        count_trace_commands(trace_only_hist, "clear_queue") == 0,
+        "set_plan must not clear_queue when only historical items exist"
+      )
+      assert(not trace_contains_text(trace_only_hist, "HIST-PLAN-STEER"))
+      assert(not trace_contains_text(trace_only_hist, "HIST-PLAN-FOLLOW"))
+
+      local live_q = assert(thread.send(th2.id, "LIVE-PLAN-FOLLOW"))
+      local patch_res = assert(thread.apply_plan_patch(th2.id, {
+        expected_revision = 1,
+        ops = { { op = "set_status", id = "S1", status = "in_progress" } },
+      }))
+      assert(patch_res.ok == true and patch_res.revision == 2)
+
+      local trace_after_patch = {}
+      local function has_resent_live_after_clear(entries)
+        local clear_idx = nil
+        for i, rec in ipairs(entries) do
+          if rec.kind == "command" and rec.type == "clear_queue" then
+            clear_idx = i
+          elseif
+            clear_idx
+            and i > clear_idx
+            and rec.kind == "command"
+            and rec.type == "follow_up"
+            and type(rec.message) == "string"
+            and rec.message:find("LIVE-PLAN-FOLLOW", 1, true)
+          then
+            return true
+          end
+        end
+        return false
+      end
+
+      helpers.wait_for(function()
+        trace_after_patch = helpers.read_jsonl(reopen_trace)
+        return has_resent_live_after_clear(trace_after_patch)
+      end, 3000, "only the new live queued item should be reconciled")
+      assert(count_trace_commands(trace_after_patch, "clear_queue") == 1)
+      assert(not trace_contains_text(trace_after_patch, "HIST-PLAN-STEER"))
+      assert(not trace_contains_text(trace_after_patch, "HIST-PLAN-FOLLOW"))
+      assert(#thread.historical_queue(th2.id) == 2)
+      assert(#th2.queue.follow_up == 1 and th2.queue.follow_up[1].id == live_q.item.id)
+      assert(thread.stop(th2.id))
+    end)
+  end
+)
+
+test(
+  "comment send and review rework on restored thread never replay or roll back historical queue",
+  function()
+    helpers.with_workspace({ prefix = "th-hist-comment-rework" }, function(ctx)
+      local comments = require("pide.comments")
+      local pide = require("pide")
+      local review = require("pide.review")
+      local thread = require("pide.thread")
+      local util = require("pide.util")
+      local workspace = require("pide.workspace")
+
+      local th = assert(thread.create({ ws_id = ctx.ws.id, title = "HistCommentRework" }))
+      local c_old = assert(comments.create_comment({
+        ws_id = ctx.ws.id,
+        file = "app.lua",
+        side = "modified",
+        start_line = 1,
+        end_line = 1,
+        text = "HIST-OLD-COMMENT-TEXT",
+      }))
+      assert(thread.send(th.id, "HOLD:seed-hist-cr"))
+      assert(comments.send_comments({
+        ws_id = ctx.ws.id,
+        target_thread_id = th.id,
+        comment_ids = { c_old.id },
+        notify = false,
+      }))
+      assert(thread.send(th.id, {
+        text = "HIST-OLD-REWORK-TEXT",
+        rework = { review_run_id = "rev-hist-1", finding_ids = { "F-HIST-1" } },
+      }))
+      pide.reset_all()
+
+      local reopen_trace = util.normalize_path(ctx.run_dir .. "/hist-cr-reopen.jsonl")
+      local reopen_cmd = { helpers.PYTHON, "-u", helpers.MOCK_PI, "--trace-log", reopen_trace }
+      pide.setup({ agent = { command = reopen_cmd } })
+
+      local ws2 = assert(workspace.open_default(ctx.repo, { silent = true }))
+      assert(util.path_eq(ws2.root, util.normalize_path(ctx.repo)))
+      local th2 = assert(thread.get(th.id))
+      assert(#thread.historical_queue(th2.id) == 2)
+      assert(#th2.queue.steering == 0 and #th2.queue.follow_up == 0)
+
+      local old_comment_status = assert(comments.get(c_old.id)).status
+      local rolled_comment_ids = {}
+      local unsub = thread.on_comment_rollback(function(_, dispatches)
+        for _, d in ipairs(dispatches) do
+          rolled_comment_ids[d.id] = true
+        end
+      end)
+
+      local c_new = assert(comments.create_comment({
+        ws_id = ws2.id,
+        file = "app.lua",
+        side = "modified",
+        start_line = 1,
+        end_line = 1,
+        text = "LIVE-NEW-COMMENT-TEXT",
+      }))
+      local rev_run = assert(review.create_review_run({
+        ws_id = ws2.id,
+        thread_id = th2.id,
+        requirement = { kind = "issue", ref = "#237" },
+      }))
+      assert(review.land_findings(rev_run.review_run_id, {
+        {
+          axis = "spec",
+          severity = "must_fix",
+          file = "app.lua",
+          range = { start_line = 1, end_line = 1 },
+          summary = "LIVE-NEW-REWORK-FINDING",
+          evidence = { kind = "file_line", ref = "app.lua:1", text = "initial" },
+        },
+      }, { ws_id = ws2.id }))
+
+      assert(thread.send(th2.id, "HOLD:live-cr"))
+      helpers.wait_for(function()
+        return th2.status == "running"
+      end, 3000, "thread should be running")
+
+      assert(comments.send_comments({
+        ws_id = ws2.id,
+        target_thread_id = th2.id,
+        comment_ids = { c_new.id },
+        notify = false,
+      }))
+      local rework_res = assert(review.route_rework(ws2.id, rev_run.review_run_id, {
+        thread_id = th2.id,
+      }))
+      assert(rework_res.route == "follow_up" and rework_res.send_result.queued == true)
+      assert(#th2.queue.follow_up == 2)
+
+      local stop_res = assert(thread.stop(th2.id))
+      assert(stop_res.count == 2)
+      assert(rolled_comment_ids[c_new.id] == true)
+      assert(
+        rolled_comment_ids[c_old.id] == nil,
+        "historical comment dispatch must never roll back"
+      )
+      assert(assert(comments.get(c_old.id)).status == old_comment_status)
+      assert(#thread.historical_queue(th2.id) == 2)
+
+      local trace = helpers.read_jsonl(reopen_trace)
+      assert(not trace_contains_text(trace, "HIST-OLD-COMMENT-TEXT"))
+      assert(not trace_contains_text(trace, "HIST-OLD-REWORK-TEXT"))
+      assert(trace_contains_text(trace, "LIVE-NEW-COMMENT-TEXT"))
+      assert(trace_contains_text(trace, "LIVE-NEW-REWORK-FINDING"))
+      unsub()
+    end)
+  end
+)
 
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)

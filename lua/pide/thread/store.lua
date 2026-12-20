@@ -10,6 +10,32 @@ local THREADS_FILE = "threads.json"
 local SCHEMA_VERSION = 1
 local index_guard = workspace.new_index_guard(THREADS_FILE)
 
+local function nil_if_json_null(v)
+  if v == nil or v == vim.NIL then
+    return nil
+  end
+  return v
+end
+
+local function is_positive_int(v)
+  return type(v) == "number" and v >= 1 and math.floor(v) == v and v ~= math.huge
+end
+
+local function validate_queue_list(list, label)
+  if list == nil or list == vim.NIL then
+    return true, nil
+  end
+  if type(list) ~= "table" or not vim.islist(list) then
+    return false, string.format("corrupt threads.json: %s must be an array", label)
+  end
+  for j, qitem in ipairs(list) do
+    if not util.is_json_object(qitem) then
+      return false, string.format("corrupt threads.json: %s[%d] must be a JSON object", label, j)
+    end
+  end
+  return true, nil
+end
+
 local function validate_threads_payload(data)
   if not util.is_json_object(data) then
     return false, "corrupt threads.json: root must be a JSON object"
@@ -32,6 +58,45 @@ local function validate_threads_payload(data)
       return false, string.format("corrupt threads.json: duplicate thread id %q", item.id)
     end
     seen[item.id] = true
+    local title = nil_if_json_null(item.title)
+    if title ~= nil and type(title) ~= "string" then
+      return false, string.format("corrupt threads.json: threads[%d].title must be a string", i)
+    end
+    local status = nil_if_json_null(item.status)
+    if status ~= nil and type(status) ~= "string" then
+      return false, string.format("corrupt threads.json: threads[%d].status must be a string", i)
+    end
+    local last_qseq = nil_if_json_null(item.last_queue_seq)
+    if last_qseq ~= nil and not is_positive_int(last_qseq) then
+      return false,
+        string.format(
+          "corrupt threads.json: threads[%d].last_queue_seq must be a positive integer",
+          i
+        )
+    end
+    local messages = nil_if_json_null(item.messages)
+    if messages ~= nil and (type(messages) ~= "table" or not vim.islist(messages)) then
+      return false, string.format("corrupt threads.json: threads[%d].messages must be an array", i)
+    end
+    local queue = nil_if_json_null(item.queue)
+    if queue ~= nil then
+      if not util.is_json_object(queue) then
+        return false,
+          string.format("corrupt threads.json: threads[%d].queue must be a JSON object", i)
+      end
+      for _, lane in ipairs({ "steering", "follow_up", "system" }) do
+        local ok_lane, lane_err =
+          validate_queue_list(queue[lane], string.format("threads[%d].queue.%s", i, lane))
+        if not ok_lane then
+          return false, lane_err
+        end
+      end
+    end
+    local ok_hist, hist_err =
+      validate_queue_list(item.historical_queue, string.format("threads[%d].historical_queue", i))
+    if not ok_hist then
+      return false, hist_err
+    end
   end
   return true, nil
 end
@@ -65,17 +130,6 @@ function M.check_writable(ws_id)
     return false, err
   end
   return true, nil
-end
-
-local function nil_if_json_null(v)
-  if v == nil or v == vim.NIL then
-    return nil
-  end
-  return v
-end
-
-local function is_positive_int(v)
-  return type(v) == "number" and v >= 1 and math.floor(v) == v and v ~= math.huge
 end
 
 local function resolve_thread_origin_fields(spec, ws, opts)
@@ -161,37 +215,90 @@ local function normalize_restored_dispatch(
   return d
 end
 
-local function clone_user_queue(items, opts)
+local function normalize_historical_item(item, default_lane, opts)
   local restored = type(opts) == "table" and opts.restored == true
   local ws = type(opts) == "table" and opts.ws or nil
   local raw_ws_id = type(opts) == "table" and opts.raw_ws_id or nil
   local origin_verified = type(opts) == "table" and opts.origin_verified == true
+
+  local copy = vim.deepcopy(item)
+  local lane = util.non_empty(nil_if_json_null(copy.lane)) or default_lane or "follow_up"
+  if lane ~= "steering" and lane ~= "follow_up" then
+    lane = default_lane or "follow_up"
+  end
+  copy.lane = lane
+  copy.historical = true
+  copy.status = "incomplete"
+  copy.attachments = thread_attachments.clone_metadata_list(item.attachments)
+  -- Strip live delivery/mount state so historical records are strictly read-only snapshots.
+  copy.wire_text = nil
+  copy.folded_system_ids = nil
+  copy.accepted = nil
+  copy.delivery_id = nil
+
+  if restored and type(copy.comment_dispatches) == "table" then
+    local normalized = {}
+    for _, d in ipairs(copy.comment_dispatches) do
+      if type(d) == "table" then
+        table.insert(normalized, normalize_restored_dispatch(d, ws, raw_ws_id, origin_verified))
+      end
+    end
+    copy.comment_dispatches = normalized
+  end
+  return copy
+end
+
+local function clone_active_user_queue(items)
   local out = {}
   for _, item in ipairs(items or {}) do
-    if type(item) == "table" then
+    if type(item) == "table" and item.historical ~= true then
       local copy = vim.deepcopy(item)
       copy.attachments = thread_attachments.clone_metadata_list(item.attachments)
-      if restored then
-        copy.historical = true
-        if type(copy.comment_dispatches) == "table" then
-          local normalized = {}
-          for _, d in ipairs(copy.comment_dispatches) do
-            if type(d) == "table" then
-              table.insert(
-                normalized,
-                normalize_restored_dispatch(d, ws, raw_ws_id, origin_verified)
-              )
-            end
-          end
-          copy.comment_dispatches = normalized
-        end
-      else
-        copy.historical = item.historical == true or nil
-      end
+      copy.historical = nil
       table.insert(out, copy)
     end
   end
   return out
+end
+
+local function merge_historical_queues(prior_items, steering_items, follow_up_items, opts)
+  local merged = {}
+  local seen_ids = {}
+  local function append_list(items, default_lane)
+    for _, item in ipairs(items or {}) do
+      if type(item) == "table" then
+        local id = util.non_empty(nil_if_json_null(item.id))
+        if not id or not seen_ids[id] then
+          if id then
+            seen_ids[id] = true
+          end
+          table.insert(merged, normalize_historical_item(item, default_lane, opts))
+        end
+      end
+    end
+  end
+  append_list(prior_items, nil)
+  append_list(steering_items, "steering")
+  append_list(follow_up_items, "follow_up")
+  return merged
+end
+
+local function collect_historical_for_save(th)
+  local extra_steering = {}
+  local extra_follow = {}
+  if type(th.queue) == "table" then
+    for _, item in ipairs(th.queue.steering or {}) do
+      if type(item) == "table" and item.historical == true then
+        table.insert(extra_steering, item)
+      end
+    end
+    for _, item in ipairs(th.queue.follow_up or {}) do
+      if type(item) == "table" and item.historical == true then
+        table.insert(extra_follow, item)
+      end
+    end
+  end
+  return merge_historical_queues(th.historical_queue, extra_steering, extra_follow, nil)
 end
 
 local function resolve_target_workspace_fields(spec, ws, opts, thread_origin_verified)
@@ -253,9 +360,9 @@ end
 function M.build_thread(ws, spec, opts)
   local ws_origin_val, ws_origin_unverified, thread_origin_verified =
     resolve_thread_origin_fields(spec, ws, opts)
+  local restored = type(opts) == "table" and opts.restored == true
   local queue_in = spec.queue or {}
-  local queue_opts = type(opts) == "table"
-      and opts.restored
+  local queue_opts = restored
       and {
         restored = true,
         ws = ws,
@@ -263,6 +370,22 @@ function M.build_thread(ws, spec, opts)
         origin_verified = thread_origin_verified,
       }
     or nil
+  local active_steering, active_follow_up, historical_queue
+  if restored then
+    -- Active user lanes always start empty on restore; persisted items become read-only history.
+    active_steering = {}
+    active_follow_up = {}
+    historical_queue = merge_historical_queues(
+      spec.historical_queue,
+      queue_in.steering,
+      queue_in.follow_up,
+      queue_opts
+    )
+  else
+    active_steering = clone_active_user_queue(queue_in.steering)
+    active_follow_up = clone_active_user_queue(queue_in.follow_up)
+    historical_queue = merge_historical_queues(spec.historical_queue, nil, nil, nil)
+  end
   local handoff_injected = nil
   if spec.handoff_context ~= nil then
     handoff_injected = spec.handoff_injected == true
@@ -307,10 +430,11 @@ function M.build_thread(ws, spec, opts)
     thinking = spec.thinking,
     messages = spec.messages and vim.deepcopy(spec.messages) or {},
     queue = {
-      steering = clone_user_queue(queue_in.steering, queue_opts),
-      follow_up = clone_user_queue(queue_in.follow_up, queue_opts),
+      steering = active_steering,
+      follow_up = active_follow_up,
       system = queue_in.system and vim.deepcopy(queue_in.system) or {},
     },
+    historical_queue = historical_queue,
     last_queue_seq = is_positive_int(spec.last_queue_seq) and spec.last_queue_seq or nil,
     composer_draft = spec.composer_draft or "",
     composer_refs = spec.composer_refs and vim.deepcopy(spec.composer_refs) or {},
@@ -331,6 +455,7 @@ function M.build_thread(ws, spec, opts)
     session_file = spec.session_file,
     leaf_entry_id = spec.leaf_entry_id,
     pending_ui_request = nil,
+    history_unverified = nil,
     usage = nil,
     tbuf = nil,
     cbuf = nil,
@@ -340,6 +465,7 @@ end
 ---@param th table
 ---@return table
 function M.serialize(th)
+  local hist = collect_historical_for_save(th)
   return {
     id = th.id,
     ws_id = th.ws_id,
@@ -373,10 +499,11 @@ function M.serialize(th)
     thinking = th.thinking,
     messages = th.messages,
     queue = {
-      steering = clone_user_queue(th.queue and th.queue.steering),
-      follow_up = clone_user_queue(th.queue and th.queue.follow_up),
+      steering = clone_active_user_queue(th.queue and th.queue.steering),
+      follow_up = clone_active_user_queue(th.queue and th.queue.follow_up),
       system = th.queue and th.queue.system or {},
     },
+    historical_queue = #hist > 0 and hist or nil,
     last_queue_seq = is_positive_int(th.last_queue_seq) and th.last_queue_seq or nil,
     composer_draft = th.composer_draft,
     composer_refs = th.composer_refs,

@@ -23,7 +23,6 @@ local M = {}
 M.RESERVED_EXTERNAL_TOOL_PATTERNS = vim.deepcopy(detect.RESERVED_EXTERNAL_TOOL_PATTERNS)
 
 local settings = nil
-local open_unsub = nil
 local flush_emitter = util.new_emitter()
 local leave_augroup = nil
 local leave_autocmd_id = nil
@@ -249,15 +248,6 @@ function M.setup(opts)
   end
   ensure_leave_hooks()
   limits.set_settings_getter(current_settings)
-  if open_unsub then
-    pcall(open_unsub)
-  end
-  open_unsub = workspace.on_open(function(ws)
-    M.restore_workspace(ws)
-  end)
-  for _, ws in ipairs(workspace.list()) do
-    M.restore_workspace(ws)
-  end
   return vim.deepcopy(settings)
 end
 
@@ -640,9 +630,19 @@ end
 ---@param ws table|string
 ---@return table[], string|nil
 function M.restore_workspace(ws)
+  local resolved = type(ws) == "string" and workspace.get(ws) or ws
+  if type(resolved) == "table" then
+    wire_workspace_close_hook(resolved)
+  end
   return runs.restore_workspace(ws, {
     is_live_run = native.has_live_handle,
   })
+end
+
+---@param ws_or_id table|string|nil
+---@return string|nil
+function M.load_error(ws_or_id)
+  return runs.load_error(ws_or_id)
 end
 
 ---@param ws_id? string
@@ -736,10 +736,6 @@ function M.reset()
   wired_stores = setmetatable({}, { __mode = "k" })
   clear_leave_hooks()
   flush_emitter.clear()
-  if open_unsub then
-    pcall(open_unsub)
-    open_unsub = nil
-  end
   limits.reset()
   native.reset()
   budget.reset()

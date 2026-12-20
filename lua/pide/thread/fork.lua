@@ -429,6 +429,49 @@ local function normalize_chain_messages(chain, latest_labels, source_session_fil
   return messages
 end
 
+--- Read local session JSONL messages offline without spawning Pi.
+--- Advances past `source.leaf_entry_id` only when the latest entry descends from it.
+---@param ws table
+---@param source table
+---@return table[]|nil messages, string|nil leaf_id, string|nil session_file
+function M.read_local_session_messages(ws, source)
+  if type(ws) ~= "table" or type(source) ~= "table" then
+    return nil, nil, nil
+  end
+  local session_file = resolve_source_session_file(ws, source)
+  if not session_file then
+    return nil, nil, nil
+  end
+  local parsed = read_session_jsonl(session_file)
+  if not parsed or #parsed.entries == 0 then
+    return nil, nil, session_file
+  end
+  local saved_leaf = resolve_non_label_ancestor(parsed, M.resolve_fork_entry_id(source))
+  local latest_leaf = find_default_leaf_id(parsed.entries)
+  local target_leaf = saved_leaf or latest_leaf
+  if saved_leaf and latest_leaf and saved_leaf ~= latest_leaf then
+    local latest_chain = trace_chain(parsed, latest_leaf)
+    if latest_chain then
+      for _, entry in ipairs(latest_chain) do
+        if entry.id == saved_leaf then
+          target_leaf = latest_leaf
+          break
+        end
+      end
+    end
+  end
+  if not target_leaf then
+    return nil, nil, session_file
+  end
+  local chain = trace_chain(parsed, target_leaf)
+  if not chain then
+    return nil, nil, session_file
+  end
+  return normalize_chain_messages(chain, collect_latest_labels(parsed.entries), session_file),
+    target_leaf,
+    session_file
+end
+
 --- Read ordered normalized message entries along a Thread's branch without spawning Pi.
 ---@param source table
 ---@param opts? { branch_leaf_id?: string, entry_id?: string }

@@ -4724,9 +4724,8 @@ test(
 
       -- Simulate Neovim restart where workspace.id changes and exec_ws is NOT opened.
       local dummy_repo = ctx.track_path(helpers.make_git_repo(ctx.run_dir, "dummy-ws-first"))
-      subagents.reset()
-      workspace.reset()
-      subagents.setup()
+      pide.reset_all()
+      pide.setup({ agent = { command = ctx.cmd } })
 
       local dummy_ws = assert(workspace.open_default(dummy_repo, { silent = true }))
       local reopened_source = assert(workspace.open_default(source_root, { silent = true }))
@@ -4826,9 +4825,8 @@ test("opening exec worktree before source avoids stale source_workspace_id colli
     collide_data.runs[run.run_id].source_workspace_id = "ws-managed-exec-first-wt-1"
     vim.fn.writefile({ vim.json.encode(collide_data) }, exec_runs_path)
 
-    subagents.reset()
-    workspace.reset()
-    subagents.setup()
+    pide.reset_all()
+    pide.setup({ agent = { command = ctx.cmd } })
 
     local reopened_exec = assert(workspace.open_managed(exec_root, { silent = true }))
     assert(reopened_exec.id == "ws-managed-exec-first-wt-1")
@@ -5024,6 +5022,7 @@ test("detached stop fails closed on identity mismatch or read-only source worksp
       }),
     }, runs_path)
 
+    subagents.reset()
     subagents.restore_workspace(ws)
     assert(subagents.get("run-foreign").status == "failed")
     assert(subagents.get("run-foreign").reason == "incomplete_after_restart")
@@ -5538,7 +5537,7 @@ test(
         }),
       }, ws.root .. "/.pide/threads.json")
 
-      -- Reset both domains without manually calling subagents.restore_workspace first.
+      -- Restore subagents before thread (composition root order; thread no longer nests restore).
       thread.reset()
       subagents.reset()
 
@@ -5552,6 +5551,8 @@ test(
         transport_pi.spawn = orig_spawn
       end)
 
+      local _, sub_err = subagents.restore_workspace(ws)
+      assert(sub_err == nil, tostring(sub_err))
       local restored, restore_err = thread.restore_workspace(ws)
       assert(restore_err == nil, tostring(restore_err))
       assert(#restored == 9)
@@ -5820,6 +5821,7 @@ test(
         }
         assert(src_ws.store:write_json("runs-index.json", { version = 1, runs = idx_runs }))
 
+        subagents.reset()
         subagents.restore_workspace(src_ws)
         local after_src = read_json_file(src_ws.root .. "/.pide/runs-index.json")
         assert(after_src.runs["run-bad"] ~= nil, "failed open exec entry must be preserved")
@@ -6014,6 +6016,7 @@ test("restore_workspace propagates runs-index.json flush error", function()
       },
     }))
 
+    subagents.reset()
     local orig_flush = ws.store.flush
     ws.store.flush = function(self, rel_path)
       self:cancel_pending(rel_path)

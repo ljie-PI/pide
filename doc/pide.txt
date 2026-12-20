@@ -209,7 +209,9 @@ Bottom Shelf (`pide://queue/<tab>` ⇄ `pide://background/<tab>`):
                     (Background)
     <Tab>           Switch between Queue and Background pages
     1 / 2           Jump directly to Queue (`1`) or Background (`2`) page
-    r               Withdraw selected item back to Composer / comment draft
+    r               Withdraw selected active item back to Composer / comment
+                    draft (Queue page)
+    y               Copy selected queued or historical prompt text to register
                     (Queue page)
     <CR>            Inspect bounded log output for selected task (Background
                     page)
@@ -378,6 +380,12 @@ Each Workspace stores state atomically under `<workspace>/.pide/`:
     .pide/artifacts/        Workspace metadata (e.g. Managed worktree info)
     .pide/plans/            Generated Markdown plan docs (`<thread_id>.md`)
     .pide/background/       Bounded per-task background command logs (`<id>.log`)
+
+Opening a Workspace after `pide.setup()` automatically restores Threads,
+Comments, Background tasks, Subagent runs, and Reviews offline without
+starting Pi. Incomplete queued prompts from prior sessions appear as read-only
+historical records and can be copied with `y` and edited into a new prompt;
+Pi connects only when you start a new interaction.
 
 `.pide/` is automatically added to Git's local `info/exclude` so it never
 pollutes `git status`. Opening a Workspace already locked by another live
