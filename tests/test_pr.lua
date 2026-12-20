@@ -879,18 +879,14 @@ end)
 test("submit returns structured error and compare_url when git push fails", function()
   helpers.with_workspace({ prefix = "pr-push-fail" }, function(ctx)
     local pr = require("pide.pr")
-    local gh_pr_create_called = false
+    local rec = helpers.make_recording_pr_runners({
+      push_handler = function()
+        return { ok = false, code = 1, stdout = "", stderr = "rejected (non-fast-forward)" }
+      end,
+    })
 
-    pr.set_push_runner(function()
-      return { ok = false, code = 1, stdout = "", stderr = "rejected (non-fast-forward)" }
-    end)
-    pr.set_gh_runner(function(args)
-      if args[1] == "pr" and args[2] == "create" then
-        gh_pr_create_called = true
-        return { ok = true, code = 0, stdout = "https://github.com/octo-org/demo-repo/pull/9" }
-      end
-      return ok_gh_runner()(args)
-    end)
+    pr.set_push_runner(rec.push_runner)
+    pr.set_gh_runner(rec.gh_runner)
 
     helpers.git(ctx.repo, "remote", "add", "origin", "git@github.com:octo-org/demo-repo.git")
     commit_feature_file(
@@ -900,6 +896,7 @@ test("submit returns structured error and compare_url when git push fails", func
       { "return false" },
       "feat: push fail"
     )
+    local expected_head = helpers.git(ctx.repo, "rev-parse", "HEAD")
 
     local res, err = pr.submit(ctx.ws.id, {
       title = "Push Fail PR",
@@ -907,7 +904,27 @@ test("submit returns structured error and compare_url when git push fails", func
       base_ref = "main",
       authorized = true,
     })
-    assert(not gh_pr_create_called, "gh pr create must not run after failed push")
+    assert(rec.counts.pr_create == 0, "gh pr create must not run after failed push")
+    assert(rec.counts.push == 1, "expected exactly 1 recorded push call")
+    local push_rec = nil
+    for _, item in ipairs(rec.records) do
+      if item.kind == "push" then
+        push_rec = item
+      end
+    end
+    local util = require("pide.util")
+    assert(
+      push_rec
+        and push_rec.head_sha == expected_head
+        and util.path_eq(util.normalize_path(push_rec.cwd), util.normalize_path(ctx.repo)),
+      string.format(
+        "unexpected push record: head=%s expected=%s cwd=%s repo=%s",
+        tostring(push_rec and push_rec.head_sha),
+        tostring(expected_head),
+        tostring(push_rec and push_rec.cwd),
+        tostring(ctx.repo)
+      )
+    )
     assert(err ~= nil and res.error:find("non%-fast%-forward"))
     assert(res.pushed == false)
     assert(

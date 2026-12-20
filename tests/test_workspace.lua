@@ -1649,6 +1649,61 @@ test("assistant turn side-workspace request warns when approved handoff fails", 
   end)
 end)
 
+test("test helpers provision twin repos and run concurrent child nvim processes", function()
+  with_temp_dir("ws-helpers-twins", function(dir)
+    local repo_a, repo_b = helpers.make_twin_repos(dir, "same-name")
+    assert(repo_a ~= repo_b)
+    assert(vim.fn.fnamemodify(repo_a, ":t") == "same-name")
+    assert(vim.fn.fnamemodify(repo_b, ":t") == "same-name")
+
+    local script_tpl = [[
+local ws = assert(require("pide.workspace").open_default(%q, { silent = true }))
+vim.fn.writefile({ vim.json.encode({ project_id = ws.project_id, root = ws.root }) }, %q)
+require("pide").reset_all()
+]]
+    local out_a = dir .. "/child-a.json"
+    local out_b = dir .. "/child-b.json"
+    local h1 = helpers.start_child_nvim(string.format(script_tpl, repo_a, out_a))
+    local h2 = helpers.start_child_nvim(string.format(script_tpl, repo_b, out_b))
+    helpers.wait_child_nvim(h1, 15000)
+    helpers.wait_child_nvim(h2, 15000)
+
+    local info_a = vim.json.decode(helpers.read_file(out_a))
+    local info_b = vim.json.decode(helpers.read_file(out_b))
+    assert(info_a.root ~= info_b.root, "twin repos must resolve distinct roots")
+    assert(info_a.project_id ~= info_b.project_id, "twin repos must have distinct project IDs")
+  end)
+end)
+
+test("test helpers create linked worktrees on requested branch", function()
+  with_temp_dir("ws-helpers-wt", function(dir)
+    local repo = helpers.make_git_repo(dir, "main-repo")
+    local wt = helpers.make_linked_worktree(repo, dir .. "/wt-feat", "feat/linked")
+    assert(vim.fn.isdirectory(wt) == 1)
+    assert(helpers.git(wt, "rev-parse", "--abbrev-ref", "HEAD") == "feat/linked")
+  end)
+end)
+
+test("test helpers snapshot git state and valid or corrupt .pide JSON files", function()
+  with_temp_dir("ws-helpers-snap", function(dir)
+    local repo = helpers.make_git_repo(dir, "snap-repo")
+    assert(vim.fn.mkdir(repo .. "/.pide/artifacts", "p") == 1)
+    vim.fn.writefile({ '{"ok":true}' }, repo .. "/.pide/threads.json")
+    vim.fn.writefile({ "{broken" }, repo .. "/.pide/artifacts/workspace.json")
+    vim.fn.writefile({ "-- unstaged" }, repo .. "/app.lua")
+
+    local snap = helpers.snapshot_repo_state(repo)
+    assert(type(snap.head) == "string" and #snap.head == 40)
+    assert(vim.startswith(snap.status, " M app.lua"), "porcelain leading space must be preserved")
+    assert(snap.status:find("%.pide/", 1) ~= nil)
+    assert(snap.index:find("app.lua", 1, true) ~= nil)
+    assert(snap.pide_json["threads.json"].decoded.ok == true)
+    assert(snap.pide_json["threads.json"].decode_err == nil)
+    assert(snap.pide_json["artifacts/workspace.json"].decoded == nil)
+    assert(type(snap.pide_json["artifacts/workspace.json"].decode_err) == "string")
+  end)
+end)
+
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)
   if not ok then
