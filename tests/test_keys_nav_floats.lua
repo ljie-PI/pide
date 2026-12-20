@@ -817,6 +817,45 @@ test(":PideBackground opens the Shelf on the Background page", function()
   end)
 end)
 
+test("transcript r withdraw warns and keeps queue when clear_queue fails", function()
+  helpers.with_workspace({
+    prefix = "knf-withdraw-fail",
+    files = { ["app.lua"] = { "initial" } },
+    reply_rules = {
+      command_faults = {
+        clear_queue = {
+          { action = "reject", error = "queue locked" },
+        },
+      },
+    },
+  }, function()
+    local thread = require("pide.thread")
+    local ui = require("pide.ui")
+
+    local notes = {}
+    vim.notify = function(msg, level)
+      table.insert(notes, { msg = tostring(msg), level = level })
+    end
+
+    local th = assert(ui.open_thread())
+    assert(thread.send(th.id, "HOLD:ui-withdraw-fail"))
+    assert(thread.send(th.id, { text = "queued-a" }))
+    assert(thread.send(th.id, { text = "queued-b" }))
+
+    local twin = assert(ui.current_thread_windows()).twin
+    vim.api.nvim_set_current_win(twin)
+    vim.api.nvim_feedkeys("r", "x", false)
+
+    assert(#th.queue.follow_up == 2)
+    assert(ui.buffers.composer_text(th.id) == "")
+    local last_note = notes[#notes]
+    assert(last_note and last_note.level == vim.log.levels.WARN)
+    assert(last_note.msg:find("Withdraw failed:", 1, true))
+    assert(not last_note.msg:find("Withdrew", 1, true))
+    assert(thread.abort(th.id))
+  end)
+end)
+
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)
   if not ok then

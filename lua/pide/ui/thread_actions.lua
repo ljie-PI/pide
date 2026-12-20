@@ -130,8 +130,10 @@ function M.attach(thread_id, nav)
         util.notify("Withdrew queued prompt into composer", vim.log.levels.INFO)
       elseif err == "read_only" then
         util.notify("Workspace is read-only", vim.log.levels.WARN)
-      else
+      elseif err == "queue empty" then
         util.notify("No queued prompt to withdraw", vim.log.levels.INFO)
+      else
+        util.notify("Withdraw failed: " .. tostring(err), vim.log.levels.WARN)
       end
     end, vim.tbl_extend("force", t_opts, { desc = "Withdraw head queued prompt" }))
 

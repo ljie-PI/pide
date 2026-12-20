@@ -985,6 +985,14 @@ test("agent fork branches from a user message into a new session file", function
   end)
 end)
 
+test("agent is_transport_error distinguishes transport errors from RPC rejections", function()
+  local agent = require("pide.transport_pi")
+  assert(agent.is_transport_error("rpc timeout"))
+  assert(agent.is_transport_error("rpc write failed: broken pipe"))
+  assert(agent.is_transport_error("agent exited (code=1)"))
+  assert(not agent.is_transport_error("queue locked"))
+end)
+
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)
   if not ok then

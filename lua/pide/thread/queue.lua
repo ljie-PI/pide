@@ -2,6 +2,7 @@
 local system_delivery = require("pide.thread.system_delivery")
 local thread_attachments = require("pide.thread.attachments")
 local thread_plan = require("pide.thread.plan")
+local transport_pi = require("pide.transport_pi")
 local util = require("pide.util")
 
 local M = {}
@@ -261,10 +262,10 @@ end
 ---@param th table
 ---@param lane "steering"|"follow_up"
 ---@param index_or_id integer|string
----@return table|nil, string|nil
-function M.remove_item(th, lane, index_or_id)
+---@return table|nil item, integer|nil idx, string|nil err
+function M.find_item(th, lane, index_or_id)
   if lane ~= "steering" and lane ~= "follow_up" then
-    return nil, "cannot withdraw from lane: " .. tostring(lane)
+    return nil, nil, "cannot withdraw from lane: " .. tostring(lane)
   end
   local list = th.queue[lane]
   local idx = nil
@@ -279,9 +280,21 @@ function M.remove_item(th, lane, index_or_id)
     end
   end
   if not idx or not list[idx] then
-    return nil, "queue item not found"
+    return nil, nil, "queue item not found"
   end
-  return table.remove(list, idx), nil
+  return list[idx], idx, nil
+end
+
+---@param th table
+---@param lane "steering"|"follow_up"
+---@param index_or_id integer|string
+---@return table|nil, string|nil
+function M.remove_item(th, lane, index_or_id)
+  local _, idx, err = M.find_item(th, lane, index_or_id)
+  if not idx then
+    return nil, err
+  end
+  return table.remove(th.queue[lane], idx), nil
 end
 
 ---@param th table
@@ -327,7 +340,7 @@ end
 
 ---@param th table
 ---@param items table[]
----@param emit_rollback fun(th: table, dispatches: table[])
+---@param emit_rollback? fun(th: table, dispatches: table[])
 ---@return table
 function M.rollback_items(th, items, emit_rollback)
   if not items or #items == 0 then
@@ -371,7 +384,7 @@ function M.rollback_items(th, items, emit_rollback)
   th.composer_refs = merge_refs_dedup(th.composer_refs, all_refs)
   th.draft_attachments = thread_attachments.merge_dedup(th.draft_attachments, all_attachments)
 
-  if #all_dispatches > 0 then
+  if #all_dispatches > 0 and emit_rollback then
     emit_rollback(th, all_dispatches)
   end
 
@@ -394,18 +407,66 @@ local function encode_item_images(item)
   return #images > 0 and images or nil, nil
 end
 
+---@class PideClearQueueResult
+---@field ok boolean
+---@field status "cleared"|"rejected"|"unknown"
+---@field error? string
+---@field message? string
+
+local function classify_clear_queue_error(client, err)
+  local msg = tostring(err or "unknown error")
+  if transport_pi.is_transport_error(msg) or not client or not client:is_alive() then
+    return "unknown", msg
+  end
+  return "rejected", msg
+end
+
+---@param client table|nil
+---@param opts? { timeout_ms?: integer, require_client?: boolean }
+---@return PideClearQueueResult
+function M.clear_remote_queue(client, opts)
+  opts = opts or {}
+  if not client or not client:is_alive() then
+    if opts.require_client then
+      local raw_err = "agent process is not running"
+      return {
+        ok = false,
+        status = "unknown",
+        error = raw_err,
+        message = "remote clear_queue outcome unknown: " .. raw_err,
+      }
+    end
+    return { ok = true, status = "cleared" }
+  end
+  local ok, err = client:call_sync("clear_queue", opts.timeout_ms or 1000)
+  if ok then
+    return { ok = true, status = "cleared" }
+  end
+  local status, raw_err = classify_clear_queue_error(client, err)
+  local message = status == "rejected" and ("remote clear_queue rejected: " .. raw_err)
+    or ("remote clear_queue outcome unknown: " .. raw_err)
+  return {
+    ok = false,
+    status = status,
+    error = raw_err,
+    message = message,
+  }
+end
+
 ---@param th table
 ---@param rt table|nil
 ---@param emit_rollback? fun(th: table, dispatches: table[])
 ---@return table[]
-function M.resync_client(th, rt, emit_rollback)
+function M.replay_client(th, rt, emit_rollback)
   local client = rt and rt.client or nil
-  if not client or not client:is_alive() then
-    return {}
-  end
-  client:call_sync("clear_queue", 1000)
   -- Re-check streaming state after clear_queue yields; idle steer/follow_up never run.
-  if th.status ~= "running" or not rt.pi_streaming or not client:is_alive() then
+  if
+    not rt
+    or (th.status ~= "running" and th.status ~= "needs_input")
+    or not rt.pi_streaming
+    or not client
+    or not client:is_alive()
+  then
     return {}
   end
   M.strip_system_folds(th)
@@ -449,9 +510,25 @@ function M.resync_client(th, rt, emit_rollback)
   replay_lane("follow_up", client.follow_up)
 
   if #failed > 0 then
-    M.rollback_items(th, failed, emit_rollback or function() end)
+    M.rollback_items(th, failed, emit_rollback)
   end
   return failed
+end
+
+---@param th table
+---@param rt table|nil
+---@param emit_rollback? fun(th: table, dispatches: table[])
+---@return table[]|nil failed_items, PideClearQueueResult|nil clear_err
+function M.resync_client(th, rt, emit_rollback)
+  local client = rt and rt.client or nil
+  if not client or not client:is_alive() then
+    return {}, nil
+  end
+  local clear_res = M.clear_remote_queue(client)
+  if not clear_res.ok then
+    return nil, clear_res
+  end
+  return M.replay_client(th, rt, emit_rollback), nil
 end
 
 function M.reset()

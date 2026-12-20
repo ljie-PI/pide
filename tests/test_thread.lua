@@ -2235,6 +2235,522 @@ test("update_draft restores composer_draft when synchronous debounced save fails
   end)
 end)
 
+test("withdraw preserves queue and stops replay when clear_queue is rejected", function()
+  helpers.with_workspace({
+    prefix = "th-clear-reject",
+    trace_log = true,
+    reply_rules = {
+      rules = {
+        { contains = "active-turn", delay_ms = 1200, reply = "active-done" },
+        { contains = "queued-a", reply = "done-a" },
+        { contains = "queued-b", reply = "done-b" },
+      },
+      command_faults = {
+        clear_queue = {
+          { action = "reject", error = "queue locked" },
+        },
+      },
+    },
+  }, function(ctx)
+    local thread = require("pide.thread")
+    local img_a = ctx.repo .. "/a.png"
+    local img_keep = ctx.repo .. "/keep.png"
+    write_binary(img_a, SAMPLE_PNG)
+    write_binary(img_keep, SAMPLE_PNG)
+
+    local th = assert(thread.create({ ws_id = ctx.ws.id, title = "ClearReject" }))
+    local rolled_dispatches = {}
+    thread.on_comment_rollback(function(_, dispatches)
+      for _, d in ipairs(dispatches) do
+        table.insert(rolled_dispatches, d)
+      end
+    end)
+
+    th.composer_draft = "keep-draft"
+    th.composer_refs = { "ref:keep" }
+    assert(thread.attach_image(th.id, img_keep))
+
+    assert(thread.send(th.id, "active-turn"))
+    local q_a = assert(thread.send(th.id, {
+      text = "queued-a",
+      refs = { "ref:a" },
+      attachments = { img_a },
+      comment_ids = { "C-A" },
+      comment_dispatches = { { id = "C-A", is_follow_up = false, text = "a" } },
+    }))
+    local q_b = assert(thread.send(th.id, { text = "queued-b" }))
+
+    local w_res, w_err = thread.withdraw_queue_item(th.id, "follow_up", q_a.item.id)
+    assert(w_res == nil and type(w_err) == "string")
+    assert(w_err:find("rejected", 1, true) and w_err:find("queue locked", 1, true))
+
+    assert(#th.queue.follow_up == 2)
+    assert(th.queue.follow_up[1].id == q_a.item.id and th.queue.follow_up[2].id == q_b.item.id)
+    assert(th.queue.follow_up[1].text == "queued-a" and th.queue.follow_up[2].text == "queued-b")
+    assert(
+      #th.queue.follow_up[1].attachments == 1
+        and th.queue.follow_up[1].attachments[1].name == "a.png"
+    )
+    assert(vim.deep_equal(th.queue.follow_up[1].comment_ids, { "C-A" }))
+    assert(th.composer_draft == "keep-draft")
+    assert(vim.deep_equal(th.composer_refs, { "ref:keep" }))
+    assert(#th.draft_attachments == 1 and th.draft_attachments[1].name == "keep.png")
+    assert(#rolled_dispatches == 0)
+
+    assert(vim.wait(4000, function()
+      return th.status == "idle" and #th.messages == 6
+    end))
+
+    local done_a, done_b = 0, 0
+    for _, msg in ipairs(th.messages) do
+      if msg.role == "assistant" and msg.text == "done-a" then
+        done_a = done_a + 1
+      elseif msg.role == "assistant" and msg.text == "done-b" then
+        done_b = done_b + 1
+      end
+    end
+    assert(done_a == 1 and done_b == 1)
+
+    local trace = helpers.read_jsonl(ctx.trace_log)
+    local clear_cmds, follow_up_a, follow_up_b = 0, 0, 0
+    for _, rec in ipairs(trace) do
+      if rec.kind == "command" and rec.type == "clear_queue" then
+        clear_cmds = clear_cmds + 1
+      elseif rec.kind == "command" and rec.type == "follow_up" and rec.message == "queued-a" then
+        follow_up_a = follow_up_a + 1
+      elseif rec.kind == "command" and rec.type == "follow_up" and rec.message == "queued-b" then
+        follow_up_b = follow_up_b + 1
+      end
+    end
+    assert(clear_cmds == 1 and follow_up_a == 1 and follow_up_b == 1)
+  end)
+end)
+
+test("withdraw preserves queue without retry when clear_queue drops response", function()
+  helpers.with_workspace({
+    prefix = "th-clear-drop",
+    trace_log = true,
+    reply_rules = {
+      rules = {
+        { contains = "active-turn", delay_ms = 2000, reply = "active-done" },
+        { contains = "queued-a", reply = "done-a" },
+        { contains = "queued-b", reply = "done-b" },
+      },
+      command_faults = {
+        clear_queue = {
+          { action = "drop_response" },
+        },
+      },
+    },
+  }, function(ctx)
+    local thread = require("pide.thread")
+    local img_a = ctx.repo .. "/a.png"
+    local img_keep = ctx.repo .. "/keep.png"
+    write_binary(img_a, SAMPLE_PNG)
+    write_binary(img_keep, SAMPLE_PNG)
+
+    local th = assert(thread.create({ ws_id = ctx.ws.id, title = "ClearDrop" }))
+    local rolled_dispatches = {}
+    thread.on_comment_rollback(function(_, dispatches)
+      for _, d in ipairs(dispatches) do
+        table.insert(rolled_dispatches, d)
+      end
+    end)
+
+    th.composer_draft = "keep-draft"
+    th.composer_refs = { "ref:keep" }
+    assert(thread.attach_image(th.id, img_keep))
+
+    assert(thread.send(th.id, "active-turn"))
+    local q_a = assert(thread.send(th.id, {
+      text = "queued-a",
+      refs = { "ref:a" },
+      attachments = { img_a },
+      comment_ids = { "C-Drop" },
+      comment_dispatches = { { id = "C-Drop", is_follow_up = false, text = "drop" } },
+    }))
+    local q_b = assert(thread.send(th.id, { text = "queued-b" }))
+
+    local w_res, w_err = thread.withdraw_queue_item(th.id, "follow_up", q_a.item.id)
+    assert(w_res == nil and type(w_err) == "string")
+    assert(w_err:find("unknown", 1, true) and w_err:find("rpc timeout", 1, true))
+
+    assert(#th.queue.follow_up == 2)
+    assert(th.queue.follow_up[1].id == q_a.item.id and th.queue.follow_up[2].id == q_b.item.id)
+    assert(th.queue.follow_up[1].text == "queued-a" and th.queue.follow_up[2].text == "queued-b")
+    assert(
+      #th.queue.follow_up[1].attachments == 1
+        and th.queue.follow_up[1].attachments[1].name == "a.png"
+    )
+    assert(vim.deep_equal(th.queue.follow_up[1].comment_ids, { "C-Drop" }))
+    assert(th.composer_draft == "keep-draft")
+    assert(vim.deep_equal(th.composer_refs, { "ref:keep" }))
+    assert(#th.draft_attachments == 1 and th.draft_attachments[1].name == "keep.png")
+    assert(#rolled_dispatches == 0)
+
+    assert(vim.wait(4000, function()
+      return th.status == "idle" and #th.messages == 2
+    end))
+
+    local done_a, done_b = 0, 0
+    for _, msg in ipairs(th.messages) do
+      if msg.role == "assistant" and msg.text == "done-a" then
+        done_a = done_a + 1
+      elseif msg.role == "assistant" and msg.text == "done-b" then
+        done_b = done_b + 1
+      end
+    end
+    assert(done_a == 0 and done_b == 0)
+
+    local trace = helpers.read_jsonl(ctx.trace_log)
+    local clear_cmds, dropped, follow_up_a, follow_up_b = 0, 0, 0, 0
+    for _, rec in ipairs(trace) do
+      if rec.kind == "command" and rec.type == "clear_queue" then
+        clear_cmds = clear_cmds + 1
+      elseif rec.kind == "response_dropped" and rec.command == "clear_queue" then
+        dropped = dropped + 1
+      elseif rec.kind == "command" and rec.type == "follow_up" and rec.message == "queued-a" then
+        follow_up_a = follow_up_a + 1
+      elseif rec.kind == "command" and rec.type == "follow_up" and rec.message == "queued-b" then
+        follow_up_b = follow_up_b + 1
+      end
+    end
+    assert(clear_cmds == 1 and dropped == 1 and follow_up_a == 1 and follow_up_b == 1)
+  end)
+end)
+
+test("stop aborts active turn without rolling back queue when clear_queue fails", function()
+  helpers.with_workspace({
+    prefix = "th-stop-clear-fail",
+    trace_log = true,
+    reply_rules = {
+      command_faults = {
+        clear_queue = {
+          { action = "reject", error = "queue busy" },
+          { action = "reject", error = "still busy" },
+          { action = "drop_response" },
+        },
+      },
+    },
+  }, function(ctx)
+    local thread = require("pide.thread")
+    local th = assert(thread.create({ ws_id = ctx.ws.id, title = "StopClearFail" }))
+
+    local notes = {}
+    vim.notify = function(msg, level)
+      table.insert(notes, { msg = tostring(msg), level = level })
+    end
+    local rolled_dispatches = {}
+    thread.on_comment_rollback(function(_, dispatches)
+      for _, d in ipairs(dispatches) do
+        table.insert(rolled_dispatches, d)
+      end
+    end)
+
+    th.composer_draft = "keep"
+    assert(thread.send(th.id, "HOLD:stop-1"))
+    assert(thread.send(th.id, {
+      text = "queued-a",
+      comment_ids = { "C-S1" },
+      comment_dispatches = { { id = "C-S1", is_follow_up = false, text = "s1" } },
+    }))
+    assert(thread.send(th.id, { text = "queued-b" }))
+
+    local s1 = assert(thread.stop(th.id))
+    assert(th.status == "idle" and s1.count == 0)
+    assert(s1.queue_clear_failed == true and s1.queue_clear_status == "rejected")
+    assert(s1.queue_clear_error:find("queue busy", 1, true))
+    assert(#th.queue.follow_up == 2 and th.composer_draft == "keep" and #rolled_dispatches == 0)
+    assert(#notes >= 1 and notes[#notes].level == vim.log.levels.WARN)
+
+    local w_idle, w_idle_err =
+      thread.withdraw_queue_item(th.id, "follow_up", th.queue.follow_up[1].id)
+    assert(w_idle == nil and tostring(w_idle_err):find("still busy", 1, true))
+    assert(#th.queue.follow_up == 2 and th.composer_draft == "keep" and #rolled_dispatches == 0)
+
+    assert(thread.send(th.id, "HOLD:stop-2"))
+    local s2 = assert(thread.stop(th.id))
+    assert(th.status == "idle" and s2.count == 0)
+    assert(s2.queue_clear_failed == true and s2.queue_clear_status == "unknown")
+    assert(s2.queue_clear_error:find("rpc timeout", 1, true))
+    assert(#th.queue.follow_up == 2 and th.composer_draft == "keep" and #rolled_dispatches == 0)
+
+    local trace = helpers.read_jsonl(ctx.trace_log)
+    local aborts = 0
+    for _, rec in ipairs(trace) do
+      if rec.kind == "command" and rec.type == "abort" then
+        aborts = aborts + 1
+      end
+    end
+    assert(aborts == 2)
+  end)
+end)
+
+test("compact refuses to proceed when clear_queue fails", function()
+  helpers.with_workspace({
+    prefix = "th-compact-clear-fail",
+    trace_log = true,
+    reply_rules = {
+      command_faults = {
+        clear_queue = {
+          { action = "reject", error = "busy-cmp" },
+          { action = "drop_response" },
+        },
+      },
+    },
+  }, function(ctx)
+    local thread = require("pide.thread")
+    local th = assert(thread.create({ ws_id = ctx.ws.id, title = "CompactFail" }))
+
+    th.composer_draft = "keep"
+    assert(thread.send(th.id, "HOLD:compact-guard"))
+    assert(thread.send(th.id, { text = "queued-a" }))
+    assert(thread.send(th.id, { text = "queued-b" }))
+
+    local c1, c1_err = thread.compact(th.id)
+    assert(c1 == nil and c1_err:find("rejected", 1, true) and c1_err:find("busy-cmp", 1, true))
+    assert(th.status == "running" and #th.queue.follow_up == 2 and th.composer_draft == "keep")
+
+    local c2, c2_err = thread.compact(th.id)
+    assert(c2 == nil and c2_err:find("unknown", 1, true) and c2_err:find("rpc timeout", 1, true))
+    assert(th.status == "running" and #th.queue.follow_up == 2 and th.composer_draft == "keep")
+
+    assert(thread.abort(th.id))
+
+    local trace = helpers.read_jsonl(ctx.trace_log)
+    local compacts = 0
+    for _, rec in ipairs(trace) do
+      if rec.kind == "command" and rec.type == "compact" then
+        compacts = compacts + 1
+      end
+    end
+    assert(compacts == 0)
+  end)
+end)
+
+test("interrupt refuses to proceed when clear_queue fails", function()
+  helpers.with_workspace({
+    prefix = "th-interrupt-clear-fail",
+    trace_log = true,
+    reply_rules = {
+      command_faults = {
+        clear_queue = {
+          { action = "reject", error = "busy-int" },
+          { action = "drop_response" },
+        },
+      },
+    },
+  }, function(ctx)
+    local thread = require("pide.thread")
+    local th = assert(thread.create({ ws_id = ctx.ws.id, title = "InterruptFail" }))
+
+    th.composer_draft = "keep"
+    assert(thread.send(th.id, "HOLD:interrupt-1"))
+    assert(thread.send(th.id, { text = "queued-a" }))
+    assert(thread.send(th.id, { text = "queued-b" }))
+
+    local i1, i1_err = thread.interrupt(th.id, "urgent-1")
+    assert(i1 == nil and i1_err:find("rejected", 1, true) and i1_err:find("busy-int", 1, true))
+    assert(th.status == "running" and #th.queue.follow_up == 2 and th.composer_draft == "keep")
+
+    local i2, i2_err = thread.interrupt(th.id, "urgent-2")
+    assert(i2 == nil and i2_err:find("unknown", 1, true) and i2_err:find("rpc timeout", 1, true))
+    assert(th.status == "running" and #th.queue.follow_up == 2 and th.composer_draft == "keep")
+
+    local trace = helpers.read_jsonl(ctx.trace_log)
+    local urgent_prompts, aborts = 0, 0
+    for _, rec in ipairs(trace) do
+      if
+        rec.kind == "command"
+        and rec.type == "prompt"
+        and (rec.message == "urgent-1" or rec.message == "urgent-2")
+      then
+        urgent_prompts = urgent_prompts + 1
+      elseif rec.kind == "command" and rec.type == "abort" then
+        aborts = aborts + 1
+      end
+    end
+    assert(urgent_prompts == 0 and aborts == 0)
+    assert(thread.abort(th.id))
+  end)
+end)
+
+test("needs_input resume and override refuse duplicate replay when clear_queue fails", function()
+  helpers.with_workspace({
+    prefix = "th-needs-input-clear-fail",
+    trace_log = true,
+    reply_rules = {
+      rules = {
+        { contains = "prep-turn", delay_ms = 1200, reply = "prep-done" },
+        { contains = "after-ui", reply = "after-ui-done" },
+      },
+      command_faults = {
+        clear_queue = {
+          { action = "reject", error = "resume-blocked" },
+          { action = "drop_response" },
+          { action = "reject", error = "override-blocked" },
+          { action = "drop_response" },
+        },
+      },
+    },
+  }, function(ctx)
+    local thread = require("pide.thread")
+    local th = assert(thread.create({ ws_id = ctx.ws.id, title = "NeedsInputClearFail" }))
+
+    assert(thread.send(th.id, "prep-turn"))
+    assert(thread.send(th.id, "NEEDS_INPUT:confirm"))
+    assert(thread.send(th.id, "after-ui"))
+    assert(vim.wait(3000, function()
+      return th.status == "needs_input" and #th.queue.follow_up == 1
+    end))
+
+    assert(thread.enqueue_system(th.id, {
+      kind = "background_result",
+      text = "bg finished",
+      source = { domain = "background", task_id = "bg-fail" },
+      dedupe_key = "sys-ui-fail",
+    }))
+
+    local ok_res, res_err = thread.extension_ui_response(th.id, { confirmed = true })
+    assert(ok_res == false and res_err:find("rejected", 1, true))
+    assert(th.status == "needs_input" and th.pending_ui_request ~= nil)
+    assert(#th.queue.follow_up == 1 and th.queue.follow_up[1].text == "after-ui")
+
+    local ok_res2, res_err2 = thread.extension_ui_response(th.id, { confirmed = true })
+    assert(
+      ok_res2 == false
+        and res_err2:find("unknown", 1, true)
+        and res_err2:find("rpc timeout", 1, true)
+    )
+    assert(th.status == "needs_input" and th.pending_ui_request ~= nil)
+    assert(#th.queue.follow_up == 1 and th.queue.follow_up[1].text == "after-ui")
+
+    local ovr_res, ovr_err = thread.send(th.id, "override-prompt")
+    assert(ovr_res == nil and ovr_err:find("rejected", 1, true))
+    assert(th.status == "needs_input" and th.pending_ui_request ~= nil)
+    assert(#th.queue.follow_up == 1 and th.queue.follow_up[1].text == "after-ui")
+
+    local ovr_res2, ovr_err2 = thread.send(th.id, "override-prompt")
+    assert(
+      ovr_res2 == nil
+        and ovr_err2:find("unknown", 1, true)
+        and ovr_err2:find("rpc timeout", 1, true)
+    )
+    assert(th.status == "needs_input" and th.pending_ui_request ~= nil)
+    assert(#th.queue.follow_up == 1 and th.queue.follow_up[1].text == "after-ui")
+
+    assert(thread.abort(th.id))
+
+    local trace = helpers.read_jsonl(ctx.trace_log)
+    local follow_up_after, override_prompts, ui_responses = 0, 0, 0
+    for _, rec in ipairs(trace) do
+      if rec.kind == "command" and rec.type == "follow_up" and rec.message == "after-ui" then
+        follow_up_after = follow_up_after + 1
+      elseif
+        rec.kind == "command"
+        and rec.type == "prompt"
+        and rec.message == "override-prompt"
+      then
+        override_prompts = override_prompts + 1
+      elseif rec.kind == "command" and rec.type == "extension_ui_response" then
+        ui_responses = ui_responses + 1
+      end
+    end
+    assert(follow_up_after == 1 and override_prompts == 0 and ui_responses == 0)
+  end)
+end)
+
+test("extension_ui_response does not revive stale needs_input on failing clear_queue", function()
+  helpers.with_workspace({
+    prefix = "th-needs-input-stale-race",
+    trace_log = true,
+    reply_rules = {
+      rules = {
+        { contains = "prep-turn", delay_ms = 1200, reply = "prep-done" },
+        { contains = "after-ui", reply = "after-ui-done" },
+      },
+      command_faults = {
+        clear_queue = {
+          {
+            action = "reject",
+            error = "resume-race",
+            delay_ms = 20,
+            before_events = {
+              {
+                type = "message_update",
+                assistantMessageEvent = { type = "text_delta", delta = "resumed" },
+              },
+            },
+          },
+          { action = "accept" },
+          {
+            action = "reject",
+            error = "finish-race",
+            delay_ms = 20,
+            before_events = {
+              { type = "agent_end" },
+            },
+          },
+        },
+      },
+    },
+  }, function(ctx)
+    local thread = require("pide.thread")
+    local th = assert(thread.create({ ws_id = ctx.ws.id, title = "NeedsInputStaleRace" }))
+
+    assert(thread.send(th.id, "prep-turn"))
+    assert(thread.send(th.id, "NEEDS_INPUT:confirm"))
+    assert(thread.send(th.id, "after-ui"))
+    assert(vim.wait(3000, function()
+      return th.status == "needs_input" and #th.queue.follow_up == 1
+    end))
+    assert(thread.enqueue_system(th.id, {
+      kind = "background_result",
+      text = "bg race 1",
+      source = { domain = "background", task_id = "bg-race-1" },
+      dedupe_key = "sys-race-1",
+    }))
+
+    local ok1, err1 = thread.extension_ui_response(th.id, { confirmed = true })
+    assert(ok1 == false and err1:find("rejected", 1, true) and err1:find("resume-race", 1, true))
+    assert(th.status == "running" and th.pending_ui_request == nil)
+
+    assert(thread.stop(th.id))
+
+    assert(thread.send(th.id, "prep-turn"))
+    assert(thread.send(th.id, "NEEDS_INPUT:confirm"))
+    assert(thread.send(th.id, "after-ui"))
+    assert(vim.wait(3000, function()
+      return th.status == "needs_input" and #th.queue.follow_up == 1
+    end))
+    assert(thread.enqueue_system(th.id, {
+      kind = "background_result",
+      text = "bg race 2",
+      source = { domain = "background", task_id = "bg-race-2" },
+      dedupe_key = "sys-race-2",
+    }))
+
+    local ok2, err2 = thread.extension_ui_response(th.id, { confirmed = true })
+    assert(ok2 == false and err2:find("rejected", 1, true) and err2:find("finish-race", 1, true))
+    assert(th.pending_ui_request == nil)
+    assert(vim.wait(3000, function()
+      return th.status == "idle"
+    end))
+    assert(th.pending_ui_request == nil)
+
+    local trace = helpers.read_jsonl(ctx.trace_log)
+    local clear_queues, ui_responses = 0, 0
+    for _, rec in ipairs(trace) do
+      if rec.kind == "command" and rec.type == "clear_queue" then
+        clear_queues = clear_queues + 1
+      elseif rec.kind == "command" and rec.type == "extension_ui_response" then
+        ui_responses = ui_responses + 1
+      end
+    end
+    assert(clear_queues == 3 and ui_responses == 0)
+  end)
+end)
+
 test(
   "VimLeavePre on normal :qa flushes pending debounced thread draft and releases lock",
   function()
@@ -2261,6 +2777,54 @@ test(
       local disk = assert(vim.json.decode(helpers.read_file(repo .. "/.pide/threads.json")))
       assert(#disk.threads == 1 and disk.threads[1].title == "ExitDraft")
       assert(disk.threads[1].composer_draft == "saved on qa exit")
+    end)
+  end
+)
+
+test(
+  "withdraw reports unknown without replay when client disconnects during clear_queue",
+  function()
+    helpers.with_workspace({
+      prefix = "th-clear-disconnect",
+      trace_log = true,
+      reply_rules = {
+        command_faults = {
+          clear_queue = {
+            { action = "drop_response" },
+          },
+        },
+      },
+    }, function(ctx)
+      local agent = require("pide.transport_pi")
+      local thread = require("pide.thread")
+
+      local th = assert(thread.create({ ws_id = ctx.ws.id, title = "ClearDisconnect" }))
+      th.composer_draft = "keep"
+      assert(thread.send(th.id, "HOLD:disconnect"))
+      local q_a = assert(thread.send(th.id, { text = "queued-a" }))
+      assert(thread.send(th.id, { text = "queued-b" }))
+
+      vim.defer_fn(function()
+        agent.stop_all({ grace_ms = 20, term_ms = 50 })
+      end, 80)
+
+      local w_res, w_err = thread.withdraw_queue_item(th.id, "follow_up", q_a.item.id)
+      assert(w_res == nil and type(w_err) == "string")
+      assert(w_err:find("unknown", 1, true) and w_err:find("client stopped", 1, true))
+      assert(#th.queue.follow_up == 2)
+      assert(th.queue.follow_up[1].text == "queued-a" and th.queue.follow_up[2].text == "queued-b")
+      assert(th.composer_draft == "keep")
+
+      local trace = helpers.read_jsonl(ctx.trace_log)
+      local follow_up_a, follow_up_b = 0, 0
+      for _, rec in ipairs(trace) do
+        if rec.kind == "command" and rec.type == "follow_up" and rec.message == "queued-a" then
+          follow_up_a = follow_up_a + 1
+        elseif rec.kind == "command" and rec.type == "follow_up" and rec.message == "queued-b" then
+          follow_up_b = follow_up_b + 1
+        end
+      end
+      assert(follow_up_a == 1 and follow_up_b == 1)
     end)
   end
 )
