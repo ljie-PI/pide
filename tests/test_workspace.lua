@@ -46,6 +46,16 @@ local function with_temp_dir(prefix, fn)
   })
 end
 
+local function start_tracked_child(ctx, label, script)
+  local child = helpers.start_child_nvim(script)
+  ctx.on_cleanup(label, function()
+    pcall(child.proc.kill, child.proc, "sigkill")
+    pcall(child.proc.wait, child.proc, 5000)
+    helpers.rm_rf(child.script_dir)
+  end)
+  return child
+end
+
 local tests = {}
 
 local function test(name, fn)
@@ -59,9 +69,9 @@ test(
       local storage = require("pide.workspace.storage")
       local pide_dir = repo .. "/.pide"
       mkdir_p(pide_dir .. "/artifacts")
-      vim.fn.writefile({ '{"partial":' }, pide_dir .. "/threads.json.tmp.99999.1")
+      vim.fn.writefile({ '{"partial":' }, pide_dir .. "/threads.json.tmp.99999999-100001-1")
       vim.fn.writefile({ "half" }, pide_dir .. "/comments.json.tmp")
-      vim.fn.writefile({ "nested" }, pide_dir .. "/artifacts/note.json.tmp.1")
+      vim.fn.writefile({ "nested" }, pide_dir .. "/artifacts/workspace.json.tmp.99999999-100002-2")
 
       local store, open_err = storage.open(repo)
       assert(store, "expected store, got error: " .. tostring(open_err))
@@ -70,9 +80,11 @@ test(
       for _, sub in ipairs({ "artifacts", "plans", "sessions" }) do
         assert(vim.fn.isdirectory(pide_dir .. "/" .. sub) == 1, "missing subdir: " .. sub)
       end
-      assert(vim.fn.filereadable(pide_dir .. "/threads.json.tmp.99999.1") == 0)
-      assert(vim.fn.filereadable(pide_dir .. "/comments.json.tmp") == 0)
-      assert(vim.fn.filereadable(pide_dir .. "/artifacts/note.json.tmp.1") == 0)
+      assert(vim.fn.filereadable(pide_dir .. "/threads.json.tmp.99999999-100001-1") == 0)
+      assert(vim.fn.filereadable(pide_dir .. "/comments.json.tmp") == 1)
+      assert(
+        vim.fn.filereadable(pide_dir .. "/artifacts/workspace.json.tmp.99999999-100002-2") == 0
+      )
 
       assert(store:write_json("threads.json", { threads = { { id = "t1" } } }))
       assert(store:write_json("comments.json", { comments = {} }))
@@ -106,11 +118,11 @@ test(
       local closed_ok, closed_err = store:write_json("threads.json", { after_close = true })
       assert(closed_ok == false and closed_err == "closed")
 
-      vim.fn.writefile({ '{"threads": "trun' }, pide_dir .. "/threads.json.tmp.1234.9")
+      vim.fn.writefile({ '{"threads": "trun' }, pide_dir .. "/threads.json.tmp.99999999-100003-3")
       vim.fn.writefile({ "{bad-json" }, pide_dir .. "/broken.json")
 
       local reopened = assert(storage.open(repo, { silent = true }))
-      assert(vim.fn.filereadable(pide_dir .. "/threads.json.tmp.1234.9") == 0)
+      assert(vim.fn.filereadable(pide_dir .. "/threads.json.tmp.99999999-100003-3") == 0)
       assert(reopened:read_json("threads.json").threads[1].id == "t1")
       assert(reopened:read_json("stream.json").seq == 2)
       assert(reopened:read_json("final.json").ok == true)
@@ -195,7 +207,7 @@ test("lockfile degrades to read-only on foreign or corrupt locks", function()
   end)
 end)
 
-test("lock acquire refuses alive and foreign lockfiles without deleting them", function()
+test("lock acquire refuses alive, foreign, out-of-range PID, and unreadable lockfiles", function()
   with_temp_dir("lock-refuse", function(dir)
     local lock = require("pide.workspace.lock")
     local pide_dir = dir .. "/.pide"
@@ -220,6 +232,25 @@ test("lock acquire refuses alive and foreign lockfiles without deleting them", f
       foreign.reason
     )
     assert(vim.fn.filereadable(lock_path) == 1)
+
+    write_lock_file(lock_path, { pid = 202604160000, host = host, nonce = "oob-1" })
+    local out_of_range = lock.acquire(pide_dir)
+    assert(out_of_range.handle == nil)
+    assert(
+      out_of_range.reason and out_of_range.reason:find("cannot be verified as dead", 1, true),
+      out_of_range.reason
+    )
+    assert(vim.fn.filereadable(lock_path) == 1)
+
+    assert(uv.fs_unlink(lock_path))
+    mkdir_p(lock_path)
+    local unreadable = lock.acquire(pide_dir)
+    assert(unreadable.handle == nil)
+    assert(
+      unreadable.reason and unreadable.reason:find("cannot be read", 1, true),
+      unreadable.reason
+    )
+    assert(vim.fn.isdirectory(lock_path) == 1)
   end)
 end)
 
@@ -268,6 +299,433 @@ test("lock release only unlinks the lockfile owned by the handle nonce", functio
     assert(vim.fn.filereadable(lock_path) == 0)
   end)
 end)
+
+test("stale-lock reclamation race across two child processes allows only one writer", function()
+  with_repo("lock-stale-race", function(repo, track, ctx)
+    local storage = require("pide.workspace.storage")
+    local sync_dir = track(helpers.make_external_temp_dir("lock-stale-race-sync"))
+    local host = uv.os_gethostname() or "unknown"
+    local lock_path = repo .. "/.pide/lock"
+    local reclaim_path = repo .. "/.pide/lock.reclaim"
+
+    mkdir_p(repo .. "/.pide")
+    vim.fn.writefile(
+      { vim.json.encode({ threads = { { id = "initial" } }, writer = "init" }) },
+      repo .. "/.pide/threads.json"
+    )
+    write_lock_file(lock_path, { pid = 99999999, host = host, nonce = "stale-owner-1" })
+
+    local a_paused = sync_dir .. "/a_paused"
+    local b_reclaimed = sync_dir .. "/b_reclaimed"
+    local a_done = sync_dir .. "/a_done"
+
+    local child_a = start_tracked_child(
+      ctx,
+      "cleanup child_a",
+      string.format(
+        [[
+        local fs = require("pide.workspace.fs")
+        local storage = require("pide.workspace.storage")
+        local uv = vim.uv
+        local repo = %q
+        local lock_path = %q
+        local a_paused = %q
+        local b_reclaimed = %q
+        local a_done = %q
+
+        local s = storage.open(repo, {
+          silent = true,
+          on_before_reclaim = function()
+            assert(fs.write_file_atomic(a_paused, "ready\n", true))
+            local ok = vim.wait(10000, function()
+              return uv.fs_stat(b_reclaimed) ~= nil
+            end, 10)
+            assert(ok, "timed out waiting for child B to reclaim lock")
+          end,
+        })
+
+        local b_info = assert(vim.json.decode((assert(fs.read_file(b_reclaimed)))))
+        assert(s.read_only == true, "child A must degrade to read-only after child B reclaims")
+        assert(s.lock_owner and s.lock_owner.pid == b_info.pid, "child A must report child B pid")
+        assert(s.lock_owner.nonce == b_info.nonce, "child A must report child B nonce")
+
+        local wrote, werr = s:write_json("threads.json", {
+          threads = { { id = "from-a" } },
+          writer = "A",
+        })
+        assert(wrote == false and werr == "read_only", "read-only loser write must be rejected")
+
+        local on_disk = assert(vim.json.decode((assert(fs.read_file(lock_path)))))
+        assert(on_disk.pid == b_info.pid and on_disk.nonce == b_info.nonce)
+        s:close()
+
+        local after_close = assert(vim.json.decode((assert(fs.read_file(lock_path)))))
+        assert(after_close.pid == b_info.pid and after_close.nonce == b_info.nonce)
+        assert(fs.write_file_atomic(a_done, "done\n", true))
+        ]],
+        repo,
+        lock_path,
+        a_paused,
+        b_reclaimed,
+        a_done
+      )
+    )
+
+    helpers.wait_for(function()
+      return uv.fs_stat(a_paused) ~= nil
+    end, 10000, "child A must pause before stale-lock reclamation")
+
+    local child_b = start_tracked_child(
+      ctx,
+      "cleanup child_b",
+      string.format(
+        [[
+        local fs = require("pide.workspace.fs")
+        local storage = require("pide.workspace.storage")
+        local uv = vim.uv
+        local repo = %q
+        local lock_path = %q
+        local reclaim_path = %q
+        local b_reclaimed = %q
+        local a_done = %q
+
+        local s = storage.open(repo, { silent = true })
+        assert(s.read_only == false, "child B must acquire writable lock")
+        assert(uv.fs_stat(reclaim_path) == nil, "lock.reclaim must be released after reclaim")
+        assert(s:write_json("threads.json", {
+          threads = { { id = "from-b-1" } },
+          writer = "B1",
+        }))
+
+        local b_lock = assert(vim.json.decode((assert(fs.read_file(lock_path)))))
+        assert(b_lock.pid == vim.fn.getpid())
+        assert(fs.write_file_atomic(b_reclaimed, vim.json.encode(b_lock), true))
+
+        local ok = vim.wait(10000, function()
+          return uv.fs_stat(a_done) ~= nil
+        end, 10)
+        assert(ok, "timed out waiting for child A to finish read-only verification")
+
+        local still_lock = assert(vim.json.decode((assert(fs.read_file(lock_path)))))
+        assert(still_lock.pid == b_lock.pid and still_lock.nonce == b_lock.nonce)
+        assert(s:read_json("threads.json").writer == "B1")
+        assert(s:write_json("threads.json", {
+          threads = { { id = "from-b-2" } },
+          writer = "B2",
+        }))
+        s:close()
+        assert(uv.fs_stat(lock_path) == nil)
+        assert(uv.fs_stat(reclaim_path) == nil)
+        ]],
+        repo,
+        lock_path,
+        reclaim_path,
+        b_reclaimed,
+        a_done
+      )
+    )
+
+    helpers.wait_child_nvim(child_a, 15000)
+    helpers.wait_child_nvim(child_b, 15000)
+
+    assert(uv.fs_stat(lock_path) == nil, "lock must be released after sole writer exits")
+    assert(uv.fs_stat(reclaim_path) == nil, "lock.reclaim must not remain after race")
+
+    local reopened = assert(storage.open(repo, { silent = true }))
+    assert(not reopened.read_only, "workspace must be writable again after winner exits")
+    local final_data = assert(reopened:read_json("threads.json"))
+    assert(final_data.writer == "B2" and final_data.threads[1].id == "from-b-2")
+    reopened:close()
+  end)
+end)
+
+test("lock reclamation fails closed when another process holds lock.reclaim", function()
+  with_repo("lock-reclaim-contention", function(repo, track, ctx)
+    local sync_dir = track(helpers.make_external_temp_dir("lock-reclaim-sync"))
+    local host = uv.os_gethostname() or "unknown"
+    local pide_dir = repo .. "/.pide"
+    local lock_path = pide_dir .. "/lock"
+    local reclaim_path = pide_dir .. "/lock.reclaim"
+
+    write_lock_file(lock_path, { pid = 99999999, host = host, nonce = "stale-contend-1" })
+
+    local a_holding = sync_dir .. "/a_holding"
+    local b_done = sync_dir .. "/b_done"
+
+    local child_a = start_tracked_child(
+      ctx,
+      "cleanup contention child_a",
+      string.format(
+        [[
+        local fs = require("pide.workspace.fs")
+        local storage = require("pide.workspace.storage")
+        local uv = vim.uv
+        local repo = %q
+        local a_holding = %q
+        local b_done = %q
+
+        local s = storage.open(repo, {
+          silent = true,
+          on_reclaim_acquired = function()
+            assert(fs.write_file_atomic(a_holding, tostring(vim.fn.getpid()), true))
+            local ok = vim.wait(10000, function()
+              return uv.fs_stat(b_done) ~= nil
+            end, 10)
+            assert(ok, "timed out waiting for child B contention check")
+          end,
+        })
+        assert(s.read_only == false, "child A holding lock.reclaim must complete reclaim")
+        assert(s:write_json("threads.json", { writer = "A-after-reclaim" }))
+        s:close()
+        ]],
+        repo,
+        a_holding,
+        b_done
+      )
+    )
+
+    helpers.wait_for(function()
+      return uv.fs_stat(a_holding) ~= nil
+    end, 10000, "child A must acquire lock.reclaim")
+    local a_pid = tonumber(vim.trim(helpers.read_file(a_holding)))
+
+    local child_b = start_tracked_child(
+      ctx,
+      "cleanup contention child_b",
+      string.format(
+        [[
+        local fs = require("pide.workspace.fs")
+        local storage = require("pide.workspace.storage")
+        local uv = vim.uv
+        local repo = %q
+        local reclaim_path = %q
+        local expected_pid = %d
+        local b_done = %q
+
+        local s = storage.open(repo, { silent = true })
+        assert(s.read_only == true, "child B must fail closed while lock.reclaim is held")
+        assert(s.lock_owner and s.lock_owner.pid == expected_pid)
+        assert(
+          type(s.lock_reason) == "string"
+            and s.lock_reason:find("lock.reclaim", 1, true)
+            and s.lock_reason:find(tostring(expected_pid), 1, true),
+          "expected owner info and lock.reclaim instructions, got: "
+            .. tostring(s.lock_reason)
+        )
+        assert(uv.fs_stat(reclaim_path) ~= nil, "contender must never race-delete lock.reclaim")
+        s:close()
+        assert(fs.write_file_atomic(b_done, "done\n", true))
+        ]],
+        repo,
+        reclaim_path,
+        a_pid,
+        b_done
+      )
+    )
+
+    helpers.wait_child_nvim(child_b, 15000)
+    helpers.wait_child_nvim(child_a, 15000)
+    assert(uv.fs_stat(reclaim_path) == nil)
+    assert(uv.fs_stat(lock_path) == nil)
+  end)
+end)
+
+test("lock reclamation fails closed and preserves an orphaned dead-PID lock.reclaim", function()
+  with_temp_dir("lock-reclaim-orphan", function(dir)
+    local lock = require("pide.workspace.lock")
+    local host = uv.os_gethostname() or "unknown"
+    local pide_dir = dir .. "/.pide"
+    local lock_path = pide_dir .. "/lock"
+    local reclaim_path = pide_dir .. "/lock.reclaim"
+
+    write_lock_file(lock_path, { pid = 99999999, host = host, nonce = "stale-orphan-lock" })
+    write_lock_file(reclaim_path, { pid = 99999998, host = host, nonce = "orphan-reclaim" })
+
+    local orphan_res = lock.acquire(pide_dir)
+    assert(orphan_res.handle == nil)
+    assert(orphan_res.owner and orphan_res.owner.pid == 99999998)
+    assert(orphan_res.reason and orphan_res.reason:find("lock.reclaim", 1, true))
+    assert(uv.fs_stat(reclaim_path) ~= nil, "orphaned lock.reclaim must be left for inspection")
+    assert(uv.fs_stat(lock_path) ~= nil)
+  end)
+end)
+
+test("lock reclamation preserves a fresh in-flight corrupt lock appearing mid-reclaim", function()
+  with_temp_dir("lock-reclaim-inflight", function(dir)
+    local lock = require("pide.workspace.lock")
+    local host = uv.os_gethostname() or "unknown"
+    local pide_dir = dir .. "/.pide"
+    local lock_path = pide_dir .. "/lock"
+    local reclaim_path = pide_dir .. "/lock.reclaim"
+
+    write_lock_file(lock_path, { pid = 99999999, host = host, nonce = "stale-before-swap" })
+
+    local swapped = false
+    local inflight = lock.acquire(pide_dir, {
+      on_before_reclaim = function()
+        if not swapped then
+          swapped = true
+          write_lock_file(lock_path, "{in-flight-write")
+        end
+      end,
+    })
+    assert(inflight.handle == nil, "fresh corrupt lock appearing mid-reclaim must not be stolen")
+    assert(helpers.read_file(lock_path):find("{in-flight-write", 1, true))
+    assert(uv.fs_stat(reclaim_path) == nil)
+  end)
+end)
+
+test(
+  "storage temp cleanup sweeps only confirmed dead-PID atomic temps and preserves real files",
+  function()
+    helpers.with_workspace({
+      prefix = "storage-narrow-tmp",
+      external_temp = true,
+      files = { ["app.lua"] = { "return 1" } },
+    }, function(ctx)
+      local fs = require("pide.workspace.fs")
+      local lock = require("pide.workspace.lock")
+      local storage = require("pide.workspace.storage")
+      local thread = require("pide.thread")
+      local workspace = require("pide.workspace")
+
+      local dead_pid = 99999999
+      local live_pid = vim.fn.getpid()
+      local out_of_range_pid = 202604160000
+      assert(lock.is_pid_confirmed_dead(dead_pid), "expected synthetic dead PID to probe dead")
+      assert(not lock.is_pid_confirmed_dead(live_pid), "current PID must not probe dead")
+      assert(
+        not lock.is_pid_confirmed_dead(out_of_range_pid),
+        "out-of-range PID must not probe dead"
+      )
+      assert(not lock.is_pid_confirmed_dead(math.huge), "infinite PID must not probe dead")
+      assert(
+        fs.parse_atomic_tmp_name(string.format("threads.json.tmp.%d-999999-9", out_of_range_pid))
+          == nil
+      )
+      assert(
+        fs.parse_atomic_tmp_name("threads.json.tmp." .. string.rep("9", 400) .. "-999999-9") == nil
+      )
+
+      local plan_th = assert(thread.create({
+        ws_id = ctx.ws.id,
+        id = "cache.tmp",
+        title = "Cache Plan",
+      }))
+      assert(thread.set_plan(
+        plan_th.id,
+        thread.new_plan({
+          goal = "Preserve real plan docs with .tmp in thread ID",
+          items = {
+            {
+              id = "p1",
+              title = "Keep cache.tmp.md intact",
+              status = "pending",
+              blocked_by = {},
+            },
+          },
+        })
+      ))
+      local synced = assert(thread.sync_plan_doc(plan_th.id))
+      local plan_path = synced.path
+      assert(vim.endswith(plan_path, "/.pide/plans/cache.tmp.md"), plan_path)
+      local plan_content_before = helpers.read_file(plan_path)
+      assert(plan_content_before:find("Preserve real plan docs with .tmp in thread ID", 1, true))
+
+      local repo = ctx.repo
+      local pide_dir = repo .. "/.pide"
+      workspace.reset()
+
+      mkdir_p(pide_dir .. "/artifacts/nested")
+      mkdir_p(pide_dir .. "/plans")
+      mkdir_p(pide_dir .. "/sessions")
+
+      local sweepable = {
+        pide_dir .. string.format("/threads.json.tmp.%d-111111-1", dead_pid),
+        pide_dir .. string.format("/artifacts/workspace.json.tmp.%d-222222-2", dead_pid),
+        pide_dir .. string.format("/plans/cache.tmp.md.tmp.%d-333333-3", dead_pid),
+        pide_dir
+          .. string.format("/sessions/2026-04-16T00-00-00Z_dead.jsonl.tmp.%d-444444-4", dead_pid),
+      }
+      for _, path in ipairs(sweepable) do
+        vim.fn.writefile({ "partial" }, path)
+      end
+
+      local nested_dead = pide_dir
+        .. string.format("/artifacts/nested/threads.json.tmp.%d-666666-6", dead_pid)
+      local out_of_range_tmp = pide_dir
+        .. string.format("/threads.json.tmp.%d-999999-9", out_of_range_pid)
+      local preserved = {
+        [plan_path] = plan_content_before,
+        [pide_dir .. "/load.tmp.report.md"] = "# Root Load Report\n",
+        [pide_dir .. "/artifacts/load.tmp.report.md"] = "# Artifact Load Report\n",
+        [pide_dir .. "/comments.json.tmp"] = "legacy-suffix\n",
+        [pide_dir .. "/threads.json.tmp.99999999.1"] = "dot-token\n",
+        [pide_dir .. string.format("/artifacts/report.md.tmp.%d-555555-5", dead_pid)] = "user-md\n",
+        [nested_dead] = "nested-dir\n",
+        [pide_dir .. string.format("/threads.json.tmp.%d-777777-7", live_pid)] = "live-pid-tmp\n",
+        [out_of_range_tmp] = "oob-pid-tmp\n",
+      }
+      for path, content in pairs(preserved) do
+        if path ~= plan_path then
+          local f = assert(io.open(path, "wb"))
+          f:write(content)
+          f:close()
+        end
+      end
+
+      local sym_target = pide_dir .. "/artifacts/symlink-target.txt"
+      local sym_link = pide_dir .. string.format("/reviews.json.tmp.%d-888888-8", dead_pid)
+      do
+        local f = assert(io.open(sym_target, "wb"))
+        f:write("symlink-target-intact\n")
+        f:close()
+      end
+      local sym_created = uv.fs_symlink(sym_target, sym_link) == true
+
+      local lock_path = pide_dir .. "/lock"
+      write_lock_file(lock_path, {
+        pid = live_pid,
+        host = uv.os_gethostname() or "unknown",
+        nonce = "external-holder",
+      })
+      local ro = assert(storage.open(repo, { silent = true }))
+      assert(ro.read_only == true)
+      for _, path in ipairs(sweepable) do
+        assert(uv.fs_lstat(path) ~= nil, "read-only open must not delete " .. path)
+      end
+      for path, expected in pairs(preserved) do
+        assert(helpers.read_file(path) == expected, "read-only open altered " .. path)
+      end
+      if sym_created then
+        assert(uv.fs_lstat(sym_link) ~= nil and uv.fs_lstat(sym_link).type == "link")
+        assert(helpers.read_file(sym_target) == "symlink-target-intact\n")
+      end
+      ro:close()
+      assert(uv.fs_unlink(lock_path))
+
+      for pass = 1, 2 do
+        local rw = assert(storage.open(repo, { silent = true }))
+        assert(rw.read_only == false)
+        for _, path in ipairs(sweepable) do
+          assert(uv.fs_lstat(path) == nil, "writable open pass " .. pass .. " left " .. path)
+        end
+        for path, expected in pairs(preserved) do
+          assert(
+            helpers.read_file(path) == expected,
+            "writable open pass " .. pass .. " altered " .. path
+          )
+        end
+        if sym_created then
+          local lst = uv.fs_lstat(sym_link)
+          assert(lst ~= nil and lst.type == "link", "writable open must never remove symlinks")
+          assert(helpers.read_file(sym_target) == "symlink-target-intact\n")
+        end
+        rw:close()
+      end
+    end)
+  end
+)
 
 test(
   "fs write_file_atomic retries rename on EPERM and EBUSY and gives up after three retries",

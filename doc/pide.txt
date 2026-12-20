@@ -371,6 +371,7 @@ Each Workspace stores state atomically under `<workspace>/.pide/`:
     .pide/handoff.json      Persisted worktree context handoff package
     .pide/background.json   Persisted background command records and process IDs
     .pide/lock              Single-writer PID lockfile
+    .pide/lock.reclaim      Temporary lockfile used during stale-lock recovery
     .pide/sessions/         Pi JSONL session files
     .pide/artifacts/        Workspace metadata (e.g. Managed worktree info)
     .pide/plans/            Generated Markdown plan docs (`<thread_id>.md`)
@@ -378,7 +379,10 @@ Each Workspace stores state atomically under `<workspace>/.pide/`:
 
 `.pide/` is automatically added to Git's local `info/exclude` so it never
 pollutes `git status`. Opening a Workspace already locked by another live
-Neovim process degrades cleanly to read-only mode with a warning.
+Neovim process (or while stale-lock recovery is in progress) degrades cleanly
+to read-only mode with a warning; if a crashed process leaves
+`.pide/lock.reclaim` behind, inspect and remove it once no live Neovim owns
+the Workspace.
 
 SIDE WORKSPACE REQUESTS ~
                                                     *pide-side-workspace*

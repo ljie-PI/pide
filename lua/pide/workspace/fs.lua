@@ -5,6 +5,7 @@ local M = {}
 
 local uv = vim.uv
 local FILE_MODE_PRIVATE = tonumber("600", 8)
+local MAX_PID = 0x7fffffff
 
 -- Windows can transiently fail a rename onto a target with open handles:
 -- EPERM maps to ERROR_ACCESS_DENIED, EBUSY to ERROR_SHARING_VIOLATION /
@@ -74,12 +75,43 @@ local function rename_with_retry(from, to, opts)
 end
 
 ---@param target_path string
+---@return string
+local function atomic_tmp_path(target_path)
+  return string.format("%s.tmp.%s", target_path, util.unique_token())
+end
+
+---Parse a plugin atomic temp filename (`<target>.tmp.<pid>-<hrtime>-<seq>`).
+---Returns the base target filename and creator PID, or `nil` when `name` does
+---not strictly match the atomic temp format.
+---@param name string
+---@return string|nil target_name, integer|nil pid
+function M.parse_atomic_tmp_name(name)
+  if type(name) ~= "string" then
+    return nil, nil
+  end
+  local target_name, pid_str, hrtime_str, seq_str = name:match("^(.+)%.tmp%.(%d+)%-(%d+)%-(%d+)$")
+  if not target_name or target_name == "" then
+    return nil, nil
+  end
+  local pid = tonumber(pid_str)
+  local hrtime = tonumber(hrtime_str)
+  local seq = tonumber(seq_str)
+  if not pid or pid <= 0 or pid > MAX_PID or math.floor(pid) ~= pid then
+    return nil, nil
+  end
+  if not hrtime or hrtime < 0 or not seq or seq <= 0 then
+    return nil, nil
+  end
+  return target_name, pid
+end
+
+---@param target_path string
 ---@param content string
 ---@param sync boolean
 ---@param opts? { rename?: fun(from: string, to: string): boolean|nil, string|nil, string|nil }
 ---@return boolean, string|nil
 function M.write_file_atomic(target_path, content, sync, opts)
-  local tmp_path = string.format("%s.tmp.%s", target_path, util.unique_token())
+  local tmp_path = atomic_tmp_path(target_path)
 
   local ok_stage, stage_err = write_staged_file(tmp_path, content, sync)
   if not ok_stage then
