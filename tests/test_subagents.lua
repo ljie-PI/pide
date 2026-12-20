@@ -4083,6 +4083,117 @@ test(
 )
 
 test(
+  "is_high_risk_ui_request separates coverage, delete help, and PR view from destructive actions",
+  function()
+    local pairs_en_zh = {
+      {
+        benign = { method = "confirm", title = "Check test coverage report?" },
+        risky = { method = "confirm", title = "Overwrite file src/app.lua?" },
+      },
+      {
+        benign = { method = "confirm", title = "查看测试覆盖率报告？" },
+        risky = { method = "confirm", title = "确认覆盖文件 src/app.lua？" },
+      },
+      {
+        benign = { method = "confirm", title = "Show delete button help?" },
+        risky = { method = "confirm", title = "Actually delete dist/?" },
+      },
+      {
+        benign = { method = "confirm", title = "查看删除按钮帮助" },
+        risky = { method = "confirm", title = "实际删除 dist/ 目录？" },
+      },
+      {
+        benign = { method = "confirm", title = "View PR summary?" },
+        risky = { method = "confirm", title = "Create PR for branch?" },
+      },
+      {
+        benign = { method = "confirm", title = "View pull request summary?" },
+        risky = { method = "confirm", title = "Create pull request for branch?" },
+      },
+      {
+        benign = { method = "confirm", title = "查看 PR 摘要" },
+        risky = { method = "confirm", title = "创建 PR？" },
+      },
+      {
+        benign = { method = "confirm", title = "test coverage" },
+        risky = { method = "confirm", title = "Overwrite docs/README.md?" },
+      },
+      {
+        benign = { method = "confirm", title = "覆盖率" },
+        risky = { method = "confirm", title = "Overwrite style.css?" },
+      },
+      {
+        benign = { method = "confirm", title = "delete button help" },
+        risky = { method = "confirm", title = "Overwrite guide.md?" },
+      },
+      {
+        benign = { method = "confirm", title = "删除按钮帮助" },
+        risky = { method = "confirm", title = "Overwrite key file?" },
+      },
+      {
+        benign = { method = "confirm", title = "view PR summary" },
+        risky = { method = "confirm", title = "Delete docs/api.md?" },
+      },
+      {
+        benign = { method = "confirm", title = "show delete documentation" },
+        risky = { method = "confirm", title = "Delete documentation files?" },
+      },
+      {
+        benign = { method = "confirm", title = "查看删除文档" },
+        risky = { method = "confirm", title = "Delete key from keystore?" },
+      },
+      {
+        benign = { method = "confirm", title = "显示删除帮助" },
+        risky = { method = "confirm", title = "确认删除文档 README.md？" },
+      },
+      {
+        benign = { method = "confirm", title = "阅读删除说明" },
+        risky = { method = "confirm", title = "删除标签 v1.0？" },
+      },
+    }
+    for _, pair in ipairs(pairs_en_zh) do
+      assert(
+        subagents.is_high_risk_ui_request(pair.benign) == false,
+        "expected benign: " .. tostring(pair.benign.title)
+      )
+      local benign_eval = subagents.evaluate_ui_request(pair.benign)
+      assert(benign_eval.action == "auto_respond")
+      assert(vim.deep_equal(benign_eval.reply, { cancelled = true }))
+
+      local is_risky, reason = subagents.is_high_risk_ui_request(pair.risky)
+      assert(
+        is_risky == true and type(reason) == "string",
+        "expected high risk: " .. tostring(pair.risky.title)
+      )
+      local risky_eval = subagents.evaluate_ui_request(pair.risky)
+      assert(risky_eval.action == "confirm_required" and risky_eval.reply == nil)
+    end
+
+    local flagged_benign = {
+      method = "confirm",
+      title = "View PR summary?",
+      irreversible = true,
+    }
+    local flagged_risky, flagged_reason = subagents.is_high_risk_ui_request(flagged_benign)
+    assert(flagged_risky == true and flagged_reason == "flag:irreversible")
+
+    local flagged_zh = {
+      method = "confirm",
+      title = "查看测试覆盖率",
+      risk = "high",
+    }
+    local zh_risky, zh_reason = subagents.is_high_risk_ui_request(flagged_zh)
+    assert(zh_risky == true and zh_reason == "flag:risk=high")
+
+    local ambiguous_side_effect = {
+      method = "confirm",
+      title = "View PR summary and overwrite config if needed?",
+    }
+    assert(subagents.is_high_risk_ui_request(ambiguous_side_effect) == true)
+  end
+)
+
+test(
   "subagent prompt encodes autonomy policy and cancels non-high-risk dialogs fail-closed",
   function()
     helpers.with_workspace("subagent-autonomy-reversible", function(ctx)

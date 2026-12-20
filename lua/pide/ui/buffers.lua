@@ -16,6 +16,12 @@ local STREAM_THROTTLE_MS = 40
 local registry = {}
 local unsubscribe_events = nil
 local ts_degraded_emitter = util.new_emitter()
+local extension_hooks = {}
+
+---@param spec? { sync_widgets?: fun(thread_id: string, cbuf: integer) }
+function M.set_extension_hooks(spec)
+  extension_hooks = type(spec) == "table" and spec or {}
+end
 
 local function notify_ts_state(thread_id, degraded)
   ts_degraded_emitter.emit(thread_id, degraded)
@@ -275,6 +281,9 @@ function M.ensure(thread_id)
     buffer = cbuf,
     callback = function()
       sync_composer_draft(entry)
+      if type(extension_hooks.sync_widgets) == "function" then
+        extension_hooks.sync_widgets(thread_id, cbuf)
+      end
     end,
   })
   vim.api.nvim_create_autocmd({ "CursorMoved", "WinScrolled" }, {
@@ -309,6 +318,9 @@ function M.ensure(thread_id)
   })
 
   M.sync_composer_from_thread(thread_id)
+  if type(extension_hooks.sync_widgets) == "function" then
+    extension_hooks.sync_widgets(thread_id, cbuf)
+  end
   M.render_thread(thread_id)
   return entry, nil
 end

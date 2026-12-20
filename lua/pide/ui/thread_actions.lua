@@ -17,6 +17,7 @@ local attached_cbufs = {}
 local nav_by_thread = {}
 local open_plan_fn = nil
 local open_subagent_fn = nil
+local save_extension_editor_fn = nil
 
 ---@param fn fun(opts?: { thread_id?: string })
 function M.set_open_plan(fn)
@@ -26,6 +27,11 @@ end
 ---@param fn fun(opts?: table): table|nil, string|nil
 function M.set_open_subagent(fn)
   open_subagent_fn = fn
+end
+
+---@param fn fun(): boolean
+function M.set_save_extension_editor(fn)
+  save_extension_editor_fn = fn
 end
 
 ---@param thread_id? string
@@ -205,6 +211,19 @@ end
 ---@return table|nil, string|nil
 function M.send_command(cmd_opts)
   cmd_opts = cmd_opts or {}
+  for _, action_name in ipairs({
+    "save_active_comment_editor",
+    "save_active_merge_editor",
+    "save_active_pr_editor",
+  }) do
+    local check_fn = ui_actions.get(action_name)
+    if type(check_fn) == "function" and check_fn() then
+      return { handled_by_editor = true }, nil
+    end
+  end
+  if type(save_extension_editor_fn) == "function" and save_extension_editor_fn() then
+    return { handled_by_editor = true }, nil
+  end
   local tid = cmd_opts.thread_id or views.active_thread_id()
   if not tid then
     return nil, "no active Pide Thread"

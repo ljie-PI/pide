@@ -3,6 +3,7 @@ local buffers = require("pide.ui.buffers")
 local list = require("pide.ui.list")
 local panel = require("pide.ui.panel")
 local citations = require("pide.ui.citations")
+local extension_ui = require("pide.ui.extension_ui")
 local floats = require("pide.ui.floats")
 local nav = require("pide.ui.nav")
 local plan_dispatch = require("pide.ui.plan_dispatch")
@@ -26,15 +27,41 @@ thread_actions.set_open_plan(plan_view.open)
 thread_actions.set_open_subagent(function(opts)
   return M.open_subagent_create(opts)
 end)
+thread_actions.set_save_extension_editor(extension_ui.save_active_editor)
 thread_tree.set_open_subagent(function(opts)
   return M.open_subagent_create(opts)
 end)
+extension_ui.configure({
+  is_thread_visible = views.is_thread_visible,
+  current_thread_windows = views.current_thread_windows,
+  active_thread_id = views.active_thread_id,
+  resolve_active_thread = tabline.resolve_active_thread,
+  refresh_winbars = views.refresh_winbars,
+  on_before_tab_switch = tabline.on_before_switch,
+  on_after_tab_switch = tabline.on_after_switch,
+  get_buffers = buffers.get_buffers,
+  composer_text = buffers.composer_text,
+  set_composer_text = buffers.set_composer_text,
+})
+views.set_extension_hooks({
+  status_segment = extension_ui.status_segment,
+  title_suffix = extension_ui.title_suffix,
+  on_before_close_overlays = extension_ui.dismiss_local_dialogs,
+})
+tabline.set_extension_hooks({
+  title_suffix = extension_ui.title_suffix,
+})
+buffers.set_extension_hooks({
+  sync_widgets = extension_ui.sync_widgets,
+})
 
 function M.enable()
   tabline.enable()
+  extension_ui.enable()
 end
 
 function M.reset()
+  extension_ui.reset()
   ui_actions.reset()
   plan_view.reset()
   thread_tree.reset()
@@ -82,6 +109,10 @@ end
 
 function M._click_attachments()
   return M.open_image_picker()
+end
+
+function M._click_extension_ui()
+  return extension_ui.open_pending_ui_request()
 end
 
 local function copy_tab_entry(entry)
@@ -145,6 +176,9 @@ M.is_thread_visible = views.is_thread_visible
 M.refresh_winbars = views.refresh_winbars
 M.sync_composer = buffers.sync_composer_from_thread
 M.send_command = thread_actions.send_command
+M.open_pending_ui_request = extension_ui.open_pending_ui_request
+M.save_active_extension_editor = extension_ui.save_active_editor
+M.extension_status_segment = extension_ui.status_segment
 
 ---@param path string
 ---@param opts? { thread_id?: string }

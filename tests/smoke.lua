@@ -5,6 +5,7 @@ local repo_root = vim.fn.fnamemodify(source, ":p:h:h")
 
 local cmds = vim.api.nvim_get_commands({})
 assert(cmds.PideSend ~= nil, ":PideSend command must be registered")
+assert(cmds.PideRespondUi ~= nil, ":PideRespondUi command must be registered")
 
 pide.setup({
   agent = {

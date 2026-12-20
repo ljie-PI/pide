@@ -49,6 +49,15 @@ local function configure_ui_actions()
     format_pr_badge = function(ws_id)
       return require("pide.pr").format_tabline_badge(ws_id)
     end,
+    save_active_comment_editor = function()
+      return require("pide.comments").save_active_editor()
+    end,
+    save_active_merge_editor = function()
+      return require("pide.merge").save_active_editor()
+    end,
+    save_active_pr_editor = function()
+      return require("pide.pr").save_active_editor()
+    end,
   })
 end
 

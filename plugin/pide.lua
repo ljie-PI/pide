@@ -6,15 +6,6 @@ vim.g.loaded_pide = 1
 require("pide.workspace").track_new_files()
 
 vim.api.nvim_create_user_command("PideSend", function(command)
-  if require("pide.comments").save_active_editor() then
-    return
-  end
-  if require("pide.merge").save_active_editor() then
-    return
-  end
-  if require("pide.pr").save_active_editor() then
-    return
-  end
   local res, err = require("pide.ui").send_command({
     args = command.args,
     bang = command.bang,
@@ -25,7 +16,19 @@ vim.api.nvim_create_user_command("PideSend", function(command)
 end, {
   nargs = "*",
   bang = true,
-  desc = "Send prompt to active Pide thread or save active comment/merge/PR editor",
+  desc = "Send prompt to active Pide thread or save active comment/merge/PR/extension editor",
+})
+
+vim.api.nvim_create_user_command("PideRespondUi", function(command)
+  local arg = vim.trim(command.args or "")
+  local opts = arg ~= "" and { target = arg } or nil
+  local res, err = require("pide.ui").open_pending_ui_request(opts)
+  if not res and err then
+    require("pide.util").notify("PideRespondUi: " .. tostring(err), vim.log.levels.INFO)
+  end
+end, {
+  nargs = "?",
+  desc = "Open the earliest pending Extension UI request for the active Thread or subagent",
 })
 
 vim.api.nvim_create_user_command("PideAttachImage", function(command)

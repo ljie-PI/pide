@@ -17,6 +17,12 @@ local after_switch_emitter = util.new_emitter()
 local tabline_augroup = nil
 local listener_disposables = util.new_disposables()
 local in_switch = false
+local extension_hooks = {}
+
+---@param spec? { title_suffix?: fun(th: table): string|nil }
+function M.set_extension_hooks(spec)
+  extension_hooks = type(spec) == "table" and spec or {}
+end
 
 local function current_tab()
   return vim.api.nvim_get_current_tabpage()
@@ -108,7 +114,14 @@ local TAB_KINDS = {
     end,
     format_label = function(tab)
       local th = thread.get(tab.thread_id)
-      return th and string.format("%s (%s)", th.title, th.status) or tab.label
+      if not th then
+        return tab.label
+      end
+      local suffix = type(extension_hooks.title_suffix) == "function"
+          and extension_hooks.title_suffix(th)
+        or nil
+      local title = suffix and (th.title .. " · " .. suffix) or th.title
+      return string.format("%s (%s)", title, th.status)
     end,
   },
   diff = {
@@ -412,8 +425,8 @@ function M.activate_tab(idx, ws_id, opts)
     return nil, "invalid tab index: " .. tostring(idx)
   end
 
-  views.close_floating_overlays()
   before_switch_emitter.emit(next_tab)
+  views.close_floating_overlays()
 
   capture_tab_view(target_ws)
 
