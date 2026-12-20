@@ -3037,6 +3037,172 @@ test("menus Steer action reports late steer rejection reason and drops rejected 
   end)
 end)
 
+test(
+  "merge analyze_lineage matches thread lineage on cross-dir sessions and label chains",
+  function()
+    with_workspace("facade-parity-lineage", function(ws_a, repo_a, run_dir)
+      local merge = require("pide.merge")
+      local thread = require("pide.thread")
+      local workspace = require("pide.workspace")
+
+      local ws_b = assert(workspace.create_managed({
+        source_root = repo_a,
+        name = "merge-sibling-wt",
+        branch = "pide/merge-sibling-lineage",
+        worktree_base = run_dir .. "/wt-base",
+        silent = true,
+      }))
+
+      local ext_path = write_session_jsonl(run_dir .. "/ext-dir/shared_ext.jsonl", {
+        type = "session",
+        version = 3,
+        id = "ext-shared-sid",
+        cwd = run_dir,
+      }, {
+        msg_entry("r1", nil, "user", "shared root"),
+        label_entry("l1", "r1", "r1", "initial"),
+        msg_entry("r2", "l1", "assistant", "ext branch"),
+        label_entry("l2", "r2", "r1", "updated"),
+      })
+      local ext_bytes = helpers.read_file(ext_path)
+
+      local sibling_sid = "sibling-hdr-sid-99"
+      local sibling_path = write_session_jsonl(ws_b.root .. "/.pide/sessions/nonmatching.jsonl", {
+        type = "session",
+        version = 3,
+        id = sibling_sid,
+        cwd = ws_b.root,
+      }, {
+        msg_entry("r1", nil, "user", "shared root"),
+        msg_entry("r3", "r1", "assistant", "sibling branch"),
+      })
+      local sibling_bytes = helpers.read_file(sibling_path)
+
+      local th_ext = assert(thread.create({
+        ws_id = ws_a.id,
+        title = "ExtSrc",
+        session_file = ext_path,
+      }))
+      local th_sib = assert(thread.create({
+        ws_id = ws_a.id,
+        title = "SiblingSrc",
+        backend_session_id = sibling_sid,
+      }))
+
+      local th_ext_trace = assert(thread.trace_session_path(ext_path))
+      local th_sib_trace = assert(thread.trace_session_path(sibling_path))
+      assert(vim.deep_equal(merge.trace_session_path(ext_path), th_ext_trace))
+
+      local analysis = assert(merge.analyze_lineage({ th_ext.id, th_sib.id }))
+      assert(analysis.sources[1].session_file == thread.resolve_session_file(th_ext.id))
+      assert(analysis.sources[2].session_file == thread.resolve_session_file(th_sib.id))
+      assert(vim.deep_equal(analysis.sources[1].entry_ids, th_ext_trace.entry_ids))
+      assert(vim.deep_equal(analysis.sources[1].labels, th_ext_trace.labels))
+      assert(vim.deep_equal(analysis.sources[2].entry_ids, th_sib_trace.entry_ids))
+      assert(
+        analysis.primary_lineage ~= nil and analysis.primary_lineage.common_ancestor_id == "r1"
+      )
+      assert(helpers.read_file(ext_path) == ext_bytes)
+      assert(helpers.read_file(sibling_path) == sibling_bytes)
+    end)
+  end
+)
+
+test("merge analyze_lineage propagates thread lineage errors on broken parent and cycle", function()
+  with_workspace("facade-parity-errors", function(ws)
+    local merge = require("pide.merge")
+    local thread = require("pide.thread")
+
+    local missing_path = write_session_jsonl(ws.root .. "/.pide/sessions/missing.jsonl", {
+      type = "session",
+      version = 3,
+      id = "sess-parity-missing",
+      cwd = ws.root,
+    }, {
+      msg_entry("m1", "absent-root", "user", "orphan"),
+      msg_entry("m2", "m1", "assistant", "leaf"),
+    })
+    local cycle_path = write_session_jsonl(ws.root .. "/.pide/sessions/cycle.jsonl", {
+      type = "session",
+      version = 3,
+      id = "sess-parity-cycle",
+      cwd = ws.root,
+    }, {
+      msg_entry("c1", "c2", "user", "cycle a"),
+      msg_entry("c2", "c1", "assistant", "cycle b"),
+    })
+
+    local th_missing = assert(thread.create({
+      ws_id = ws.id,
+      title = "ParityMissing",
+      session_file = missing_path,
+    }))
+    local th_cycle = assert(thread.create({
+      ws_id = ws.id,
+      title = "ParityCycle",
+      session_file = cycle_path,
+    }))
+    local th_other = assert(thread.create({ ws_id = ws.id, title = "ParityOther" }))
+
+    local _, th_m_err = thread.trace_session_path(missing_path, { cutoff_entry_id = "m2" })
+    local am, am_err = merge.analyze_lineage({
+      { thread_id = th_missing.id, cutoff_entry_id = "m2" },
+      th_other.id,
+    })
+    assert(am == nil and am_err == th_m_err)
+
+    local _, th_c_err = thread.trace_session_path(cycle_path, { cutoff_entry_id = "c2" })
+    local ac, ac_err = merge.analyze_lineage({
+      { thread_id = th_cycle.id, cutoff_entry_id = "c2" },
+      th_other.id,
+    })
+    assert(ac == nil and ac_err == th_c_err)
+  end)
+end)
+
+test(
+  "merge target validators reject cross-project, unknown, and read_only targets consistently",
+  function()
+    with_env("merge-target-validation-parity", function(run_dir)
+      local merge = require("pide.merge")
+      local thread = require("pide.thread")
+      local workspace = require("pide.workspace")
+
+      local repo_a = make_git_repo(run_dir, "repo-a")
+      local repo_b = make_git_repo(run_dir, "repo-b")
+      local ws_a = assert(workspace.open_default(repo_a, { silent = true }))
+      local ws_b = assert(workspace.open_default(repo_b, { silent = true }))
+
+      local ta1 = assert(thread.create({ ws_id = ws_a.id, title = "TA1" }))
+      local ta2 = assert(thread.create({ ws_id = ws_a.id, title = "TA2" }))
+      local ids = { ta1.id, ta2.id }
+
+      local v_src, err_src = merge.validate_sources(ids, { target_ws_id = ws_b.id })
+      local v_ref, err_ref = merge.validate_source_refs(ids, { target_ws_id = ws_b.id })
+      local ok_tgt, err_tgt = merge.validate_target(ids, { target_ws_id = ws_b.id })
+      local plan, err_plan = merge.plan_target(ids, { target_ws_id = ws_b.id })
+      local res_ws, err_res = merge.resolve_target_workspace(ids, { target_ws_id = ws_b.id })
+
+      assert(v_src == nil and err_src == merge.CROSS_PROJECT_ERR)
+      assert(v_ref == nil and err_ref == merge.CROSS_PROJECT_ERR)
+      assert(ok_tgt == false and err_tgt == merge.CROSS_PROJECT_ERR)
+      assert(plan == nil and err_plan == merge.CROSS_PROJECT_ERR)
+      assert(res_ws == nil and err_res == merge.CROSS_PROJECT_ERR)
+
+      local u_src, u_err_src = merge.validate_sources(ids, { target_ws_id = "missing-ws" })
+      local u_ref, u_err_ref = merge.validate_source_refs(ids, { target_ws_id = "missing-ws" })
+      assert(u_src == nil and u_ref == nil and u_err_src == u_err_ref)
+
+      ws_a.store.read_only = true
+      local ro_src, ro_err_src = merge.validate_sources(ids, { target_ws_id = ws_a.id })
+      local ro_ref, ro_err_ref = merge.validate_source_refs(ids, { target_ws_id = ws_a.id })
+      ws_a.store.read_only = false
+      assert(ro_src == nil and ro_err_src == merge.READ_ONLY_ERR)
+      assert(ro_ref == nil and ro_err_ref == merge.READ_ONLY_ERR)
+    end)
+  end
+)
+
 for _, item in ipairs(tests) do
   local ok, err = pcall(item.fn)
   if not ok then

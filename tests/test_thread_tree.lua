@@ -1270,6 +1270,311 @@ test("Thread Tree s warns and returns on history node without entry_id", functio
   end)
 end)
 
+local function write_session_jsonl(path, header, entries)
+  local lines = { vim.json.encode(header) }
+  for _, entry in ipairs(entries) do
+    table.insert(lines, vim.json.encode(entry))
+  end
+  vim.fn.mkdir(vim.fn.fnamemodify(path, ":h"), "p")
+  assert(vim.fn.writefile(lines, path) == 0)
+  return path
+end
+
+test(
+  "thread read-only lineage resolves label chains and label undo without mutating source",
+  function()
+    with_workspace("lineage-label-undo", function(ws)
+      local thread = require("pide.thread")
+
+      local sid = "label-undo-session"
+      local session_path = write_session_jsonl(
+        ws.root .. "/.pide/sessions/2026-04-17_" .. sid .. ".jsonl",
+        { type = "session", version = 3, id = sid, cwd = ws.root },
+        {
+          {
+            type = "message",
+            id = "e1",
+            parentId = vim.NIL,
+            timestamp = "2026-04-17T00:00:01Z",
+            message = { role = "user", content = { { type = "text", text = "q1" } } },
+          },
+          {
+            type = "label",
+            id = "l1",
+            parentId = "e1",
+            timestamp = "2026-04-17T00:00:02Z",
+            targetId = "e1",
+            label = "draft-tag",
+          },
+          {
+            type = "message",
+            id = "e2",
+            parentId = "l1",
+            timestamp = "2026-04-17T00:00:03Z",
+            message = { role = "assistant", content = { { type = "text", text = "a1" } } },
+          },
+          {
+            type = "label",
+            id = "l2",
+            parentId = "e2",
+            timestamp = "2026-04-17T00:00:04Z",
+            targetId = "e1",
+            label = "final-tag",
+          },
+          {
+            type = "label",
+            id = "l3",
+            parentId = "l2",
+            timestamp = "2026-04-17T00:00:05Z",
+            targetId = "e2",
+            label = "temp-nil",
+          },
+          {
+            type = "label",
+            id = "l4",
+            parentId = "l3",
+            timestamp = "2026-04-17T00:00:06Z",
+            targetId = "e2",
+            label = vim.NIL,
+          },
+          {
+            type = "message",
+            id = "e3",
+            parentId = "l4",
+            timestamp = "2026-04-17T00:00:07Z",
+            message = { role = "user", content = { { type = "text", text = "q2" } } },
+          },
+          {
+            type = "label",
+            id = "l5",
+            parentId = "e3",
+            timestamp = "2026-04-17T00:00:08Z",
+            targetId = "e3",
+            label = "temp-empty",
+          },
+          {
+            type = "label",
+            id = "l6",
+            parentId = "l5",
+            timestamp = "2026-04-17T00:00:09Z",
+            targetId = "e3",
+            label = "",
+          },
+          {
+            type = "message",
+            id = "e4",
+            parentId = "l6",
+            timestamp = "2026-04-17T00:00:10Z",
+            message = { role = "assistant", content = { { type = "text", text = "a2" } } },
+          },
+        }
+      )
+      local bytes_before = helpers.read_file(session_path)
+
+      local parsed = assert(thread.parse_session_lineage(session_path))
+      local traced = assert(thread.trace_session_path(parsed))
+      assert(vim.deep_equal(traced.entry_ids, { "e1", "e2", "e3", "e4" }))
+      assert(traced.entries[1].parentId == nil and traced.entries[2].parentId == "e1")
+      assert(traced.entries[3].parentId == "e2" and traced.entries[4].parentId == "e3")
+      assert(vim.deep_equal(traced.labels, { e1 = "final-tag" }))
+
+      local th = assert(thread.create({
+        ws_id = ws.id,
+        title = "LabelUndo",
+        session_file = session_path,
+      }))
+      local hist = assert(thread.get_history_entries(th.id))
+      assert(#hist == 4 and hist[1].label == "final-tag")
+      assert(hist[2].label == nil and hist[3].label == nil and hist[4].label == nil)
+      assert(helpers.read_file(session_path) == bytes_before)
+    end)
+  end
+)
+
+test("thread lineage and fork report explicit error on missing parent", function()
+  with_workspace("lineage-missing-parent", function(ws)
+    local thread = require("pide.thread")
+
+    local missing_path = write_session_jsonl(
+      ws.root .. "/.pide/sessions/missing_parent.jsonl",
+      { type = "session", version = 3, id = "sess-missing", cwd = ws.root },
+      {
+        {
+          type = "message",
+          id = "e1",
+          parentId = "ghost-parent",
+          message = { role = "user", content = { { type = "text", text = "orphan" } } },
+        },
+        {
+          type = "message",
+          id = "e2",
+          parentId = "e1",
+          message = { role = "assistant", content = { { type = "text", text = "child" } } },
+        },
+      }
+    )
+    local missing_bytes = helpers.read_file(missing_path)
+
+    local th_missing = assert(thread.create({
+      ws_id = ws.id,
+      title = "MissingParent",
+      session_file = missing_path,
+    }))
+
+    local m_trace, m_trace_err = thread.trace_session_path(missing_path, { cutoff_entry_id = "e2" })
+    local m_fork, m_fork_err = thread.fork(th_missing.id, { entry_id = "e2" })
+    assert(m_trace == nil and m_fork == nil)
+    assert(m_trace_err == "broken parentId chain: missing entry ghost-parent")
+    assert(m_fork_err == m_trace_err)
+    assert(helpers.read_file(missing_path) == missing_bytes)
+  end)
+end)
+
+test("thread lineage and fork report explicit error on parent cycle", function()
+  with_workspace("lineage-parent-cycle", function(ws)
+    local thread = require("pide.thread")
+
+    local cycle_path = write_session_jsonl(
+      ws.root .. "/.pide/sessions/cycle_parent.jsonl",
+      { type = "session", version = 3, id = "sess-cycle", cwd = ws.root },
+      {
+        {
+          type = "message",
+          id = "c1",
+          parentId = "l1",
+          message = { role = "user", content = { { type = "text", text = "loop 1" } } },
+        },
+        {
+          type = "label",
+          id = "l1",
+          parentId = "c2",
+          targetId = "c1",
+          label = "loop-lbl",
+        },
+        {
+          type = "message",
+          id = "c2",
+          parentId = "c1",
+          message = { role = "assistant", content = { { type = "text", text = "loop 2" } } },
+        },
+      }
+    )
+    local cycle_bytes = helpers.read_file(cycle_path)
+
+    local th_cycle = assert(thread.create({
+      ws_id = ws.id,
+      title = "CycleParent",
+      session_file = cycle_path,
+    }))
+
+    local c_trace, c_trace_err = thread.trace_session_path(cycle_path, { cutoff_entry_id = "c2" })
+    local c_fork, c_fork_err = thread.fork(th_cycle.id, { entry_id = "c2" })
+    assert(c_trace == nil and c_fork == nil)
+    assert(c_trace_err == "cycle detected in session entry chain")
+    assert(c_fork_err == c_trace_err)
+    assert(helpers.read_file(cycle_path) == cycle_bytes)
+  end)
+end)
+
+test(
+  "thread resolves cross-directory session files by explicit path and same-project header id",
+  function()
+    with_workspace("lineage-cross-dir", function(ws_a, repo_a, run_dir)
+      local thread = require("pide.thread")
+      local workspace = require("pide.workspace")
+
+      local ws_b = assert(workspace.create_managed({
+        source_root = repo_a,
+        name = "sibling-wt",
+        branch = "pide/sibling-lineage",
+        worktree_base = run_dir .. "/wt-base",
+        silent = true,
+      }))
+      local repo_other = helpers.make_git_repo(run_dir, "repo-other-proj")
+      local ws_other = assert(workspace.open_default(repo_other, { silent = true }))
+
+      local ext_path = write_session_jsonl(
+        run_dir .. "/external-sessions/outside.jsonl",
+        { type = "session", version = 3, id = "ext-sid", cwd = run_dir .. "/external-sessions" },
+        {
+          {
+            type = "message",
+            id = "x1",
+            parentId = vim.NIL,
+            message = { role = "user", content = { { type = "text", text = "external root" } } },
+          },
+        }
+      )
+      local ext_bytes = helpers.read_file(ext_path)
+
+      local sibling_sid = "hdr-matched-sibling-sid"
+      local sibling_path = write_session_jsonl(
+        ws_b.root .. "/.pide/sessions/opaque_name.jsonl",
+        { type = "session", version = 3, id = sibling_sid, cwd = ws_b.root },
+        {
+          {
+            type = "message",
+            id = "s1",
+            parentId = vim.NIL,
+            message = { role = "user", content = { { type = "text", text = "sibling q" } } },
+          },
+          {
+            type = "message",
+            id = "s2",
+            parentId = "s1",
+            message = { role = "assistant", content = { { type = "text", text = "sibling a" } } },
+          },
+        }
+      )
+      local sibling_bytes = helpers.read_file(sibling_path)
+
+      local other_sid = "other-project-only-sid"
+      write_session_jsonl(
+        ws_other.root .. "/.pide/sessions/other.jsonl",
+        { type = "session", version = 3, id = other_sid, cwd = ws_other.root },
+        {
+          {
+            type = "message",
+            id = "o1",
+            parentId = vim.NIL,
+            message = { role = "user", content = { { type = "text", text = "other" } } },
+          },
+        }
+      )
+
+      local th_ext = assert(thread.create({
+        ws_id = ws_a.id,
+        title = "ExternalSession",
+        session_file = ext_path,
+      }))
+      assert(thread.resolve_session_file(th_ext.id) == ext_path)
+      local ext_hist = assert(thread.get_history_entries(th_ext.id))
+      assert(#ext_hist == 1 and ext_hist[1].entry_id == "x1")
+
+      local th_sib = assert(thread.create({
+        ws_id = ws_a.id,
+        title = "SiblingById",
+        backend_session_id = sibling_sid,
+      }))
+      assert(thread.resolve_session_file(th_sib.id) == sibling_path)
+      local sib_hist = assert(thread.get_history_entries(th_sib.id))
+      assert(#sib_hist == 2 and sib_hist[2].entry_id == "s2")
+      local sib_fork = assert(thread.fork(th_sib.id, { entry_id = "s1" }))
+      assert(sib_fork.fork_entry_id == "s1" and #sib_fork.messages == 1)
+
+      local th_other = assert(thread.create({
+        ws_id = ws_a.id,
+        title = "OtherProjectId",
+        backend_session_id = other_sid,
+      }))
+      assert(thread.resolve_session_file(th_other.id) == nil)
+
+      assert(helpers.read_file(ext_path) == ext_bytes)
+      assert(helpers.read_file(sibling_path) == sibling_bytes)
+    end)
+  end
+)
+
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)
   if not ok then
