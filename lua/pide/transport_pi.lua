@@ -111,6 +111,24 @@ local function build_command(opts)
   return cmd
 end
 
+local TRANSPORT_ERRORS = {
+  ["rpc timeout"] = true,
+  ["rpc cancelled"] = true,
+  ["agent process is not running"] = true,
+  ["client stopped"] = true,
+}
+
+---@param err any
+---@return boolean
+function M.is_transport_error(err)
+  if type(err) ~= "string" then
+    return false
+  end
+  return TRANSPORT_ERRORS[err] == true
+    or err:match("^rpc write failed:") ~= nil
+    or err:match("^agent exited") ~= nil
+end
+
 local function defer_error(cb, msg)
   if cb then
     vim.schedule(function()
@@ -227,7 +245,7 @@ function Client:request(payload, cb)
   local ok_write, write_err = pcall(self._proc.sys.write, self._proc.sys, encoded .. "\n")
   if not ok_write then
     self._pending[req_id] = nil
-    return defer_error(cb, tostring(write_err))
+    return defer_error(cb, "rpc write failed: " .. tostring(write_err))
   end
   return req_id, nil
 end

@@ -59,6 +59,7 @@ local turn_complete_emitter = util.new_emitter()
 local comment_rollback_emitter = util.new_emitter()
 local listener_disposables = util.new_disposables()
 local provider_wired = false
+local resume_resync_in_flight = {}
 
 local function threads_in_workspace(ws_id)
   local list = {}
@@ -201,25 +202,27 @@ end
 
 ---@param th table
 ---@param opts? table
----@return table[]|nil
+---@return table[]|nil failed_items, PideClearQueueResult|nil clear_err
 local function maybe_resync_running_client(th, opts)
   opts = opts or {}
   local rt = thread_runtime.get(th.id)
+  local status_ok = th.status == "running"
+    or (opts.allow_needs_input == true and th.status == "needs_input")
   if
     not rt
     or thread_run_binding.is_bound(th.id)
-    or th.status ~= "running"
+    or not status_ok
     or not rt.pi_streaming
     or not rt.client
     or not rt.client:is_alive()
   then
-    return nil
+    return nil, nil
   end
   if opts.require_user_items and #th.queue.steering == 0 and #th.queue.follow_up == 0 then
-    return nil
+    return nil, nil
   end
   if opts.require_non_slash_user_items and not thread_queue.has_non_slash_user_items(th) then
-    return nil
+    return nil, nil
   end
   if
     opts.require_unmounted_system
@@ -228,21 +231,37 @@ local function maybe_resync_running_client(th, opts)
       thread_queue.collect_mounted_system_ids(th, rt.in_flight_system_ids)
     )
   then
-    return nil
+    return nil, nil
   end
-  local failed = thread_queue.resync_client(th, rt, comment_rollback_emitter.emit)
+  local failed, clear_err = thread_queue.resync_client(th, rt, comment_rollback_emitter.emit)
+  if clear_err then
+    return nil, clear_err
+  end
   if opts.persist then
     persist_workspace(th.ws_id)
   end
-  return failed
+  return failed, nil
 end
 
-local function resync_unmounted_on_resume(th)
-  maybe_resync_running_client(th, {
+---@param th table
+---@param opts? { allow_needs_input?: boolean }
+---@return PideClearQueueResult|nil
+local function resync_unmounted_on_resume(th, opts)
+  if resume_resync_in_flight[th.id] then
+    return nil
+  end
+  resume_resync_in_flight[th.id] = true
+  local ok, res_or_err, clear_err = pcall(maybe_resync_running_client, th, {
+    allow_needs_input = opts and opts.allow_needs_input == true or nil,
     require_non_slash_user_items = true,
     require_unmounted_system = true,
     persist = true,
   })
+  resume_resync_in_flight[th.id] = nil
+  if not ok then
+    error(res_or_err)
+  end
+  return clear_err
 end
 
 local function handle_runtime_event(ev)
@@ -266,7 +285,15 @@ local runtime_hooks = {
   on_event = handle_runtime_event,
   on_turn_complete = handle_turn_complete,
   on_persist = persist_workspace,
-  on_needs_input_resumed = resync_unmounted_on_resume,
+  on_needs_input_resumed = function(th)
+    local clear_err = resync_unmounted_on_resume(th)
+    if clear_err then
+      util.notify(
+        "Failed to resync queued prompts on resume (" .. clear_err.message .. ")",
+        vim.log.levels.WARN
+      )
+    end
+  end,
 }
 
 local function runtime_for(th)
@@ -326,13 +353,26 @@ end
 
 local function stop_and_drain(th, rt)
   th.pending_ui_request = nil
-  rt:abort(true)
-  local drained = thread_queue.drain_user_queues(th)
-  local rolled = rollback_queued_items(th, drained)
-  rt:set_status("idle")
-  if #drained > 0 then
-    event_emitter.emit({ type = "queue_changed", thread_id = th.id })
+  local clear_res = rt:abort(true)
+  local rolled
+  if clear_res.ok then
+    local drained = thread_queue.drain_user_queues(th)
+    rolled = rollback_queued_items(th, drained)
+    if #drained > 0 then
+      event_emitter.emit({ type = "queue_changed", thread_id = th.id })
+    end
+  else
+    rolled = thread_queue.rollback_items(th, {})
+    rolled.queue_clear_failed = true
+    rolled.queue_clear_status = clear_res.status
+    rolled.queue_clear_error = clear_res.message
+    local has_local_queue = #th.queue.steering > 0 or #th.queue.follow_up > 0
+    local prefix = has_local_queue
+        and "Stopped active turn, but queued prompts were not confirmed withdrawn ("
+      or "Stopped active turn, but remote queue clear was not confirmed ("
+    util.notify(prefix .. clear_res.message .. ")", vim.log.levels.WARN)
   end
+  rt:set_status("idle")
   event_emitter.emit({ type = "aborted", thread_id = th.id })
   return rolled
 end
@@ -638,12 +678,18 @@ function M.send(thread_id, input, opts)
 
   local had_queued_on_override = false
   if th.status == "needs_input" then
-    th.pending_ui_request = nil
     had_queued_on_override = #th.queue.steering > 0 or #th.queue.follow_up > 0
+    if had_queued_on_override and rt.client then
+      local clear_res = thread_queue.clear_remote_queue(rt.client, { require_client = true })
+      if not clear_res.ok then
+        return nil, clear_res.message
+      end
+    end
+    th.pending_ui_request = nil
     if had_queued_on_override then
       thread_queue.strip_system_folds(th)
     end
-    rt:abort(had_queued_on_override)
+    rt:abort(false)
     rt:set_status("idle")
     if had_queued_on_override then
       persist_workspace(th.ws_id)
@@ -667,6 +713,12 @@ function M.send(thread_id, input, opts)
     local should_resync = lane == "steering"
       and not system_delivery.is_slash_command(payload.text)
       and thread_queue.lane_has_folded_system(th, "follow_up")
+    if should_resync and rt.client then
+      local clear_res = thread_queue.clear_remote_queue(rt.client, { require_client = true })
+      if not clear_res.ok then
+        return nil, clear_res.message
+      end
+    end
     local excluded = not should_resync
         and thread_queue.collect_mounted_system_ids(th, rt.in_flight_system_ids)
       or nil
@@ -676,7 +728,7 @@ function M.send(thread_id, input, opts)
     })
     if rt.client and rt.client:is_alive() then
       if should_resync then
-        thread_queue.resync_client(th, rt, comment_rollback_emitter.emit)
+        thread_queue.replay_client(th, rt, comment_rollback_emitter.emit)
       else
         local wire = item.wire_text or item.text
         if lane == "steering" then
@@ -697,7 +749,13 @@ function M.send(thread_id, input, opts)
     return nil, p_err
   end
   if had_queued_on_override then
-    maybe_resync_running_client(th, { persist = true })
+    local _, resync_err = maybe_resync_running_client(th, { persist = true })
+    if resync_err then
+      util.notify(
+        "Override started, but queued prompts could not be resynced (" .. resync_err.message .. ")",
+        vim.log.levels.WARN
+      )
+    end
   end
   return { queued = false, immediate = true }, nil
 end
@@ -718,10 +776,16 @@ function M.enqueue_system(thread_id, payload)
     return item, nil
   end
   persist_workspace(th.ws_id)
-  maybe_resync_running_client(th, {
+  local _, resync_err = maybe_resync_running_client(th, {
     require_non_slash_user_items = true,
     persist = true,
   })
+  if resync_err then
+    util.notify(
+      "System update queued, but running queue resync failed (" .. resync_err.message .. ")",
+      vim.log.levels.WARN
+    )
+  end
   event_emitter.emit({
     type = "queue_changed",
     thread_id = th.id,
@@ -750,20 +814,23 @@ function M.extension_ui_response(thread_id, reply)
   if not valid then
     return false, val_err
   end
-  th.pending_ui_request = nil
-  rt:set_status("running")
-  resync_unmounted_on_resume(th)
+  local gen = rt.run_gen
+  local resync_err = resync_unmounted_on_resume(th, { allow_needs_input = true })
+  if resync_err then
+    return false, resync_err.message
+  end
+  if rt.run_gen ~= gen or th.status ~= "needs_input" or th.pending_ui_request ~= req then
+    return false, "no pending ui request"
+  end
   if not rt.client or not rt.client:is_alive() then
     return false, "agent process is not running"
   end
   local ok, ui_err = rt.client:extension_ui_response(req.id, reply)
   if not ok then
-    if rt.client and rt.client:is_alive() then
-      th.pending_ui_request = req
-      rt:set_status("needs_input")
-    end
     return false, ui_err
   end
+  th.pending_ui_request = nil
+  rt:set_status("running")
   return true, nil
 end
 
@@ -772,18 +839,43 @@ end
 ---@param index_or_id integer|string
 ---@return table|nil, PideRunGateError|string|nil
 function M.withdraw_queue_item(thread_id, lane, index_or_id)
-  local th, _, gate_res, err = gate_writable_thread(thread_id, "withdraw_queue_item", {
+  local th, rt, gate_res, err = gate_writable_thread(thread_id, "withdraw_queue_item", {
     lane = lane,
     index_or_id = index_or_id,
   })
   if not th then
     return gate_res, err
   end
-  local removed, rem_err = thread_queue.remove_item(th, lane, index_or_id)
+  local target, _, find_err = thread_queue.find_item(th, lane, index_or_id)
+  if not target then
+    return nil, find_err
+  end
+  local target_id = target.id
+
+  local active_stream = (th.status == "running" or th.status == "needs_input") and rt.pi_streaming
+  local needs_remote_clear = active_stream or (rt.client ~= nil and rt.client:is_alive())
+  if needs_remote_clear then
+    local clear_res = thread_queue.clear_remote_queue(rt.client, {
+      require_client = active_stream,
+    })
+    if not clear_res.ok then
+      return nil, clear_res.message
+    end
+  end
+
+  local removed, rem_err = thread_queue.remove_item(th, lane, target_id)
+  local replay_failed = nil
+  if needs_remote_clear then
+    replay_failed = thread_queue.replay_client(th, rt, comment_rollback_emitter.emit)
+  end
   if not removed then
+    if replay_failed and #replay_failed > 0 then
+      persist_workspace(th.ws_id)
+      event_emitter.emit({ type = "queue_changed", thread_id = th.id })
+    end
     return nil, rem_err
   end
-  maybe_resync_running_client(th)
+
   local rolled = rollback_queued_items(th, { removed })
   event_emitter.emit({ type = "queue_changed", thread_id = th.id })
   return rolled, nil
@@ -848,8 +940,24 @@ function M.interrupt(thread_id, new_input)
       return nil, cap_err
     end
   end
-  -- Pi has no native interrupt; drain queues, abort active run, then re-prompt.
-  local rolled = stop_and_drain(th, rt)
+  -- Pi has no native interrupt; clear queues, abort active run, then re-prompt.
+  if rt.client then
+    local clear_res = thread_queue.clear_remote_queue(rt.client, {
+      require_client = th.status == "running" or th.status == "needs_input" or rt.pi_streaming,
+    })
+    if not clear_res.ok then
+      return nil, clear_res.message
+    end
+  end
+  th.pending_ui_request = nil
+  rt:abort(false)
+  local drained = thread_queue.drain_user_queues(th)
+  local rolled = rollback_queued_items(th, drained)
+  if #drained > 0 then
+    event_emitter.emit({ type = "queue_changed", thread_id = th.id })
+  end
+  rt:set_status("idle")
+  event_emitter.emit({ type = "aborted", thread_id = th.id })
   local sent, send_err = M.send(thread_id, normalized)
   if not sent then
     return nil, send_err
@@ -865,11 +973,17 @@ function M.compact(thread_id)
     return gate_res, err
   end
 
-  th.pending_ui_request = nil
   -- Compact aborts active turns without draining Pi queues; clear & rollback first.
-  if rt.client and rt.client:is_alive() then
-    rt.client:call_sync("clear_queue", 1000)
+  if rt.client then
+    local clear_res = thread_queue.clear_remote_queue(rt.client, {
+      require_client = th.status == "running" or th.status == "needs_input" or rt.pi_streaming,
+    })
+    if not clear_res.ok then
+      return nil, clear_res.message
+    end
   end
+
+  th.pending_ui_request = nil
   local drained = thread_queue.drain_user_queues(th)
   local rolled = rollback_queued_items(th, drained)
   if #drained > 0 then
@@ -1268,7 +1382,13 @@ local function commit_plan(th, stored)
     th.plan = prev_plan
     return false, save_err
   end
-  local failed = maybe_resync_running_client(th, { require_user_items = true })
+  local failed, resync_err = maybe_resync_running_client(th, { require_user_items = true })
+  if resync_err then
+    util.notify(
+      "Plan saved, but running queue resync failed (" .. resync_err.message .. ")",
+      vim.log.levels.WARN
+    )
+  end
   local rolled_queue = failed ~= nil and #failed > 0
   if rolled_queue then
     persist_workspace(th.ws_id)
@@ -2010,6 +2130,7 @@ function M.reset()
   turn_complete_emitter.clear()
   comment_rollback_emitter.clear()
   provider_wired = false
+  resume_resync_in_flight = {}
 end
 
 return M

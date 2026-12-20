@@ -374,7 +374,7 @@ function Runtime:handle_event(ev)
       if self.run_gen ~= gen then
         return
       end
-      if th.status == "running" then
+      if th.status == "running" or th.status == "needs_input" then
         local next_st = was_aborted and "idle" or (self.viewed and "idle" or "unread")
         self:set_status(next_st)
       end
@@ -544,15 +544,18 @@ function Runtime:start_prompt(payload)
 end
 
 ---@param clear_pi_queue boolean
+---@return PideClearQueueResult
 function Runtime:abort(clear_pi_queue)
   local th = self.thread
   local client = self.client
-  if not client or not client:is_alive() then
-    return
-  end
   local was_active = th.status == "running" or th.status == "needs_input"
-  if clear_pi_queue then
-    client:call_sync("clear_queue", 1000)
+  local clear_res = clear_pi_queue
+      and thread_queue.clear_remote_queue(client, {
+        require_client = (was_active or self.pi_streaming) and client ~= nil,
+      })
+    or { ok = true, status = "cleared" }
+  if not client or not client:is_alive() then
+    return clear_res
   end
   self.run_gen = self.run_gen + 1
   self.pi_streaming = false
@@ -567,8 +570,9 @@ function Runtime:abort(clear_pi_queue)
     vim.wait(500, function()
       return self.abort_settled
     end, 10)
-    self.ignoring_aborted_turn = false
   end
+  self.ignoring_aborted_turn = false
+  return clear_res
 end
 
 ---@return boolean, string|nil
