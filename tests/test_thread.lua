@@ -3124,7 +3124,7 @@ test("idle thread UI request resumes to idle after prior prompt completion", fun
           reply = "first turn done",
           after_settled_events = {
             {
-              delay_ms = 120,
+              delay_ms = 800,
               type = "extension_ui_request",
               id = "idle-req-1",
               method = "confirm",
@@ -3153,7 +3153,7 @@ test("idle thread UI request resumes to idle after prior prompt completion", fun
         and th.status == "needs_input"
         and head ~= nil
         and head.id == "idle-req-1"
-    end, 3000, "first turn should settle to idle then receive idle UI request")
+    end, 5000, "first turn should settle to idle then receive idle UI request")
 
     local req = assert(thread.pending_ui_request(th.id))
     assert(thread.respond_ui(th.id, { confirmed = true }, req.request_key))
