@@ -3,8 +3,8 @@
   <defs>
     <clipPath id="pide-surface"><path d="M68.16 256A203.63 203.63 0 0 1 443.84 256A203.63 203.63 0 0 1 68.16 256Z"/></clipPath>
   </defs>
-  <rect width="512" height="512" rx="88" fill="#232136"/>
-  <rect x="2" y="2" width="508" height="508" rx="86" fill="none" stroke="#393552" stroke-width="4"/>
+  <rect width="512" height="512" rx="80" fill="#232136"/>
+  <rect x="2" y="2" width="508" height="508" rx="78" fill="none" stroke="#393552" stroke-width="4"/>
   <path d="M52 256A218.63 218.63 0 0 1 460 256A218.63 218.63 0 0 1 52 256Z" fill="#f3bb6b" stroke="#c9843a" stroke-width="30" stroke-linejoin="round"/>
   <path d="M20 -75.9L492 263.9M20 263.9L492 -75.9M20 -21.9L492 317.9M20 317.9L492 -21.9M20 32.1L492 371.9M20 371.9L492 32.1M20 86.1L492 425.9M20 425.9L492 86.1M20 140.1L492 479.9M20 479.9L492 140.1M20 194.1L492 533.9M20 533.9L492 194.1M20 248.1L492 587.9M20 587.9L492 248.1" clip-path="url(#pide-surface)" fill="none" stroke="#d69748" stroke-width="8"/>
   <ellipse cx="100.2" cy="184.1" rx="16" ry="8" transform="rotate(-46 100.2 184.1)" fill="#a85f24"/>
