@@ -3649,10 +3649,12 @@ test(
       }))
 
       ctx.ws.store:close()
+      helpers.reset_all_modules()
+      vim.cmd("silent! cd " .. vim.fn.fnameescape(ctx.run_dir))
+      vim.cmd("silent! tcd " .. vim.fn.fnameescape(ctx.run_dir))
       local moved_repo = ctx.run_dir .. "/repo-moved"
       assert(os.rename(ctx.repo, moved_repo))
 
-      helpers.reset_all_modules()
       pide.setup({ agent = { command = ctx.cmd } })
 
       local ws2 = assert(workspace.open_default(moved_repo, { silent = true }))
