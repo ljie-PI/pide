@@ -130,8 +130,8 @@ pide 是一个以 Neovim 为中心的 Agentic IDE：用户从需求或 issue 出
 
 - 发送 prompt 并流式展示文本、thinking、工具调用和结果。
 - 运行中提供：
-  - **Steer**：当前 turn 的工具调用完成后插入指令（默认合并消费已排队的全部 Steer）；
-  - **Follow-up**：排入后续队列，等当前自动工作结束后逐条继续执行；
+  - **Steer**：当前 turn 的工具调用完成后插入指令，消费策略遵循 Pi 会话实际的 `steeringMode`（队列视图展示实际策略，不可用时显示未知）；
+  - **Follow-up**：排入后续队列，等当前自动工作结束后继续执行，消费策略遵循 Pi 会话实际的 `followUpMode`；
   - **Interrupt**：停止当前工作并立即发送新指令；
   - **Stop**：停止当前工作；
   - **Clear queue / Remove / Edit queued item**：清空队列、删除单条，或将单条排队消息连同附件与引用撤回草稿编辑，并支持在 Steer 与 Follow-up 间改道。

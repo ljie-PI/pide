@@ -856,6 +856,54 @@ test("transcript r withdraw warns and keeps queue when clear_queue fails", funct
   end)
 end)
 
+test("Queue Shelf displays actual steeringMode and followUpMode from Pi get_state", function()
+  helpers.with_workspace({
+    prefix = "knf-shelf-modes",
+    files = { ["app.lua"] = { "initial" } },
+    reply_rules = {
+      steering_mode = "all",
+      follow_up_mode = "one-at-a-time",
+    },
+  }, function()
+    local thread = require("pide.thread")
+    local ui = require("pide.ui")
+
+    local th = assert(ui.open_thread())
+    local shelf = assert(ui.toggle_queue_shelf())
+    local before = helpers.buf_text(shelf.buf)
+    assert(before:find("Modes: steer=unknown · follow-up=unknown", 1, true))
+
+    assert(thread.send(th.id, "HOLD:modes"))
+    helpers.wait_for(function()
+      return helpers
+        .buf_text(shelf.buf)
+        :find("Modes: steer=all · follow-up=one-at-a-time", 1, true) ~= nil
+    end, 2000, "Queue Shelf must display actual steeringMode and followUpMode from get_state")
+
+    assert(thread.abort(th.id))
+  end)
+end)
+
+test("Queue Shelf falls back to unknown when Pi get_state omits queue modes", function()
+  helpers.with_workspace({
+    prefix = "knf-shelf-modes-unknown",
+    files = { ["app.lua"] = { "initial" } },
+    reply_rules = {
+      omit_queue_modes = true,
+    },
+  }, function()
+    local thread = require("pide.thread")
+    local ui = require("pide.ui")
+
+    local th = assert(ui.open_thread())
+    assert(thread.send(th.id, "HOLD:modes-unk"))
+    local shelf = assert(ui.toggle_queue_shelf())
+    local text = helpers.buf_text(shelf.buf)
+    assert(text:find("Modes: steer=unknown · follow-up=unknown", 1, true))
+    assert(thread.abort(th.id))
+  end)
+end)
+
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)
   if not ok then

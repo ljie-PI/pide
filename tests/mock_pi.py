@@ -563,8 +563,22 @@ class MockPi:
             return "".join(parts)
         return ""
 
+    def _queue_modes(self):
+        spec = self._load_reply_rules_spec()
+        if isinstance(spec, dict) and spec.get("omit_queue_modes"):
+            return None, None
+        steering_mode = "one-at-a-time"
+        follow_up_mode = "one-at-a-time"
+        if isinstance(spec, dict):
+            if spec.get("steering_mode") in ("one-at-a-time", "all"):
+                steering_mode = spec["steering_mode"]
+            if spec.get("follow_up_mode") in ("one-at-a-time", "all"):
+                follow_up_mode = spec["follow_up_mode"]
+        return steering_mode, follow_up_mode
+
     def state_data(self):
         model_input = ["text"] if "text-only" in self.model_id else ["text", "image"]
+        steering_mode, follow_up_mode = self._queue_modes()
         data = {
             "model": {
                 "id": self.model_id,
@@ -574,12 +588,14 @@ class MockPi:
             "thinkingLevel": self.thinking,
             "isStreaming": self.is_streaming,
             "isCompacting": self.is_compacting,
-            "steeringMode": "one-at-a-time",
-            "followUpMode": "one-at-a-time",
             "sessionId": self.session_id,
             "messageCount": len(self.entries),
             "pendingMessageCount": len(self.queue_steering) + len(self.queue_follow_up),
         }
+        if steering_mode is not None:
+            data["steeringMode"] = steering_mode
+        if follow_up_mode is not None:
+            data["followUpMode"] = follow_up_mode
         if self.session_file is not None:
             data["sessionFile"] = self.session_file
         return data
@@ -716,18 +732,73 @@ class MockPi:
         self._emit_agent_end()
         self._emit_agent_settled_if_enabled(True)
 
+    def _pop_queue_batch(self, lane):
+        steering_mode, follow_up_mode = self._queue_modes()
+        mode = (steering_mode or "one-at-a-time") if lane == "steering" else (follow_up_mode or "one-at-a-time")
+        q = self.queue_steering if lane == "steering" else self.queue_follow_up
+        if not q:
+            return []
+        if mode == "all":
+            items = list(q)
+            q.clear()
+            return items
+        return [q.pop(0)]
+
+    def _run_batch_turn(self, items):
+        if len(items) == 1:
+            self._run_turn(items[0]["message"], items[0].get("images"))
+            return
+        replies = []
+        with self.lock:
+            self.is_streaming = True
+            entries = []
+            for item in items:
+                self._record_trace("turn", message=item["message"])
+                entry = self._append_entry("user", item["message"], images=item.get("images"))
+                entries.append((item, entry))
+        self.emit({"type": "agent_start"})
+        self.emit({"type": "turn_start"})
+        for item, entry in entries:
+            user_content = entry["message"]["content"] if item.get("images") else item["message"]
+            self.emit({"type": "message_start", "message": {"role": "user", "content": user_content}})
+            self.emit({"type": "message_end", "message": {"role": "user", "content": user_content}})
+            rule = self._resolve_scripted_rule(item["message"])
+            replies.append(rule.get("reply", f"echo:{item['message']}"))
+        reply_text = "batch:" + "|".join(replies)
+        self.emit({"type": "message_start", "message": {"role": "assistant", "content": []}})
+        self.emit(
+            {
+                "type": "message_update",
+                "assistantMessageEvent": {"type": "text_delta", "delta": reply_text},
+            }
+        )
+        with self.lock:
+            self._append_entry("assistant", reply_text)
+        self.emit(
+            {
+                "type": "message_end",
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": reply_text}],
+                    "usage": {"input": 10, "output": 5},
+                },
+            }
+        )
+        self.emit({"type": "turn_end"})
+        self._finish_or_drain_queue()
+
     def _finish_or_drain_queue(self):
-        next_item = None
+        next_batch = []
         with self.lock:
             if self.queue_steering:
-                next_item = self.queue_steering.pop(0)
+                next_batch = self._pop_queue_batch("steering")
             elif self.queue_follow_up:
-                next_item = self.queue_follow_up.pop(0)
+                next_batch = self._pop_queue_batch("follow_up")
             else:
                 self.is_streaming = False
-        if next_item is not None and not self.abort_event.is_set():
+        if next_batch and not self.abort_event.is_set():
             self._emit_queue_update_if_enabled()
-            self._run_turn(next_item["message"], next_item.get("images"))
+            self._run_batch_turn(next_batch)
         else:
             self._emit_agent_end()
             self._emit_agent_settled_if_enabled(self.abort_event.is_set())
@@ -1488,13 +1559,13 @@ class MockPi:
                         ):
                             self._finish_aborted()
                             return
-                        next_steer = None
+                        next_steers = []
                         with self.lock:
                             if self.queue_steering:
-                                next_steer = self.queue_steering.pop(0)
-                        if next_steer is not None and not self.abort_event.is_set():
+                                next_steers = self._pop_queue_batch("steering")
+                        if next_steers and not self.abort_event.is_set():
                             self._emit_queue_update_if_enabled()
-                            self._run_turn(next_steer["message"], next_steer.get("images"))
+                            self._run_batch_turn(next_steers)
                             return
                     self._finish_or_drain_queue()
                     return
@@ -1539,6 +1610,31 @@ class MockPi:
             fault=fault_action if fault else None,
         )
         if fault:
+            consume_lane = fault.get("consume_head_lane")
+            if consume_lane in ("steering", "follow_up"):
+                popped = None
+                with self.lock:
+                    q = self.queue_steering if consume_lane == "steering" else self.queue_follow_up
+                    if q:
+                        popped = q.pop(0)
+                if popped is not None:
+                    self._record_trace("turn", message=popped["message"])
+                    with self.lock:
+                        entry = self._append_entry(
+                            "user", popped["message"], images=popped.get("images")
+                        )
+                    self._emit_queue_update_if_enabled()
+                    user_content = (
+                        entry["message"]["content"]
+                        if popped.get("images")
+                        else popped["message"]
+                    )
+                    self.emit(
+                        {"type": "message_start", "message": {"role": "user", "content": user_content}}
+                    )
+                    self.emit(
+                        {"type": "message_end", "message": {"role": "user", "content": user_content}}
+                    )
             self._emit_events(fault.get("before_events"))
             delay_ms = fault.get("delay_ms")
             if delay_ms:
@@ -1556,14 +1652,14 @@ class MockPi:
                 self.dropped_req_ids.add(req_id)
 
         try:
-            self._dispatch_command(req_id, cmd, req)
+            self._dispatch_command(req_id, cmd, req, fault=fault)
         finally:
             if req_id is not None:
                 self.dropped_req_ids.discard(req_id)
             if fault:
                 self._emit_events(fault.get("after_events"))
 
-    def _dispatch_command(self, req_id, cmd, req):
+    def _dispatch_command(self, req_id, cmd, req, fault=None):
         if cmd == "get_state":
             self.respond(req_id, cmd, True, self.state_data())
         elif cmd == "get_entries":
@@ -1671,6 +1767,10 @@ class MockPi:
                     error=spec.get("fail_steer_error", "steer rejected"),
                 )
                 return
+            rule = self._resolve_scripted_rule(msg)
+            if rule.get("disposition") == "handled":
+                self.respond(req_id, cmd, True, {"disposition": "handled"})
+                return
             if not (spec and spec.get("ignore_steer")):
                 with self.lock:
                     self.queue_steering.append({"message": msg, "images": images})
@@ -1679,6 +1779,10 @@ class MockPi:
         elif cmd == "follow_up":
             msg, images = self._parse_message_request(req_id, cmd, req)
             if msg is None:
+                return
+            rule = self._resolve_scripted_rule(msg)
+            if rule.get("disposition") == "handled":
+                self.respond(req_id, cmd, True, {"disposition": "handled"})
                 return
             with self.lock:
                 self.queue_follow_up.append({"message": msg, "images": images})
@@ -1696,6 +1800,10 @@ class MockPi:
                 self.queue_steering.clear()
                 self.queue_follow_up.clear()
             self._emit_queue_update_if_enabled()
+            if isinstance(fault, dict) and isinstance(fault.get("rewrite_removed"), dict):
+                rw = fault["rewrite_removed"]
+                st = list(rw.get("steering", st))
+                fu = list(rw.get("followUp", fu))
             self.respond(req_id, cmd, True, {"steering": st, "followUp": fu})
         elif cmd == "compact":
             # Matches real Pi: compact aborts active run and does NOT drain queues.

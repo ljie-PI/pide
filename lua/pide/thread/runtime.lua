@@ -1,11 +1,10 @@
 --- Per-thread Pi RPC runtime, ephemeral runner, event state machine, and abort fencing.
 local agent = require("pide.transport_pi")
 local config = require("pide.config")
-local system_delivery = require("pide.thread.system_delivery")
 local thread_attachments = require("pide.thread.attachments")
 local thread_pi_subagents = require("pide.thread.pi_subagents")
-local thread_plan = require("pide.thread.plan")
 local thread_queue = require("pide.thread.queue")
+local thread_queue_ops = require("pide.thread.queue_ops")
 local thread_restore = require("pide.thread.restore")
 local thread_store = require("pide.thread.store")
 local thread_ui_requests = require("pide.thread.ui_requests")
@@ -52,9 +51,11 @@ function M.for_thread(th, hooks)
       last_usage = nil,
       last_stop_reason = nil,
       model_input = nil,
+      queue_modes = { steering = nil, follow_up = nil },
       active_turn = nil,
       in_flight_prompt = nil,
       in_flight_prompt_text = nil,
+      in_flight_prompt_meta = nil,
       in_flight_system_ids = nil,
       tracker = nil,
       run_gen = 0,
@@ -124,6 +125,13 @@ function Runtime:set_status(next_status)
   self.hooks.on_persist(th.ws_id)
 end
 
+local function normalize_queue_mode(val)
+  if val == "one-at-a-time" or val == "all" then
+    return val
+  end
+  return nil
+end
+
 ---@param state table|nil
 function Runtime:sync_state_fields(state)
   if type(state) ~= "table" then
@@ -139,6 +147,23 @@ function Runtime:sync_state_fields(state)
   end
   if type(state.thinkingLevel) == "string" then
     th.thinking = state.thinkingLevel
+  end
+  local next_steering = normalize_queue_mode(state.steeringMode)
+  local next_follow_up = normalize_queue_mode(state.followUpMode)
+  local prev = self.queue_modes or {}
+  if prev.steering ~= next_steering or prev.follow_up ~= next_follow_up then
+    self.queue_modes = {
+      steering = next_steering,
+      follow_up = next_follow_up,
+    }
+    if self.hooks and type(self.hooks.on_event) == "function" then
+      self.hooks.on_event({
+        type = "queue_modes_changed",
+        thread_id = th.id,
+        steering = next_steering or "unknown",
+        follow_up = next_follow_up or "unknown",
+      })
+    end
   end
 end
 
@@ -239,6 +264,18 @@ function Runtime:finish_turn()
   end
 end
 
+local function append_active_turn_comments(rt, comment_ids, comment_dispatches)
+  if not rt.active_turn then
+    rt.active_turn = { comment_ids = {}, comment_dispatches = {} }
+  end
+  for _, cid in ipairs(comment_ids or {}) do
+    table.insert(rt.active_turn.comment_ids, cid)
+  end
+  for _, d in ipairs(comment_dispatches or {}) do
+    table.insert(rt.active_turn.comment_dispatches, d)
+  end
+end
+
 function Runtime:handle_message_event(ev)
   local th = self.thread
   if ev.type == "message_update" and type(ev.assistantMessageEvent) == "table" then
@@ -254,33 +291,22 @@ function Runtime:handle_message_event(ev)
     local role = ev.message.role
     local text = transcript.extract_text(ev.message.content)
     if role == "user" then
-      -- Match the unqueued initial prompt first so an identical queued item is not dropped early.
-      if self.in_flight_prompt_text ~= nil and self.in_flight_prompt_text == text then
-        local folded_ids = self.in_flight_system_ids
-        self.in_flight_prompt_text = nil
-        self.in_flight_system_ids = nil
-        if system_delivery.confirm_delivered(th, folded_ids) > 0 then
-          self.hooks.on_persist(th.ws_id)
+      local obs = thread_queue_ops.observe_user_message(th, self, text, self.hooks)
+      if obs.kind == "prompt" then
+        if obs.confirmed_system > 0 then
           self.hooks.on_event({ type = "queue_changed", thread_id = th.id })
         end
-      else
-        local consumed = thread_queue.pop_matching(th, text)
-        if consumed then
-          if consumed.wire_text == text then
-            system_delivery.confirm_delivered(th, consumed.folded_system_ids)
-          end
-          self.active_turn = {
-            comment_ids = consumed.comment_ids,
-            comment_dispatches = consumed.comment_dispatches,
-          }
-          self.hooks.on_persist(th.ws_id)
-          self.hooks.on_event({
-            type = "queue_changed",
-            thread_id = th.id,
-            consumed_comment_ids = consumed.comment_ids,
-            consumed_comment_dispatches = consumed.comment_dispatches,
-          })
-        end
+      elseif obs.kind == "queued" and obs.item then
+        local consumed = obs.item
+        append_active_turn_comments(self, consumed.comment_ids, consumed.comment_dispatches)
+        self.hooks.on_event({
+          type = "queue_changed",
+          thread_id = th.id,
+          consumed_item_id = consumed.id,
+          consumed_delivery_id = consumed.delivery_id,
+          consumed_comment_ids = consumed.comment_ids,
+          consumed_comment_dispatches = consumed.comment_dispatches,
+        })
       end
     elseif role == "assistant" then
       if text ~= "" then
@@ -306,6 +332,7 @@ function Runtime:settle_run(outcome, client)
   self.pi_streaming = false
   self.in_flight_prompt = nil
   self.in_flight_prompt_text = nil
+  self.in_flight_prompt_meta = nil
   self.in_flight_system_ids = nil
   self.active_turn = nil
 
@@ -439,6 +466,7 @@ function Runtime:handle_event(ev, client)
     self.pi_streaming = false
     self.in_flight_prompt = nil
     self.in_flight_prompt_text = nil
+    self.in_flight_prompt_meta = nil
     self.in_flight_system_ids = nil
     self.hooks.on_event({ type = "aborted", thread_id = th.id })
   elseif ev_type == "auto_retry_start" or ev_type == "auto_retry_end" then
@@ -446,6 +474,7 @@ function Runtime:handle_event(ev, client)
   elseif ev_type == "compaction_start" or ev_type == "compaction_end" then
     self.hooks.on_event(vim.tbl_extend("force", {}, ev, { thread_id = th.id }))
   elseif ev_type == "queue_update" then
+    thread_queue_ops.observe_queue_update(th, self, ev)
     self.hooks.on_event(vim.tbl_extend("force", {}, ev, { thread_id = th.id }))
   end
 
@@ -478,7 +507,9 @@ function Runtime:detach_client()
   end
   self.client = nil
   self.client_expects_settled = false
+  self.queue_modes = { steering = nil, follow_up = nil }
   self.in_flight_prompt = nil
+  self.in_flight_prompt_meta = nil
   self.reconciling = false
   self.reconcile_waiters = {}
 end
@@ -491,6 +522,7 @@ function Runtime:attach_client(client)
   self:detach_client()
   local th = self.thread
   self.client = client
+  thread_queue_ops.attach_client(th, client, self.hooks)
   self.client_unsub = client:subscribe({
     on_event = function(ev)
       if self.client ~= client then
@@ -511,10 +543,12 @@ function Runtime:attach_client(client)
       if self.tracker then
         self.tracker:mark_settled()
       end
+      thread_queue_ops.terminate_client(th, client, "client_exited", self.hooks)
       thread_ui_requests.clear_thread(th, self, "exit")
       self:detach_client()
       self.pi_streaming = false
       self.in_flight_prompt_text = nil
+      self.in_flight_prompt_meta = nil
       self.in_flight_system_ids = nil
       self.active_turn = nil
       self.ignoring_aborted_turn = false
@@ -602,15 +636,12 @@ function Runtime:start_prompt(payload, opts)
   end
 
   local th = self.thread
-  local base_text = thread_plan.attach_snapshot(th.plan, payload.text)
-  local injecting_handoff = type(th.handoff_context) == "string"
-    and vim.trim(th.handoff_context) ~= ""
-    and th.handoff_injected ~= true
-  if injecting_handoff then
-    base_text = th.handoff_context .. "\n\n---\n\n" .. base_text
-  end
-  local prompt_text, folded_system_ids =
-    system_delivery.fold_message(th, payload.text, base_text, nil)
+  local built = thread_queue.build_outbound_payload(th, payload.text, {
+    include_handoff = true,
+  })
+  local injecting_handoff = built.handoff_text ~= nil
+  local prompt_text = built.wire_text
+  local folded_system_ids = built.folded_system_ids
 
   self.run_gen = self.run_gen + 1
   local gen = self.run_gen
@@ -620,8 +651,8 @@ function Runtime:start_prompt(payload, opts)
   self.in_flight_prompt_text = prompt_text
   self.in_flight_system_ids = folded_system_ids
   self.active_turn = {
-    comment_ids = payload.comment_ids,
-    comment_dispatches = payload.comment_dispatches,
+    comment_ids = vim.deepcopy(payload.comment_ids or {}),
+    comment_dispatches = vim.deepcopy(payload.comment_dispatches or {}),
   }
   self.tracker = agent.new_settlement_tracker({
     expects_agent_settled = self.client_expects_settled,
@@ -637,10 +668,37 @@ function Runtime:start_prompt(payload, opts)
     error = nil,
     returned = false,
     injecting_handoff = injecting_handoff,
-    comment_dispatches = payload.comment_dispatches,
+    comment_ids = vim.deepcopy(payload.comment_ids or {}),
+    comment_dispatches = vim.deepcopy(payload.comment_dispatches or {}),
+    refs = vim.deepcopy(payload.refs or {}),
+    dedupe_key = payload.dedupe_key,
+    metadata = type(payload.metadata) == "table" and vim.deepcopy(payload.metadata) or nil,
+  }
+  self.in_flight_prompt_meta = {
+    delivery_id = delivery.id,
+    dedupe_key = delivery.dedupe_key,
+    refs = delivery.refs,
+    comment_ids = delivery.comment_ids,
+    comment_dispatches = delivery.comment_dispatches,
+    metadata = delivery.metadata,
   }
   self.in_flight_prompt = delivery
   self:set_status("running")
+
+  local function emit_prompt_outcome(outcome, extra)
+    extra = extra or {}
+    return thread_queue_ops.emit_delivery_outcome(th, nil, "prompt", outcome, {
+      client_id = client.id,
+      delivery_id = delivery.id,
+      disposition = extra.disposition,
+      reason = extra.reason,
+      dedupe_key = delivery.dedupe_key,
+      refs = delivery.refs,
+      comment_ids = delivery.comment_ids,
+      comment_dispatches = delivery.comment_dispatches,
+      metadata = delivery.metadata,
+    }, self.hooks)
+  end
 
   local req_id, write_err = client:prompt(prompt_text, images, function(ok, data, rpc_err)
     if self.client ~= client or self.run_gen ~= gen or self.in_flight_prompt ~= delivery then
@@ -652,19 +710,28 @@ function Runtime:start_prompt(payload, opts)
       self.pi_streaming = false
       self.in_flight_prompt = nil
       self.in_flight_prompt_text = nil
+      self.in_flight_prompt_meta = nil
       self.in_flight_system_ids = nil
       self.active_turn = nil
       if self.tracker then
         self.tracker:mark_settled()
       end
       thread_ui_requests.clear_thread(th, self, "prompt_rejected")
+      local cb_errs = {}
       if
         delivery.returned
         and type(delivery.comment_dispatches) == "table"
         and #delivery.comment_dispatches > 0
         and type(self.hooks.on_comment_rollback) == "function"
       then
-        self.hooks.on_comment_rollback(th, delivery.comment_dispatches)
+        local ok_rb, rb_err = pcall(self.hooks.on_comment_rollback, th, delivery.comment_dispatches)
+        if not ok_rb then
+          table.insert(cb_errs, tostring(rb_err))
+        elseif type(rb_err) == "table" and #rb_err > 0 then
+          for _, e in ipairs(rb_err) do
+            table.insert(cb_errs, tostring(e))
+          end
+        end
       end
       self.hooks.on_event({
         type = "prompt_rejected",
@@ -672,6 +739,18 @@ function Runtime:start_prompt(payload, opts)
         delivery_id = delivery.id,
         error = delivery.error,
       })
+      for _, e in ipairs(emit_prompt_outcome("rejected", { reason = delivery.error })) do
+        table.insert(cb_errs, e)
+      end
+      if #cb_errs > 0 then
+        thread_queue_ops.persist_and_track(
+          th,
+          "prompt_rejected",
+          { delivery.id },
+          cb_errs,
+          self.hooks
+        )
+      end
       self:set_status("failed")
       self.hooks.on_event({
         type = "error",
@@ -689,6 +768,7 @@ function Runtime:start_prompt(payload, opts)
       self.pi_streaming = false
       self.in_flight_prompt = nil
       self.in_flight_prompt_text = nil
+      self.in_flight_prompt_meta = nil
       self.in_flight_system_ids = nil
       self.active_turn = nil
       if self.tracker then
@@ -701,6 +781,16 @@ function Runtime:start_prompt(payload, opts)
         delivery_id = delivery.id,
         disposition = "handled",
       })
+      local out_errs = emit_prompt_outcome("handled", { disposition = "handled" })
+      if #out_errs > 0 then
+        thread_queue_ops.persist_and_track(
+          th,
+          "prompt_handled",
+          { delivery.id },
+          out_errs,
+          self.hooks
+        )
+      end
       if th.status == "running" or th.status == "needs_input" then
         self:set_status("idle")
       end
@@ -715,22 +805,38 @@ function Runtime:start_prompt(payload, opts)
         self.tracker:mark_expects_agent_settled()
       end
     end
-    if delivery.injecting_handoff then
-      th.handoff_injected = true
-      self.hooks.on_persist(th.ws_id)
-    end
     self.hooks.on_event({
       type = "prompt_accepted",
       thread_id = th.id,
       delivery_id = delivery.id,
       disposition = delivery.disposition,
     })
+    local out_errs = emit_prompt_outcome("accepted", { disposition = delivery.disposition })
+    if delivery.injecting_handoff then
+      th.handoff_injected = true
+      thread_queue_ops.persist_and_track(
+        th,
+        "prompt_accepted",
+        { delivery.id },
+        out_errs,
+        self.hooks
+      )
+    elseif #out_errs > 0 then
+      thread_queue_ops.persist_and_track(
+        th,
+        "prompt_accepted",
+        { delivery.id },
+        out_errs,
+        self.hooks
+      )
+    end
   end)
 
   if not req_id then
     self.pi_streaming = false
     self.in_flight_prompt = nil
     self.in_flight_prompt_text = nil
+    self.in_flight_prompt_meta = nil
     self.in_flight_system_ids = nil
     self.active_turn = nil
     if self.tracker then
@@ -804,7 +910,7 @@ function Runtime:abort(clear_pi_queue, opts)
   local was_active = th.status == "running" or th.status == "needs_input"
   local expects_settled = self.tracker ~= nil and self.tracker.expects_agent_settled == true
   local clear_res = clear_pi_queue
-      and thread_queue.clear_remote_queue(client, {
+      and thread_queue_ops.clear_remote_queue(client, {
         require_client = (was_active or self.pi_streaming) and client ~= nil,
       })
     or { ok = true, status = "cleared" }
@@ -816,6 +922,7 @@ function Runtime:abort(clear_pi_queue, opts)
   self.pi_streaming = false
   self.in_flight_prompt = nil
   self.in_flight_prompt_text = nil
+  self.in_flight_prompt_meta = nil
   self.in_flight_system_ids = nil
   self.active_turn = nil
   if self.tracker then

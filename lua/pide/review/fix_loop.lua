@@ -487,6 +487,11 @@ function M.route_rework(ws_id, review_run_id, opts)
         review_run_id = rev_run.review_run_id,
         finding_ids = finding_ids,
       },
+      metadata = {
+        kind = "review_rework",
+        review_run_id = rev_run.review_run_id,
+        finding_ids = finding_ids,
+      },
     }, { steer = false, ack_timeout_ms = opts.ack_timeout_ms })
     if not send_res then
       return nil, send_err or "failed to send rework follow-up"

@@ -1,8 +1,7 @@
---- Thread user/system queue operations, dedupe, and rollback preserving `queue.system`.
+--- Pure local thread user/system queue transforms, payload construction, dedupe, and rollback.
 local system_delivery = require("pide.thread.system_delivery")
 local thread_attachments = require("pide.thread.attachments")
 local thread_plan = require("pide.thread.plan")
-local transport_pi = require("pide.transport_pi")
 local util = require("pide.util")
 local workspace = require("pide.workspace")
 
@@ -17,15 +16,26 @@ function M.is_historical(item)
   return type(item) == "table" and item.historical == true
 end
 
----@param th table
+---@param item any
+---@param client_id? string
 ---@return boolean
-function M.has_active_user_items(th)
+function M.is_active_for_client(item, client_id)
+  if type(item) ~= "table" or M.is_historical(item) then
+    return false
+  end
+  return client_id == nil or item.client_id == nil or item.client_id == client_id
+end
+
+---@param th table
+---@param client_id? string
+---@return boolean
+function M.has_active_user_items(th, client_id)
   if type(th) ~= "table" or type(th.queue) ~= "table" then
     return false
   end
   for _, lane in ipairs({ "steering", "follow_up" }) do
     for _, item in ipairs(th.queue[lane] or {}) do
-      if not M.is_historical(item) then
+      if M.is_active_for_client(item, client_id) then
         return true
       end
     end
@@ -92,6 +102,7 @@ function M.normalize_input(input)
       dedupe_key = nil,
       origin = nil,
       rework = nil,
+      metadata = nil,
     }
   end
   return {
@@ -103,6 +114,7 @@ function M.normalize_input(input)
     dedupe_key = input.dedupe_key,
     origin = input.origin ~= nil and vim.deepcopy(input.origin) or nil,
     rework = type(input.rework) == "table" and vim.deepcopy(input.rework) or nil,
+    metadata = type(input.metadata) == "table" and vim.deepcopy(input.metadata) or nil,
   }
 end
 
@@ -273,11 +285,15 @@ function M.lane_has_folded_system(th, lane)
 end
 
 ---@param th table
+---@param client_id? string
 ---@return boolean
-function M.has_non_slash_user_items(th)
+function M.has_non_slash_user_items(th, client_id)
   for _, lane in ipairs({ "steering", "follow_up" }) do
     for _, item in ipairs(th.queue[lane] or {}) do
-      if not M.is_historical(item) and not system_delivery.is_slash_command(item.text) then
+      if
+        M.is_active_for_client(item, client_id)
+        and not system_delivery.is_slash_command(item.text)
+      then
         return true
       end
     end
@@ -285,13 +301,59 @@ function M.has_non_slash_user_items(th)
   return false
 end
 
+---@class PideOutboundPayload
+---@field user_text string
+---@field handoff_text string|nil
+---@field folded_system_ids string[]|nil
+---@field wire_text string
+
+--- Build an outbound wire message separating user input, Plan snapshot, handoff, and system fold.
+---@param th table
+---@param user_text string
+---@param opts? table
+---@return PideOutboundPayload
+function M.build_outbound_payload(th, user_text, opts)
+  opts = opts or {}
+  local raw_user = type(user_text) == "string" and user_text or ""
+  local body = raw_user
+  if not opts.skip_plan_snapshot and th and th.plan ~= nil then
+    body = thread_plan.attach_snapshot(th.plan, raw_user)
+  end
+
+  local handoff_text = nil
+  if
+    opts.include_handoff
+    and th
+    and type(th.handoff_context) == "string"
+    and vim.trim(th.handoff_context) ~= ""
+    and th.handoff_injected ~= true
+  then
+    handoff_text = th.handoff_context
+    body = handoff_text .. "\n\n---\n\n" .. body
+  end
+
+  local wire_text, folded_ids = body, nil
+  if not opts.skip_system_fold then
+    wire_text, folded_ids =
+      system_delivery.fold_message(th, raw_user, body, opts.excluded_system_ids)
+  end
+
+  return {
+    user_text = raw_user,
+    handoff_text = handoff_text,
+    folded_system_ids = folded_ids,
+    wire_text = wire_text,
+  }
+end
+
 ---@param th table
 function M.strip_system_folds(th)
   for _, lane in ipairs({ "steering", "follow_up" }) do
     for _, item in ipairs(th.queue[lane] or {}) do
       if not M.is_historical(item) then
+        local built = M.build_outbound_payload(th, item.text, { skip_system_fold = true })
         item.folded_system_ids = nil
-        item.wire_text = thread_plan.attach_snapshot(th.plan, item.text)
+        item.wire_text = built.wire_text
       end
     end
   end
@@ -305,28 +367,82 @@ end
 function M.enqueue(th, lane, payload, opts)
   opts = opts or {}
   local id = next_user_queue_id(th)
-  local base_wire = thread_plan.attach_snapshot(th.plan, payload.text)
-  local wire_text, folded_ids = base_wire, nil
-  if not opts.skip_system_fold then
-    wire_text, folded_ids =
-      system_delivery.fold_message(th, payload.text, base_wire, opts.excluded_system_ids)
-  end
+  local built = M.build_outbound_payload(th, payload.text, {
+    skip_system_fold = opts.skip_system_fold == true,
+    excluded_system_ids = opts.excluded_system_ids,
+  })
   local item = {
     id = id,
+    delivery_id = opts.delivery_id,
+    client_id = opts.client_id,
+    order = opts.order,
+    phase = opts.phase or "queued",
     lane = lane,
     text = payload.text,
-    wire_text = wire_text,
-    folded_system_ids = folded_ids,
-    refs = payload.refs,
+    wire_text = built.wire_text,
+    folded_system_ids = built.folded_system_ids,
+    refs = vim.deepcopy(payload.refs or {}),
     attachments = thread_attachments.clone_metadata_list(payload.attachments),
-    comment_ids = payload.comment_ids,
-    comment_dispatches = payload.comment_dispatches,
+    comment_ids = vim.deepcopy(payload.comment_ids or {}),
+    comment_dispatches = vim.deepcopy(payload.comment_dispatches or {}),
     dedupe_key = payload.dedupe_key,
     origin = payload.origin ~= nil and vim.deepcopy(payload.origin) or nil,
     rework = type(payload.rework) == "table" and vim.deepcopy(payload.rework) or nil,
+    metadata = type(payload.metadata) == "table" and vim.deepcopy(payload.metadata) or nil,
   }
   table.insert(th.queue[lane], item)
   return item
+end
+
+---@param item table
+---@return string
+function M.item_identity_key(item)
+  if type(item) ~= "table" then
+    return ""
+  end
+  local att_keys = {}
+  for _, att in ipairs(item.attachments or {}) do
+    if type(att) == "table" then
+      table.insert(
+        att_keys,
+        table.concat({
+          tostring(att.path or ""),
+          tostring(att.name or ""),
+          tostring(att.mime_type or ""),
+        }, "|")
+      )
+    end
+  end
+  local disp_keys = {}
+  for _, d in ipairs(item.comment_dispatches or {}) do
+    if type(d) == "table" then
+      table.insert(
+        disp_keys,
+        table.concat({
+          tostring(d.id or ""),
+          tostring(d.mode or ""),
+          tostring(d.is_follow_up or ""),
+          tostring(d.text or ""),
+        }, "|")
+      )
+    end
+  end
+  return vim.json.encode({
+    attachments = att_keys,
+    refs = item.refs or {},
+    comment_ids = item.comment_ids or {},
+    comment_dispatches = disp_keys,
+    dedupe_key = item.dedupe_key or "",
+    folded_system_ids = item.folded_system_ids or {},
+    metadata = item.metadata or vim.empty_dict(),
+  })
+end
+
+---@param a table
+---@param b table
+---@return boolean
+function M.has_distinct_identity(a, b)
+  return M.item_identity_key(a) ~= M.item_identity_key(b)
 end
 
 ---@param th table
@@ -389,7 +505,7 @@ end
 ---@param th table
 ---@param lane "steering"|"follow_up"
 ---@param index_or_id integer|string
----@param opts? { active_only?: boolean }
+---@param opts? { active_only?: boolean, client_id?: string }
 ---@return table|nil item, integer|nil idx, string|nil err
 function M.find_item(th, lane, index_or_id, opts)
   if lane ~= "steering" and lane ~= "follow_up" then
@@ -435,13 +551,21 @@ function M.find_item(th, lane, index_or_id, opts)
   if opts and opts.active_only and M.is_historical(item) then
     return nil, nil, "cannot withdraw historical queue item: " .. tostring(item.id)
   end
+  if
+    opts
+    and opts.client_id ~= nil
+    and item.client_id ~= nil
+    and item.client_id ~= opts.client_id
+  then
+    return nil, nil, "cannot withdraw queue item from prior client: " .. tostring(item.id)
+  end
   return item, idx, nil
 end
 
 ---@param th table
 ---@param lane "steering"|"follow_up"
 ---@param index_or_id integer|string
----@param opts? { active_only?: boolean }
+---@param opts? { active_only?: boolean, client_id?: string }
 ---@return table|nil, string|nil
 function M.remove_item(th, lane, index_or_id, opts)
   local _, idx, err = M.find_item(th, lane, index_or_id, opts)
@@ -453,12 +577,14 @@ end
 
 ---@param th table
 ---@param text string
+---@param opts? { client_id?: string }
 ---@return table|nil
-function M.pop_matching(th, text)
+function M.pop_matching(th, text, opts)
+  local client_id = opts and opts.client_id or nil
   for _, lane in ipairs({ "steering", "follow_up" }) do
     local list = th.queue[lane]
     for i, item in ipairs(list) do
-      if not M.is_historical(item) then
+      if M.is_active_for_client(item, client_id) then
         if item.wire_text == text or item.text == text then
           return table.remove(list, i)
         end
@@ -470,22 +596,63 @@ function M.pop_matching(th, text)
 end
 
 ---@param th table
+---@param opts? { item_ids?: table<string, boolean>, client_id?: string }
 ---@return table[]
-function M.drain_user_queues(th)
+function M.drain_user_queues(th, opts)
+  opts = opts or {}
+  local item_ids = opts.item_ids
+  local client_id = opts.client_id
   local drained = {}
   for _, lane in ipairs({ "steering", "follow_up" }) do
     local kept = {}
     for _, item in ipairs(th.queue[lane]) do
-      if M.is_historical(item) then
-        table.insert(kept, item)
-      else
+      local should_drain = M.is_active_for_client(item, client_id)
+        and (item_ids == nil or item_ids[item.id] == true)
+      if should_drain then
         table.insert(drained, item)
+      else
+        table.insert(kept, item)
       end
     end
     th.queue[lane] = kept
   end
   -- `th.queue.system` is intentionally untouched.
   return drained
+end
+
+--- Mark active user items from a terminated or prior client as historical.
+---@param th table
+---@param opts? { client_id?: string, exclude_client_id?: string, phase?: string, reason?: string }
+---@return table[] marked
+function M.mark_items_historical(th, opts)
+  opts = opts or {}
+  if type(th) ~= "table" or type(th.queue) ~= "table" then
+    return {}
+  end
+  local marked = {}
+  for _, lane in ipairs({ "steering", "follow_up" }) do
+    for _, item in ipairs(th.queue[lane] or {}) do
+      if not M.is_historical(item) then
+        local match = true
+        if opts.client_id ~= nil then
+          match = item.client_id == opts.client_id or item.client_id == nil
+        elseif opts.exclude_client_id ~= nil then
+          match = item.client_id ~= opts.exclude_client_id
+        end
+        if match then
+          item.historical = true
+          if opts.phase and item.phase ~= "unknown" then
+            item.phase = opts.phase
+          end
+          if opts.reason and not item.unknown_reason then
+            item.terminated_reason = opts.reason
+          end
+          table.insert(marked, item)
+        end
+      end
+    end
+  end
+  return marked
 end
 
 local function merge_refs_dedup(existing, additions)
@@ -504,33 +671,11 @@ end
 
 ---@param th table
 ---@param items table[]
----@param emit_rollback? fun(th: table, dispatches: table[])
----@return table
-function M.rollback_items(th, items, emit_rollback)
-  if not items or #items == 0 then
-    return { count = 0, attachments = {}, comment_ids = {}, comment_dispatches = {} }
-  end
-
-  local draft_parts = {}
-  if th.composer_draft and th.composer_draft ~= "" then
-    table.insert(draft_parts, th.composer_draft)
-  end
-
-  local all_refs = {}
-  local all_attachments = {}
+---@return string[] comment_ids, table[] comment_dispatches
+function M.collect_dispatches(th, items)
   local all_comment_ids = {}
   local all_dispatches = {}
-
-  for _, item in ipairs(items) do
-    if item.text and item.text ~= "" then
-      table.insert(draft_parts, item.text)
-    end
-    for _, ref in ipairs(item.refs or {}) do
-      table.insert(all_refs, ref)
-    end
-    for _, att in ipairs(item.attachments or {}) do
-      table.insert(all_attachments, att)
-    end
+  for _, item in ipairs(items or {}) do
     local dispatches = item.comment_dispatches
     if type(dispatches) ~= "table" or #dispatches == 0 then
       dispatches = {}
@@ -550,160 +695,100 @@ function M.rollback_items(th, items, emit_rollback)
       table.insert(all_dispatches, d)
     end
   end
+  return all_comment_ids, all_dispatches
+end
 
+---@param th table
+---@param items table[]
+---@return table
+function M.refill_composer_draft(th, items)
+  if not items or #items == 0 then
+    return { count = 0, refs = {}, attachments = {} }
+  end
+  local draft_parts = {}
+  if th.composer_draft and th.composer_draft ~= "" then
+    table.insert(draft_parts, th.composer_draft)
+  end
+  local all_refs = {}
+  local all_attachments = {}
+  for _, item in ipairs(items) do
+    if item.text and item.text ~= "" then
+      table.insert(draft_parts, item.text)
+    end
+    for _, ref in ipairs(item.refs or {}) do
+      table.insert(all_refs, ref)
+    end
+    for _, att in ipairs(item.attachments or {}) do
+      table.insert(all_attachments, att)
+    end
+  end
   th.composer_draft = table.concat(draft_parts, "\n")
   th.composer_refs = merge_refs_dedup(th.composer_refs, all_refs)
   th.draft_attachments = thread_attachments.merge_dedup(th.draft_attachments, all_attachments)
+  return {
+    count = #items,
+    refs = all_refs,
+    attachments = thread_attachments.clone_metadata_list(all_attachments),
+  }
+end
 
-  if #all_dispatches > 0 and emit_rollback then
-    emit_rollback(th, all_dispatches)
+---@param th table
+---@param items table[]
+---@param emit_or_opts? function|table
+---@return table
+function M.rollback_items(th, items, emit_or_opts)
+  if not items or #items == 0 then
+    return { count = 0, attachments = {}, comment_ids = {}, comment_dispatches = {} }
+  end
+
+  local refill_draft = true
+  local rollback_business = true
+  local emit_rollback = nil
+  if type(emit_or_opts) == "function" then
+    emit_rollback = emit_or_opts
+  elseif type(emit_or_opts) == "table" then
+    if emit_or_opts.refill_draft ~= nil then
+      refill_draft = emit_or_opts.refill_draft == true
+    end
+    if emit_or_opts.rollback_business ~= nil then
+      rollback_business = emit_or_opts.rollback_business == true
+    end
+    emit_rollback = emit_or_opts.emit_rollback
+  end
+
+  local attachments = {}
+  if refill_draft then
+    local refilled = M.refill_composer_draft(th, items)
+    attachments = refilled.attachments
+  else
+    for _, item in ipairs(items) do
+      for _, att in ipairs(item.attachments or {}) do
+        table.insert(attachments, att)
+      end
+    end
+    attachments = thread_attachments.clone_metadata_list(attachments)
+  end
+
+  local all_comment_ids, all_dispatches = M.collect_dispatches(th, items)
+  local listener_error = nil
+  if rollback_business and #all_dispatches > 0 and type(emit_rollback) == "function" then
+    local ok_emit, emit_res = pcall(emit_rollback, th, all_dispatches)
+    if not ok_emit then
+      listener_error = tostring(emit_res)
+    elseif type(emit_res) == "table" and #emit_res > 0 then
+      listener_error = table.concat(emit_res, "; ")
+    end
   end
 
   return {
     count = #items,
-    attachments = thread_attachments.clone_metadata_list(all_attachments),
+    refilled_draft = refill_draft,
+    rolled_back_business = rollback_business and #all_dispatches > 0,
+    attachments = attachments,
     comment_ids = all_comment_ids,
     comment_dispatches = all_dispatches,
+    listener_error = listener_error,
   }
-end
-
-local function encode_item_images(item)
-  if type(item.attachments) ~= "table" or #item.attachments == 0 then
-    return nil, nil
-  end
-  local images, err = thread_attachments.build_images_payload(item.attachments)
-  if not images then
-    return nil, err or "failed to encode image attachments"
-  end
-  return #images > 0 and images or nil, nil
-end
-
----@class PideClearQueueResult
----@field ok boolean
----@field status "cleared"|"rejected"|"unknown"
----@field error? string
----@field message? string
-
-local function classify_clear_queue_error(client, err)
-  local msg = tostring(err or "unknown error")
-  if transport_pi.is_transport_error(msg) or not client or not client:is_alive() then
-    return "unknown", msg
-  end
-  return "rejected", msg
-end
-
----@param client table|nil
----@param opts? { timeout_ms?: integer, require_client?: boolean }
----@return PideClearQueueResult
-function M.clear_remote_queue(client, opts)
-  opts = opts or {}
-  if not client or not client:is_alive() then
-    if opts.require_client then
-      local raw_err = "agent process is not running"
-      return {
-        ok = false,
-        status = "unknown",
-        error = raw_err,
-        message = "remote clear_queue outcome unknown: " .. raw_err,
-      }
-    end
-    return { ok = true, status = "cleared" }
-  end
-  local ok, err = client:call_sync("clear_queue", opts.timeout_ms or 1000)
-  if ok then
-    return { ok = true, status = "cleared" }
-  end
-  local status, raw_err = classify_clear_queue_error(client, err)
-  local message = status == "rejected" and ("remote clear_queue rejected: " .. raw_err)
-    or ("remote clear_queue outcome unknown: " .. raw_err)
-  return {
-    ok = false,
-    status = status,
-    error = raw_err,
-    message = message,
-  }
-end
-
----@param th table
----@param rt table|nil
----@param emit_rollback? fun(th: table, dispatches: table[])
----@return table[]
-function M.replay_client(th, rt, emit_rollback)
-  local client = rt and rt.client or nil
-  -- Re-check streaming state after clear_queue yields; idle steer/follow_up never run.
-  if
-    not rt
-    or (th.status ~= "running" and th.status ~= "needs_input")
-    or not rt.pi_streaming
-    or not client
-    or not client:is_alive()
-  then
-    return {}
-  end
-  M.strip_system_folds(th)
-  local excluded = {}
-  for _, id in ipairs(rt.in_flight_system_ids or {}) do
-    if type(id) == "string" and id ~= "" then
-      excluded[id] = true
-    end
-  end
-
-  local failed = {}
-  local function replay_lane(lane, send_fn)
-    local kept = {}
-    for _, item in ipairs(th.queue[lane]) do
-      if M.is_historical(item) then
-        table.insert(kept, item)
-      else
-        local images, err = encode_item_images(item)
-        if err then
-          table.insert(failed, item)
-          util.notify(
-            "Queued prompt rolled back (attachment unavailable): " .. tostring(err),
-            vim.log.levels.WARN
-          )
-        else
-          local base_wire = thread_plan.attach_snapshot(th.plan, item.text)
-          local wire_text, folded_ids =
-            system_delivery.fold_message(th, item.text, base_wire, excluded)
-          item.wire_text = wire_text
-          item.folded_system_ids = folded_ids
-          if folded_ids then
-            for _, id in ipairs(folded_ids) do
-              excluded[id] = true
-            end
-          end
-          table.insert(kept, item)
-          send_fn(client, item.wire_text, images)
-        end
-      end
-    end
-    th.queue[lane] = kept
-  end
-
-  replay_lane("steering", client.steer)
-  replay_lane("follow_up", client.follow_up)
-
-  if #failed > 0 then
-    M.rollback_items(th, failed, emit_rollback)
-  end
-  return failed
-end
-
----@param th table
----@param rt table|nil
----@param emit_rollback? fun(th: table, dispatches: table[])
----@return table[]|nil failed_items, PideClearQueueResult|nil clear_err
-function M.resync_client(th, rt, emit_rollback)
-  local client = rt and rt.client or nil
-  if not client or not client:is_alive() then
-    return {}, nil
-  end
-  local clear_res = M.clear_remote_queue(client)
-  if not clear_res.ok then
-    return nil, clear_res
-  end
-  return M.replay_client(th, rt, emit_rollback), nil
 end
 
 function M.reset()
