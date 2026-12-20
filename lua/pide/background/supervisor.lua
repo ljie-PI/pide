@@ -394,12 +394,14 @@ function M.start(opts)
     return nil, "opts must be a table"
   end
 
-  local ws = opts.ws_id and workspace.get(opts.ws_id) or workspace.current()
+  local ws, ws_err = workspace.resolve(opts.ws_id, { writable = true })
   if not ws then
-    return nil, "unknown workspace: " .. tostring(opts.ws_id)
+    return nil, ws_err
   end
-  if workspace.is_read_only(ws) then
-    return nil, "read_only"
+
+  local ok_idx, idx_err = store.check_writable(ws)
+  if not ok_idx then
+    return nil, idx_err
   end
 
   local reason = type(opts.reason) == "string" and vim.trim(opts.reason) or ""

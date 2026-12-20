@@ -22,17 +22,14 @@ function M.on_status_change(fn)
 end
 
 local function resolve_workspace(ws_id)
-  if ws_id then
-    return workspace.get(ws_id)
+  if ws_id ~= nil then
+    return workspace.resolve(ws_id, { writable = true })
   end
   local active_id = ui.active_ws_id()
-  if active_id then
-    local active_ws = workspace.get(active_id)
-    if active_ws then
-      return active_ws
-    end
+  if active_id and workspace.get(active_id) then
+    return workspace.resolve(active_id, { writable = true })
   end
-  return workspace.current()
+  return workspace.resolve(nil, { writable = true })
 end
 
 local function collect_candidates(ws_id, comment_ids)
@@ -298,14 +295,14 @@ function M.send_comments(opts)
     end
   end
 
-  local ws = resolve_workspace(opts.ws_id)
+  local ws, ws_err = resolve_workspace(opts.ws_id)
   if not ws then
-    warn("No active workspace")
-    return nil, "no active workspace"
-  end
-  if workspace.is_read_only(ws) then
-    warn("Workspace is read-only")
-    return nil, "read_only"
+    if ws_err == "read_only" then
+      warn("Workspace is read-only")
+    else
+      warn(ws_err == "no active workspace" and "No active workspace" or tostring(ws_err))
+    end
+    return nil, ws_err
   end
 
   local sendable, batch_err = resolve_sendable_batch(ws, opts)

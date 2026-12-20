@@ -1704,6 +1704,252 @@ test("test helpers snapshot git state and valid or corrupt .pide JSON files", fu
   end)
 end)
 
+test(
+  "workspace.resolve rejects explicit unknown, closed, archived, and read-only targets",
+  function()
+    with_repo("ws-resolve", function(repo)
+      local workspace = require("pide.workspace")
+      local ws = assert(workspace.open_default(repo, { silent = true }))
+
+      local cur, cur_err = workspace.resolve(nil, { writable = true })
+      assert(cur == ws and cur_err == nil)
+
+      local miss, miss_err = workspace.resolve("ws-nonexistent")
+      assert(miss == nil and type(miss_err) == "string" and miss_err:find("not found", 1, true))
+
+      local empty_res, empty_err = workspace.resolve("")
+      assert(empty_res == nil and type(empty_err) == "string")
+
+      ws.store.read_only = true
+      local ro_res, ro_err = workspace.resolve(ws.id, { writable = true })
+      assert(ro_res == nil and ro_err == "read_only")
+      assert(workspace.resolve(ws.id) == ws)
+      ws.store.read_only = false
+
+      assert(workspace.archive(ws.id))
+      local arch_res, arch_err = workspace.resolve(ws.id)
+      assert(arch_res == nil and type(arch_err) == "string" and arch_err:find("archived", 1, true))
+      assert(workspace.resolve(ws.id, { allow_archived = true }) == ws)
+
+      ws.store:close()
+      local closed_res, closed_err = workspace.resolve(ws.id, { allow_archived = true })
+      assert(
+        closed_res == nil and type(closed_err) == "string" and closed_err:find("closed", 1, true)
+      )
+    end)
+  end
+)
+
+test(
+  "storage.read_json distinguishes missing from unreadable directory and corrupt json",
+  function()
+    with_repo("storage-missing-vs-unreadable", function(repo)
+      local storage = require("pide.workspace.storage")
+      local store = assert(storage.open(repo, { silent = true }))
+
+      local def, def_err, def_status = store:read_json("absent.json", { fallback = true })
+      assert(def.fallback == true and def_err == nil and def_status == "missing")
+      assert(store:file_status("absent.json") == "missing")
+
+      -- Directory at target path has filereadable() == 0, yet must report read_error, not missing.
+      mkdir_p(repo .. "/.pide/dir-as-file.json")
+      local dir_val, dir_err, dir_status = store:read_json("dir-as-file.json", { fallback = true })
+      assert(dir_val == nil and type(dir_err) == "string" and dir_status == "read_error")
+      assert(store:file_status("dir-as-file.json") == "error")
+
+      vim.fn.writefile({ "{not-json" }, repo .. "/.pide/bad.json")
+      local bad_val, bad_err, bad_status = store:read_json("bad.json", { fallback = true })
+      assert(bad_val == nil and type(bad_err) == "string" and bad_status == "corrupt")
+      assert(store:file_status("bad.json") == "exists")
+
+      -- On POSIX non-root, chmod 000 also has filereadable() == 0 and must surface read_error.
+      if not util.is_windows() and uv.getuid and uv.getuid() ~= 0 then
+        local perm_path = repo .. "/.pide/no-read.json"
+        vim.fn.writefile({ '{"ok":true}' }, perm_path)
+        uv.fs_chmod(perm_path, 0)
+        local perm_val, perm_err, perm_status = store:read_json("no-read.json", { fallback = true })
+        uv.fs_chmod(perm_path, tonumber("600", 8))
+        assert(perm_val == nil and type(perm_err) == "string" and perm_status == "read_error")
+      end
+
+      store:close()
+    end)
+  end
+)
+
+test("corrupt or non-object workspace.json blocks mutations and preserves extra fields", function()
+  with_repo("ws-meta-guard", function(repo)
+    local workspace = require("pide.workspace")
+    local meta_path = repo .. "/.pide/artifacts/workspace.json"
+    mkdir_p(repo .. "/.pide/artifacts")
+
+    vim.fn.writefile({
+      vim.json.encode({
+        kind = "default",
+        name = "InitialName",
+        initial_prompt = "keep prompt",
+        custom_extra = { keep = true },
+      }),
+    }, meta_path)
+
+    local ws = assert(workspace.open_default(repo, { silent = true }))
+    assert(ws.name == "InitialName")
+    assert(workspace.rename(ws.id, "RenamedOk"))
+    local after_rename = vim.json.decode(helpers.read_file(meta_path))
+    assert(after_rename.name == "RenamedOk")
+    assert(after_rename.initial_prompt == "keep prompt")
+    assert(after_rename.custom_extra.keep == true)
+
+    local events = {}
+    local unsub = workspace.on_event(function(ev)
+      table.insert(events, ev.type)
+    end)
+
+    for _, bad_raw in ipairs({ "{corrupt-json", "[]", '"scalar"' }) do
+      vim.fn.writefile({ bad_raw }, meta_path)
+      local expected_raw = helpers.read_file(meta_path)
+
+      local r_ws, r_err = workspace.rename(ws.id, "ShouldFail")
+      assert(r_ws == nil and type(r_err) == "string")
+      assert(ws.name == "RenamedOk", "rename failure must roll back ws.name")
+      assert(helpers.read_file(meta_path) == expected_raw)
+
+      local a_ws, a_err = workspace.archive(ws.id)
+      assert(a_ws == nil and type(a_err) == "string")
+      assert(ws.archived == false and ws.archived_at == nil and ws.active == true)
+      assert(helpers.read_file(meta_path) == expected_raw)
+    end
+
+    vim.fn.writefile({ vim.json.encode({ name = "RenamedOk" }) }, meta_path)
+    assert(workspace.archive(ws.id))
+    local saved_archived_at = ws.archived_at
+    assert(saved_archived_at ~= nil)
+    events = {}
+
+    vim.fn.writefile({ "[1, 2, 3]" }, meta_path)
+    local corrupt_before_restore = helpers.read_file(meta_path)
+    local res_ws, res_err = workspace.restore_archived(ws.id)
+    assert(res_ws == nil and type(res_err) == "string")
+    assert(ws.archived == true and ws.archived_at == saved_archived_at)
+    assert(helpers.read_file(meta_path) == corrupt_before_restore)
+    assert(#events == 0, "failed metadata mutations must not emit success events")
+    unsub()
+  end)
+end)
+
+test("attach_external rejects corrupt workspace.json without registering or emitting", function()
+  with_repo("ws-ext-corrupt", function(repo)
+    local workspace = require("pide.workspace")
+    local meta_path = repo .. "/.pide/artifacts/workspace.json"
+    mkdir_p(repo .. "/.pide/artifacts")
+    vim.fn.writefile({ "{corrupt-meta" }, meta_path)
+    local raw = helpers.read_file(meta_path)
+
+    local events = {}
+    local unsub = workspace.on_event(function(ev)
+      table.insert(events, ev.type)
+    end)
+
+    local ext, err = workspace.attach_external(repo, { silent = true })
+    unsub()
+    assert(ext == nil and type(err) == "string")
+    assert(#workspace.list() == 0)
+    assert(#events == 0)
+    assert(helpers.read_file(meta_path) == raw)
+  end)
+end)
+
+test(
+  "stale debounced write after store close and reopen does not overwrite reopened state",
+  function()
+    with_repo("storage-stale-debounce", function(repo)
+      local storage = require("pide.workspace.storage")
+      local store1 = assert(storage.open(repo, { silent = true }))
+
+      assert(store1:write_json_debounced("debounce.json", { state = "stale" }, 40))
+      store1:cancel_pending("debounce.json")
+      store1:close()
+
+      local store2 = assert(storage.open(repo, { silent = true }))
+      assert(store2:write_json("debounce.json", { state = "reopened" }))
+      vim.wait(120)
+
+      local disk = assert(store2:read_json("debounce.json", nil))
+      assert(disk.state == "reopened")
+      store2:close()
+    end)
+  end
+)
+
+test("menus deferred rename callback stays pinned to opening workspace", function()
+  with_repo("menus-deferred-rename-pin", function(repo, track)
+    local menus = require("pide.menus")
+    local workspace = require("pide.workspace")
+    local repo2 = make_extra_repo("menus-deferred-rename-pin-2", track)
+
+    local ws1 = assert(workspace.open_default(repo, { silent = true }))
+    local ws2 = assert(workspace.open_default(repo2, { silent = true }))
+    assert(workspace.switch(ws1.id))
+
+    local input_handle = assert(menus.workspace_rename())
+    assert(workspace.switch(ws2.id))
+    vim.api.nvim_buf_set_lines(input_handle.buf, 0, -1, false, { "RenamedWS1" })
+    vim.api.nvim_set_current_win(input_handle.win)
+    vim.api.nvim_feedkeys("\r", "x", false)
+
+    assert(ws1.name == "RenamedWS1", "deferred rename must target original ws1")
+    assert(ws2.name ~= "RenamedWS1", "deferred rename must not mutate switched-to ws2")
+  end)
+end)
+
+test("menus deferred archive confirmation callback stays pinned to opening workspace", function()
+  with_repo("menus-deferred-archive-pin", function(repo, track)
+    local menus = require("pide.menus")
+    local workspace = require("pide.workspace")
+    local repo2 = make_extra_repo("menus-deferred-archive-pin-2", track)
+
+    local ws1 = assert(workspace.open_default(repo, { silent = true }))
+    local ws2 = assert(workspace.open_default(repo2, { silent = true }))
+    workspace.set_active_tasks_provider(function(ws_id)
+      if ws_id == ws1.id then
+        return { threads = { { id = "t-active", title = "Busy", status = "running" } } }
+      end
+      return { threads = {} }
+    end)
+
+    assert(workspace.switch(ws1.id))
+    local picker = assert(menus.workspace_archive())
+    assert(workspace.switch(ws2.id))
+    vim.api.nvim_set_current_win(picker.win)
+    vim.api.nvim_feedkeys("j\r", "x", false)
+
+    assert(ws1.archived == true, "deferred force-archive must target original ws1")
+    assert(ws2.archived == false, "deferred force-archive must not archive switched-to ws2")
+  end)
+end)
+
+test("index_guard clears wired_stores on store close so closed stores can be collected", function()
+  with_repo("index-guard-gc", function(repo)
+    local storage = require("pide.workspace.storage")
+    local workspace = require("pide.workspace")
+    local guard = workspace.new_index_guard("gc-test.json")
+
+    local weak_probe = setmetatable({}, { __mode = "v" })
+    do
+      local store = assert(storage.open(repo, { silent = true }))
+      weak_probe.store = store
+      guard.mark_loaded(store, true)
+      guard.wire_close_hook({ id = "ws-gc", store = store }, function() end)
+      store:close()
+    end
+
+    collectgarbage("collect")
+    collectgarbage("collect")
+    assert(weak_probe.store == nil, "closed store must not be retained by index_guard")
+    guard.reset()
+  end)
+end)
+
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)
   if not ok then

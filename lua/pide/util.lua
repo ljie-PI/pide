@@ -388,6 +388,19 @@ function M.split_lines(text)
   return vim.split(tostring(text):gsub("\r\n", "\n"), "\n", { plain = true })
 end
 
+---@param v any
+---@return boolean
+function M.is_json_object(v)
+  return type(v) == "table" and not vim.islist(v)
+end
+
+-- Accepts empty `{}` (JSON `[]`): empty Lua maps encode as `[]` without `vim.empty_dict()`.
+---@param v any
+---@return boolean
+function M.is_json_map(v)
+  return type(v) == "table" and (not vim.islist(v) or next(v) == nil)
+end
+
 ---@param msg string
 ---@param level integer
 function M.notify(msg, level)

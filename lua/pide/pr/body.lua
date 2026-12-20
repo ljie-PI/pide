@@ -445,9 +445,9 @@ end
 ---@return PidePrComposeResult|nil, string|nil
 function M.compose(ws_id, opts)
   opts = opts or {}
-  local ws = ws_id and workspace.get(ws_id) or workspace.current()
+  local ws, ws_err = workspace.resolve(ws_id)
   if not ws then
-    return nil, "no active workspace"
+    return nil, ws_err
   end
 
   local base_input = util.non_empty(opts.base_ref)

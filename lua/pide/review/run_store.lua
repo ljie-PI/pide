@@ -1,4 +1,5 @@
 --- Schema validation, in-memory store, and `.pide/reviews.json` persistence for ReviewRun/Finding.
+local util = require("pide.util")
 local workspace = require("pide.workspace")
 
 local M = {}
@@ -460,24 +461,57 @@ function M.get_ws_store(ws_id)
   return ws_id and stores_by_ws[ws_id] or nil
 end
 
+local index_guard = workspace.new_index_guard(REVIEWS_FILE)
+
+local function validate_reviews_map(map, field_name, id_field)
+  if map == nil then
+    return true, nil
+  end
+  if not util.is_json_map(map) then
+    return false, string.format("corrupt %s: %s must be a JSON object", REVIEWS_FILE, field_name)
+  end
+  local seen = {}
+  for key, raw in pairs(map) do
+    if type(key) ~= "string" or vim.trim(key) == "" then
+      return false,
+        string.format("corrupt %s: %s key must be a non-empty string", REVIEWS_FILE, field_name)
+    end
+    if not util.is_json_object(raw) then
+      return false,
+        string.format("corrupt %s: %s[%q] must be a JSON object", REVIEWS_FILE, field_name, key)
+    end
+    local raw_id = raw[id_field]
+    if
+      raw_id ~= nil
+      and raw_id ~= vim.NIL
+      and (type(raw_id) ~= "string" or vim.trim(raw_id) == "")
+    then
+      return false,
+        string.format(
+          "corrupt %s: %s[%q].%s must be a non-empty string",
+          REVIEWS_FILE,
+          field_name,
+          key,
+          id_field
+        )
+    end
+    local effective_id = M.trim_non_empty(raw_id) or vim.trim(key)
+    if seen[effective_id] then
+      return false,
+        string.format("corrupt %s: duplicate %s %q", REVIEWS_FILE, id_field, effective_id)
+    end
+    seen[effective_id] = true
+  end
+  return true, nil
+end
+
 ---@param ws_or_id table|string|nil
 ---@return table|nil, string|nil
 function M.resolve_workspace(ws_or_id)
   if type(ws_or_id) == "table" then
     return ws_or_id, nil
   end
-  if type(ws_or_id) == "string" and ws_or_id ~= "" then
-    local ws = workspace.get(ws_or_id)
-    if not ws then
-      return nil, "unknown workspace: " .. tostring(ws_or_id)
-    end
-    return ws, nil
-  end
-  local ws = workspace.current()
-  if not ws then
-    return nil, "no active workspace"
-  end
-  return ws, nil
+  return workspace.resolve(ws_or_id)
 end
 
 ---@param ws_id? string
@@ -549,11 +583,20 @@ function M.persist(ws, st)
   if workspace.is_read_only(ws) then
     return false, "workspace is read-only"
   end
-  return ws.store:write_json(REVIEWS_FILE, {
+  local ok_idx, idx_err = index_guard.check_writable(ws)
+  if not ok_idx then
+    return false, idx_err
+  end
+  local ok_write, write_err = ws.store:write_json(REVIEWS_FILE, {
     version = SCHEMA_VERSION,
     review_runs = ordered_map(st.runs, st.run_order),
     findings = ordered_map(st.findings, st.finding_order),
   })
+  if not ok_write then
+    return false, write_err
+  end
+  index_guard.mark_loaded(ws.store, #st.run_order > 0 or #st.finding_order > 0)
+  return true, nil
 end
 
 local function normalize_restored_run(ws, id, raw)
@@ -761,21 +804,38 @@ function M.restore_workspace(ws_or_id)
   if not ws or not ws.store then
     return nil, ws_err or "invalid workspace"
   end
-  local saved, read_err = ws.store:read_json(REVIEWS_FILE, nil)
+  local saved, read_err, status = ws.store:read_json(REVIEWS_FILE, nil)
   if read_err then
+    index_guard.mark_corrupt(ws.store, read_err)
     return nil, read_err
   end
-  local st = M.ensure_ws_store(ws.id)
-  if saved == nil then
+  if status == "missing" or saved == nil then
+    M.ensure_ws_store(ws.id)
+    index_guard.mark_loaded(ws.store, false)
     return { review_runs = {}, findings = {} }, nil
   end
-  if type(saved) ~= "table" then
-    return nil, "corrupt reviews.json: root must be a JSON object"
+  if not util.is_json_object(saved) then
+    local err = "corrupt reviews.json: root must be a JSON object"
+    index_guard.mark_corrupt(ws.store, err)
+    return nil, err
   end
   if saved.version ~= nil and saved.version ~= SCHEMA_VERSION then
-    return nil, "unsupported reviews.json version: " .. tostring(saved.version)
+    local err = "unsupported reviews.json version: " .. tostring(saved.version)
+    index_guard.mark_corrupt(ws.store, err)
+    return nil, err
+  end
+  local ok_runs, runs_err = validate_reviews_map(saved.review_runs, "review_runs", "review_run_id")
+  if not ok_runs then
+    index_guard.mark_corrupt(ws.store, runs_err)
+    return nil, runs_err
+  end
+  local ok_findings, findings_err = validate_reviews_map(saved.findings, "findings", "finding_id")
+  if not ok_findings then
+    index_guard.mark_corrupt(ws.store, findings_err)
+    return nil, findings_err
   end
 
+  local st = M.ensure_ws_store(ws.id)
   local restored_runs, max_run_seq = restore_collection(
     saved.review_runs,
     st.runs,
@@ -796,11 +856,13 @@ function M.restore_workspace(ws_or_id)
   )
   st.next_run_seq = math.max(st.next_run_seq, max_run_seq + 1)
   st.next_finding_seq = math.max(st.next_finding_seq, max_finding_seq + 1)
+  index_guard.mark_loaded(ws.store, #restored_runs > 0 or #restored_findings > 0)
   return { review_runs = restored_runs, findings = restored_findings }, nil
 end
 
 function M.reset()
   stores_by_ws = {}
+  index_guard.reset()
 end
 
 return M

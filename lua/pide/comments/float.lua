@@ -243,11 +243,13 @@ local function prepare_editor_spec(opts)
     or vim.api.nvim_get_current_buf()
   local buf_ctx, ctx_err = workspace.resolve_buffer_context(buf)
 
-  local ws = (opts.ws_id and workspace.get(opts.ws_id))
-    or (buf_ctx and buf_ctx.ws)
-    or workspace.current()
+  local target_ws_id = opts.ws_id
+  if target_ws_id == nil and buf_ctx and buf_ctx.ws then
+    target_ws_id = buf_ctx.ws.id
+  end
+  local ws, ws_err = workspace.resolve(target_ws_id)
   if not ws then
-    return nil, ctx_err or "no active workspace"
+    return nil, opts.ws_id ~= nil and ws_err or (ctx_err or ws_err)
   end
 
   local rel_file

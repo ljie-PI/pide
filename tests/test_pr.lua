@@ -950,6 +950,40 @@ test("L4 entry points wire PidePrCreate command and Create PR menu item", functi
   assert(found_menu, '"Create PR" menu item must be registered in menus')
 end)
 
+test("pr preflight, compose, submit, and create reject unknown ws_id before git or gh", function()
+  helpers.with_workspace({ prefix = "pr-unknown-ws" }, function()
+    local pr = require("pide.pr")
+    local gh_calls = {}
+    local push_calls = {}
+    pr.set_gh_runner(ok_gh_runner(gh_calls))
+    pr.set_push_runner(function(args)
+      table.insert(push_calls, args)
+      return { ok = true, code = 0, stdout = "", stderr = "" }
+    end)
+
+    local pf = pr.preflight("ws-nonexistent")
+    assert(pf.ok == false and #pf.blockers == 1 and pf.blockers[1]:find("not found", 1, true))
+
+    local draft, comp_err = pr.compose("ws-nonexistent")
+    assert(draft == nil and type(comp_err) == "string" and comp_err:find("not found", 1, true))
+
+    local sub, sub_err = pr.submit("ws-nonexistent", {
+      authorized = true,
+      title = "Must not submit",
+      body = "body",
+    })
+    assert(
+      type(sub_err) == "string" and sub_err:find("not found", 1, true) and sub.error == sub_err
+    )
+
+    local created, create_err = pr.create("ws-nonexistent", { silent = true })
+    assert(
+      created == nil and type(create_err) == "string" and create_err:find("not found", 1, true)
+    )
+    assert(#gh_calls == 0 and #push_calls == 0, "unknown ws_id must fail before running gh/push")
+  end)
+end)
+
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)
   if not ok then

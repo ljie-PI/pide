@@ -101,9 +101,10 @@ function M.submit(ws_id, opts)
     return { error = UNAUTHORIZED }, UNAUTHORIZED
   end
 
-  local ws = ws_id and workspace.get(ws_id) or workspace.current()
+  local ws, ws_err = workspace.resolve(ws_id)
   if not ws then
-    return { error = "no_workspace" }, "no_workspace"
+    local err = ws_id ~= nil and ws_err or "no_workspace"
+    return { error = err }, err
   end
 
   local title = util.non_empty(opts.title and vim.trim(opts.title) or nil)
@@ -212,7 +213,15 @@ function M.create(ws_id_or_opts, maybe_opts)
     opts = maybe_opts or {}
   end
 
-  local pf = M.preflight(ws_id, { base_ref = opts.base_ref })
+  local ws, ws_err = workspace.resolve(ws_id)
+  if not ws then
+    if not opts.silent then
+      util.notify("PR create failed: " .. tostring(ws_err), vim.log.levels.WARN)
+    end
+    return nil, ws_err
+  end
+
+  local pf = M.preflight(ws.id, { base_ref = opts.base_ref })
   if not pf.ok then
     local reason = table.concat(pf.blockers, ", ")
     if not opts.silent then
@@ -221,7 +230,7 @@ function M.create(ws_id_or_opts, maybe_opts)
     return { preflight = pf }, reason
   end
 
-  local draft, err = M.compose(ws_id, {
+  local draft, err = M.compose(ws.id, {
     base_ref = pf.base_ref,
     head_ref = pf.head_ref,
     media = opts.media,
@@ -235,7 +244,6 @@ function M.create(ws_id_or_opts, maybe_opts)
     return { preflight = pf }, err
   end
 
-  local ws = ws_id and workspace.get(ws_id) or workspace.current()
   local remote = pr_gh.resolve_remote(ws.root, pf.branch, pf.upstream, opts.remote)
   local base_branch = pr_gh.normalize_base_branch(
     pf.base_ref or (pf.repo and pf.repo.default_branch),

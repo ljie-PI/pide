@@ -4469,143 +4469,145 @@ local function read_json_file(path)
   return vim.json.decode(helpers.read_file(path))
 end
 
-test(
-  "dual-file persistence writes full record to exec workspace and reconciles stale/corrupt index",
-  function()
-    helpers.with_workspace({ prefix = "subagent-dual-persist", external_temp = true }, function(ctx)
-      local source_ws = ctx.ws
-      local wt_dir = ctx.track_path(ctx.run_dir .. "/wt-exec")
-      local exec_ws, wt_err = workspace.create_managed({
-        source_root = source_ws.root,
-        name = "exec-wt",
-        branch = "pide/exec-wt",
-        path = wt_dir,
-        silent = true,
-      })
-      assert(exec_ws ~= nil, "create_managed failed: " .. tostring(wt_err))
-      ctx.on_cleanup("remove managed worktree", function()
-        pcall(util.run_git, source_ws.root, { "worktree", "remove", "--force", exec_ws.root })
-      end)
-
-      local run, err = subagents.spawn({
-        goal = "dual-file persistence check",
-        dedupe_key = "dedupe-dual-1",
-      }, {
-        source_workspace_id = source_ws.id,
-        execution_workspace_id = exec_ws.id,
-        parent_thread_id = "th-parent-dual",
-      })
-      assert(run ~= nil, tostring(err))
-      wait_status(run.run_id, "completed")
-      subagents.flush()
-
-      local exec_runs_path = exec_ws.root .. "/.pide/runs.json"
-      local exec_index_path = exec_ws.root .. "/.pide/runs-index.json"
-      local source_runs_path = source_ws.root .. "/.pide/runs.json"
-      local source_index_path = source_ws.root .. "/.pide/runs-index.json"
-
-      assert(vim.fn.filereadable(exec_runs_path) == 1, "exec workspace must persist runs.json")
-      assert(
-        vim.fn.filereadable(source_runs_path) == 0,
-        "source workspace must not store full record for cross-workspace run"
-      )
-      assert(
-        vim.fn.filereadable(exec_index_path) == 0,
-        "exec workspace must not store index for cross-workspace run"
-      )
-      assert(
-        vim.fn.filereadable(source_index_path) == 1,
-        "source workspace must persist runs-index.json"
-      )
-
-      local full_data = read_json_file(exec_runs_path)
-      assert(full_data.version == 1)
-      local full_rec = full_data.runs[run.run_id]
-      assert(full_rec ~= nil and full_rec.status == "completed")
-      assert(full_rec.source_workspace_id == source_ws.id)
-      assert(full_rec.source_workspace_root == util.normalize_path(source_ws.root))
-      assert(full_rec.execution_workspace_id == exec_ws.id)
-      assert(full_rec.execution_workspace_root == util.normalize_path(exec_ws.root))
-      assert(full_rec.parent_thread_id == "th-parent-dual")
-      assert(type(full_rec.pid) == "number" and full_rec.pid > 0)
-      assert(type(full_rec.host) == "string" and full_rec.host ~= "")
-      assert(type(full_rec.start_token) == "string" and full_rec.start_token ~= "")
-      local expected_summary = full_rec.result.summary
-      assert(
-        type(expected_summary) == "string"
-          and expected_summary:find(
-              "echo:Role: worker\nGoal: dual-file persistence check",
-              1,
-              true
-            )
-            ~= nil
-      )
-
-      local idx_data = read_json_file(source_index_path)
-      assert(idx_data.version == 1)
-      local idx_entry = idx_data.runs[run.run_id]
-      assert(idx_entry ~= nil)
-      assert(idx_entry.run_id == run.run_id)
-      assert(idx_entry.execution_workspace_id == exec_ws.id)
-      assert(idx_entry.execution_workspace_root == util.normalize_path(exec_ws.root))
-      assert(idx_entry.parent_thread_id == "th-parent-dual")
-      assert(idx_entry.status == "completed")
-      assert(idx_entry.dedupe_key == "dedupe-dual-1")
-      assert(idx_entry.summary == expected_summary)
-
-      -- Corrupt source index and verify rebuild from execution workspace full record.
-      vim.fn.writefile({ "{corrupt json" }, source_index_path)
-      subagents.reset()
-      subagents.setup()
-      local _, restore_err = subagents.restore_workspace(source_ws)
-      assert(restore_err == nil, tostring(restore_err))
-
-      local rebuilt = read_json_file(source_index_path)
-      assert(rebuilt.runs[run.run_id] ~= nil)
-      assert(rebuilt.runs[run.run_id].status == "completed")
-      assert(rebuilt.runs[run.run_id].summary == expected_summary)
-
-      local restored = subagents.get(run.run_id)
-      assert(restored ~= nil and restored.status == "completed" and restored.read_only == true)
-
-      vim.fn.writefile({
-        vim.json.encode({
-          version = 1,
-          runs = {
-            [run.run_id] = {
-              run_id = run.run_id,
-              execution_workspace_id = exec_ws.id,
-              parent_thread_id = "th-parent-dual",
-              status = "queued",
-              dedupe_key = "stale-key",
-              summary = "stale summary",
-              updated_at = 1,
-            },
-            ["run-ghost"] = {
-              run_id = "run-ghost",
-              execution_workspace_id = exec_ws.id,
-              status = "running",
-              updated_at = 1,
-            },
-          },
-        }),
-      }, source_index_path)
-
-      subagents.reset()
-      subagents.setup()
-      assert(select(2, subagents.restore_workspace(source_ws)) == nil)
-
-      local reconciled = read_json_file(source_index_path)
-      assert(reconciled.runs["run-ghost"] == nil, "stale ghost entry must be pruned")
-      assert(reconciled.runs[run.run_id].status == "completed")
-      assert(reconciled.runs[run.run_id].summary == expected_summary)
-      assert(reconciled.runs[run.run_id].dedupe_key == "dedupe-dual-1")
-      assert(
-        reconciled.runs[run.run_id].execution_workspace_root == util.normalize_path(exec_ws.root)
-      )
+test("dual-file persistence preserves corrupt index, rebuilds missing, and prunes stale", function()
+  helpers.with_workspace({ prefix = "subagent-dual-persist", external_temp = true }, function(ctx)
+    local source_ws = ctx.ws
+    local wt_dir = ctx.track_path(ctx.run_dir .. "/wt-exec")
+    local exec_ws, wt_err = workspace.create_managed({
+      source_root = source_ws.root,
+      name = "exec-wt",
+      branch = "pide/exec-wt",
+      path = wt_dir,
+      silent = true,
+    })
+    assert(exec_ws ~= nil, "create_managed failed: " .. tostring(wt_err))
+    ctx.on_cleanup("remove managed worktree", function()
+      pcall(util.run_git, source_ws.root, { "worktree", "remove", "--force", exec_ws.root })
     end)
-  end
-)
+
+    local run, err = subagents.spawn({
+      goal = "dual-file persistence check",
+      dedupe_key = "dedupe-dual-1",
+    }, {
+      source_workspace_id = source_ws.id,
+      execution_workspace_id = exec_ws.id,
+      parent_thread_id = "th-parent-dual",
+    })
+    assert(run ~= nil, tostring(err))
+    wait_status(run.run_id, "completed")
+    subagents.flush()
+
+    local exec_runs_path = exec_ws.root .. "/.pide/runs.json"
+    local exec_index_path = exec_ws.root .. "/.pide/runs-index.json"
+    local source_runs_path = source_ws.root .. "/.pide/runs.json"
+    local source_index_path = source_ws.root .. "/.pide/runs-index.json"
+
+    assert(vim.fn.filereadable(exec_runs_path) == 1, "exec workspace must persist runs.json")
+    assert(
+      vim.fn.filereadable(source_runs_path) == 0,
+      "source workspace must not store full record for cross-workspace run"
+    )
+    assert(
+      vim.fn.filereadable(exec_index_path) == 0,
+      "exec workspace must not store index for cross-workspace run"
+    )
+    assert(
+      vim.fn.filereadable(source_index_path) == 1,
+      "source workspace must persist runs-index.json"
+    )
+
+    local full_data = read_json_file(exec_runs_path)
+    assert(full_data.version == 1)
+    local full_rec = full_data.runs[run.run_id]
+    assert(full_rec ~= nil and full_rec.status == "completed")
+    assert(full_rec.source_workspace_id == source_ws.id)
+    assert(full_rec.source_workspace_root == util.normalize_path(source_ws.root))
+    assert(full_rec.execution_workspace_id == exec_ws.id)
+    assert(full_rec.execution_workspace_root == util.normalize_path(exec_ws.root))
+    assert(full_rec.parent_thread_id == "th-parent-dual")
+    assert(type(full_rec.pid) == "number" and full_rec.pid > 0)
+    assert(type(full_rec.host) == "string" and full_rec.host ~= "")
+    assert(type(full_rec.start_token) == "string" and full_rec.start_token ~= "")
+    local expected_summary = full_rec.result.summary
+    assert(
+      type(expected_summary) == "string"
+        and expected_summary:find("echo:Role: worker\nGoal: dual-file persistence check", 1, true)
+          ~= nil
+    )
+
+    local idx_data = read_json_file(source_index_path)
+    assert(idx_data.version == 1)
+    local idx_entry = idx_data.runs[run.run_id]
+    assert(idx_entry ~= nil)
+    assert(idx_entry.run_id == run.run_id)
+    assert(idx_entry.execution_workspace_id == exec_ws.id)
+    assert(idx_entry.execution_workspace_root == util.normalize_path(exec_ws.root))
+    assert(idx_entry.parent_thread_id == "th-parent-dual")
+    assert(idx_entry.status == "completed")
+    assert(idx_entry.dedupe_key == "dedupe-dual-1")
+    assert(idx_entry.summary == expected_summary)
+
+    -- Corrupt source index must be preserved without overwriting on disk.
+    vim.fn.writefile({ "{corrupt json" }, source_index_path)
+    local corrupt_raw = helpers.read_file(source_index_path)
+    subagents.reset()
+    subagents.setup()
+    local _, corrupt_err = subagents.restore_workspace(source_ws)
+    assert(type(corrupt_err) == "string")
+    assert(helpers.read_file(source_index_path) == corrupt_raw)
+
+    local restored = subagents.get(run.run_id)
+    assert(restored ~= nil and restored.status == "completed" and restored.read_only == true)
+
+    -- Removing a missing index rebuilds cleanly from execution workspace full record.
+    vim.uv.fs_unlink(source_index_path)
+    subagents.reset()
+    subagents.setup()
+    local _, restore_err = subagents.restore_workspace(source_ws)
+    assert(restore_err == nil, tostring(restore_err))
+
+    local rebuilt = read_json_file(source_index_path)
+    assert(rebuilt.runs[run.run_id] ~= nil)
+    assert(rebuilt.runs[run.run_id].status == "completed")
+    assert(rebuilt.runs[run.run_id].summary == expected_summary)
+
+    vim.fn.writefile({
+      vim.json.encode({
+        version = 1,
+        runs = {
+          [run.run_id] = {
+            run_id = run.run_id,
+            execution_workspace_id = exec_ws.id,
+            parent_thread_id = "th-parent-dual",
+            status = "queued",
+            dedupe_key = "stale-key",
+            summary = "stale summary",
+            updated_at = 1,
+          },
+          ["run-ghost"] = {
+            run_id = "run-ghost",
+            execution_workspace_id = exec_ws.id,
+            status = "running",
+            updated_at = 1,
+          },
+        },
+      }),
+    }, source_index_path)
+
+    subagents.reset()
+    subagents.setup()
+    assert(select(2, subagents.restore_workspace(source_ws)) == nil)
+
+    local reconciled = read_json_file(source_index_path)
+    assert(reconciled.runs["run-ghost"] == nil, "stale ghost entry must be pruned")
+    assert(reconciled.runs[run.run_id].status == "completed")
+    assert(reconciled.runs[run.run_id].summary == expected_summary)
+    assert(reconciled.runs[run.run_id].dedupe_key == "dedupe-dual-1")
+    assert(
+      reconciled.runs[run.run_id].execution_workspace_root == util.normalize_path(exec_ws.root)
+    )
+  end)
+end)
 
 test(
   "restore_workspace reconciles and prunes index against unopened worktree after session id change",
@@ -5720,6 +5722,309 @@ test(
     end)
   end
 )
+
+test("corrupt runs-index.json is preserved across restore_workspace and spawn", function()
+  helpers.with_workspace({ prefix = "subagent-corrupt-index", external_temp = true }, function(ctx)
+    local idx_path = ctx.repo .. "/.pide/runs-index.json"
+    for _, bad_payload in ipairs({
+      "{broken-json",
+      "[]",
+      vim.json.encode({ version = 1 }),
+      vim.json.encode({ version = 1, runs = { r1 = "not-an-object" } }),
+    }) do
+      subagents.reset()
+      workspace.reset()
+      vim.fn.mkdir(ctx.repo .. "/.pide", "p")
+      vim.fn.writefile({ bad_payload }, idx_path)
+      local corrupt_raw = helpers.read_file(idx_path)
+
+      local ws = assert(workspace.open_default(ctx.repo, { silent = true }))
+      local _, rest_err = subagents.restore_workspace(ws)
+      assert(type(rest_err) == "string")
+      assert(helpers.read_file(idx_path) == corrupt_raw)
+
+      local run, spawn_err = subagents.spawn({
+        role = "worker",
+        goal = "must not overwrite corrupt index",
+        completion = "done",
+        workspace = { mode = "current" },
+      }, { source_workspace_id = ws.id })
+      assert(run == nil and type(spawn_err) == "string")
+      assert(helpers.read_file(idx_path) == corrupt_raw)
+      assert(
+        vim.fn.filereadable(ctx.repo .. "/.pide/runs.json") == 0,
+        "corrupt runs-index.json must not leave an orphaned run in runs.json"
+      )
+
+      local ws_before = #workspace.list()
+      local wt_before = util.run_git(ctx.repo, { "worktree", "list", "--porcelain" })
+      local run_wt, wt_err = subagents.spawn({
+        role = "worker",
+        goal = "must fail before creating managed worktree",
+        completion = "done",
+        workspace = { mode = "worktree" },
+      }, { source_workspace_id = ws.id })
+      assert(run_wt == nil and type(wt_err) == "string")
+      assert(helpers.read_file(idx_path) == corrupt_raw)
+      assert(#workspace.list() == ws_before, "corrupt runs-index.json must not register worktree")
+      assert(
+        util.run_git(ctx.repo, { "worktree", "list", "--porcelain" }) == wt_before,
+        "corrupt runs-index.json must not leak a git worktree"
+      )
+    end
+  end)
+end)
+
+test(
+  "restore_workspace preserves runs-index entries for failed, unreconciled, and unreadable execs",
+  function()
+    helpers.with_workspace(
+      { prefix = "subagent-preserve-index", external_temp = true },
+      function(ctx)
+        local src_ws = ctx.ws
+        local wt_bad = assert(workspace.create_managed({
+          source_root = src_ws.root,
+          name = "wt-bad",
+          branch = "pide/wt-bad",
+          base_ref = "HEAD",
+          silent = true,
+        }))
+        local wt_dir = assert(workspace.create_managed({
+          source_root = src_ws.root,
+          name = "wt-dir",
+          branch = "pide/wt-dir",
+          base_ref = "HEAD",
+          silent = true,
+        }))
+        local wt_dir_root = wt_dir.root
+        assert(workspace.archive(wt_dir.id, { force = true }))
+
+        vim.fn.writefile({ "{corrupt-runs" }, wt_bad.root .. "/.pide/runs.json")
+        vim.fn.mkdir(wt_dir_root .. "/.pide/runs.json", "p")
+
+        local idx_runs = {
+          ["run-bad"] = {
+            run_id = "run-bad",
+            execution_workspace_id = wt_bad.id,
+            execution_workspace_root = wt_bad.root,
+            status = "completed",
+            updated_at = 1,
+          },
+          ["run-dir"] = {
+            run_id = "run-dir",
+            execution_workspace_id = "ws-unopened-dir",
+            execution_workspace_root = wt_dir_root,
+            status = "completed",
+            updated_at = 2,
+          },
+        }
+        assert(src_ws.store:write_json("runs-index.json", { version = 1, runs = idx_runs }))
+
+        subagents.restore_workspace(src_ws)
+        local after_src = read_json_file(src_ws.root .. "/.pide/runs-index.json")
+        assert(after_src.runs["run-bad"] ~= nil, "failed open exec entry must be preserved")
+        assert(after_src.runs["run-dir"] ~= nil, "directory runs.json entry must be preserved")
+
+        -- External source reconciliation: reconcile src_ws first and preserve other open execs.
+        local wt_ext = assert(workspace.create_managed({
+          source_root = src_ws.root,
+          name = "wt-ext",
+          branch = "pide/wt-ext",
+          base_ref = "HEAD",
+          silent = true,
+        }))
+        local wt_other = assert(workspace.create_managed({
+          source_root = src_ws.root,
+          name = "wt-other",
+          branch = "pide/wt-other",
+          base_ref = "HEAD",
+          silent = true,
+        }))
+        assert(src_ws.store:write_json("runs.json", {
+          version = 1,
+          runs = {
+            ["run-src-own"] = {
+              run_id = "run-src-own",
+              provider = "pide",
+              role = "worker",
+              status = "completed",
+              source_workspace_id = src_ws.id,
+              execution_workspace_id = src_ws.id,
+              execution_workspace_root = src_ws.root,
+              created_at = 1,
+              updated_at = 1,
+            },
+          },
+        }))
+        assert(wt_ext.store:write_json("runs.json", {
+          version = 1,
+          runs = {
+            ["run-ext"] = {
+              run_id = "run-ext",
+              provider = "pide",
+              role = "worker",
+              status = "completed",
+              source_workspace_id = src_ws.id,
+              source_workspace_root = src_ws.root,
+              execution_workspace_id = wt_ext.id,
+              execution_workspace_root = wt_ext.root,
+              created_at = 2,
+              updated_at = 2,
+            },
+          },
+        }))
+        assert(src_ws.store:write_json("runs-index.json", {
+          version = 1,
+          runs = {
+            ["run-src-own"] = {
+              run_id = "run-src-own",
+              execution_workspace_id = src_ws.id,
+              execution_workspace_root = src_ws.root,
+              status = "completed",
+              updated_at = 1,
+            },
+            ["run-other-open"] = {
+              run_id = "run-other-open",
+              execution_workspace_id = wt_other.id,
+              execution_workspace_root = wt_other.root,
+              status = "completed",
+              updated_at = 3,
+            },
+          },
+        }))
+
+        subagents.reset()
+        subagents.restore_workspace(wt_ext)
+        local after_ext = read_json_file(src_ws.root .. "/.pide/runs-index.json")
+        assert(after_ext.runs["run-src-own"] ~= nil, "src_ws own run must be reconciled and kept")
+        assert(after_ext.runs["run-ext"] ~= nil, "external exec run must be indexed")
+        assert(
+          after_ext.runs["run-other-open"] ~= nil,
+          "unreconciled open exec entry must be preserved"
+        )
+
+        -- If src_ws runs.json itself is corrupt during external source reconciliation, preserve it.
+        vim.fn.writefile({ "{corrupt-src-runs" }, src_ws.root .. "/.pide/runs.json")
+        subagents.reset()
+        subagents.restore_workspace(wt_ext)
+        local after_corrupt_src = read_json_file(src_ws.root .. "/.pide/runs-index.json")
+        assert(
+          after_corrupt_src.runs["run-src-own"] ~= nil,
+          "corrupt src_ws own index entry must be preserved"
+        )
+        assert(after_corrupt_src.runs["run-ext"] ~= nil)
+        assert(after_corrupt_src.runs["run-other-open"] ~= nil)
+      end
+    )
+  end
+)
+
+test(
+  "spawn and open_subagent_create reject explicit empty, unknown, and archived workspace ids",
+  function()
+    helpers.with_workspace("subagent-explicit-ws-resolve", function(ctx)
+      local ws = ctx.ws
+      local wt_arch = assert(workspace.create_managed({
+        source_root = ws.root,
+        name = "wt-archived",
+        branch = "pide/wt-archived",
+        base_ref = "HEAD",
+        silent = true,
+      }))
+      assert(workspace.archive(wt_arch.id, { force = true }))
+      assert(workspace.switch(ws.id))
+
+      local ws_before = #workspace.list()
+
+      for _, bad_id in ipairs({ "", "ws-nonexistent", wt_arch.id }) do
+        local r_src, err_src = subagents.spawn(
+          { goal = "bad source", workspace = { mode = "current" } },
+          { source_workspace_id = bad_id }
+        )
+        assert(r_src == nil and type(err_src) == "string")
+
+        local r_exec_opt, err_exec_opt = subagents.spawn(
+          { goal = "bad exec opt" },
+          { source_workspace_id = ws.id, execution_workspace_id = bad_id }
+        )
+        assert(r_exec_opt == nil and type(err_exec_opt) == "string")
+
+        local r_exec_pkg, err_exec_pkg = subagents.spawn(
+          { goal = "bad exec pkg", workspace = { ws_id = bad_id } },
+          { source_workspace_id = ws.id }
+        )
+        assert(r_exec_pkg == nil and type(err_exec_pkg) == "string")
+
+        local form, form_err = ui.open_subagent_create({ source_workspace_id = bad_id })
+        assert(form == nil and type(form_err) == "string")
+      end
+
+      assert(#workspace.list() == ws_before, "rejected workspace ids must not create worktrees")
+    end)
+  end
+)
+
+test("subagents.reset stops active runs before flushing runs-index.json", function()
+  helpers.with_workspace("subagent-reset-flush", function(ctx)
+    local ws = ctx.ws
+    subagents.setup({ max_concurrency = 1 })
+
+    local r1 = assert(subagents.spawn({
+      role = "worker",
+      goal = "HOLD:reset-flush",
+      completion = "done",
+      workspace = { mode = "current" },
+    }, { source_workspace_id = ws.id }))
+    assert(r1.status == "running")
+
+    local r2 = assert(subagents.spawn({
+      role = "worker",
+      goal = "queued run cancelled on reset",
+      completion = "done",
+      workspace = { mode = "current" },
+    }, { source_workspace_id = ws.id }))
+    assert(r2.status == "queued")
+
+    subagents.reset()
+
+    local idx = read_json_file(ctx.repo .. "/.pide/runs-index.json")
+    assert(idx and idx.runs and idx.runs[r1.run_id] and idx.runs[r2.run_id])
+    assert(idx.runs[r1.run_id].status == "cancelled")
+    assert(idx.runs[r2.run_id].status == "cancelled")
+  end)
+end)
+
+test("restore_workspace propagates runs-index.json flush error", function()
+  helpers.with_workspace({ prefix = "subagent-idx-flush-err", external_temp = true }, function(ctx)
+    local ws = assert(workspace.open_default(ctx.repo, { silent = true }))
+    assert(ws.store:write_json("runs.json", {
+      version = 1,
+      runs = {
+        ["run-flush-err"] = {
+          run_id = "run-flush-err",
+          provider = "pide",
+          role = "worker",
+          status = "completed",
+          source_workspace_id = ws.id,
+          execution_workspace_id = ws.id,
+          execution_workspace_root = ws.root,
+          created_at = 1,
+          updated_at = 1,
+        },
+      },
+    }))
+
+    local orig_flush = ws.store.flush
+    ws.store.flush = function(self, rel_path)
+      self:cancel_pending(rel_path)
+      return false, "simulated index flush failure"
+    end
+    local _, rest_err = subagents.restore_workspace(ws)
+    ws.store.flush = orig_flush
+
+    assert(rest_err == "simulated index flush failure")
+  end)
+end)
 
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)

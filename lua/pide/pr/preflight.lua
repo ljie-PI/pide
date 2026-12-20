@@ -158,9 +158,9 @@ function M.run(ws_id, opts)
     repo = nil,
   }
 
-  local ws = ws_id and workspace.get(ws_id) or workspace.current()
+  local ws, ws_err = workspace.resolve(ws_id)
   if not ws then
-    table.insert(result.blockers, "no_workspace")
+    table.insert(result.blockers, ws_id ~= nil and ws_err or "no_workspace")
     return result
   end
 

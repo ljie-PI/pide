@@ -869,13 +869,24 @@ local function open_form(opts, fanout_entries)
     or (type(opts.task) == "table" and util.non_empty(opts.task.source_thread_id) or nil)
   local opt_source_th = opt_source_tid and thread.get(opt_source_tid) or nil
 
-  local source_ws = (opts.source_workspace_id and workspace.get(opts.source_workspace_id))
-    or (parent_th and workspace.get(parent_th.ws_id))
-    or (opt_source_th and workspace.get(opt_source_th.ws_id))
-    or workspace.current()
-  if not source_ws then
-    util.notify("No active workspace for subagent creation", vim.log.levels.WARN)
-    return nil, "no active workspace"
+  local source_ws, source_err
+  if opts.source_workspace_id ~= nil then
+    source_ws, source_err = workspace.resolve(opts.source_workspace_id)
+    if not source_ws then
+      util.notify(
+        "Invalid source workspace for subagent creation: " .. tostring(source_err),
+        vim.log.levels.WARN
+      )
+      return nil, source_err
+    end
+  else
+    source_ws = (parent_th and workspace.get(parent_th.ws_id))
+      or (opt_source_th and workspace.get(opt_source_th.ws_id))
+      or workspace.current()
+    if not source_ws then
+      util.notify("No active workspace for subagent creation", vim.log.levels.WARN)
+      return nil, "no active workspace"
+    end
   end
 
   local provider_name = opts.spawn_opts and opts.spawn_opts.provider or nil

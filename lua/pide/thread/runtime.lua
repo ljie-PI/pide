@@ -827,6 +827,15 @@ function M.run_ephemeral(opts)
   return result_or_err
 end
 
+---@param thread_id string
+function M.drop(thread_id)
+  local rt = runtimes[thread_id]
+  if rt then
+    rt:detach_client()
+    runtimes[thread_id] = nil
+  end
+end
+
 function M.reset()
   for _, rt in pairs(runtimes) do
     local client = rt.client
