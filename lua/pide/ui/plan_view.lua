@@ -186,22 +186,6 @@ local function parse_blocked_by(text)
   return out
 end
 
-local function next_item_id(plan, prefix)
-  local used = {}
-  for _, list_items in ipairs({ plan.items or {}, plan.loose or {} }) do
-    for _, item in ipairs(list_items) do
-      if type(item) == "table" and type(item.id) == "string" then
-        used[item.id] = true
-      end
-    end
-  end
-  local n = 1
-  while used[prefix .. tostring(n)] do
-    n = n + 1
-  end
-  return prefix .. tostring(n)
-end
-
 local function apply_plan_mutation(st, expected_rev, mutate_fn, fallback_focus_id)
   if not check_writable(st) then
     return nil, "read_only"
@@ -215,6 +199,7 @@ local function apply_plan_mutation(st, expected_rev, mutate_fn, fallback_focus_i
   end
   local saved, err = thread.set_plan(st.thread_id, draft, {
     expected_revision = expected_rev,
+    source = "ui",
   })
   if not saved then
     util.notify("Plan update failed: " .. tostring(err), vim.log.levels.WARN)
@@ -264,7 +249,7 @@ local function add_item(st, loose)
         return
       end
       apply_plan_mutation(st, expected_rev, function(draft)
-        local id = next_item_id(draft, loose and "l" or "p")
+        local id = thread.next_plan_item_id(draft, { loose = loose == true })
         local bucket = loose and draft.loose or draft.items
         table.insert(bucket, {
           id = id,

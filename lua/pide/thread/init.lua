@@ -13,6 +13,7 @@ local thread_plan_doc = require("pide.thread.plan_doc")
 local thread_plan_patch = require("pide.thread.plan_patch")
 local thread_plan_pr_report = require("pide.thread.plan_pr_report")
 local thread_plan_steps = require("pide.thread.plan_steps")
+local thread_plan_transition = require("pide.thread.plan_transition")
 local thread_queue = require("pide.thread.queue")
 local thread_queue_ops = require("pide.thread.queue_ops")
 local thread_restore = require("pide.thread.restore")
@@ -37,6 +38,7 @@ M.new_plan = thread_plan.new_plan
 M.validate_plan = thread_plan.validate
 M.find_plan_item = thread_plan.find_item
 M.ready_plan_items = thread_plan.ready_items
+M.next_plan_item_id = thread_plan.next_item_id
 M.normalize_plan = thread_plan.normalize
 M.parse_plan_patch = thread_plan_patch.parse_plan_patch
 M.transcript_format = {
@@ -1279,123 +1281,55 @@ function M.get_plan(thread_id)
   return thread_plan.normalize(th.plan), nil
 end
 
-local function is_auto_commit_enabled()
-  local cfg_plans = config.get().plans
-  return type(cfg_plans) ~= "table" or cfg_plans.auto_commit ~= false
-end
-
-local function collect_plan_item_statuses(plan_raw)
-  local statuses = {}
-  local plan = plan_raw ~= nil and thread_plan.normalize(plan_raw) or nil
-  if not plan then
-    return statuses
-  end
-  for _, list in ipairs({ plan.items or {}, plan.loose or {} }) do
-    for _, item in ipairs(list) do
-      statuses[item.id] = item.status
-    end
-  end
-  return statuses
-end
-
-local function run_plan_lifecycle_hooks(th, prev_plan, stored, opts)
-  opts = opts or {}
-  local ws = workspace.get(th.ws_id)
-  local writable = ws ~= nil
-    and not workspace.is_read_only(ws)
-    and not thread_store.is_workspace_read_only(th.ws_id)
-  local prev_statuses = collect_plan_item_statuses(prev_plan)
-  local next_statuses = collect_plan_item_statuses(stored)
-
-  if writable and is_auto_commit_enabled() then
-    for item_id, status in pairs(next_statuses) do
-      if
-        status == "in_progress"
-        and prev_statuses[item_id] ~= "in_progress"
-        and not thread_step_commit.get_baseline(th.id, item_id)
-      then
-        M.begin_step_commit(th.id, item_id)
-      end
-    end
-
-    local completed_ids, seen = {}, {}
-    local function mark_completed(id)
-      if id and not seen[id] then
-        seen[id] = true
-        table.insert(completed_ids, id)
-      end
-    end
-    for item_id, status in pairs(next_statuses) do
-      if status == "done" and prev_statuses[item_id] ~= "done" then
-        mark_completed(item_id)
-      end
-    end
-    if opts.completed_step_id then
-      mark_completed(opts.completed_step_id)
-    end
-    table.sort(completed_ids)
-
-    for _, step_id in ipairs(completed_ids) do
-      if thread_step_commit.get_baseline(th.id, step_id) then
-        local res = M.commit_step(th.id, step_id)
-        th.last_step_commit = vim.deepcopy(res)
-        if not res.committed and res.reason ~= "no_changes" then
-          event_emitter.emit({
-            type = "step_commit_refused",
-            thread_id = th.id,
-            step_id = step_id,
-            reason = res.reason,
-            message = res.message,
-            blockers = res.blockers and vim.deepcopy(res.blockers) or nil,
-            unknown_paths = res.unknown_paths and vim.deepcopy(res.unknown_paths) or nil,
-          })
-        end
-      end
-    end
-  end
-
-  if thread_plan_pr_report.is_plan_complete(th.plan) then
-    local report = thread_plan_pr_report.build(th)
-    if report then
-      if writable then
-        th.plan_pr_report = vim.deepcopy(report)
-        persist_workspace(th.ws_id)
-      end
-      event_emitter.emit({
-        type = "plan_pr_report_ready",
-        thread_id = th.id,
-        revision = report.plan_revision,
-      })
-    end
-  end
-end
-
-local function commit_plan(th, stored)
-  local prev_plan = th.plan
-  th.plan = stored
-  local ok_save, save_err = persist_workspace(th.ws_id)
-  if not ok_save then
-    th.plan = prev_plan
-    return false, save_err
-  end
+local function resync_queue_after_plan_transition(th)
   local report, resync_err = maybe_resync_running_client(th, { require_user_items = true })
   if resync_err then
     util.notify(
       "Plan saved, but running queue resync failed (" .. resync_err.message .. ")",
       vim.log.levels.WARN
     )
+    return {
+      ok = false,
+      status = "failed",
+      clear_status = resync_err.status,
+      error = resync_err.message,
+      clear_error = vim.deepcopy(resync_err),
+    }
+  end
+  if report == nil then
+    return {
+      ok = true,
+      status = "skipped",
+      reason = "no_active_items",
+    }
   end
   local rolled_queue = type(report) == "table" and #(report.failed or {}) > 0
   if rolled_queue then
     persist_workspace(th.ws_id)
     event_emitter.emit({ type = "queue_changed", thread_id = th.id })
   end
-  event_emitter.emit({
-    type = "plan_changed",
-    thread_id = th.id,
-    revision = stored.revision,
-  })
-  return true, nil
+  return {
+    ok = not rolled_queue and #(report.unknown or {}) == 0,
+    status = "synced",
+    report = vim.deepcopy(report),
+  }
+end
+
+local function plan_transition_hooks()
+  return {
+    on_persist = persist_workspace,
+    on_event = event_emitter.emit,
+    on_queue_resync = resync_queue_after_plan_transition,
+    threads_in_workspace = threads_in_workspace,
+    resolve_run_id = function(tid)
+      local bound = thread_run_binding.by_thread(tid)
+      if bound then
+        return bound
+      end
+      local t = threads[tid]
+      return t and util.non_empty(t.run_id) or nil
+    end,
+  }
 end
 
 ---@param thread_id string
@@ -1411,39 +1345,38 @@ function M.format_plan_snapshot(thread_id)
   return thread_plan.format_snapshot(th.plan), nil
 end
 
-local function has_synced_plan_doc(th)
-  if th.plan_doc_revision ~= nil then
-    return true
-  end
-  if type(th.plan_doc_hash) == "string" and th.plan_doc_hash ~= "" then
-    return true
-  end
-  local ws = workspace.get(th.ws_id)
-  return ws ~= nil and vim.fn.filereadable(thread_plan_doc.abs_path(ws, th.id)) == 1
-end
+---@class PideSetPlanOpts
+---@field expected_revision? integer
+---@field updated_at? integer
+---@field source? string
+---@field allow_auto_commit? boolean
+---@field sync_doc? boolean
 
 ---@param thread_id string
 ---@param input_plan PidePlan
----@param opts? { expected_revision?: integer, updated_at?: integer }
----@return PidePlan|nil, string|nil
+---@param opts? PideSetPlanOpts
+---@return PidePlan|nil, string|nil, table|nil
 function M.set_plan(thread_id, input_plan, opts)
+  opts = opts or {}
   local th, _, err = require_writable_thread(thread_id)
   if not th then
-    return nil, err
+    return nil, err, nil
   end
 
-  local prev_plan = th.plan
-  local stored, prep_err = thread_plan.prepare_update(prev_plan, input_plan, opts)
-  if not stored then
-    return nil, prep_err
+  local res, tr_err = thread_plan_transition.execute(th, {
+    old_plan = th.plan,
+    candidate_plan = input_plan,
+    expected_revision = opts.expected_revision,
+    source = opts.source or "set_plan",
+    allow_auto_commit = opts.allow_auto_commit,
+    updated_at = opts.updated_at,
+    now = opts.now,
+    sync_doc = opts.sync_doc,
+  }, plan_transition_hooks())
+  if not res.ok then
+    return nil, tr_err, res
   end
-
-  local ok_commit, commit_err = commit_plan(th, stored)
-  if not ok_commit then
-    return nil, commit_err
-  end
-  run_plan_lifecycle_hooks(th, prev_plan, stored)
-  return thread_plan.clone(th.plan), nil
+  return res.plan, nil, res
 end
 
 ---@param thread_id string
@@ -1458,31 +1391,43 @@ function M.apply_plan_patch(thread_id, patch, opts)
     return { ok = false, code = code, message = err }, err
   end
 
-  local result = thread_plan_patch.prepare_apply(th.plan, patch, {
+  local prepared = thread_plan_patch.prepare_apply(th.plan, patch, {
     updated_at = opts.updated_at,
   })
-  if not result.ok then
-    record_plan_patch_rejection(th, result, opts)
-    return result, result.message
+  if not prepared.ok then
+    record_plan_patch_rejection(th, prepared, opts)
+    return prepared, prepared.message
   end
 
-  local ok_commit, commit_err = commit_plan(th, result.plan)
-  if not ok_commit then
-    return { ok = false, code = "persist_failed", message = commit_err }, commit_err
-  end
-
-  local doc_synced = false
-  if opts.sync_doc == true or (opts.sync_doc ~= false and has_synced_plan_doc(th)) then
-    local synced = thread_plan_doc.sync(th, persist_workspace, event_emitter.emit)
-    doc_synced = synced ~= nil and synced.updated == true
+  local res, tr_err = thread_plan_transition.execute(th, {
+    old_plan = th.plan,
+    candidate_plan = prepared.plan,
+    expected_revision = prepared.previous_revision,
+    source = opts.source or "apply_plan_patch",
+    allow_auto_commit = opts.allow_auto_commit,
+    updated_at = opts.updated_at,
+    now = opts.now,
+    sync_doc = opts.sync_doc,
+    auto_sync_doc = true,
+  }, plan_transition_hooks())
+  if not res.ok then
+    return res, tr_err
   end
 
   return {
     ok = true,
-    previous_revision = result.previous_revision,
-    revision = result.revision,
-    plan = thread_plan.clone(result.plan),
-    doc_synced = doc_synced,
+    idempotent = res.idempotent == true,
+    changed = res.changed == true,
+    previous_revision = res.previous_revision,
+    revision = res.revision,
+    plan = res.plan,
+    doc_synced = res.doc_synced == true,
+    step_outcomes = res.step_outcomes,
+    started_baselines = res.started_baselines,
+    reopened_steps = res.reopened_steps,
+    pr_report = res.pr_report,
+    plan_result = res.plan_result,
+    queue_resync = res.queue_resync,
   },
     nil
 end
@@ -1491,53 +1436,80 @@ end
 ---@param item_id string
 ---@param record table
 ---@param opts? PidePlanStepRecordOpts
----@return PidePlanStepRecord|nil, string|nil
+---@return PidePlanStepRecord|nil, string|nil, table|nil
 function M.record_plan_step(thread_id, item_id, record, opts)
+  opts = opts or {}
   local th, _, err = require_writable_thread(thread_id)
   if not th then
-    return nil, err
+    return nil, err, nil
   end
 
   local prev_plan = th.plan
-  local stored, step, step_err = thread_plan_steps.prepare_record(prev_plan, item_id, record, opts)
-  if not stored then
-    return nil, step_err
+  local candidate, step, step_err =
+    thread_plan_steps.prepare_record(prev_plan, item_id, record, opts)
+  if not candidate then
+    return nil, step_err, nil
   end
 
-  local ok_commit, commit_err = commit_plan(th, stored)
-  if not ok_commit then
-    return nil, commit_err
-  end
-  run_plan_lifecycle_hooks(th, prev_plan, stored, {
+  local res, tr_err = thread_plan_transition.execute(th, {
+    old_plan = prev_plan,
+    candidate_plan = candidate,
+    expected_revision = opts.expected_revision,
+    source = opts.source or "record_plan_step",
+    allow_auto_commit = opts.allow_auto_commit,
     completed_step_id = (step and step.status == "done") and item_id or nil,
-  })
+    updated_at = opts.updated_at,
+    now = opts.now,
+    sync_doc = opts.sync_doc,
+  }, plan_transition_hooks())
+  if not res.ok then
+    return nil, tr_err, res
+  end
+
   local updated_item = thread_plan.find_item(th.plan, item_id)
   local latest = updated_item and updated_item.steps and updated_item.steps[#updated_item.steps]
-  return latest and vim.deepcopy(latest) or step, nil
+  return latest and vim.deepcopy(latest) or step, nil, res
 end
 
 ---@param thread_id string
 ---@param item_id string
 ---@param opts? PidePlanReopenStepOpts
----@return PidePlanStepRecord|nil, string|nil
+---@return PidePlanStepRecord|nil, string|nil, table|nil
 function M.reopen_plan_step(thread_id, item_id, opts)
+  opts = opts or {}
   local th, _, err = require_writable_thread(thread_id)
   if not th then
-    return nil, err
+    return nil, err, nil
   end
 
   local prev_plan = th.plan
-  local stored, step, step_err = thread_plan_steps.prepare_reopen(prev_plan, item_id, opts)
-  if not stored then
-    return nil, step_err
+  local reopen_opts = vim.tbl_extend("force", {}, opts, {
+    allow_initial = opts.allow_initial
+      or (thread_step_commit.get_baseline_missing(th.id, item_id) ~= nil),
+  })
+  local candidate, step, step_err =
+    thread_plan_steps.prepare_reopen(prev_plan, item_id, reopen_opts)
+  if not candidate then
+    return nil, step_err, nil
   end
 
-  local ok_commit, commit_err = commit_plan(th, stored)
-  if not ok_commit then
-    return nil, commit_err
+  local res, tr_err = thread_plan_transition.execute(th, {
+    old_plan = prev_plan,
+    candidate_plan = candidate,
+    expected_revision = opts.expected_revision,
+    source = opts.source or "reopen_plan_step",
+    allow_auto_commit = opts.allow_auto_commit,
+    updated_at = opts.updated_at,
+    now = opts.now,
+    sync_doc = opts.sync_doc,
+  }, plan_transition_hooks())
+  if not res.ok then
+    return nil, tr_err, res
   end
-  run_plan_lifecycle_hooks(th, prev_plan, stored)
-  return step, nil
+
+  local updated_item = thread_plan.find_item(th.plan, item_id)
+  local latest = updated_item and updated_item.steps and updated_item.steps[#updated_item.steps]
+  return latest and vim.deepcopy(latest) or step, nil, res
 end
 
 ---@param thread_id string
@@ -1545,35 +1517,38 @@ end
 ---@param run_id string
 ---@param child_thread_id string
 ---@param opts? PidePlanDelegateOpts
----@return PidePlanItem|nil, string|nil
+---@return PidePlanItem|nil, string|nil, table|nil
 function M.delegate_plan_item(thread_id, item_id, run_id, child_thread_id, opts)
   opts = opts or {}
   local th, _, err = require_writable_thread(thread_id)
   if not th then
-    return nil, err
+    return nil, err, nil
   end
 
-  local stored, item, del_err =
-    thread_plan_steps.prepare_delegate(th.plan, item_id, run_id, child_thread_id, opts)
-  if not stored then
-    return nil, del_err
+  local prev_plan = th.plan
+  local candidate, item, del_err =
+    thread_plan_steps.prepare_delegate(prev_plan, item_id, run_id, child_thread_id, opts)
+  if not candidate then
+    return nil, del_err, nil
   end
 
-  local ok_commit, commit_err = commit_plan(th, stored)
-  if not ok_commit then
-    return nil, commit_err
+  local res, tr_err = thread_plan_transition.execute(th, {
+    old_plan = prev_plan,
+    candidate_plan = candidate,
+    expected_revision = opts.expected_revision,
+    source = opts.source or "delegate",
+    allow_auto_commit = opts.allow_auto_commit,
+    updated_at = opts.updated_at,
+    now = opts.now,
+    sync_doc = opts.sync_doc,
+    auto_sync_doc = true,
+  }, plan_transition_hooks())
+  if not res.ok then
+    return nil, tr_err, res
   end
-  local should_sync = opts.sync_doc == true
-  if not should_sync and opts.sync_doc ~= false then
-    local ws = workspace.get(th.ws_id)
-    local abs_path = ws and thread_plan_doc.abs_path(ws, th.id) or nil
-    should_sync = th.plan_doc_revision ~= nil
-      or (abs_path ~= nil and vim.fn.filereadable(abs_path) == 1)
-  end
-  if should_sync then
-    thread_plan_doc.sync(th, persist_workspace, event_emitter.emit)
-  end
-  return item, nil
+
+  local saved_item = thread_plan.find_item(th.plan, item_id)
+  return saved_item and vim.deepcopy(saved_item) or item, nil, res
 end
 
 ---@param thread_id string
@@ -1589,7 +1564,7 @@ end
 
 ---@param thread_id string
 ---@param step_id string
----@param opts? { run_id?: string, now?: integer }
+---@param opts? { run_id?: string, step_revision?: integer, now?: integer }
 ---@return PideStepBaseline|nil, string|nil
 function M.begin_step_commit(thread_id, step_id, opts)
   local th = threads[thread_id]
@@ -1607,6 +1582,55 @@ function M.begin_step_commit(thread_id, step_id, opts)
       run_id = util.non_empty(opts.run_id) or bound_run_id or util.non_empty(th.run_id),
     })
   )
+end
+
+---@param thread_id string
+---@param step_id string
+---@return table|nil, string|nil
+function M.get_step_attribution_status(thread_id, step_id)
+  local th = threads[thread_id]
+  if not th then
+    return nil, "unknown thread: " .. tostring(thread_id)
+  end
+  local missing = thread_step_commit.get_baseline_missing(th.id, step_id)
+  if missing then
+    return missing, nil
+  end
+  local baseline = thread_step_commit.get_baseline(th.id, step_id)
+  if baseline then
+    return {
+      step_id = step_id,
+      step_revision = baseline.step_revision,
+      status = "active_baseline",
+      head_sha = baseline.head_sha,
+      head_ref = baseline.head_ref,
+    },
+      nil
+  end
+  local plan = th.plan ~= nil and thread_plan.normalize(th.plan) or nil
+  local item = plan and thread_plan.find_item(plan, step_id) or nil
+  local latest = item and item.steps and item.steps[#item.steps] or nil
+  if latest and type(latest.attribution) == "table" then
+    return vim.tbl_extend("force", {
+      step_id = step_id,
+      step_revision = latest.revision,
+    }, vim.deepcopy(latest.attribution)),
+      nil
+  end
+  return nil, nil
+end
+
+---@param thread_id string
+---@return table|nil, string|nil
+function M.get_last_plan_transition(thread_id)
+  local th = threads[thread_id]
+  if not th then
+    return nil, "unknown thread: " .. tostring(thread_id)
+  end
+  if type(th.last_plan_transition) ~= "table" then
+    return nil, nil
+  end
+  return vim.deepcopy(th.last_plan_transition), nil
 end
 
 ---@param thread_id string
@@ -1699,6 +1723,16 @@ function M.get_plan_pr_report(thread_id)
     return nil, nil
   end
   return vim.deepcopy(th.plan_pr_report), nil
+end
+
+---@param thread_id string
+---@return table[]|nil, string|nil
+function M.get_plan_pr_report_history(thread_id)
+  local th = threads[thread_id]
+  if not th then
+    return nil, "unknown thread: " .. tostring(thread_id)
+  end
+  return vim.deepcopy(th.plan_pr_report_history or {}), nil
 end
 
 ---@param thread_id string

@@ -17,6 +17,13 @@ local M = {}
 ---@field status? string
 ---@field feedback? string
 
+---@class PidePlanStepAttribution
+---@field status? string
+---@field reason? string
+---@field message? string
+---@field paths? string[]
+---@field commit_sha? string
+
 ---@class PidePlanStepRecord
 ---@field revision integer
 ---@field status "pending"|"running"|"done"|"failed"
@@ -28,6 +35,7 @@ local M = {}
 ---@field commit_subject string|nil
 ---@field refs PidePlanStepRefs|nil
 ---@field review PidePlanStepReview|nil
+---@field attribution PidePlanStepAttribution|nil
 ---@field started_at integer|nil
 ---@field ended_at integer|nil
 
@@ -172,6 +180,19 @@ local function normalize_step(raw)
   elseif review ~= nil then
     step.review = review
   end
+  local attribution = nil_if_json_null(raw.attribution)
+  if type(attribution) == "table" then
+    local paths = nil_if_json_null(attribution.paths)
+    step.attribution = {
+      status = nil_if_json_null(attribution.status),
+      reason = nil_if_json_null(attribution.reason),
+      message = nil_if_json_null(attribution.message),
+      paths = type(paths) == "table" and vim.deepcopy(paths) or paths,
+      commit_sha = nil_if_json_null(attribution.commit_sha),
+    }
+  elseif attribution ~= nil then
+    step.attribution = attribution
+  end
   return step
 end
 
@@ -278,6 +299,19 @@ local function validate_step(item_id, idx, step)
     end
     if step.review.feedback ~= nil and type(step.review.feedback) ~= "string" then
       return false, loc .. ".review.feedback must be a string or nil"
+    end
+  end
+  if step.attribution ~= nil then
+    if type(step.attribution) ~= "table" then
+      return false, loc .. ".attribution must be a table or nil"
+    end
+    for _, field in ipairs({ "status", "reason", "message", "commit_sha" }) do
+      if step.attribution[field] ~= nil and type(step.attribution[field]) ~= "string" then
+        return false, string.format("%s.attribution.%s must be a string or nil", loc, field)
+      end
+    end
+    if step.attribution.paths ~= nil and not is_string_list(step.attribution.paths) then
+      return false, loc .. ".attribution.paths must be a list of strings"
     end
   end
   return true, nil
@@ -667,6 +701,40 @@ local function validate_step_history(prev, candidate)
   return true, nil
 end
 
+---@param err any
+---@return string
+function M.classify_validation_error(err)
+  local msg = tostring(err or "invalid plan")
+  if msg:find("revision conflict", 1, true) then
+    return "revision_conflict"
+  end
+  if msg:find("non-monotonic", 1, true) then
+    return "non_monotonic_revision"
+  end
+  if msg:find("cannot depend on itself", 1, true) or msg:find("cycle detected", 1, true) then
+    return "invalid_blocked_by_cycle"
+  end
+  if msg:find("unknown blocked_by", 1, true) then
+    return "unknown_blocked_by"
+  end
+  if msg:find("in_progress", 1, true) then
+    return "multiple_in_progress"
+  end
+  if msg:find("delegated item", 1, true) then
+    return "invalid_delegated_item"
+  end
+  if msg:find("duplicate plan item id", 1, true) then
+    return "duplicate_item_id"
+  end
+  if msg:find("invalid status", 1, true) then
+    return "invalid_status"
+  end
+  if msg:find("historical step", 1, true) or msg:find("finalized step", 1, true) then
+    return "invalid_step_history"
+  end
+  return "invalid_plan"
+end
+
 ---@param prev_raw any
 ---@param input any
 ---@param opts? { expected_revision?: integer, updated_at?: integer }
@@ -717,6 +785,55 @@ function M.prepare_update(prev_raw, input, opts)
   end
 
   return normalized, nil
+end
+
+---@param plan PidePlan|nil
+---@param prefix_or_opts? string|{ loose?: boolean, prefix?: string }
+---@return string
+function M.next_item_id(plan, prefix_or_opts)
+  local prefix
+  if type(prefix_or_opts) == "string" and prefix_or_opts ~= "" then
+    prefix = prefix_or_opts
+  elseif type(prefix_or_opts) == "table" then
+    if type(prefix_or_opts.prefix) == "string" and prefix_or_opts.prefix ~= "" then
+      prefix = prefix_or_opts.prefix
+    else
+      prefix = prefix_or_opts.loose == true and "l" or "p"
+    end
+  else
+    prefix = "p"
+  end
+
+  local used = {}
+  if type(plan) == "table" then
+    for _, list in ipairs({ plan.items or {}, plan.loose or {} }) do
+      if type(list) == "table" then
+        for _, item in ipairs(list) do
+          if type(item) == "table" and type(item.id) == "string" then
+            used[item.id] = true
+          end
+        end
+      end
+    end
+  end
+
+  local n = 1
+  while used[prefix .. tostring(n)] do
+    n = n + 1
+  end
+  return prefix .. tostring(n)
+end
+
+---@param a PidePlan|nil
+---@param b PidePlan|nil
+---@return boolean
+function M.plans_equal(a, b)
+  if type(a) ~= "table" or type(b) ~= "table" then
+    return a == b
+  end
+  return a.goal == b.goal
+    and vim.deep_equal(a.items or {}, b.items or {})
+    and vim.deep_equal(a.loose or {}, b.loose or {})
 end
 
 ---@param plan PidePlan|nil
