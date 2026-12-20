@@ -1367,6 +1367,61 @@ test(
   end
 )
 
+test(
+  "dispatch_subagent combined partial reply archives matched comment and marks rest unverified",
+  function()
+    helpers.with_workspace({
+      prefix = "fanout-partial-reply",
+      reply_rules = {
+        rules = {
+          {
+            contains = "FANOUT_PARTIAL",
+            reply = "[C-1] Fixed app.lua in worktree.",
+          },
+        },
+      },
+    }, function(ctx)
+      local ws = ctx.ws
+      local wt_base = ctx.run_dir .. "/worktrees"
+      vim.fn.mkdir(wt_base, "p")
+
+      local c1 = assert(comments.create_comment({
+        ws_id = ws.id,
+        file = "app.lua",
+        start_line = 2,
+        end_line = 2,
+        text = "FANOUT_PARTIAL item one",
+      }))
+      local c2 = assert(comments.create_comment({
+        ws_id = ws.id,
+        file = "helper.lua",
+        start_line = 3,
+        end_line = 3,
+        text = "FANOUT_PARTIAL item two",
+      }))
+
+      local res, err = comments.dispatch_subagent(ws.id, { c1.id, c2.id }, {
+        mode = "combined",
+        worktree_base = wt_base,
+        silent = true,
+        notify = false,
+      })
+      assert(res ~= nil and err == nil, tostring(err))
+
+      wait_for(function()
+        local r = subagents.get(res.run.run_id)
+        return r ~= nil and r.status == "completed" and c1.confirmation == "pending"
+      end, 8000, "waiting for combined subagent partial reply")
+
+      assert(#c1.messages == 2 and c1.messages[2].text == "Fixed app.lua in worktree.")
+      assert(c1.confirmation == "pending" and c1.reply_notice == nil)
+      assert(#c2.messages == 1 and c2.confirmation == nil)
+      assert(type(c2.reply_notice) == "table" and c2.reply_notice.reason == "partial_reply")
+      assert(comments.runtime_status(ws.id, c2.id) == nil)
+    end)
+  end
+)
+
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)
   if not ok then

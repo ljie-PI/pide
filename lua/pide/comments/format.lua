@@ -33,6 +33,10 @@ function M.format_status(c)
     status = "Draft"
   elseif c.persisted == "dismissed" then
     status = "Dismissed"
+  elseif c.queued then
+    status = "Queued"
+  elseif c.processing then
+    status = "Processing"
   else
     status = "Pending"
   end
@@ -88,6 +92,12 @@ function M.format_view_lines(c)
   -- Keep the reopen notice right under the header so long histories never clip it.
   if c.confirmation == "resolved" then
     table.insert(lines, M.RESOLVED_NOTICE)
+  elseif
+    type(c.reply_notice) == "table"
+    and type(c.reply_notice.text) == "string"
+    and vim.trim(c.reply_notice.text) ~= ""
+  then
+    table.insert(lines, "Unverified: " .. vim.trim(c.reply_notice.text))
   end
 
   if type(c.review_closure) == "table" and c.review_closure.cross_workspace == true then
@@ -113,8 +123,12 @@ function M.format_view_lines(c)
 
   if type(c.draft_follow_up) == "string" and vim.trim(c.draft_follow_up) ~= "" then
     table.insert(lines, "")
-    local sel_tag = c.selected and "selected" or "unselected"
-    table.insert(lines, string.format("Draft follow-up (unsent, %s):", sel_tag))
+    if c.confirmation == "resolved" then
+      table.insert(lines, "Draft follow-up (preserved, reopen to edit/send):")
+    else
+      local sel_tag = c.selected and "selected" or "unselected"
+      table.insert(lines, string.format("Draft follow-up (unsent, %s):", sel_tag))
+    end
     append_indented_lines(lines, c.draft_follow_up, "  ")
   end
 

@@ -247,10 +247,14 @@ local function trim_section_lines(lines)
   return table.concat(out, "\n")
 end
 
+---@class PideCommentReplyParseMeta
+---@field untagged boolean
+---@field duplicate_ids table<string, boolean>
+
 ---@param reply_text string|nil
 ---@param expected_ids string[]
 ---@param fallback_opts? { thread_label?: string, thread_id?: string }
----@return table<string, string>, table<string, boolean>
+---@return table<string, string|nil>, table<string, boolean>, PideCommentReplyParseMeta
 function M.parse_comment_replies(reply_text, expected_ids, fallback_opts)
   local expected_set = {}
   for _, cid in ipairs(expected_ids or {}) do
@@ -258,17 +262,28 @@ function M.parse_comment_replies(reply_text, expected_ids, fallback_opts)
   end
 
   local sections = {}
+  local tag_counts = {}
+  local duplicate_ids = {}
+  local any_tag_seen = false
   local current_id = nil
   local normalized = (reply_text or ""):gsub("\r\n", "\n"):gsub("\r", "\n")
 
   for _, line in ipairs(vim.split(normalized, "\n", { plain = true })) do
     local tag_id, rest = match_section_header(line)
     if tag_id then
+      any_tag_seen = true
       if expected_set[tag_id] then
-        current_id = tag_id
-        sections[current_id] = sections[current_id] or {}
-        if rest ~= "" then
-          table.insert(sections[current_id], rest)
+        tag_counts[tag_id] = (tag_counts[tag_id] or 0) + 1
+        if tag_counts[tag_id] > 1 then
+          duplicate_ids[tag_id] = true
+          sections[tag_id] = nil
+          current_id = nil
+        else
+          current_id = tag_id
+          sections[current_id] = {}
+          if rest ~= "" then
+            table.insert(sections[current_id], rest)
+          end
         end
       else
         -- Unknown [C-N] tag still closes the previous expected section without leaking text.
@@ -290,16 +305,26 @@ function M.parse_comment_replies(reply_text, expected_ids, fallback_opts)
   local result = {}
   local matched = {}
   for _, cid in ipairs(expected_ids or {}) do
-    local body = sections[cid] and trim_section_lines(sections[cid]) or ""
-    if body ~= "" then
-      result[cid] = body
-      matched[cid] = true
-    else
+    if not any_tag_seen then
       result[cid] = fallback
       matched[cid] = false
+    else
+      local body = (not duplicate_ids[cid] and sections[cid]) and trim_section_lines(sections[cid])
+        or ""
+      if body ~= "" then
+        result[cid] = body
+        matched[cid] = true
+      else
+        result[cid] = nil
+        matched[cid] = false
+      end
     end
   end
-  return result, matched
+
+  return result, matched, {
+    untagged = not any_tag_seen,
+    duplicate_ids = duplicate_ids,
+  }
 end
 
 return M

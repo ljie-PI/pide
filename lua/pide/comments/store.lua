@@ -264,6 +264,33 @@ local function normalize_review_closure(raw, ws)
   }
 end
 
+local VALID_REPLY_NOTICE_REASONS = {
+  partial_reply = true,
+  duplicate_tag = true,
+  preempted = true,
+  aborted = true,
+  ambiguous = true,
+  error = true,
+}
+
+local function normalize_reply_notice(raw)
+  if type(raw) ~= "table" then
+    return nil
+  end
+  local reason = util.non_empty(nil_if_json_null(raw.reason))
+  local text = util.non_empty(nil_if_json_null(raw.text))
+  if not reason or not VALID_REPLY_NOTICE_REASONS[reason] or not text then
+    return nil
+  end
+  return {
+    reason = reason,
+    text = text,
+    thread_id = util.non_empty(nil_if_json_null(raw.thread_id)),
+    delivery_id = util.non_empty(nil_if_json_null(raw.delivery_id)),
+    ts = tonumber(nil_if_json_null(raw.ts)) or 0,
+  }
+end
+
 ---@param c PideComment
 ---@return table
 function M.serialize(c)
@@ -323,6 +350,7 @@ function M.serialize(c)
     target_label = c.target_label,
     target_origin = comment_origin.normalize_origin(c.target_origin),
     review_closure = normalize_review_closure(c.review_closure),
+    reply_notice = normalize_reply_notice(c.reply_notice),
   }
 end
 
@@ -451,6 +479,11 @@ function M.normalize_restored(ws, raw)
     end
   end
 
+  local persisted = VALID_PERSISTED[raw.persisted] and raw.persisted or "draft"
+  local selected = (confirmation ~= "resolved" and persisted ~= "dismissed")
+      and (raw.selected == true)
+    or false
+
   return {
     id = raw.id,
     workspace_id = ws.id,
@@ -474,15 +507,16 @@ function M.normalize_restored(ws, raw)
     snapshot = snapshot,
     basis = type(raw.basis) == "string" and raw.basis or "",
     anchor = VALID_ANCHORS[raw.anchor] and raw.anchor or "anchored",
-    persisted = VALID_PERSISTED[raw.persisted] and raw.persisted or "draft",
+    persisted = persisted,
     confirmation = confirmation,
     messages = msgs,
     draft_follow_up = nil_if_json_null(raw.draft_follow_up),
-    selected = raw.selected == true,
+    selected = selected,
     target_thread_id = target_thread_id,
     target_label = nil_if_json_null(raw.target_label),
     target_origin = target_origin,
     review_closure = review_closure,
+    reply_notice = normalize_reply_notice(nil_if_json_null(raw.reply_notice)),
   }
 end
 

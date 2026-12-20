@@ -1,4 +1,5 @@
---- Cross-file batch comment dispatch and turn reply ingestion.
+--- Cross-file batch comment dispatch, unified delivery tracking, and multi-turn reply ingestion.
+local comment_delivery = require("pide.comments.delivery")
 local comment_origin = require("pide.comments.origin")
 local comment_protocol = require("pide.comments.protocol")
 local comment_relocate = require("pide.comments.relocate")
@@ -160,53 +161,133 @@ local function resolve_target_thread(ws, opts)
   return thread.create({ ws_id = ws.id })
 end
 
--- Mark sent only after the RPC succeeded: a failed send leaves the comments in
--- draft (resendable). Fast turns can finish during the synchronous send, so
--- replies are ingested from the turn's own comment ids regardless of the
--- persisted flag.
-local function finalize_sent_batch(sendable, target, queued)
-  local target_origin = workspace.origin_of(target.ws_id)
-  for _, c in ipairs(sendable) do
-    local source_origin = comment_origin.origin_of_comment(c)
-    local lookup = source_origin or c.workspace_id
-    comment_state.mark_sent(c.id, {
-      ws_id = c.workspace_id,
-      source_origin = source_origin,
-      target_thread_id = target.id,
-      target_label = target.title,
-      target_origin = target_origin,
-      await_reply = true,
-      review_closure = false,
-    }, lookup)
-    if queued then
-      comment_state.mark_queued(c.id, lookup)
-    end
-  end
-end
-
 local function handle_turn_complete(th, turn_info)
   if type(turn_info) ~= "table" then
     return
   end
+
+  local delivery_ids = type(turn_info.delivery_ids) == "table" and turn_info.delivery_ids or {}
+  for _, did in ipairs(delivery_ids) do
+    local b = comment_delivery.get(did)
+    if b and b.state == "submitting" then
+      comment_delivery.buffer_event(b, {
+        kind = "turn_complete",
+        th = th,
+        turn_info = vim.deepcopy(turn_info),
+      })
+      return
+    end
+  end
+
+  local active_batches = {}
+  local any_tracked = false
+  for _, did in ipairs(delivery_ids) do
+    local b = comment_delivery.get(did)
+    if b then
+      any_tracked = true
+      if comment_delivery.is_active(b) then
+        table.insert(active_batches, b)
+      end
+    end
+  end
+
+  -- Intermediate tool progress turns stay in Thread transcript and keep processing active.
+  if turn_info.has_tool_calls == true and turn_info.stop_reason ~= "aborted" then
+    return
+  end
+
+  if #active_batches > 0 then
+    if turn_info.stop_reason == "error" then
+      return
+    end
+    if turn_info.stop_reason == "aborted" then
+      local cleared_ids = {}
+      for _, b in ipairs(active_batches) do
+        b.state = "aborted"
+        for _, cid in ipairs(comment_delivery.clear_batch_items(b, "aborted", th.id)) do
+          table.insert(cleared_ids, cid)
+        end
+      end
+      if #cleared_ids > 0 then
+        status_emitter.emit({
+          type = "cleared",
+          reason = "aborted",
+          thread_id = th.id,
+          delivery_id = #active_batches == 1 and active_batches[1].delivery_id or nil,
+          comment_ids = cleared_ids,
+        })
+      end
+      return
+    end
+
+    local entries = {}
+    local cleared_ids = {}
+    for _, b in ipairs(active_batches) do
+      for _, item in ipairs(b.items) do
+        if not item.archived and not item.rolled_back and item.source_origin then
+          local source_ws = workspace.resolve_origin(item.source_origin, { allow_archived = true })
+          if source_ws then
+            comment_state.clear_runtime_flags(item.id, item.source_origin)
+            table.insert(cleared_ids, item.id)
+            table.insert(entries, {
+              item = item,
+              id = item.id,
+              source_origin = item.source_origin,
+              delivery_id = b.delivery_id,
+            })
+          end
+        end
+      end
+    end
+
+    local is_unambiguous = (#active_batches == 1)
+      and (#delivery_ids <= 1)
+      and (turn_info.ambiguous ~= true)
+    local replied_ids, unverified_ids =
+      comment_delivery.apply_replies(th, turn_info, entries, is_unambiguous)
+
+    for _, b in ipairs(active_batches) do
+      comment_delivery.update_completion_state(b)
+    end
+
+    comment_delivery.emit_reply_status(status_emitter, {
+      thread_id = th.id,
+      delivery_id = #active_batches == 1 and active_batches[1].delivery_id or nil,
+      replied_ids = replied_ids,
+      unverified_ids = unverified_ids,
+      cleared_ids = cleared_ids,
+    })
+    return
+  end
+
+  -- Already-settled tracked deliveries must never fall through to fallback refs and re-archive.
+  if any_tracked then
+    return
+  end
+
   local refs = comment_protocol.parse_turn_comment_refs(turn_info, th and th.ws_id)
   if #refs == 0 then
     return
   end
 
-  local verified = {}
+  local verified_entries = {}
   local verified_ids = {}
   for _, ref in ipairs(refs) do
     if not ref.origin_unverified and ref.source_origin then
       local source_ws = workspace.resolve_origin(ref.source_origin, { allow_archived = true })
       if source_ws then
         comment_state.clear_runtime_flags(ref.id, ref.source_origin)
-        table.insert(verified, ref)
         table.insert(verified_ids, ref.id)
+        table.insert(verified_entries, {
+          id = ref.id,
+          source_origin = ref.source_origin,
+          delivery_id = #delivery_ids == 1 and delivery_ids[1] or nil,
+        })
       end
     end
   end
 
-  if #verified == 0 then
+  if #verified_entries == 0 then
     return
   end
 
@@ -215,54 +296,16 @@ local function handle_turn_complete(th, turn_info)
     return
   end
 
-  local candidates = {}
-  local origin_count_by_id = {}
-  for _, ref in ipairs(verified) do
-    local c = comment_state.get_by_origin(ref.source_origin, ref.id)
-    -- Never modify comments that were already Resolved or dismissed before the turn finished.
-    if c and c.persisted ~= "dismissed" and c.confirmation ~= "resolved" then
-      table.insert(candidates, ref)
-      local bucket = origin_count_by_id[ref.id]
-      if not bucket then
-        bucket = {}
-        origin_count_by_id[ref.id] = bucket
-      end
-      local ok = comment_origin.origin_key(ref.source_origin)
-      if ok and not bucket[ok] then
-        bucket[ok] = true
-        bucket._n = (bucket._n or 0) + 1
-      end
-    end
-  end
+  local is_unambiguous = (turn_info.ambiguous ~= true) and (#delivery_ids <= 1)
+  local replied_ids, unverified_ids =
+    comment_delivery.apply_replies(th, turn_info, verified_entries, is_unambiguous)
 
-  -- Refuse write-back if one reply contains colliding [C-N] tags across origins.
-  local eligible = {}
-  local eligible_ids = {}
-  for _, ref in ipairs(candidates) do
-    local counts = origin_count_by_id[ref.id]
-    if counts and counts._n == 1 then
-      table.insert(eligible, ref)
-      table.insert(eligible_ids, ref.id)
-    end
-  end
-
-  if #eligible > 0 then
-    local parsed = comment_protocol.parse_comment_replies(turn_info.text or "", eligible_ids, {
-      thread_label = th.title,
-      thread_id = th.id,
-    })
-    local turn_ref = th.id .. ":" .. tostring(turn_info.entry_id or th.leaf_entry_id or "")
-    local now = os.time()
-    for _, ref in ipairs(eligible) do
-      comment_state.record_agent_reply(ref.id, {
-        text = parsed[ref.id],
-        turn_ref = turn_ref,
-        ts = now,
-      }, ref.source_origin)
-    end
-  end
-
-  status_emitter.emit({ type = "replied", thread_id = th.id, comment_ids = eligible_ids })
+  comment_delivery.emit_reply_status(status_emitter, {
+    thread_id = th.id,
+    replied_ids = replied_ids,
+    unverified_ids = unverified_ids,
+    cleared_ids = verified_ids,
+  })
 end
 
 local function handle_comment_rollback(th, dispatches)
@@ -288,6 +331,10 @@ local function handle_comment_rollback(th, dispatches)
         prev_review_closure = d.prev_review_closure,
       })
       if rolled then
+        local key = comment_origin.comment_key(ref.source_origin, ref.id)
+        if key and th and th.id then
+          comment_delivery.mark_item_rolled_back(th.id, key)
+        end
         table.insert(rolled_ids, ref.id)
       end
     end
@@ -301,11 +348,98 @@ local function handle_comment_rollback(th, dispatches)
   end
 end
 
+local function handle_delivery_outcome(th, ev)
+  if type(ev) ~= "table" or type(ev.delivery_id) ~= "string" then
+    return
+  end
+  local batch = comment_delivery.get(ev.delivery_id)
+  if not batch then
+    return
+  end
+  if batch.state == "submitting" then
+    comment_delivery.buffer_event(batch, {
+      kind = "delivery_outcome",
+      th = th,
+      ev = vim.deepcopy(ev),
+    })
+    return
+  end
+
+  local outcome = ev.outcome
+  local thread_id = (th and th.id) or ev.thread_id or batch.thread_id
+  if outcome == "consumed" then
+    if batch.state == "queued" then
+      batch.state = "processing"
+      local ids = comment_delivery.mark_batch_processing(batch, thread_id)
+      if #ids > 0 then
+        status_emitter.emit({
+          type = "processing",
+          thread_id = thread_id,
+          delivery_id = batch.delivery_id,
+          comment_ids = ids,
+        })
+      end
+    end
+  elseif outcome == "preempted" then
+    if comment_delivery.is_active(batch) then
+      batch.state = "unverified"
+      local ids = comment_delivery.clear_batch_items(batch, "preempted", thread_id)
+      if #ids > 0 then
+        status_emitter.emit({
+          type = "unverified",
+          reason = ev.reason or "preempted",
+          thread_id = thread_id,
+          delivery_id = batch.delivery_id,
+          comment_ids = ids,
+        })
+      end
+    end
+  elseif outcome == "handled" then
+    if comment_delivery.is_active(batch) then
+      batch.state = "handled"
+      local ids = comment_delivery.clear_batch_items(batch, nil, thread_id)
+      if #ids > 0 then
+        status_emitter.emit({
+          type = "cleared",
+          reason = "handled",
+          thread_id = thread_id,
+          delivery_id = batch.delivery_id,
+          comment_ids = ids,
+        })
+      end
+    end
+  elseif outcome == "terminated" then
+    if comment_delivery.is_active(batch) then
+      batch.state = "unverified"
+      local ids = comment_delivery.clear_batch_items(batch, "aborted", thread_id)
+      if #ids > 0 then
+        status_emitter.emit({
+          type = "unverified",
+          reason = ev.reason or "terminated",
+          thread_id = thread_id,
+          delivery_id = batch.delivery_id,
+          comment_ids = ids,
+        })
+      end
+    end
+  elseif
+    outcome == "withdrawn"
+    or outcome == "drained"
+    or outcome == "rejected"
+    or outcome == "replay_failed"
+  then
+    batch.state = "rolled_back"
+  end
+end
+
 local function handle_thread_event(ev)
   if type(ev) ~= "table" then
     return
   end
   if ev.type == "queue_changed" and type(ev.consumed_comment_ids) == "table" then
+    if ev.consumed_delivery_id and comment_delivery.get(ev.consumed_delivery_id) then
+      return
+    end
     local th = ev.thread_id and thread.get(ev.thread_id) or nil
     if
       comment_state.mark_thread_queued_processing(
@@ -321,10 +455,96 @@ local function handle_thread_event(ev)
         comment_ids = ev.consumed_comment_ids,
       })
     end
+  elseif ev.type == "aborted" and ev.thread_id then
+    for _, b in ipairs(comment_delivery.batches_for_thread(ev.thread_id)) do
+      if b.state == "submitting" then
+        comment_delivery.buffer_event(b, { kind = "thread_event", ev = vim.deepcopy(ev) })
+      elseif b.state == "processing" then
+        b.state = "aborted"
+        local ids = comment_delivery.clear_batch_items(b, "aborted", ev.thread_id)
+        if #ids > 0 then
+          status_emitter.emit({
+            type = "cleared",
+            reason = "aborted",
+            thread_id = ev.thread_id,
+            delivery_id = b.delivery_id,
+            comment_ids = ids,
+          })
+        end
+      end
+    end
+  elseif ev.type == "agent_settled" and ev.thread_id then
+    for _, did in ipairs(ev.unsettled_delivery_ids or {}) do
+      local b = comment_delivery.get(did)
+      if b and b.thread_id == ev.thread_id then
+        if b.state == "submitting" then
+          comment_delivery.buffer_event(b, { kind = "thread_event", ev = vim.deepcopy(ev) })
+        elseif comment_delivery.is_active(b) then
+          local reason = ev.error and "error" or (ev.aborted and "aborted" or "ambiguous")
+          b.state = ev.aborted and "aborted" or "unverified"
+          local ids = comment_delivery.clear_batch_items(b, reason, ev.thread_id)
+          if #ids > 0 then
+            status_emitter.emit({
+              type = "unverified",
+              reason = reason,
+              thread_id = ev.thread_id,
+              delivery_id = b.delivery_id,
+              comment_ids = ids,
+            })
+          end
+        end
+      end
+    end
   elseif ev.type == "status_changed" and ev.status ~= "running" and ev.status ~= "needs_input" then
-    local cleared = comment_state.clear_thread_processing(ev.thread_id)
-    if #cleared > 0 then
-      status_emitter.emit({ type = "cleared", thread_id = ev.thread_id, comment_ids = cleared })
+    local cleared_ids = {}
+    local seen_cleared = {}
+    local has_submitting = false
+    for _, b in ipairs(comment_delivery.batches_for_thread(ev.thread_id)) do
+      if b.state == "submitting" then
+        has_submitting = true
+        comment_delivery.buffer_event(b, { kind = "thread_event", ev = vim.deepcopy(ev) })
+      elseif b.state == "processing" then
+        local reason = ev.status == "failed" and "error" or "aborted"
+        b.state = (ev.status == "failed" or ev.status == "interrupted") and "aborted"
+          or "unverified"
+        for _, cid in ipairs(comment_delivery.clear_batch_items(b, reason, ev.thread_id)) do
+          if not seen_cleared[cid] then
+            seen_cleared[cid] = true
+            table.insert(cleared_ids, cid)
+          end
+        end
+      end
+    end
+    if not has_submitting then
+      for _, cid in ipairs(comment_state.clear_thread_processing(ev.thread_id)) do
+        if not seen_cleared[cid] then
+          seen_cleared[cid] = true
+          table.insert(cleared_ids, cid)
+        end
+      end
+    end
+    if #cleared_ids > 0 then
+      status_emitter.emit({
+        type = "cleared",
+        thread_id = ev.thread_id,
+        comment_ids = cleared_ids,
+      })
+    end
+  end
+end
+
+local function flush_buffered_events(batch)
+  local events = comment_delivery.take_buffered_events(batch)
+  if not events then
+    return
+  end
+  for _, rec in ipairs(events) do
+    if rec.kind == "delivery_outcome" then
+      handle_delivery_outcome(rec.th, rec.ev)
+    elseif rec.kind == "turn_complete" then
+      handle_turn_complete(rec.th, rec.turn_info)
+    elseif rec.kind == "thread_event" then
+      handle_thread_event(rec.ev)
     end
   end
 end
@@ -334,6 +554,7 @@ function M.enable()
   listener_disposables.add({
     thread.on_turn_complete(handle_turn_complete),
     thread.on_comment_rollback(handle_comment_rollback),
+    thread.on_delivery_outcome(handle_delivery_outcome),
     thread.on_event(handle_thread_event),
   })
   enabled = true
@@ -418,7 +639,11 @@ function M.send_comments(opts)
   local last_dedupe = nil
 
   for _, item in ipairs(prepared) do
+    local delivery_id = "d-" .. util.unique_token()
+    local tracked = comment_delivery.create_batch(delivery_id, target.id, item.batch)
+
     local res, send_err = thread.send(target.id, {
+      delivery_id = delivery_id,
       text = item.prompt_text,
       refs = item.ids,
       dedupe_key = item.dedupe_key,
@@ -427,6 +652,7 @@ function M.send_comments(opts)
     }, { steer = opts.steer == true })
 
     if not res or res.deduplicated then
+      comment_delivery.drop(delivery_id)
       local err_code = send_err or "duplicate_queue_item"
       warn(
         err_code == "duplicate_queue_item" and "Duplicate comment batch already queued"
@@ -435,26 +661,33 @@ function M.send_comments(opts)
       return nil, err_code
     end
 
-    finalize_sent_batch(item.batch, target, res.queued == true)
-    if res.disposition == "handled" then
-      for _, c in ipairs(item.batch) do
-        comment_state.clear_runtime_flags(
-          c.id,
-          comment_origin.origin_of_comment(c) or c.workspace_id
-        )
-      end
+    local effective_delivery_id = util.non_empty(res.delivery_id) or delivery_id
+    if effective_delivery_id ~= delivery_id then
+      comment_delivery.rekey(delivery_id, effective_delivery_id)
     end
-    local final_status = res.queued and "queued"
-      or (res.disposition == "handled" and "cleared" or "processing")
-    status_emitter.emit({
-      type = final_status,
-      thread_id = target.id,
-      comment_ids = item.ids,
-    })
+
+    local is_handled = res.disposition == "handled"
+    local is_queued = res.queued == true
+    local rt_status = is_handled and false or (is_queued and "queued" or "processing")
+    tracked.state = is_handled and "handled" or (is_queued and "queued" or "processing")
+
+    comment_delivery.transition_batch_sent(tracked, target, rt_status)
+    flush_buffered_events(tracked)
+
+    if tracked.state == "queued" or tracked.state == "processing" or tracked.state == "handled" then
+      local final_status = tracked.state == "queued" and "queued"
+        or (tracked.state == "handled" and "cleared" or "processing")
+      status_emitter.emit({
+        type = final_status,
+        thread_id = target.id,
+        delivery_id = tracked.delivery_id,
+        comment_ids = comment_delivery.comment_ids(tracked),
+      })
+    end
 
     if res.delivery_id and res.accepted ~= true then
       thread.watch_delivery(target.id, res.delivery_id, {
-        queued = res.queued == true,
+        queued = is_queued,
         on_rejected = function(ev)
           warn("Comment send failed: " .. tostring(ev.error or "prompt rejected"))
         end,
@@ -470,9 +703,9 @@ function M.send_comments(opts)
     table.insert(sent_batches, {
       comment_ids = item.ids,
       dispatches = item.dispatches,
-      queued = res.queued == true,
+      queued = is_queued,
       lane = res.lane,
-      delivery_id = res.delivery_id,
+      delivery_id = tracked.delivery_id,
       accepted = res.accepted == true,
       dedupe_key = item.dedupe_key,
     })
@@ -503,7 +736,7 @@ function M.send_comments(opts)
     dispatches = all_dispatches,
     queued = last_res.queued == true,
     lane = last_res.lane,
-    delivery_id = last_res.delivery_id,
+    delivery_id = sent_batches[#sent_batches].delivery_id,
     accepted = last_res.accepted == true,
     dedupe_key = last_dedupe,
     batches = #sent_batches > 1 and sent_batches or nil,
@@ -514,6 +747,7 @@ end
 function M.reset()
   listener_disposables.dispose()
   enabled = false
+  comment_delivery.reset()
   status_emitter.clear()
 end
 

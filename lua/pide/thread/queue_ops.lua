@@ -862,7 +862,11 @@ function M.observe_user_message(th, rt, text, hooks)
       local ids = prompt_meta and prompt_meta.delivery_id and { prompt_meta.delivery_id } or {}
       M.persist_and_track(th, "prompt_consumed", ids, listener_errs, hooks)
     end
-    return { kind = "prompt", confirmed_system = confirmed }
+    return {
+      kind = "prompt",
+      delivery_id = prompt_meta and prompt_meta.delivery_id or nil,
+      confirmed_system = confirmed,
+    }
   end
 
   local client_id = rt.client and rt.client.id or nil
@@ -946,7 +950,7 @@ function M.send_queued(th, rt, lane, payload, opts, hooks)
   local excluded = not should_resync
       and thread_queue.collect_mounted_system_ids(th, rt.in_flight_system_ids)
     or nil
-  local delivery_id = "d-" .. util.unique_token()
+  local delivery_id = util.non_empty(payload.delivery_id) or ("d-" .. util.unique_token())
   local order = 0
   if session then
     session.order_seq = session.order_seq + 1
