@@ -1,4 +1,4 @@
---- Strict `<leader>a` 11-entry (10 with merged s/S) key boundary and no-timeout guide.
+--- Strict `<leader>a` 13-entry (12 with merged s/S) key boundary and no-timeout guide.
 local menus = require("pide.menus")
 local ui = require("pide.ui")
 local util = require("pide.util")
@@ -35,14 +35,28 @@ M.LEADER_ITEMS = {
   { key = "s", label = "Selection quick-ask (Follow-up)", run = open_selection(false) },
   { key = "S", label = "Selection quick-ask (Steer)", run = open_selection(true) },
   {
+    key = "d",
+    label = "Open Diff review (:PideReview)",
+    run = function()
+      require("pide.review").open()
+    end,
+  },
+  {
     key = "r",
+    label = "Open Reviewer launcher (:PideReviewRun)",
+    run = function()
+      require("pide.review").open_reviewer_launcher()
+    end,
+  },
+  {
+    key = "R",
     label = "Toggle Comment Dock",
     run = function()
       require("pide.comments").toggle_dock()
     end,
   },
   {
-    key = "l",
+    key = "L",
     label = "Toggle Left Thread Nav",
     run = function()
       ui.toggle_nav()
@@ -236,7 +250,7 @@ function M.arm_leader_seq(opts)
   end
 
   local lines = build_guide_lines()
-  local width = 40
+  local width = 46
   local height = #lines
   local row = math.max(1, vim.o.lines - height - 4)
   local col = math.max(0, vim.o.columns - width - 3)

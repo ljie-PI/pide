@@ -3,6 +3,7 @@
 --- and incremental re-review execution.
 local comments = require("pide.comments")
 local review_evidence = require("pide.review.evidence")
+local review_requirement = require("pide.review.requirement")
 local review_reviewer = require("pide.review.reviewer")
 local review_run = require("pide.review.run")
 local review_snapshot = require("pide.review.snapshot")
@@ -257,6 +258,31 @@ local function collect_rework_findings(ws, rev_run, requested_ids, opts)
     return nil, "no open findings to route for rework"
   end
   return open, nil
+end
+
+---@param ws_id string|nil
+---@param review_run_id string
+---@param opts? table
+---@return PideFinding[]|nil, string|nil, string|nil
+function M.list_dispatchable_findings(ws_id, review_run_id, opts)
+  local rev_run, _, found_ws_id = run_store.find_run_location(review_run_id, ws_id)
+  if not rev_run then
+    return nil, nil, "unknown review run: " .. tostring(review_run_id)
+  end
+  local ws = workspace.get(found_ws_id)
+  if not ws then
+    return nil, nil, "unknown workspace: " .. tostring(found_ws_id)
+  end
+  local run_rev = run_store.run_revision(rev_run)
+  local all = review_run.list_findings(rev_run.review_run_id, ws.id)
+  local open = {}
+  for _, f in ipairs(all) do
+    local ok = validate_finding_for_rework(ws, rev_run, run_rev, f, opts)
+    if ok then
+      table.insert(open, f)
+    end
+  end
+  return open, run_rev, nil
 end
 
 local function format_evidence_line(ev)
@@ -1420,7 +1446,16 @@ function M.start_incremental_rereview(ws_id, prior_review_run_id, opts)
     M.format_incremental_context(prior_run, inc_scope, prior_findings, blast_radius)
 
   local axes = opts.axes ~= nil and opts.axes or prior_run.axes
-  local requirement = opts.requirement ~= nil and opts.requirement or prior_run.requirement
+  local requirement = opts.requirement
+  local requirement_text = opts.requirement_text
+  if requirement == nil then
+    if requirement_text == nil or requirement_text == prior_run.requirement_text then
+      requirement = prior_run.requirement
+      requirement_text = prior_run.requirement_text
+    end
+  elseif requirement_text == nil and vim.deep_equal(requirement, prior_run.requirement) then
+    requirement_text = prior_run.requirement_text
+  end
   local thread_id = trim_non_empty(opts.thread_id) or trim_non_empty(prior_run.thread_id)
   local target_thread_id = trim_non_empty(opts.target_thread_id)
     or trim_non_empty(prior_run.target_thread_id)
@@ -1431,7 +1466,7 @@ function M.start_incremental_rereview(ws_id, prior_review_run_id, opts)
     target_thread_id = target_thread_id,
     run_id = opts.run_id,
     requirement = requirement,
-    requirement_text = opts.requirement_text or prior_run.requirement_text,
+    requirement_text = requirement_text,
     command_outputs = opts.command_outputs,
     materialization_opts = opts.materialization_opts,
     axes = axes,
@@ -1474,6 +1509,12 @@ function M.start_incremental_rereview(ws_id, prior_review_run_id, opts)
   started.incremental_scope = inc_scope
   started.blast_radius = blast_radius
   started.parent_review_run_id = prior_run.review_run_id
+  started.requirement_change = review_requirement.diff_requirements(
+    prior_run.requirement,
+    prior_run.requirement_text,
+    started.review_run and started.review_run.requirement or nil,
+    started.review_run and started.review_run.requirement_text or nil
+  )
   return started, nil
 end
 

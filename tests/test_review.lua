@@ -1393,7 +1393,7 @@ test("read-only workspace guard prevents persisting finding dispatch records", f
   end)
 end)
 
-test("reviewer run rejects Spec-axis start without requirement source", function()
+test("reviewer run rejects Spec-only start without requirement source", function()
   with_workspace("rev-spec-guard", function(ws)
     local review = require("pide.review")
     local subagents = require("pide.subagents")
@@ -1403,6 +1403,7 @@ test("reviewer run rejects Spec-axis start without requirement source", function
     local blocked, block_err = review.start_reviewer_run({
       ws_id = ws.id,
       thread_id = parent_th.id,
+      axes = { standards = false, spec = true },
       silent = true,
     })
     assert(blocked == nil and block_err:find("Spec-axis review requires", 1, true))
@@ -4039,6 +4040,894 @@ test("unknown future reviews.json version fails closed and preserves original fi
     assert(disk_after == future_payload, "unknown future reviews.json must remain untouched")
   end)
 end)
+
+test("resolve_requirement_fallback enforces axes, malformed explicit, skip, and input", function()
+  with_workspace("rev-req-step1", function(ws)
+    local review = require("pide.review")
+    local thread = require("pide.thread")
+
+    local th = assert(thread.create({ ws_id = ws.id, title = "Step1Thread" }))
+    assert(thread.set_plan(
+      th.id,
+      thread.new_plan({
+        goal = "Plan goal should not override explicit or disabled",
+        items = { { id = "p1", title = "Step 1", status = "pending" } },
+      })
+    ))
+
+    local both_off, both_err = review.resolve_requirement_fallback({
+      ws_id = ws.id,
+      thread_id = th.id,
+      axes = { standards = false, spec = false },
+    })
+    assert(both_off == nil and both_err:find("at least one review axis", 1, true))
+
+    local spec_off = assert(review.resolve_requirement_fallback({
+      ws_id = ws.id,
+      thread_id = th.id,
+      axes = { standards = true, spec = false },
+    }))
+    assert(spec_off.source == "disabled" and spec_off.requirement == nil)
+    assert(spec_off.degraded == false and spec_off.axes.spec == false)
+
+    local bad_req, bad_err = review.resolve_requirement_fallback({
+      ws_id = ws.id,
+      thread_id = th.id,
+      requirement = { kind = "invalid_kind", ref = "x" },
+    })
+    assert(bad_req == nil and bad_err:find("invalid kind", 1, true))
+
+    local explicit = assert(review.resolve_requirement_fallback({
+      ws_id = ws.id,
+      thread_id = th.id,
+      requirement = { kind = "issue", ref = "#247", revision = "v1" },
+      requirement_text = "Explicit spec body",
+    }))
+    assert(explicit.source == "explicit" and explicit.requirement.ref == "#247")
+    assert(explicit.requirement_text == "Explicit spec body" and explicit.degraded == false)
+
+    local input_only = assert(review.resolve_requirement_fallback({
+      ws_id = ws.id,
+      thread_id = th.id,
+      requirement_text = "Verify custom dispatch requirement",
+    }))
+    assert(input_only.source == "input" and input_only.requirement.kind == "dispatch")
+    assert(input_only.requirement.revision ~= nil and input_only.degraded == false)
+
+    local skipped = assert(review.resolve_requirement_fallback({
+      ws_id = ws.id,
+      thread_id = th.id,
+      requirement = false,
+    }))
+    assert(skipped.source == "standards_only" and skipped.degraded == true)
+    assert(skipped.axes.standards == true and skipped.axes.spec == false)
+    assert(skipped.notice ~= nil and skipped.notice:find("Standards only", 1, true))
+
+    local skipped_spec_only, spec_only_err = review.resolve_requirement_fallback({
+      ws_id = ws.id,
+      thread_id = th.id,
+      axes = { standards = false, spec = true },
+      requirement = false,
+    })
+    assert(skipped_spec_only == nil and spec_only_err:find("Spec-axis review requires", 1, true))
+  end)
+end)
+
+test(
+  "resolve_requirement_fallback reads Shared Plan, falls back to plan_doc, truncates UTF-8",
+  function()
+    with_workspace("rev-req-plan", function(ws)
+      local review = require("pide.review")
+      local thread = require("pide.thread")
+
+      local th = assert(thread.create({ ws_id = ws.id, title = "PlanFallbackThread" }))
+      local long_utf8_goal = string.rep("需求验收标准", 15)
+      assert(thread.set_plan(
+        th.id,
+        thread.new_plan({
+          goal = long_utf8_goal,
+          items = {
+            {
+              id = "p1",
+              title = "Implement feature",
+              completion = "unit tests green",
+              status = "pending",
+            },
+          },
+          loose = {
+            {
+              id = "l1",
+              title = "Follow-up polish",
+              completion = "docs updated",
+              status = "pending",
+            },
+          },
+        })
+      ))
+
+      local from_plan = assert(review.resolve_requirement_fallback({
+        ws_id = ws.id,
+        thread_id = th.id,
+      }))
+      assert(from_plan.source == "plan" and from_plan.requirement.kind == "plan")
+      assert(from_plan.requirement.revision == "rev-1")
+      assert(from_plan.requirement_text:find("Implement feature", 1, true))
+      assert(from_plan.requirement_text:find("unit tests green", 1, true))
+      assert(from_plan.requirement_text:find("Follow-up polish", 1, true))
+      assert(from_plan.requirement_text:find("docs updated", 1, true))
+      assert(vim.fn.strchars(from_plan.summary) <= 72)
+      assert(vim.endswith(from_plan.summary, "..."))
+      assert(vim.fn.stridx(from_plan.summary, "需求验收标准") == 0)
+
+      local th_doc = assert(thread.create({ ws_id = ws.id, title = "PlanDocOnlyThread" }))
+      local abs_doc, rel_doc = thread.plan_doc_path(th_doc.id)
+      vim.fn.mkdir(vim.fn.fnamemodify(abs_doc, ":h"), "p")
+      vim.fn.writefile({ "# Review Spec", "- Deliver clean diff review" }, abs_doc)
+
+      local from_doc = assert(review.resolve_requirement_fallback({
+        ws_id = ws.id,
+        thread_id = th_doc.id,
+      }))
+      assert(from_doc.source == "plan_doc" and from_doc.requirement.kind == "plan")
+      assert(from_doc.requirement.path == rel_doc and from_doc.requirement.revision ~= nil)
+      assert(from_doc.requirement_text:find("Deliver clean diff review", 1, true))
+    end)
+  end
+)
+
+test(
+  "resolve_requirement_fallback follows workspace, thread prompt, handoff, and isolates workspaces",
+  function()
+    with_workspace("rev-req-step3", function(ws, _, ctx)
+      local review = require("pide.review")
+      local thread = require("pide.thread")
+      local workspace = require("pide.workspace")
+
+      local repo2 = helpers.make_git_repo(ctx.run_dir, "other-ws")
+      local ws2 = assert(workspace.open_default(repo2, { silent = true }))
+      local other_th = assert(thread.create({ ws_id = ws2.id, title = "OtherWsThread" }))
+      assert(
+        thread.set_plan(
+          other_th.id,
+          thread.new_plan({ goal = "Foreign workspace secret plan", items = {} })
+        )
+      )
+      assert(workspace.switch(ws.id))
+
+      -- Cross-workspace thread_id must not leak its plan into ws.
+      local isolated = assert(review.resolve_requirement_fallback({
+        ws_id = ws.id,
+        thread_id = other_th.id,
+      }))
+      assert(isolated.source == "standards_only" and isolated.degraded == true)
+
+      local th_handoff = assert(thread.create({
+        ws_id = ws.id,
+        title = "HandoffThread",
+        handoff_context = "Complete migration of storage layer",
+      }))
+      local from_handoff = assert(review.resolve_requirement_fallback({
+        ws_id = ws.id,
+        thread_id = th_handoff.id,
+      }))
+      assert(from_handoff.source == "thread_handoff")
+      assert(from_handoff.requirement_text == "Complete migration of storage layer")
+
+      local th_msg = assert(thread.create({
+        ws_id = ws.id,
+        title = "PromptThread",
+        messages = {
+          { role = "user", entry_id = "e-user-1", text = "Add pagination to search endpoint" },
+        },
+        included_summary = "Fallback summary below user prompt",
+      }))
+      local from_prompt = assert(review.resolve_requirement_fallback({
+        ws_id = ws.id,
+        thread_id = th_msg.id,
+      }))
+      assert(from_prompt.source == "thread_prompt")
+      assert(from_prompt.requirement.revision == "e-user-1")
+      assert(from_prompt.requirement_text == "Add pagination to search endpoint")
+
+      ws.initial_prompt = "Build workspace feature from initial prompt"
+      local from_ws = assert(review.resolve_requirement_fallback({
+        ws_id = ws.id,
+        thread_id = th_msg.id,
+      }))
+      assert(from_ws.source == "workspace_prompt")
+      assert(from_ws.requirement_text == "Build workspace feature from initial prompt")
+    end)
+  end
+)
+
+test(
+  "resolve_requirement_fallback filters envelopes, plan headers, slash cmds, and protocol noise",
+  function()
+    with_workspace("rev-req-noise", function(ws)
+      local review = require("pide.review")
+      local thread = require("pide.thread")
+
+      local noise_th = assert(thread.create({
+        ws_id = ws.id,
+        title = "NoiseFilterThread",
+        messages = {
+          { role = "user", entry_id = "e-1", text = "/compact" },
+          {
+            role = "user",
+            entry_id = "e-2",
+            text = table.concat({
+              '<pide-system-updates version="1">',
+              'pide-system-keys: ["k1"]',
+              "[run_result | subagents:r1 | id=s1]",
+              "status=completed",
+              "</pide-system-updates>",
+            }, "\n"),
+          },
+          {
+            role = "user",
+            entry_id = "e-3",
+            text = '```pide-plan-patch\n{"expected_revision":1,"ops":[]}\n```',
+          },
+          {
+            role = "user",
+            entry_id = "e-4",
+            text = "Tool instructions:\nOnly call read and grep.",
+          },
+          {
+            role = "user",
+            entry_id = "e-5",
+            text = "Rework requested for ReviewRun revrun-1.\n"
+              .. "Address the following open review finding(s) without introducing regressions:",
+          },
+          {
+            role = "user",
+            entry_id = "e-5b",
+            text = "[run_result | subagents:r1 | id=s1]\nstatus=completed",
+          },
+          {
+            role = "user",
+            entry_id = "e-5c",
+            text = "Plan patch rejected (invalid_patch): malformed op payload",
+          },
+          {
+            role = "user",
+            entry_id = "e-6",
+            text = table.concat({
+              '<pide-system-updates version="1">',
+              'pide-system-keys: ["k2"]',
+              "[notice | thread:t1 | id=s2]",
+              "ok",
+              "</pide-system-updates>",
+              "",
+              "[Plan rev=2]",
+              "Goal: temp",
+              "Plan patch protocol: to update this plan...",
+              "",
+              "Implement dark mode toggle in settings",
+            }, "\n"),
+          },
+        },
+      }))
+
+      local res = assert(review.resolve_requirement_fallback({
+        ws_id = ws.id,
+        thread_id = noise_th.id,
+      }))
+      assert(res.source == "thread_prompt")
+      assert(res.requirement.revision == "e-6")
+      assert(res.requirement_text == "Implement dark mode toggle in settings")
+
+      local only_noise = assert(thread.create({
+        ws_id = ws.id,
+        title = "OnlyNoiseThread",
+        messages = {
+          { role = "user", entry_id = "n-1", text = "/model gpt-5" },
+          {
+            role = "user",
+            entry_id = "n-2",
+            text = "Review Run: revrun-1\nFinding: finding-1 [must_fix]\nSummary: Fix bug",
+          },
+          {
+            role = "user",
+            entry_id = "n-3",
+            text = "[run_result | subagents:r1 | id=s1]\nstatus=completed",
+          },
+          {
+            role = "user",
+            entry_id = "n-4",
+            text = "Plan patch rejected (invalid_patch): malformed op payload",
+          },
+        },
+      }))
+      local degraded = assert(review.resolve_requirement_fallback({
+        ws_id = ws.id,
+        thread_id = only_noise.id,
+      }))
+      assert(degraded.source == "standards_only" and degraded.degraded == true)
+    end)
+  end
+)
+
+test(
+  "start_reviewer_run degrades to standards_only and emits notice only after launch succeeds",
+  function()
+    local review_output = table.concat({
+      "```pide-review-findings",
+      vim.json.encode({ version = 1, findings = {} }),
+      "```",
+    }, "\n")
+
+    with_workspace("rev-degrade-timing", {
+      rules = {
+        { contains = "Review changes", reply = review_output },
+      },
+    }, function(ws)
+      local review = require("pide.review")
+      local thread = require("pide.thread")
+
+      local th = assert(thread.create({ ws_id = ws.id, title = "DegradeTimingThread" }))
+      local notices = {}
+      vim.notify = function(msg, level)
+        table.insert(notices, { msg = tostring(msg), level = level })
+      end
+
+      -- Prefill resolution never emits a degradation notice.
+      local prefill = assert(review.resolve_requirement_fallback({
+        ws_id = ws.id,
+        thread_id = th.id,
+      }))
+      assert(prefill.source == "standards_only" and prefill.degraded == true)
+      assert(#notices == 0, "prefill must not emit degradation notice")
+
+      -- Failed launch (bad scope) must NOT emit a degradation notice.
+      local failed, fail_err = review.start_reviewer_run({
+        ws_id = ws.id,
+        thread_id = th.id,
+        scope = { kind = "commit", commit = "nonexistent-ref-xyz" },
+      })
+      assert(failed == nil and fail_err ~= nil)
+      assert(#notices == 0, "failed launch must not emit degradation notice")
+
+      -- Successful launch emits degradation notice and attaches requirement_resolution.
+      local started, start_err = review.start_reviewer_run({
+        ws_id = ws.id,
+        thread_id = th.id,
+        workspace = { mode = "current", ws_id = ws.id },
+      })
+      assert(started ~= nil, tostring(start_err))
+      assert(started.requirement_resolution ~= nil)
+      assert(started.requirement_resolution.source == "standards_only")
+      assert(started.requirement_resolution.degraded == true)
+      assert(started.review_run.axes.standards == true and started.review_run.axes.spec == false)
+      local saw_notice = false
+      for _, n in ipairs(notices) do
+        if n.msg:find("Standards only", 1, true) then
+          saw_notice = true
+          break
+        end
+      end
+      assert(saw_notice, "degradation notice must fire after successful launch")
+
+      wait_for(function()
+        local cur = review.get_review_run(started.review_run.review_run_id, ws.id)
+        return cur and cur.status == "completed"
+      end, 5000)
+    end)
+  end
+)
+
+test(
+  "launcher respects scope priority, prompts Create/Cancel on empty ws, and cancel never launches",
+  function()
+    with_workspace("rev-launcher-entry", function(ws, repo, ctx)
+      local review = require("pide.review")
+      local subagents = require("pide.subagents")
+      local thread = require("pide.thread")
+      local workspace = require("pide.workspace")
+
+      -- Create a Thread in ANOTHER workspace to ensure empty-ws prompt never silently steals it.
+      local repo2 = helpers.make_git_repo(ctx.run_dir, "foreign-ws")
+      local ws2 = assert(workspace.open_default(repo2, { silent = true }))
+      assert(thread.create({ ws_id = ws2.id, title = "ForeignThread" }))
+      assert(workspace.switch(ws.id))
+      assert(#thread.list(ws.id) == 0)
+
+      local prompt = assert(review.open_reviewer_launcher({ ws_id = ws.id, silent = true }))
+      assert(prompt.mode == "no_thread_prompt")
+      local prompt_text = helpers.buf_text(prompt.buf)
+      assert(prompt_text:find("Cancel", 1, true) and prompt_text:find("Create new Thread", 1, true))
+      assert(not prompt_text:find("ForeignThread", 1, true))
+      -- Confirm default row (Cancel) -> creates nothing, launches nothing.
+      prompt.confirm()
+      assert(#thread.list(ws.id) == 0 and #subagents.list(ws.id) == 0)
+
+      -- Choose Create -> creates same-workspace Thread and opens launcher.
+      local prompt2 = assert(review.open_reviewer_launcher({ ws_id = ws.id, silent = true }))
+      prompt2.move(1)
+      prompt2.confirm()
+      assert(#thread.list(ws.id) == 1)
+      local launcher = assert(review.current_launcher())
+      assert(launcher.mode == "reviewer_launcher")
+      assert(launcher.get_state().resolved_scope.kind == "uncommitted")
+      launcher.cancel()
+      assert(review.current_launcher() == nil and #subagents.list(ws.id) == 0)
+
+      -- Scope priority: current same-workspace Diff scope beats uncommitted; explicit beats Diff.
+      local sha1 = git(repo, "rev-parse", "HEAD")
+      vim.fn.writefile(
+        { "local a = 1", "local b = 99", "local c = 3", "return a + b + c" },
+        repo .. "/app.lua"
+      )
+      git(repo, "add", "app.lua")
+      git(repo, "commit", "-m", "commit for diff scope")
+      local sha2 = git(repo, "rev-parse", "HEAD")
+
+      assert(
+        review.open({ ws_id = ws.id, scope = { kind = "commit", commit = sha2 }, silent = true })
+      )
+      local from_diff = assert(review.open_reviewer_launcher({ ws_id = ws.id, silent = true }))
+      assert(from_diff.get_state().resolved_scope.kind == "commit")
+      assert(from_diff.get_state().resolved_scope.head_ref == sha2)
+      assert(from_diff.get_state().thread_id == nil)
+      from_diff.cancel()
+
+      local from_explicit = assert(review.open_reviewer_launcher({
+        ws_id = ws.id,
+        scope = { kind = "refs", base_ref = sha1, head_ref = sha2 },
+        silent = true,
+      }))
+      assert(from_explicit.get_state().resolved_scope.kind == "refs")
+      assert(from_explicit.get_state().thread_id == nil)
+      from_explicit.cancel()
+      review.close()
+      assert(#subagents.list(ws.id) == 0)
+    end)
+  end
+)
+
+test("multi-thread workspace without active thread never falls back to ws_threads[1]", function()
+  local review_output = table.concat({
+    "```pide-review-findings",
+    vim.json.encode({ version = 1, findings = {} }),
+    "```",
+  }, "\n")
+
+  with_workspace("rev-no-active-multi", {
+    rules = {
+      { contains = "Review changes", reply = review_output },
+    },
+  }, function(ws)
+    local review = require("pide.review")
+    local subagents = require("pide.subagents")
+    local thread = require("pide.thread")
+    local ui = require("pide.ui")
+
+    local th1 = assert(thread.create({ ws_id = ws.id, title = "FirstThread" }))
+    assert(
+      thread.set_plan(th1.id, thread.new_plan({ goal = "First thread secret plan", items = {} }))
+    )
+    local th2 = assert(thread.create({ ws_id = ws.id, title = "SecondThread" }))
+    assert(
+      thread.set_plan(th2.id, thread.new_plan({ goal = "Second thread explicit plan", items = {} }))
+    )
+    assert(ui.active_thread_id() == nil)
+
+    -- start_reviewer_run must fail closed without an explicit or active same-ws thread.
+    local direct_res, direct_err = review.start_reviewer_run({
+      ws_id = ws.id,
+      workspace = { mode = "current", ws_id = ws.id },
+      silent = true,
+    })
+    assert(direct_res == nil and direct_err == "thread_id is required")
+    assert(#subagents.list(ws.id) == 0 and #review.list_review_runs(ws.id) == 0)
+
+    -- Launcher must NOT silently select ws_threads[1]; it focuses thread_id and blocks submit.
+    local launcher1 = assert(review.open_reviewer_launcher({
+      ws_id = ws.id,
+      workspace = { mode = "current", ws_id = ws.id },
+      silent = true,
+    }))
+    assert(launcher1.get_state().thread_id == nil)
+    assert(launcher1.get_state().resolution.source == "standards_only")
+    assert(vim.api.nvim_win_get_cursor(launcher1.win)[1] == launcher1.field_rows.thread_id)
+    local text1 = helpers.buf_text(launcher1.buf)
+    assert(text1:find("(select or create Thread)", 1, true))
+    assert(text1:find("Blocked", 1, true))
+
+    local blocked, blk_err = launcher1.submit()
+    assert(blocked == nil and blk_err and blk_err:find("host Thread is required", 1, true))
+    assert(#subagents.list(ws.id) == 0 and #review.list_review_runs(ws.id) == 0)
+
+    -- Opening a second launcher must close the prior active_editor cleanly.
+    local launcher2 = assert(review.open_reviewer_launcher({
+      ws_id = ws.id,
+      workspace = { mode = "current", ws_id = ws.id },
+      silent = true,
+    }))
+    assert(not launcher1.is_open(), "prior active_editor must close when a new one opens")
+    assert(review.current_launcher() == launcher2)
+
+    -- Explicitly selecting th2 unblocks submit and uses th2's plan (never th1).
+    launcher2.set_field("thread_id", th2.id)
+    assert(launcher2.get_state().thread_id == th2.id)
+    assert(launcher2.get_state().resolution.source == "plan")
+    assert(launcher2.get_state().resolution.requirement.ref == "plan:" .. th2.id)
+
+    local started, start_err = launcher2.submit()
+    assert(started ~= nil, tostring(start_err))
+    assert(started.review_run.thread_id == th2.id)
+    assert(started.review_run.requirement.ref == "plan:" .. th2.id)
+
+    wait_for(function()
+      local cur = review.get_review_run(started.review_run.review_run_id, ws.id)
+      return cur and cur.status == "completed"
+    end, 5000)
+  end)
+end)
+
+test(
+  "launcher re-verifies target change, submits via :PideSend, notifies coverage & Comment Dock",
+  function()
+    local review_output = table.concat({
+      "```pide-review-findings",
+      vim.json.encode({
+        version = 1,
+        findings = {
+          {
+            axis = "standards",
+            severity = "should_fix",
+            file = "app.lua",
+            side = "modified",
+            range = { start_line = 2, end_line = 2 },
+            summary = "Use named constant",
+            evidence = { kind = "file_line", ref = "app.lua:2", text = "local b = 2" },
+          },
+        },
+      }),
+      "```",
+    }, "\n")
+
+    with_workspace("rev-launcher-reverify", {
+      rules = {
+        { contains = "Review changes", reply = review_output },
+      },
+    }, function(ws)
+      local review = require("pide.review")
+      local subagents = require("pide.subagents")
+      local thread = require("pide.thread")
+
+      local th_with_plan = assert(thread.create({ ws_id = ws.id, title = "PlannedThread" }))
+      assert(
+        thread.set_plan(
+          th_with_plan.id,
+          thread.new_plan({ goal = "Implement launcher validation", items = {} })
+        )
+      )
+      local th_empty = assert(thread.create({ ws_id = ws.id, title = "EmptyThread" }))
+
+      local notices = {}
+      vim.notify = function(msg, level)
+        table.insert(notices, { msg = tostring(msg), level = level })
+      end
+
+      local launcher = assert(review.open_reviewer_launcher({
+        ws_id = ws.id,
+        thread_id = th_with_plan.id,
+        axes = { standards = false, spec = true },
+        workspace = { mode = "current", ws_id = ws.id },
+      }))
+      assert(launcher.get_state().resolution.source == "plan")
+
+      -- Change target thread to empty thread while Spec-only -> must re-verify and block.
+      launcher.set_field("thread_id", th_empty.id)
+      assert(launcher.get_state().resolution_err ~= nil)
+      local blocked, blk_err = launcher.submit()
+      assert(blocked == nil and blk_err ~= nil)
+      assert(#subagents.list(ws.id) == 0, "blocked submit must never launch model")
+
+      -- Switch to Standards + Spec -> degrades to Standards only (no notice before submit).
+      notices = {}
+      launcher.set_field("axes", { standards = true, spec = true })
+      assert(launcher.get_state().resolution.source == "standards_only")
+      assert(helpers.buf_text(launcher.buf):find("Standards only", 1, true))
+      assert(#notices == 0, "prefill update must not emit degradation notice")
+
+      -- Submit through :PideSend priority chain while focused in Reviewer launcher buffer.
+      vim.api.nvim_set_current_win(launcher.win)
+      vim.cmd("PideSend")
+      assert(review.current_launcher() == nil, ":PideSend must submit and close launcher")
+
+      wait_for(function()
+        local runs = review.list_review_runs(ws.id)
+        return #runs == 1 and runs[1].status == "completed"
+      end, 5000)
+
+      local saw_degrade, saw_completion = false, false
+      for _, n in ipairs(notices) do
+        if n.msg:find("Standards only", 1, true) then
+          saw_degrade = true
+        end
+        if n.msg:find("coverage", 1, true) and n.msg:find("<leader>aR", 1, true) then
+          saw_completion = true
+        end
+      end
+      assert(saw_degrade, "degradation notice must emit after launch succeeds")
+      assert(saw_completion, "completion notice must report coverage and <leader>aR Comment Dock")
+    end)
+  end
+)
+
+test(
+  "open_rework_picker lists only dispatchable open findings and preserves history on failure",
+  function()
+    with_workspace("rev-rework-picker", {
+      rules = {
+        { contains = "Rework requested for ReviewRun", reply = "Fixed open finding." },
+      },
+    }, function(ws)
+      local comments = require("pide.comments")
+      local review = require("pide.review")
+      local thread = require("pide.thread")
+
+      local th = assert(thread.create({ ws_id = ws.id, title = "ReworkPickerThread" }))
+      local rev_run = assert(review.create_review_run({
+        ws_id = ws.id,
+        thread_id = th.id,
+        axes = { standards = true, spec = false },
+      }))
+      local landed = assert(review.land_findings(rev_run.review_run_id, {
+        {
+          axis = "standards",
+          severity = "must_fix",
+          file = "app.lua",
+          side = "modified",
+          range = { start_line = 2, end_line = 2 },
+          summary = "Open finding to rework",
+          evidence = { kind = "file_line", ref = "app.lua:2", text = "local b = 2" },
+        },
+        {
+          axis = "standards",
+          severity = "nit",
+          file = "app.lua",
+          side = "modified",
+          range = { start_line = 3, end_line = 3 },
+          summary = "Resolved finding should be hidden",
+          evidence = { kind = "file_line", ref = "app.lua:3", text = "local c = 3" },
+        },
+      }, { ws_id = ws.id }))
+      assert(comments.set_resolved(landed.comments[2].id, ws.id))
+
+      local run_picker = assert(review.open_rework_picker({ ws_id = ws.id, silent = true }))
+      local run_text = helpers.buf_text(run_picker.buf)
+      assert(run_text:find(rev_run.review_run_id, 1, true))
+      assert(run_text:find("1 open finding(s)", 1, true))
+      run_picker.confirm()
+
+      local ui = require("pide.ui")
+      local finding_picker = assert(ui.floats.active_floats()[1])
+      local f_text = helpers.buf_text(finding_picker.buf)
+      assert(f_text:find("Open finding to rework", 1, true))
+      assert(not f_text:find("Resolved finding should be hidden", 1, true))
+
+      -- Confirm "Route all 1 open finding(s)" -> dispatches via Follow-up.
+      finding_picker.confirm()
+      wait_for(function()
+        local cur = review.get_review_run(rev_run.review_run_id, ws.id)
+        return cur
+          and cur.rework_route == "follow_up"
+          and #review.get_rework_dispatches(ws.id, rev_run.review_run_id) == 1
+      end, 5000)
+
+      -- Failure on a subsequent rework call (e.g. invalid mode) preserves prior rework history.
+      local bad_rw, bad_err = review.route_rework(ws.id, rev_run.review_run_id, { mode = "steer" })
+      assert(bad_rw == nil and bad_err == review.STEER_FORBIDDEN_ERROR)
+      assert(#review.get_rework_dispatches(ws.id, rev_run.review_run_id) == 1)
+    end)
+  end
+)
+
+test(
+  "open_rereview_picker reuses verified requirement, shows switch diff, preserves history",
+  function()
+    local review_output = table.concat({
+      "```pide-review-findings",
+      vim.json.encode({ version = 1, findings = {} }),
+      "```",
+    }, "\n")
+
+    with_workspace("rev-rereview-picker", {
+      rules = {
+        { contains = "Incremental Re-Review Context", reply = review_output },
+      },
+    }, function(ws, repo)
+      local review = require("pide.review")
+      local thread = require("pide.thread")
+      local ui = require("pide.ui")
+
+      local th = assert(thread.create({ ws_id = ws.id, title = "RereviewPickerThread" }))
+      local p1 = assert(
+        thread.set_plan(th.id, thread.new_plan({ goal = "Original v1 requirement", items = {} }))
+      )
+      local prior_run = assert(review.create_review_run({
+        ws_id = ws.id,
+        thread_id = th.id,
+        requirement = { kind = "plan", ref = "plan:" .. th.id, revision = "rev-1" },
+        requirement_text = "Goal: Original v1 requirement",
+        axes = { standards = true, spec = true },
+        status = "completed",
+      }))
+
+      -- Update Thread plan to rev-2 after prior_run; re-review must still default to rev-1.
+      p1.goal = "Updated v2 requirement"
+      assert(thread.set_plan(th.id, p1, { expected_revision = 1 }))
+
+      vim.fn.writefile(
+        { "local a = 1", "local b = 42 -- fix", "local c = 3", "return a + b + c" },
+        repo .. "/app.lua"
+      )
+
+      local run_picker = assert(review.open_rereview_picker({
+        ws_id = ws.id,
+        workspace = { mode = "current", ws_id = ws.id },
+        silent = true,
+      }))
+      assert(helpers.buf_text(run_picker.buf):find(prior_run.review_run_id, 1, true))
+      run_picker.confirm()
+
+      local confirm = assert(ui.floats.active_floats()[1])
+      assert(confirm.mode == "rereview_confirm")
+      local before_text = helpers.buf_text(confirm.buf)
+      assert(before_text:find("[reused]", 1, true) and before_text:find("rev-1", 1, true))
+
+      -- Switching requirement shows diff/change in confirmation float.
+      confirm.set_requirement(
+        { kind = "plan", ref = "plan:" .. th.id, revision = "rev-2" },
+        "Goal: Updated v2 requirement"
+      )
+      local switched_text = helpers.buf_text(confirm.buf)
+      assert(switched_text:find("[switched]", 1, true))
+      assert(switched_text:find("Requirement Change", 1, true))
+      assert(switched_text:find("rev-1", 1, true) and switched_text:find("rev-2", 1, true))
+
+      -- Restore original v1 requirement and submit re-review.
+      confirm.set_requirement(prior_run.requirement, prior_run.requirement_text)
+      local started = assert(confirm.submit())
+      assert(started.parent_review_run_id == prior_run.review_run_id)
+      assert(started.review_run.requirement.revision == "rev-1")
+      assert(started.requirement_change.changed == false)
+
+      wait_for(function()
+        local cur = review.get_review_run(started.review_run.review_run_id, ws.id)
+        return cur and cur.status == "completed"
+      end, 5000)
+
+      -- Failed incremental re-review preserves prior run history intact.
+      local bad_re, bad_err = review.start_incremental_rereview(ws.id, prior_run.review_run_id, {
+        axes = { standards = false, spec = false },
+        silent = true,
+      })
+      assert(bad_re == nil and bad_err ~= nil)
+      assert(review.get_review_run(prior_run.review_run_id, ws.id) ~= nil)
+      assert(#review.list_review_runs(ws.id) == 2)
+    end)
+  end
+)
+
+test(
+  "read-only Diff R opens launcher while editable Modified and Plan buffers keep native R",
+  function()
+    with_workspace("rev-readonly-R", function(ws, repo)
+      local review = require("pide.review")
+      local thread = require("pide.thread")
+
+      local th = assert(thread.create({ ws_id = ws.id, title = "DiffKeyThread" }))
+      assert(thread.set_plan(th.id, thread.new_plan({ goal = "Check R binding", items = {} })))
+      assert(thread.sync_plan_doc(th.id))
+
+      vim.fn.writefile(
+        { "local a = 1", "local b = 77", "local c = 3", "return a + b + c" },
+        repo .. "/app.lua"
+      )
+
+      review.set_columns_override(140)
+      local snap = assert(review.open({ ws_id = ws.id, silent = true }))
+      -- Editable Modified buffer must NOT bind buffer-local R.
+      local mod_map = vim.api.nvim_buf_call(snap.mod_buf, function()
+        return vim.fn.maparg("R", "n", false, true)
+      end)
+      assert(next(mod_map) == nil, "editable Modified buffer must never override native R")
+
+      -- Read-only Base buffer binds R -> opens Reviewer launcher.
+      vim.api.nvim_set_current_win(snap.base_win)
+      vim.api.nvim_feedkeys("R", "x", false)
+      local launcher = assert(review.current_launcher(), "read-only Diff R must open launcher")
+      launcher.cancel()
+      review.close()
+
+      -- :PideReviewRun accepts optional scope argument and opens launcher without starting model.
+      vim.cmd("PideReviewRun commit=HEAD")
+      local cmd_launcher = assert(review.current_launcher(), ":PideReviewRun must open launcher")
+      assert(cmd_launcher.get_state().resolved_scope.kind == "commit")
+      cmd_launcher.cancel()
+
+      -- Plan doc buffer must NOT bind buffer-local R.
+      vim.cmd("PidePlanReview " .. th.id)
+      local plan_buf = vim.api.nvim_get_current_buf()
+      local plan_map = vim.api.nvim_buf_call(plan_buf, function()
+        return vim.fn.maparg("R", "n", false, true)
+      end)
+      assert(next(plan_map) == nil, "editable Plan buffer must never override native R")
+    end)
+  end
+)
+
+test(
+  "all 13 <leader>a keys fire once and <leader>ar opens launcher without launching model",
+  function()
+    with_workspace("rev-leader-13", function(ws, repo)
+      local comments = require("pide.comments")
+      local keys = require("pide.keys")
+      local review = require("pide.review")
+      local subagents = require("pide.subagents")
+      local thread = require("pide.thread")
+      local ui = require("pide.ui")
+
+      local expected = { "a", "c", "s", "S", "d", "r", "R", "L", "q", "t", "m", "M", "p" }
+      assert(#keys.LEADER_ITEMS == #expected, "expected exactly 13 <leader>a entries")
+      for idx, suffix in ipairs(expected) do
+        assert(keys.LEADER_ITEMS[idx].key == suffix, "mismatch at index " .. tostring(idx))
+      end
+
+      -- Verify every full <leader>a<suffix> sequence dispatches exactly once.
+      local counts = {}
+      for _, suffix in ipairs(expected) do
+        counts[suffix] = 0
+        keys.register_action(suffix, function()
+          counts[suffix] = counts[suffix] + 1
+        end)
+      end
+      vim.cmd("edit " .. vim.fn.fnameescape(repo .. "/app.lua"))
+      for _, suffix in ipairs(expected) do
+        keys.arm_leader_seq()
+        vim.api.nvim_feedkeys(suffix, "x", false)
+        assert(counts[suffix] == 1, "suffix " .. suffix .. " must fire exactly once")
+      end
+
+      -- Reset custom overrides and verify live behavior of d, r, R, L.
+      keys.reset()
+      keys.setup()
+      assert(thread.create({ ws_id = ws.id, title = "LeaderLiveThread" }))
+      vim.fn.writefile(
+        { "local a = 1", "local b = 88", "local c = 3", "return a + b + c" },
+        repo .. "/app.lua"
+      )
+
+      -- <leader>ar opens confirmation launcher only (never launches model directly).
+      keys.arm_leader_seq()
+      vim.api.nvim_feedkeys("r", "x", false)
+      local launcher = assert(review.current_launcher(), "<leader>ar must open Reviewer launcher")
+      assert(#subagents.list(ws.id) == 0, "<leader>ar must never launch model directly")
+      launcher.cancel()
+      assert(#subagents.list(ws.id) == 0)
+
+      -- <leader>aR toggles Comment Dock; <leader>aL toggles Left Thread Nav; <leader>ad opens Diff.
+      keys.arm_leader_seq()
+      vim.api.nvim_feedkeys("R", "x", false)
+      assert(comments.current_dock() ~= nil, "<leader>aR must open Comment Dock")
+      comments.close_dock()
+
+      keys.arm_leader_seq()
+      vim.api.nvim_feedkeys("L", "x", false)
+      assert(ui.current_nav() ~= nil, "<leader>aL must open Left Thread Nav")
+      ui.close_nav()
+
+      keys.arm_leader_seq()
+      vim.api.nvim_feedkeys("d", "x", false)
+      assert(review.current() ~= nil, "<leader>ad must open :PideReview Diff")
+      review.close()
+    end)
+  end
+)
 
 local ok_all = true
 for _, t in ipairs(tests) do

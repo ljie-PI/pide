@@ -538,7 +538,7 @@ Merge 后仍可对任意来源再次 fork，形成可追踪的工作图。
 
 - 评论相关浮窗（查看、编辑）锚定在所评论行附近；发送目标、模型等选择器浮窗居中。均使用 `style = "minimal"` 浮窗，关闭后精确归还焦点；浮窗底部一行简短按键提示（快捷键 + 一两个词）。
 - `<Space>a` 前缀引导（which-key 式）不设置自动消失定时器：执行完整序列、序列不匹配或按 Esc 时才消失。
-- 当前 `<leader>a` 键位共 13 项（`s/S` 合算为 12 项）：`a` 打开 Thread、`c` 评论、`s/S` 选区快问（Follow-up/Steer）、`d` Diff 视图（`:PideReview`）、`r` AI 独立审查（`:PideReviewRun`）、`R` 右侧评论栏、`L` 左侧导航、`q` 底部 Shelf（Queue ⇄ Background）、`t` Thread Tree、`m` Merge、`M` 模型、`p` 打开 Plan doc。不提供 Workspace 选择器或新旧侧切换等全局 leader 入口（工作区切换由 tabline 页签完成）。
+- 当前 `<leader>a` 键位共 13 项（`s/S` 合算为 12 项）：`a` 打开 Thread、`c` 评论、`s/S` 选区快问（Follow-up/Steer）、`d` Diff 视图（`:PideReview`）、`r` Reviewer 确认启动界面（`:PideReviewRun`，仅打开确认界面不直接启动模型）、`R` 右侧评论栏、`L` 左侧导航、`q` 底部 Shelf（Queue ⇄ Background）、`t` Thread Tree、`m` Merge、`M` 模型、`p` 打开 Plan doc。不提供 Workspace 选择器或新旧侧切换等全局 leader 入口（工作区切换由 tabline 页签完成）。
 - 所有插件专用窗口（评论列表、底部 Shelf、左导航、Thread 上下双窗口）统一启用 Neovim 0.12 `winfixbuf = true`（配合 `winfixwidth` / `winfixheight`），防止 `:e`、`:bnext`、`:cnext` 误替换插件面板，同时严禁覆盖用户带有未保存修改 `[+]` 的编辑窗口。
 
 ## 13. 核心端到端工作流

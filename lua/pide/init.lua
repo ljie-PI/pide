@@ -64,6 +64,9 @@ local function configure_ui_actions()
     open_pr_status = function(ws_id)
       return require("pide.pr").open_status_panel(ws_id)
     end,
+    save_active_review_editor = function()
+      return require("pide.review").save_active_editor()
+    end,
   })
 end
 

@@ -65,8 +65,8 @@ COMMANDS                                                      *pide-commands*
     With `!` or `--interrupt`, abort the running turn, roll queued user
     prompts back into the composer draft, and send immediately. With
     `--steer`, steer a running Thread. When focus is inside an open Comment,
-    Merge summary, PR preview, or Extension editor float, `:PideSend` submits
-    or saves that editor instead.
+    Merge summary, PR preview, Reviewer launcher, or Extension editor float,
+    `:PideSend` submits or saves that editor instead.
 
 :PideRespondUi [target]                                     *:PideRespondUi*
     Open the earliest pending Extension UI dialog (`confirm`, `select`,
@@ -108,6 +108,25 @@ COMMANDS                                                      *pide-commands*
 :PideReviewScope                                           *:PideReviewScope*
     Open the floating review scope picker for the active Workspace (also
     accessible via the Thread Actions `⋯` menu).
+
+:PideReviewRun [scope]                                       *:PideReviewRun*
+    Open the Reviewer confirmation launcher for the active Workspace. Uses an
+    explicit `[scope]` when given, otherwise the active same-workspace Diff
+    scope or `uncommitted`. Displays diff endpoints, execution worktree, host
+    Thread, rework target, axes, requirement source and text (degrading to
+    Standards-only when no requirement exists and Standards is enabled), model,
+    and thinking level before launch.
+
+:PideReviewRework [review_run_id]                         *:PideReviewRework*
+    Pick a historical ReviewRun (or use `[review_run_id]`), list
+    still-dispatchable open findings and revisions, and route them via
+    Follow-up or a new subagent Thread.
+
+:PideReviewRereview [review_run_id]                     *:PideReviewRereview*
+    Pick a historical ReviewRun (or use `[review_run_id]`) and launch an
+    incremental re-review over new committed or uncommitted fixes. Reuses the
+    verified requirement version by default and displays requirement changes
+    when switched.
 
 :PideReviewToggleSide                                 *:PideReviewToggleSide*
     Toggle between `Base` and `Modified` sides in the active `:PideReview`.
@@ -233,8 +252,10 @@ guide. Native Vim keys (`c`, `C`, `r`, `gd`, `gt`, `gT`, `gq`, `gw`,
     <leader>ac      Add or inspect `[C-<id>]` Comment at cursor/selection
     <leader>as      Selection quick-ask (Follow-up, keeps editor focus)
     <leader>aS      Selection quick-ask (Steer, keeps editor focus)
-    <leader>ar      Toggle right Comment Dock (`pide://comments`)
-    <leader>al      Toggle left Thread Nav (`pide://nav/<tab>`)
+    <leader>ad      Open Diff review (`:PideReview`)
+    <leader>ar      Open Reviewer launcher confirmation UI (`:PideReviewRun`)
+    <leader>aR      Toggle right Comment Dock (`pide://comments`)
+    <leader>aL      Toggle left Thread Nav (`pide://nav/<tab>`)
     <leader>aq      Toggle bottom Shelf (`pide://queue/<tab>` ⇄
                     `pide://background/<tab>`)
     <leader>at      Toggle Thread Tree (`pide://tree/<id>`)
@@ -319,11 +340,21 @@ Anchored Comment conversation float:
     t               Open target Thread (or linked subagent child Thread)
     q / <Esc>       Close conversation float and restore focus
 
-`:PideReview` read-only Base pane (Modified buffer stays clean):
+`:PideReview` read-only Base / ref-to-ref pane (editable Modified buffer stays clean):
     <Tab>           Toggle Base / Modified side
     ]f / [f         Next / previous changed file
     a               Dispatch fix subagent for review finding at cursor / picker
+    R               Open Reviewer launcher for the current review scope
     q               Close `:PideReview`
+
+Reviewer launcher (`:PideReviewRun`, `<leader>ar`):
+    j / k           Move across configuration fields
+    <CR> / e        Edit scope, worktree, Thread, requirement, model, thinking,
+                    or confirm launch
+    <Space>         Toggle execution worktree or cycle review axes
+    <C-CR>/<C-x><CR> Launch Reviewer after re-verifying snapshot & target
+    :PideSend       Launch Reviewer after re-verifying snapshot & target
+    q / <Esc>       Cancel without launching Reviewer
 
 Plan view (`pide://plan/<id>`):
     j / k           Move across plan items

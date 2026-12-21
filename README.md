@@ -80,11 +80,14 @@ workspace.switch(ws.id)
 
 | Command | Description |
 | --- | --- |
-| `:PideSend[!] [--steer\|--interrupt] [text]` | Send composer draft (or inline `[text]`) to the active Thread; `!` or `--interrupt` aborts and re-prompts; `--steer` steers a running turn. Also submits or saves an active Comment, Merge summary, PR preview, or Extension editor. |
+| `:PideSend[!] [--steer\|--interrupt] [text]` | Send composer draft (or inline `[text]`) to the active Thread; `!` or `--interrupt` aborts and re-prompts; `--steer` steers a running turn. Also submits or saves an active Comment, Merge summary, PR preview, Reviewer launcher, or Extension editor. |
 | `:PideRespondUi [target]` | Open the earliest pending Extension UI dialog (`confirm`, `select`, `input`, or `editor`) for the active Thread, a specified `[target]` Thread/subagent id, or any waiting Thread/subagent (or open a pending draft conflict compare/adopt prompt). |
 | `:PideAttachImage [path]` | Attach an image file (`png`, `jpg`/`jpeg`, `gif`, `webp`) to the active Thread draft, or open the image picker when `[path]` is omitted. |
 | `:PideReview [scope\|file]` | Open Git diff review for the active Workspace (defaults to uncommitted; accepts `branch=<ref>`, `commit=<ref>`, `merge_base=<base>..<head>`, `refs=<base>..<head>`, or `[file]`). |
 | `:PideReviewScope` | Open the floating review scope picker for the active Workspace (also available in the `⋯` actions menu). |
+| `:PideReviewRun [scope]` | Open the Reviewer confirmation launcher (defaults to explicit `[scope]`, current same-workspace Diff scope, or `uncommitted`) to inspect endpoints, worktree, Thread, axes, requirement, and model before launching. |
+| `:PideReviewRework [review_run_id]` | Pick a historical ReviewRun and route still-dispatchable open findings for Follow-up or subagent rework. |
+| `:PideReviewRereview [review_run_id]` | Pick a historical ReviewRun to verify fixes via incremental re-review (reuses the verified requirement version by default and displays changes when switched). |
 | `:PideReviewToggleSide` | Toggle between `Base` and `Modified` sides in `:PideReview`. |
 | `:PideReviewClose` | Close `:PideReview` and restore the previous view. |
 | `:PidePlan` | Open editable Plan view (`pide://plan/<id>`) for the active Thread. |
@@ -119,8 +122,10 @@ Pressing `<leader>a` in Normal or Visual mode opens a floating action guide.
 | `<leader>aa` | Open or switch to the active Thread (opens Workspace picker if unbound) |
 | `<leader>ac` | Add or inspect a comment at cursor / Visual selection |
 | `<leader>as` / `<leader>aS` | Selection quick-ask (Follow-up / Steer) without leaving the editor |
-| `<leader>ar` | Toggle Comment Dock |
-| `<leader>al` | Toggle Thread Nav panel |
+| `<leader>ad` | Open Diff review (`:PideReview`) |
+| `<leader>ar` | Open Reviewer launcher confirmation UI (`:PideReviewRun`) |
+| `<leader>aR` | Toggle Comment Dock |
+| `<leader>aL` | Toggle Thread Nav panel |
 | `<leader>aq` | Toggle bottom Shelf (Queue / Background) |
 | `<leader>at` | Toggle Thread Tree |
 | `<leader>am` | Open Merge wizard |
@@ -147,7 +152,8 @@ Insert-mode `<CR>` stays a normal newline by default.
 | **Bottom Shelf (`pide://queue/<tab>` ⇄ `pide://background/<tab>`)** | `j`/`k` move · `<Tab>`/`1`/`2` switch Queue ⇄ Background · `r` withdraw / `d` remove / `D` clear (confirm) / `m` reroute lane / `y` copy (Queue) · `<CR>` view bounded log / `X` stop task (Background) · `q`/`<Esc>` close |
 | **Comment Dock** | `j`/`k` move · `<Space>` select · `e` edit/follow-up · `T` target Thread · `s`/`S` batch-send (Follow-up/Steer) · `a` dispatch subagent (combined/fan-out or review finding) · `<CR>` jump & view · `t` open Thread · `r`/`R` resolve/reopen · `d` dismiss · `q`/`<Esc>` close |
 | **Comment float** | `e` edit/follow-up · `r`/`R` resolve/reopen · `t` open Thread · `q`/`<Esc>` close |
-| **`:PideReview` (Base pane)** | `<Tab>` toggle Base/Modified · `]f`/`[f` next/prev file · `a` dispatch fix subagent for review finding · `q` close |
+| **`:PideReview` (read-only pane)** | `<Tab>` toggle Base/Modified · `]f`/`[f` next/prev file · `a` dispatch fix subagent for review finding · `R` open Reviewer launcher · `q` close |
+| **Reviewer launcher (`:PideReviewRun`)** | `j`/`k` move · `<CR>`/`e` edit scope/worktree/Thread/requirement/model/thinking or launch · `<Space>` toggle worktree/axes · `<C-CR>`/`<C-x><CR>`/`:PideSend` launch · `q`/`<Esc>` cancel |
 | **Thread Tree** | `j`/`k` move · `<CR>`/`<Space>` expand history · `p` preview · `f` fork · `s` spawn subagent from node · `m` merge · `X` stop subagent run · `q`/`<Esc>` back |
 | **Merge Wizard** | `j`/`k` move · `<Space>` toggle source/attachment · `o`/`<Tab>`/`l`/`h` expand/collapse branches · `c`/`C` set/add cutoff · `a` attachments · `v` toggle comparison · `w` target workspace · `M`/`T` model/thinking (Steps 2–3) · `e` edit summary · `b`/`<BS>` back · `<CR>` next/confirm · `q`/`<Esc>` cancel |
 | **PR Status panel (`pide://pr/<tab>`)** | `j`/`k` move · `r` refresh · `w` toggle Watch · `c` preview/import review comments · `i` inspect failed CI check & choose Follow-up/Subagent/Cancel · `<CR>` run focused item · `q`/`<Esc>` close |
