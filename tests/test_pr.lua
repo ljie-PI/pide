@@ -2142,6 +2142,97 @@ test("pr preflight, compose, submit, and create reject unknown ws_id before git 
   end)
 end)
 
+test("submit post-create gh pr view omits unsupported baseRepository field", function()
+  helpers.with_workspace({ prefix = "pr-view-json-fields" }, function(ctx)
+    local pr = require("pide.pr")
+    helpers.git(ctx.repo, "remote", "add", "origin", "https://github.com/pide-test/demo.git")
+    commit_feature_file(
+      ctx.repo,
+      "feat/view-json-fields",
+      "view_fields.lua",
+      { "return 1" },
+      "feat: test view fields"
+    )
+    local head_sha = vim.trim(helpers.git(ctx.repo, "rev-parse", "HEAD"))
+    local view_json_arg = nil
+
+    pr.set_gh_runner(function(args)
+      if args[1] == "auth" and args[2] == "status" then
+        return { ok = true, code = 0, stdout = "ok", stderr = "" }
+      end
+      if args[1] == "repo" and args[2] == "view" then
+        return {
+          ok = true,
+          code = 0,
+          stdout = vim.json.encode({
+            nameWithOwner = "pide-test/demo",
+            defaultBranchRef = { name = "main" },
+            url = "https://github.com/pide-test/demo",
+          }),
+          stderr = "",
+        }
+      end
+      if args[1] == "pr" and args[2] == "create" then
+        return {
+          ok = true,
+          code = 0,
+          stdout = "https://github.com/pide-test/demo/pull/91\n",
+          stderr = "",
+        }
+      end
+      if args[1] == "pr" and args[2] == "view" then
+        for i, tok in ipairs(args) do
+          if tok == "--json" then
+            view_json_arg = args[i + 1]
+          end
+        end
+        return {
+          ok = true,
+          code = 0,
+          stdout = vim.json.encode({
+            number = 91,
+            url = "https://github.com/pide-test/demo/pull/91",
+            state = "OPEN",
+            headRefName = "feat/view-json-fields",
+            headRefOid = head_sha,
+            baseRefName = "main",
+            isDraft = true,
+            title = "JSON Fields PR",
+          }),
+          stderr = "",
+        }
+      end
+      return { ok = false, code = 1, stdout = "", stderr = "unexpected gh call" }
+    end)
+    pr.set_push_runner(function()
+      return { ok = true, code = 0, stdout = "", stderr = "" }
+    end)
+    pr.set_remote_head_runner(function()
+      return {
+        ok = true,
+        code = 0,
+        stdout = head_sha .. "\trefs/heads/feat/view-json-fields\n",
+        stderr = "",
+      }
+    end)
+
+    local pf = pr.preflight(ctx.ws.id, { base_ref = "main" })
+    assert(pf.ok == true)
+    local conf =
+      pr.build_confirmation(pf, { title = "JSON Fields PR", body = "Body", draft = true })
+    local res = pr.submit(ctx.ws.id, {
+      title = "JSON Fields PR",
+      body = "Body",
+      draft = true,
+      base_ref = "main",
+      authorized = true,
+      confirmation = conf,
+    })
+    assert(res.outcome == "created" and res.verified == true)
+    assert(type(view_json_arg) == "string" and not view_json_arg:find("baseRepository", 1, true))
+  end)
+end)
+
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)
   if not ok then
