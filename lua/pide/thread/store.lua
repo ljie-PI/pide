@@ -1,4 +1,5 @@
 --- Thread schema construction and atomic `.pide/threads.json` persistence.
+local composer_refs = require("pide.thread.composer_refs")
 local thread_attachments = require("pide.thread.attachments")
 local thread_plan = require("pide.thread.plan")
 local thread_plan_steps = require("pide.thread.plan_steps")
@@ -247,9 +248,11 @@ local function normalize_historical_item(item, default_lane, opts)
   copy.historical = true
   copy.status = "incomplete"
   copy.attachments = thread_attachments.clone_metadata_list(item.attachments)
-  -- Strip live delivery/mount state so historical records are strictly read-only snapshots.
+  copy.refs = composer_refs.clone_list(item.refs, { persist = true })
+  -- Strip live delivery/mount/snapshot state so historical records are strictly read-only.
   copy.wire_text = nil
   copy.folded_system_ids = nil
+  copy.frozen_snapshot = nil
   copy.accepted = nil
   copy.delivery_id = nil
 
@@ -265,12 +268,17 @@ local function normalize_historical_item(item, default_lane, opts)
   return copy
 end
 
-local function clone_active_user_queue(items)
+local function clone_active_user_queue(items, opts)
+  local persist = type(opts) == "table" and opts.persist == true
   local out = {}
   for _, item in ipairs(items or {}) do
     if type(item) == "table" and item.historical ~= true then
       local copy = vim.deepcopy(item)
       copy.attachments = thread_attachments.clone_metadata_list(item.attachments)
+      copy.refs = composer_refs.clone_list(item.refs, persist and { persist = true } or nil)
+      if persist then
+        copy.frozen_snapshot = nil
+      end
       copy.historical = nil
       table.insert(out, copy)
     end
@@ -455,7 +463,7 @@ function M.build_thread(ws, spec, opts)
     last_queue_seq = is_positive_int(spec.last_queue_seq) and spec.last_queue_seq or nil,
     pending_reconcile = clone_pending_reconcile(spec.pending_reconcile),
     composer_draft = spec.composer_draft or "",
-    composer_refs = spec.composer_refs and vim.deepcopy(spec.composer_refs) or {},
+    composer_refs = composer_refs.clone_list(spec.composer_refs),
     draft_attachments = thread_attachments.clone_metadata_list(spec.draft_attachments),
     plan = plan_val,
     plan_doc_revision = type(spec.plan_doc_revision) == "number" and spec.plan_doc_revision or nil,
@@ -528,15 +536,15 @@ function M.serialize(th)
     thinking = th.thinking,
     messages = th.messages,
     queue = {
-      steering = clone_active_user_queue(th.queue and th.queue.steering),
-      follow_up = clone_active_user_queue(th.queue and th.queue.follow_up),
+      steering = clone_active_user_queue(th.queue and th.queue.steering, { persist = true }),
+      follow_up = clone_active_user_queue(th.queue and th.queue.follow_up, { persist = true }),
       system = th.queue and th.queue.system or {},
     },
     historical_queue = #hist > 0 and hist or nil,
     last_queue_seq = is_positive_int(th.last_queue_seq) and th.last_queue_seq or nil,
     pending_reconcile = clone_pending_reconcile(th.pending_reconcile),
     composer_draft = th.composer_draft,
-    composer_refs = th.composer_refs,
+    composer_refs = composer_refs.clone_list(th.composer_refs, { persist = true }),
     draft_attachments = thread_attachments.clone_metadata_list(th.draft_attachments),
     plan = th.plan,
     plan_doc_revision = th.plan_doc_revision,

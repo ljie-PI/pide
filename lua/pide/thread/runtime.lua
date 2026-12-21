@@ -751,10 +751,21 @@ function Runtime:start_prompt(payload, opts)
   local th = self.thread
   local built = thread_queue.build_outbound_payload(th, payload.text, {
     include_handoff = true,
+    frozen_snapshot = payload.frozen_snapshot,
   })
   local injecting_handoff = built.handoff_text ~= nil
   local prompt_text = built.wire_text
   local folded_system_ids = built.folded_system_ids
+  local accepted_fired = false
+  local function fire_accepted()
+    if accepted_fired then
+      return
+    end
+    accepted_fired = true
+    if type(opts.on_accepted) == "function" then
+      pcall(opts.on_accepted)
+    end
+  end
 
   self.run_gen = self.run_gen + 1
   local gen = self.run_gen
@@ -890,6 +901,7 @@ function Runtime:start_prompt(payload, opts)
         self.tracker:mark_settled()
       end
       thread_ui_requests.clear_thread(th, self, "handled")
+      fire_accepted()
       self.hooks.on_event({
         type = "prompt_accepted",
         thread_id = th.id,
@@ -914,6 +926,7 @@ function Runtime:start_prompt(payload, opts)
 
     delivery.state = "accepted"
     self.in_flight_prompt = nil
+    fire_accepted()
     if disp == "started" or disp == "queued" then
       self.client_expects_settled = true
       if self.tracker then
@@ -986,6 +999,8 @@ function Runtime:start_prompt(payload, opts)
       accepted = true,
       status = "handled",
       disposition = "handled",
+      frozen_snapshot = payload.frozen_snapshot,
+      context_summary = built.context_summary,
     },
       nil
   end
@@ -999,6 +1014,8 @@ function Runtime:start_prompt(payload, opts)
       accepted = true,
       status = is_queued and "queued" or "accepted",
       disposition = delivery.disposition,
+      frozen_snapshot = payload.frozen_snapshot,
+      context_summary = built.context_summary,
     },
       nil
   end
@@ -1012,6 +1029,8 @@ function Runtime:start_prompt(payload, opts)
     accepted = false,
     status = awaiting and "awaiting_input" or "submitted",
     awaiting_input = awaiting or nil,
+    frozen_snapshot = payload.frozen_snapshot,
+    context_summary = built.context_summary,
   },
     nil
 end

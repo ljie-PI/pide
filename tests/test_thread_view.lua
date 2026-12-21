@@ -1549,6 +1549,304 @@ test("ReviewRun retains thread_id and target_thread_id after Thread deletion", f
   end)
 end)
 
+test(
+  "composer context pickers exclude .git/.pide and cross-workspace buffers and show unsaved [+]",
+  function()
+    with_workspace("tv-ctx-pickers", function(ws1, repo1, run_dir)
+      local thread = require("pide.thread")
+      local ui = require("pide.ui")
+      local workspace = require("pide.workspace")
+
+      assert(vim.fn.mkdir(repo1 .. "/.pide/notes", "p") == 1)
+      vim.fn.writefile({ "secret internal" }, repo1 .. "/.pide/notes/hidden.txt")
+
+      local ws2 = assert(workspace.create_managed({
+        source_root = repo1,
+        name = "ctx-other-ws",
+        branch = "feat/ctx-other-ws",
+        worktree_base = run_dir .. "/wt",
+        silent = true,
+      }))
+      vim.fn.writefile({ "other ws file" }, ws2.root .. "/foreign.lua")
+      vim.cmd("edit " .. vim.fn.fnameescape(ws2.root .. "/foreign.lua"))
+
+      vim.cmd("edit " .. vim.fn.fnameescape(repo1 .. "/app.lua"))
+      local app_buf = vim.api.nvim_get_current_buf()
+      vim.api.nvim_buf_set_lines(app_buf, 0, 1, false, { "local a = 42 -- dirty" })
+      assert(vim.bo[app_buf].modified == true)
+
+      local diag_ns = vim.api.nvim_create_namespace("tv_ctx_diag")
+      vim.diagnostic.set(diag_ns, app_buf, {
+        {
+          lnum = 0,
+          col = 6,
+          severity = vim.diagnostic.severity.WARN,
+          source = "test_lsp",
+          message = "shadowed variable a",
+        },
+      })
+
+      local th = assert(ui.open_thread())
+
+      local files = ui.composer_context.scan_workspace_files(ws1.root)
+      for _, f in ipairs(files) do
+        assert(f.rel ~= ".git" and not vim.startswith(f.rel, ".git/"), ".git must be excluded")
+        assert(f.rel ~= ".pide" and not vim.startswith(f.rel, ".pide/"), ".pide must be excluded")
+      end
+
+      -- Managed worktrees have a regular `.git` file that must also be excluded.
+      local wt_files = ui.composer_context.scan_workspace_files(ws2.root)
+      local saw_foreign = false
+      for _, f in ipairs(wt_files) do
+        assert(
+          f.rel ~= ".git" and not vim.startswith(f.rel, ".git/"),
+          "worktree .git must be excluded"
+        )
+        assert(
+          f.rel ~= ".pide" and not vim.startswith(f.rel, ".pide/"),
+          "worktree .pide must be excluded"
+        )
+        if f.rel == "foreign.lua" then
+          saw_foreign = true
+        end
+      end
+      assert(saw_foreign, "worktree scan must still return normal workspace files")
+
+      local file_picker = assert(ui.open_composer_context_file(th.id))
+      local fp_text = helpers.buf_text(file_picker.buf)
+      assert(fp_text:find("app.lua [+]", 1, true))
+      assert(not fp_text:find("hidden.txt", 1, true))
+      file_picker.confirm()
+      assert(#thread.composer_refs(th.id) == 1)
+
+      local buf_picker = assert(ui.open_composer_context_buffer(th.id))
+      local bp_text = helpers.buf_text(buf_picker.buf)
+      assert(bp_text:find("app.lua [+]", 1, true))
+      assert(not bp_text:find("foreign.lua", 1, true), "cross-workspace buffer must be excluded")
+      buf_picker.confirm()
+      assert(#thread.composer_refs(th.id) == 2)
+
+      local diag_picker = assert(ui.open_composer_context_diagnostics(th.id))
+      assert(helpers.buf_text(diag_picker.buf):find("workspace (1 item)", 1, true))
+      diag_picker.confirm()
+      assert(#thread.composer_refs(th.id) == 3)
+
+      vim.fn.writefile({ "local x = 10", "local y = 20", "return x + y" }, repo1 .. "/other.lua")
+      vim.fn.writefile({ "untracked scratch" }, repo1 .. "/untracked.lua")
+      local diff_picker = assert(ui.open_composer_context_git_diff(th.id))
+      local dp_text = helpers.buf_text(diff_picker.buf)
+      assert(
+        dp_text:find("Working tree (HEAD)", 1, true) and dp_text:find("other.lua (M)", 1, true)
+      )
+      assert(
+        not dp_text:find("untracked.lua", 1, true),
+        "git diff picker must exclude untracked files"
+      )
+      diff_picker.confirm()
+      assert(#thread.composer_refs(th.id) == 4)
+
+      local layout = assert(ui.current_thread_windows())
+      assert(
+        vim.wo[layout.cwin].winbar:find("refs(4)", 1, true),
+        "composer winbar must show refs(4)"
+      )
+
+      -- Manage picker inspects on <CR> and removes on d.
+      local manage = assert(ui.open_composer_context_manage(th.id))
+      local m_text = helpers.buf_text(manage.buf)
+      assert(m_text:find("Selected Context · 4 refs", 1, true))
+      assert(m_text:find("app.lua [+]", 1, true))
+      manage.confirm()
+      local inspect = assert(ui.floats.active_floats()[1], "<CR> must open ref inspect float")
+      local inspect_text = helpers.buf_text(inspect.buf)
+      assert(
+        inspect_text:find("Source:  file", 1, true)
+          and inspect_text:find("Target:  app.lua", 1, true)
+      )
+      inspect.close({ restore_focus = true })
+
+      local manage2 = assert(ui.open_composer_context_manage(th.id))
+      assert(helpers.buf_text(manage2.buf):find("Selected Context · 4 refs", 1, true))
+      vim.api.nvim_feedkeys("d", "x", false)
+      assert(#thread.composer_refs(th.id) == 3)
+      assert(vim.wo[layout.cwin].winbar:find("refs(3)", 1, true))
+      ui.floats.close_overlays()
+      vim.diagnostic.reset(diag_ns, app_buf)
+    end)
+  end
+)
+
+test(
+  "transcript shows compact context summary without raw duplication and <CR> expands preview",
+  function()
+    with_workspace("tv-ctx-transcript", function(_, repo)
+      local thread = require("pide.thread")
+      local ui = require("pide.ui")
+
+      vim.fn.writefile({ "UNIQUE_RAW_SENTINEL_LINE_98765" }, repo .. "/app.lua")
+      local th = assert(ui.open_thread())
+      assert(ui.composer_context.add_file(th.id, "app.lua"))
+
+      ui.buffers.set_composer_text(th.id, "explain sentinel")
+      vim.cmd("PideSend")
+      helpers.wait_for(function()
+        return th.status == "idle" and #th.messages >= 2
+      end, 3000)
+
+      assert(#thread.composer_refs(th.id) == 0)
+      local layout = assert(ui.current_thread_windows())
+      assert(not vim.wo[layout.cwin].winbar:find("refs(", 1, true))
+
+      local bufs = assert(ui.buffers.get_buffers(th.id))
+      local t_lines = vim.api.nvim_buf_get_lines(bufs.tbuf, 0, -1, false)
+      local summary_row = nil
+      local user_block_has_raw = false
+      local in_user = false
+      for i, line in ipairs(t_lines) do
+        if line == "### You" then
+          in_user = true
+        elseif line == "### Agent" then
+          in_user = false
+        elseif in_user then
+          if line:find("> [context:", 1, true) then
+            summary_row = i
+          end
+          if line:find("UNIQUE_RAW_SENTINEL_LINE_98765", 1, true) then
+            user_block_has_raw = true
+          end
+        end
+      end
+      assert(summary_row ~= nil, "transcript must render compact context summary line")
+      assert(not user_block_has_raw, "raw context must not be duplicated into user transcript")
+
+      vim.api.nvim_set_current_win(layout.twin)
+      vim.api.nvim_win_set_cursor(layout.twin, { summary_row, 0 })
+      vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<CR>", true, false, true), "x", false)
+
+      local preview = assert(ui.floats.active_floats()[1], "<CR> must expand context preview float")
+      assert(helpers.buf_text(preview.buf):find("UNIQUE_RAW_SENTINEL_LINE_98765", 1, true))
+      preview.close({ restore_focus = true })
+    end)
+  end
+)
+
+test(
+  "transcript <CR> expands the exact turn snapshot when two turns share the same context summary",
+  function()
+    with_workspace("tv-ctx-exact-turn", function(_, repo)
+      local ui = require("pide.ui")
+
+      local th = assert(ui.open_thread())
+
+      vim.fn.writefile({ "TURN_ONE_FROZEN_AAA!" }, repo .. "/app.lua")
+      assert(ui.composer_context.add_file(th.id, "app.lua"))
+      ui.buffers.set_composer_text(th.id, "first turn")
+      vim.cmd("PideSend")
+      helpers.wait_for(function()
+        return th.status == "idle" and #th.messages >= 2
+      end, 3000)
+
+      vim.fn.writefile({ "TURN_TWO_FROZEN_BBB!" }, repo .. "/app.lua")
+      assert(ui.composer_context.add_file(th.id, "app.lua"))
+      ui.buffers.set_composer_text(th.id, "second turn")
+      vim.cmd("PideSend")
+      helpers.wait_for(function()
+        return th.status == "idle" and #th.messages >= 4
+      end, 3000)
+
+      local layout = assert(ui.current_thread_windows())
+      local bufs = assert(ui.buffers.get_buffers(th.id))
+      local t_lines = vim.api.nvim_buf_get_lines(bufs.tbuf, 0, -1, false)
+      local summary_rows = {}
+      for i, line in ipairs(t_lines) do
+        if line:find("> [context:", 1, true) then
+          table.insert(summary_rows, i)
+        end
+      end
+      assert(#summary_rows == 2, "transcript must render both turn context summary lines")
+      assert(
+        t_lines[summary_rows[1]] == t_lines[summary_rows[2]],
+        "both turns must share the same summary string for this regression test"
+      )
+
+      vim.api.nvim_set_current_win(layout.twin)
+      vim.api.nvim_win_set_cursor(layout.twin, { summary_rows[1], 0 })
+      vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<CR>", true, false, true), "x", false)
+      local p1 = assert(ui.floats.active_floats()[1], "<CR> on turn 1 must open preview")
+      local p1_text = helpers.buf_text(p1.buf)
+      assert(p1_text:find("TURN_ONE_FROZEN_AAA!", 1, true))
+      assert(not p1_text:find("TURN_TWO_FROZEN_BBB!", 1, true))
+      p1.close({ restore_focus = true })
+
+      vim.api.nvim_set_current_win(layout.twin)
+      vim.api.nvim_win_set_cursor(layout.twin, { summary_rows[2], 0 })
+      vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<CR>", true, false, true), "x", false)
+      local p2 = assert(ui.floats.active_floats()[1], "<CR> on turn 2 must open preview")
+      local p2_text = helpers.buf_text(p2.buf)
+      assert(p2_text:find("TURN_TWO_FROZEN_BBB!", 1, true))
+      assert(not p2_text:find("TURN_ONE_FROZEN_AAA!", 1, true))
+      p2.close({ restore_focus = true })
+    end)
+  end
+)
+
+test(
+  "Composer Normal <C-x>f/b/d/g/r open pickers while Insert <C-x> completion and <C-x><CR> work",
+  function()
+    with_workspace("tv-ctx-keys-insert", function()
+      local ui = require("pide.ui")
+
+      local th = assert(ui.open_thread())
+      local layout = assert(ui.current_thread_windows())
+      local cbuf = assert(ui.buffers.get_buffers(th.id)).cbuf
+      vim.api.nvim_set_current_win(layout.cwin)
+
+      -- Insert mode must keep native <C-x> completion unmapped and preserve <C-x><CR> submit.
+      for _, lhs in ipairs({
+        "<C-x>f",
+        "<C-x>b",
+        "<C-x>d",
+        "<C-x>g",
+        "<C-x>r",
+        "<C-x><C-f>",
+        "<C-x><C-o>",
+      }) do
+        assert(
+          next(vim.fn.maparg(lhs, "i", false, true)) == nil,
+          "Insert mode must not bind " .. lhs
+        )
+      end
+      assert(
+        next(vim.fn.maparg("<C-x><CR>", "i", false, true)) ~= nil,
+        "Insert mode <C-x><CR> submit must remain bound"
+      )
+      assert(
+        next(vim.fn.maparg("<C-x><CR>", "n", false, true)) ~= nil,
+        "Normal mode <C-x><CR> submit must remain bound"
+      )
+
+      for _, key in ipairs({ "f", "b", "d", "g", "r" }) do
+        local seq = vim.api.nvim_replace_termcodes("<C-x>" .. key, true, false, true)
+        vim.api.nvim_feedkeys(seq, "x", false)
+        local flt =
+          assert(ui.floats.active_floats()[1], "Normal <C-x>" .. key .. " must open context picker")
+        flt.close({ restore_focus = true })
+      end
+
+      -- Verify <C-x><CR> still submits from Composer in Insert mode.
+      vim.api.nvim_buf_set_lines(cbuf, 0, -1, false, { "hello via fallback" })
+      vim.api.nvim_set_current_win(layout.cwin)
+      local submit_seq = vim.api.nvim_replace_termcodes("A<C-x><CR>", true, false, true)
+      vim.api.nvim_feedkeys(submit_seq, "tx", false)
+      vim.cmd("stopinsert")
+      helpers.wait_for(function()
+        return th.status == "idle" and #th.messages >= 2
+      end, 3000)
+      assert(th.messages[1].text == "hello via fallback")
+    end)
+  end
+)
+
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)
   if not ok then

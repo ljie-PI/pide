@@ -3,6 +3,7 @@ local buffers = require("pide.ui.buffers")
 local list = require("pide.ui.list")
 local panel = require("pide.ui.panel")
 local citations = require("pide.ui.citations")
+local composer_context = require("pide.ui.composer_context")
 local extension_ui = require("pide.ui.extension_ui")
 local floats = require("pide.ui.floats")
 local nav = require("pide.ui.nav")
@@ -113,6 +114,10 @@ function M._click_attachments()
   return M.open_image_picker()
 end
 
+function M._click_composer_refs()
+  return M.open_composer_context_manage()
+end
+
 function M._click_extension_ui()
   return extension_ui.open_pending_ui_request()
 end
@@ -204,6 +209,58 @@ function M.open_image_picker(thread_id)
   local th = tabline.resolve_active_thread({ thread_id = thread_id })
   return ui_attachments.open_picker(th and th.id or nil)
 end
+
+---@param thread_id? string
+---@return table|nil, string|nil
+function M.open_composer_context_file(thread_id)
+  local th = tabline.resolve_active_thread({ thread_id = thread_id })
+  return composer_context.open_file_picker(th and th.id or nil)
+end
+
+---@param thread_id? string
+---@return table|nil, string|nil
+function M.open_composer_context_buffer(thread_id)
+  local th = tabline.resolve_active_thread({ thread_id = thread_id })
+  return composer_context.open_buffer_picker(th and th.id or nil)
+end
+
+---@param thread_id? string
+---@return table|nil, string|nil
+function M.open_composer_context_diagnostics(thread_id)
+  local th = tabline.resolve_active_thread({ thread_id = thread_id })
+  return composer_context.open_diagnostics_picker(th and th.id or nil)
+end
+
+---@param thread_id? string
+---@return table|nil, string|nil
+function M.open_composer_context_git_diff(thread_id)
+  local th = tabline.resolve_active_thread({ thread_id = thread_id })
+  return composer_context.open_git_diff_picker(th and th.id or nil)
+end
+
+---@param thread_id? string
+---@return table|nil, string|nil
+function M.open_composer_context_manage(thread_id)
+  local th = tabline.resolve_active_thread({ thread_id = thread_id })
+  return composer_context.open_manage_picker(th and th.id or nil)
+end
+
+M.composer_context = {
+  scan_workspace_files = composer_context.scan_workspace_files,
+  collect_normal_buffers = composer_context.collect_normal_buffers,
+  collect_diagnostics = composer_context.collect_diagnostics,
+  collect_live_updates = composer_context.collect_live_updates,
+  add_file = composer_context.add_file,
+  add_buffer = composer_context.add_buffer,
+  add_diagnostics = composer_context.add_diagnostics,
+  add_git_diff = composer_context.add_git_diff,
+  open_file_picker = composer_context.open_file_picker,
+  open_buffer_picker = composer_context.open_buffer_picker,
+  open_diagnostics_picker = composer_context.open_diagnostics_picker,
+  open_git_diff_picker = composer_context.open_git_diff_picker,
+  open_manage_picker = composer_context.open_manage_picker,
+  open_message_context_preview = composer_context.open_message_context_preview,
+}
 
 M.extract_citations = citations.extract
 M.open_selection_ask = selection_ask.open

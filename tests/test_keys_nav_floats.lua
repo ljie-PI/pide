@@ -508,6 +508,11 @@ test(
       "thread_tree",
       "model",
       "attach_image",
+      "context_file",
+      "context_buffer",
+      "context_diagnostics",
+      "context_git_diff",
+      "context_manage",
       "plan",
       "tab_prev",
       "tab_next",
@@ -588,6 +593,11 @@ test(
       "thread_tree",
       "model",
       "attach_image",
+      "context_file",
+      "context_buffer",
+      "context_diagnostics",
+      "context_git_diff",
+      "context_manage",
       "plan",
       "tab_prev",
       "tab_next",
@@ -618,7 +628,7 @@ test(
     )
 
     menus.reset()
-    assert(#menus.list_items() == 33, "reset must restore only the 33 default menu items")
+    assert(#menus.list_items() == 38, "reset must restore only the 38 default menu items")
   end
 )
 

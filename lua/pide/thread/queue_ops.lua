@@ -491,6 +491,7 @@ local function replay_single_item(
 
   local built = thread_queue.build_outbound_payload(th, item.text, {
     excluded_system_ids = excluded,
+    frozen_snapshot = item.frozen_snapshot,
   })
   local ok_send, data, rpc_err =
     send_lane_sync(client, lane, built.wire_text, images, opts.replay_timeout_ms)
@@ -978,6 +979,17 @@ function M.send_queued(th, rt, lane, payload, opts, hooks)
     session.records[item.id] = build_record(item, session.client_id, order)
   end
 
+  local accepted_fired = false
+  local function fire_accepted()
+    if accepted_fired then
+      return
+    end
+    accepted_fired = true
+    if type(opts.on_accepted) == "function" then
+      pcall(opts.on_accepted)
+    end
+  end
+
   if should_resync and resync_removed then
     local replay_by_lane = {
       steering = {},
@@ -1001,6 +1013,10 @@ function M.send_queued(th, rt, lane, payload, opts, hooks)
     )
     end_op(session)
 
+    if item.phase == "queued" or item.phase == "handled" then
+      fire_accepted()
+    end
+
     local pending_rec, persist_err, l_errs =
       M.persist_and_track(th, "send_resync", { item.id }, listener_errs, hooks)
     emit_event(hooks, { type = "queue_changed", thread_id = th.id })
@@ -1018,6 +1034,8 @@ function M.send_queued(th, rt, lane, payload, opts, hooks)
         accepted = true,
         status = "handled",
         disposition = "handled",
+        frozen_snapshot = item.frozen_snapshot,
+        context_summary = item.context_summary,
         reconciliation = report,
         pending_reconcile = pending_rec or nil,
         persist_error = persist_err,
@@ -1036,6 +1054,8 @@ function M.send_queued(th, rt, lane, payload, opts, hooks)
       status = is_unknown and "unknown" or "queued",
       disposition = item.disposition or (not is_unknown and "queued" or nil),
       reason = is_unknown and item.unknown_reason or nil,
+      frozen_snapshot = item.frozen_snapshot,
+      context_summary = item.context_summary,
       reconciliation = report,
       pending_reconcile = pending_rec or nil,
       persist_error = persist_err,
@@ -1115,6 +1135,7 @@ function M.send_queued(th, rt, lane, payload, opts, hooks)
         item.folded_system_ids = nil
         sync_record(session, item, "handled", nil)
         local removed = thread_queue.remove_item(th, lane, item.id)
+        fire_accepted()
         emit_event(hooks, {
           type = "prompt_accepted",
           thread_id = th.id,
@@ -1141,6 +1162,7 @@ function M.send_queued(th, rt, lane, payload, opts, hooks)
       item.accepted = true
       item.disposition = q_delivery.disposition
       sync_record(session, item, "queued", nil)
+      fire_accepted()
       if disp == "started" or disp == "queued" then
         rt.client_expects_settled = true
         if rt.tracker then
@@ -1186,6 +1208,7 @@ function M.send_queued(th, rt, lane, payload, opts, hooks)
     end
   else
     sync_record(session, item, "queued", nil)
+    fire_accepted()
   end
 
   q_delivery.returned = true
@@ -1204,6 +1227,8 @@ function M.send_queued(th, rt, lane, payload, opts, hooks)
       accepted = true,
       status = "handled",
       disposition = "handled",
+      frozen_snapshot = item.frozen_snapshot,
+      context_summary = item.context_summary,
       pending_reconcile = q_delivery.pending_reconcile,
       persist_error = q_delivery.persist_error,
       listener_errors = q_delivery.listener_errors,
@@ -1224,6 +1249,8 @@ function M.send_queued(th, rt, lane, payload, opts, hooks)
     accepted = accepted,
     status = accepted and "queued" or "submitted",
     disposition = q_delivery.disposition,
+    frozen_snapshot = item.frozen_snapshot,
+    context_summary = item.context_summary,
     pending_reconcile = pending_rec or nil,
     persist_error = persist_err,
     listener_errors = l_errs,
@@ -2275,7 +2302,10 @@ function M.clear_for_override(th, rt, opts, hooks)
   local listener_errs = mark_unconfirmed_entries_unknown(th, session, rec_lanes, nil, report, hooks)
   for _, lane in ipairs({ "steering", "follow_up" }) do
     for _, item in ipairs(rec_lanes[lane].confirmed_removed) do
-      local built = thread_queue.build_outbound_payload(th, item.text, { skip_system_fold = true })
+      local built = thread_queue.build_outbound_payload(th, item.text, {
+        skip_system_fold = true,
+        frozen_snapshot = item.frozen_snapshot,
+      })
       item.folded_system_ids = nil
       item.wire_text = built.wire_text
     end

@@ -72,6 +72,8 @@ local function format_queue_item_line(label, item)
   local preview = (item.text or ""):gsub("\n", " ")
   local att_n = #(item.attachments or {})
   local att_tag = att_n > 0 and string.format("[%d img] ", att_n) or ""
+  local ref_n = #(item.refs or {})
+  local ref_tag = ref_n > 0 and string.format("[%d ref] ", ref_n) or ""
   local status_tag = ""
   if item.historical == true and not vim.startswith(label, "history/") then
     status_tag = "[history] "
@@ -79,7 +81,7 @@ local function format_queue_item_line(label, item)
     local reason = util.non_empty(item.unknown_reason) or "unconfirmed"
     status_tag = string.format("[unknown: %s] ", reason)
   end
-  return string.format(" [%s] %s%s%s", label, status_tag, att_tag, preview)
+  return string.format(" [%s] %s%s%s%s", label, status_tag, ref_tag, att_tag, preview)
 end
 
 local function render_queue(st)

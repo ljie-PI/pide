@@ -1,6 +1,7 @@
 --- Thread/Composer buffer-local keymaps and `:PideSend` dispatch.
 local buffers = require("pide.ui.buffers")
 local citations = require("pide.ui.citations")
+local composer_context = require("pide.ui.composer_context")
 local config = require("pide.config")
 local send_keys = require("pide.ui.send_keys")
 local thread = require("pide.thread")
@@ -151,12 +152,23 @@ function M.attach(thread_id, nav)
         util.notify(tostring(err), vim.log.levels.INFO)
       end
     end
-    vim.keymap.set(
-      "n",
-      "<CR>",
-      jump_citation,
-      vim.tbl_extend("force", t_opts, { desc = "Jump to file:line citation" })
-    )
+    vim.keymap.set("n", "<CR>", function()
+      local line = vim.api.nvim_get_current_line()
+      local row = vim.api.nvim_win_get_cursor(0)[1]
+      if
+        composer_context.open_message_context_preview(thread_id, line, {
+          buf = tbuf,
+          row = row,
+        })
+      then
+        return
+      end
+      jump_citation()
+    end, vim.tbl_extend(
+      "force",
+      t_opts,
+      { desc = "Expand context summary or jump to citation" }
+    ))
     vim.keymap.set(
       "n",
       "gf",
@@ -198,11 +210,58 @@ function M.attach(thread_id, nav)
       end,
     })
 
-    local _, key_err = send_keys.bind_composer(cbuf, config.get().keys, function()
+    local effective, key_err = send_keys.bind_composer(cbuf, config.get().keys, function()
       M.send_command({ thread_id = thread_id, args = "", bang = false })
     end)
     if key_err then
       util.notify(key_err .. " (using safe defaults)", vim.log.levels.WARN)
+    end
+
+    -- Bind Composer context shortcuts in Normal mode only so Insert-mode `<C-x>` completion
+    -- (`<C-x><C-f>`, `<C-x><C-o>`, etc.) and `<C-x><CR>` submit stay untouched.
+    local c_opts = { buffer = cbuf, silent = true, nowait = true }
+    local ctx_maps = {
+      {
+        "<C-x>f",
+        function()
+          composer_context.open_file_picker(thread_id)
+        end,
+        "Pide add Workspace File context ref",
+      },
+      {
+        "<C-x>b",
+        function()
+          composer_context.open_buffer_picker(thread_id)
+        end,
+        "Pide add Normal Buffer context ref",
+      },
+      {
+        "<C-x>d",
+        function()
+          composer_context.open_diagnostics_picker(thread_id)
+        end,
+        "Pide add Diagnostics context ref",
+      },
+      {
+        "<C-x>g",
+        function()
+          composer_context.open_git_diff_picker(thread_id)
+        end,
+        "Pide add Git Diff context ref",
+      },
+      {
+        "<C-x>r",
+        function()
+          composer_context.open_manage_picker(thread_id)
+        end,
+        "Pide manage Composer context refs",
+      },
+    }
+    for _, spec in ipairs(ctx_maps) do
+      local lhs = spec[1]
+      if lhs ~= effective.send_key and lhs ~= effective.fallback_key then
+        vim.keymap.set("n", lhs, spec[2], vim.tbl_extend("force", c_opts, { desc = spec[3] }))
+      end
     end
   end
 end
@@ -238,11 +297,15 @@ function M.send_command(cmd_opts)
   local from_composer = parsed.text == ""
   local text = from_composer and vim.trim(buffers.composer_text(tid)) or parsed.text
   local prev_attachments = from_composer and thread.draft_attachments(tid) or {}
+  local has_composer_refs = from_composer and #thread.composer_refs(tid) > 0
   if text == "" and #prev_attachments == 0 then
     return nil, "composer is empty"
   end
 
-  -- Clear draft before sending composer text so interrupt rollbacks stay intact.
+  local context_snapshots = has_composer_refs and composer_context.collect_live_updates(tid) or nil
+
+  -- Clear draft before sending composer text so interrupt rollbacks stay intact;
+  -- composer_refs are cleared by thread.send only after confirmed acceptance.
   local prev_draft = th.composer_draft or ""
   if from_composer then
     thread.update_draft(tid, "")
@@ -251,15 +314,25 @@ function M.send_command(cmd_opts)
     end
   end
 
-  local input = #prev_attachments > 0 and { text = text, attachments = prev_attachments } or text
+  local input
+  if #prev_attachments > 0 or has_composer_refs then
+    input = {
+      text = text,
+      attachments = #prev_attachments > 0 and prev_attachments or nil,
+      context_snapshots = context_snapshots,
+    }
+  else
+    input = text
+  end
 
+  local send_opts = has_composer_refs and { consume_composer_refs = true } or {}
   local res, err
   if parsed.mode == "interrupt" then
-    res, err = thread.interrupt(tid, input)
+    res, err = thread.interrupt(tid, input, send_opts)
   elseif parsed.mode == "steer" then
-    res, err = thread.send(tid, input, { steer = true })
+    res, err = thread.send(tid, input, vim.tbl_extend("force", send_opts, { steer = true }))
   else
-    res, err = thread.send(tid, input)
+    res, err = thread.send(tid, input, send_opts)
   end
 
   if not res then

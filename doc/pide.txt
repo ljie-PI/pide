@@ -319,8 +319,24 @@ native Vim search; use `:PideTabPrev`, `:PideTabNext`, `:PideTab 1`, or the
     P               Open editable Plan view (`pide://plan/<id>`)
     X               Stop bound subagent run
     .               Open Thread Actions (`⋯`) menu (`n` new Thread, `s` splits
-                    skill, plus `:PideTabPrev`/`:PideTabNext`/`:PideTab 1`)
-    <CR> / gf       Jump to `file:line` citation under cursor
+                    skill, Composer context refs, plus
+                    `:PideTabPrev`/`:PideTabNext`/`:PideTab 1`)
+    <CR>            Expand a compact `[context: ...]` summary line or jump to
+                    a `file:line` citation under cursor
+    gf              Jump to a `file:line` citation under cursor
+
+Thread composer (`pide://composer/<id>`, Normal mode context shortcuts keep
+Insert-mode `<C-x>` completion and `<C-x><CR>` submit untouched; also
+available via the `⋯` menu or clicking `refs(N)` in the Composer winbar):
+    <C-CR>          Send prompt (Normal & Insert)
+    <C-x><CR>       Fallback send prompt (Normal & Insert)
+    <C-x>f          Add Workspace File context ref (excludes `.git` and `.pide`)
+    <C-x>b          Add Normal Buffer context ref (includes unsaved `[+]`)
+    <C-x>d          Add Diagnostics context ref
+    <C-x>g          Add Git Diff context ref
+    <C-x>r          Manage, inspect, or remove selected context refs (`d`
+                    removes, `<CR>` previews; budgeted up to 4 KiB per ref and
+                    12 KiB total, frozen once at send time)
 
 Left Thread Nav (`pide://nav/<tab>`):
     j / k           Move across listed Threads

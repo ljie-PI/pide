@@ -918,6 +918,51 @@ local function register_default_items()
       end,
     },
     {
+      id = "context_file",
+      label = "Add context: Workspace File",
+      group = "view",
+      order = 31,
+      handler = function(ctx)
+        ui.open_composer_context_file(ctx.thread_id)
+      end,
+    },
+    {
+      id = "context_buffer",
+      label = "Add context: Normal Buffer",
+      group = "view",
+      order = 32,
+      handler = function(ctx)
+        ui.open_composer_context_buffer(ctx.thread_id)
+      end,
+    },
+    {
+      id = "context_diagnostics",
+      label = "Add context: Diagnostics",
+      group = "view",
+      order = 33,
+      handler = function(ctx)
+        ui.open_composer_context_diagnostics(ctx.thread_id)
+      end,
+    },
+    {
+      id = "context_git_diff",
+      label = "Add context: Git Diff",
+      group = "view",
+      order = 34,
+      handler = function(ctx)
+        ui.open_composer_context_git_diff(ctx.thread_id)
+      end,
+    },
+    {
+      id = "context_manage",
+      label = "Manage context refs",
+      group = "view",
+      order = 35,
+      handler = function(ctx)
+        ui.open_composer_context_manage(ctx.thread_id)
+      end,
+    },
+    {
       id = "plan",
       label = "Plan view",
       group = "view",
