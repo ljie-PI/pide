@@ -1273,7 +1273,6 @@ function M.pr_view(cwd, ref_or_url, opts)
       "title",
       "body",
       "updatedAt",
-      "baseRepository",
     }, ",")
   )
 
