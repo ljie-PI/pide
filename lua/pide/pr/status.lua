@@ -1092,6 +1092,85 @@ function M.refresh_status(ws_id, opts)
   }
 end
 
+--- Apply a freshly re-read PR snapshot to the cache without starting Watch.
+---@param ws_id? string
+---@param pr table|nil
+---@param opts? { remote?: string, repo?: string, pr_number?: integer, checks?: table }
+---@return table|nil, boolean
+function M.apply_fresh_pr(ws_id, pr, opts)
+  opts = type(opts) == "table" and opts or {}
+  ensure_hooks()
+  if type(pr) ~= "table" then
+    return nil, false
+  end
+  local ws = workspace.resolve(ws_id)
+  if not ws or not is_workspace_open(ws) then
+    return nil, false
+  end
+
+  local live = resolve_live_target(ws, {
+    remote = opts.remote,
+    repo = opts.repo,
+    pr_number = opts.pr_number or pr.number,
+  })
+  local entry = ensure_entry(ws)
+  if entry.in_flight then
+    local old = entry.in_flight
+    entry.in_flight = nil
+    cancel_job(old)
+  end
+  entry.gen = next_gen()
+
+  local check_job = {
+    expected_pr_number = tonumber(opts.pr_number) or pr.number,
+    expected_head_sha = nil,
+  }
+  if not validate_pr_identity(check_job, live, pr) then
+    return nil, false
+  end
+
+  local confirmed_target = copy_target(live)
+  confirmed_target.repo = confirmed_target.repo or pr.base_repo
+  confirmed_target.pr_number = pr.number
+  confirmed_target.head_sha = pr.head_sha or confirmed_target.local_head_sha
+
+  local checks = opts.checks or pr.status_check_rollup
+  if not checks and pr.state == "OPEN" then
+    checks = make_unknown_checks()
+  end
+
+  local next_snap = {
+    ws_id = ws.id,
+    status = "ready",
+    target = confirmed_target,
+    pr = copy_pr(pr),
+    checks = copy_checks(checks),
+    sampled_at = os.time(),
+    sampled_at_ms = uv.now(),
+    stale = false,
+    error = nil,
+    error_kind = nil,
+    watching = is_ws_watching(ws.id),
+  }
+  entry.query_target = copy_target(live)
+
+  local changed = snapshot_changed(entry.snapshot, next_snap)
+  entry.snapshot = next_snap
+  entry.ws_branch_at_sample = util.non_empty(ws.branch)
+
+  local ev = {
+    type = "pr_status_changed",
+    ws_id = ws.id,
+    target = copy_target(next_snap.target),
+    status = copy_snapshot(next_snap),
+  }
+  if changed then
+    event_emitter.emit(ev)
+  end
+  evaluate_watch_after_refresh(ws.id, true, next_snap, nil)
+  return copy_snapshot(next_snap), true
+end
+
 --- Pure cache-only read. Never spawns git or gh.
 ---@param ws_id? string
 ---@return table|nil, string|nil

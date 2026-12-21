@@ -178,6 +178,18 @@ COMMANDS                                                      *pide-commands*
     compare/re-confirm prompt if the remote PR changed while editing, and
     re-verifies the updated PR title and body afterwards.
 
+:PidePrMerge [squash|merge|rebase] [pr_number|ref]             *:PidePrMerge*
+    Run a fresh PR merge preflight checklist verifying repository, PR number,
+    base/head refs, clean working tree, local/remote HEAD commit match,
+    non-draft state, mergeability, review decision, checks, diff stats,
+    unresolved local comments, and unresolved remote review threads (also
+    available via `M` in the PR Status panel or the Thread Actions `⋯` menu).
+    Displays all blockers and unknown states explicitly, lets you pick
+    `squash`, `merge`, or `rebase` after confirmation (defaults to Cancel),
+    pins `--match-head-commit`, distinguishes accepted, queued, merged, and
+    unknown outcomes, and refreshes PR status once without starting Watch or
+    deleting the remote branch.
+
 :PidePrComments                                             *:PidePrComments*
     Fetch and preview GitHub PR review threads for the active Workspace and
     import a single comment or all comments locally into the Comment Dock.
@@ -457,6 +469,10 @@ PR Status panel (`:PidePrStatus`, `pide://pr/<tab>`):
                     Subagent, or Cancel
     s               Confirm and sync branch with base (`merge` or `rebase`)
     e               Load and edit existing PR title and body
+    R               Confirm and mark an open draft PR ready for review
+    M               Run merge preflight checklist and merge PR
+    o               Confirm and reopen a closed PR (rejects merged PRs)
+    B               Inspect and confirm deletion of a verified remote branch
     <CR>            Run focused action or inspect focused failed check
     q / <Esc>       Close panel and restore focus
 

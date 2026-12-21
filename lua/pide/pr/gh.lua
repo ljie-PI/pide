@@ -41,6 +41,9 @@ local custom_remote_head_runner = nil
 ---@type (fun(args: string[], opts: PideGitFetchOpts): table)|nil
 local custom_fetch_runner = nil
 
+---@type (fun(args: string[], opts: PideGitDeleteBranchOpts): table)|nil
+local custom_delete_branch_runner = nil
+
 local active_cancels = {}
 local cancel_seq = 0
 
@@ -92,6 +95,23 @@ local NO_CHECKS_PATTERNS = {
   "no check runs",
 }
 
+local MERGE_QUEUE_PATTERNS = {
+  "merge queue",
+  "added to the merge queue",
+  "queued to merge",
+  "will be merged automatically",
+  "auto-merge",
+  "auto merge",
+}
+
+local BRANCH_NOT_FOUND_PATTERNS = {
+  "branch not found",
+  "http 404",
+  "404 not found",
+  '"status": "404"',
+  '"status":"404"',
+}
+
 local PR_STATUS_VIEW_FIELDS = table.concat({
   "number",
   "url",
@@ -114,6 +134,33 @@ local PR_STATUS_VIEW_FIELDS = table.concat({
   "deletions",
   "changedFiles",
   "statusCheckRollup",
+}, ",")
+
+local PR_DELIVERY_VIEW_FIELDS = table.concat({
+  "number",
+  "url",
+  "title",
+  "body",
+  "state",
+  "isDraft",
+  "reviewDecision",
+  "mergeable",
+  "mergeStateStatus",
+  "headRefName",
+  "headRefOid",
+  "headRepository",
+  "headRepositoryOwner",
+  "isCrossRepository",
+  "baseRefName",
+  "baseRefOid",
+  "mergedAt",
+  "closedAt",
+  "updatedAt",
+  "additions",
+  "deletions",
+  "changedFiles",
+  "statusCheckRollup",
+  "autoMergeRequest",
 }, ",")
 
 local PR_CHECKS_FIELDS = table.concat({
@@ -304,10 +351,27 @@ function M.set_remote_head_runner(fn)
   custom_remote_head_runner = fn
 end
 
+---@class PideGitDeleteBranchOpts
+---@field cwd? string
+---@field remote? string
+---@field push_url? string
+---@field target? string
+---@field branch? string
+---@field target_ref? string
+---@field expected_sha string
+---@field delete_branch_runner? fun(args: string[], opts: PideGitDeleteBranchOpts): table
+---@field timeout_ms? integer
+
 ---@param fn (fun(args: string[], opts: PideGitFetchOpts): table)|nil
 function M.set_fetch_runner(fn)
   assert(fn == nil or type(fn) == "function", "git fetch runner must be a function or nil")
   custom_fetch_runner = fn
+end
+
+---@param fn (fun(args: string[], opts: PideGitDeleteBranchOpts): table)|nil
+function M.set_delete_branch_runner(fn)
+  assert(fn == nil or type(fn) == "function", "git delete branch runner must be a function or nil")
+  custom_delete_branch_runner = fn
 end
 
 ---@return boolean
@@ -338,6 +402,7 @@ function M.reset()
   custom_push_runner = nil
   custom_remote_head_runner = nil
   custom_fetch_runner = nil
+  custom_delete_branch_runner = nil
 end
 
 ---@param args string[]
@@ -671,12 +736,17 @@ end
 ---@field not_found boolean
 
 ---@param cwd string
+---@param opts? { repo?: string, timeout_ms?: integer }
 ---@return PideGhRepoViewResult
-function M.repo_view(cwd)
-  local res = M.run(
-    { "repo", "view", "--json", "nameWithOwner,defaultBranchRef,url" },
-    { cwd = cwd }
-  )
+function M.repo_view(cwd, opts)
+  opts = type(opts) == "table" and opts or {}
+  local args = { "repo", "view" }
+  if util.non_empty(opts.repo) then
+    table.insert(args, tostring(opts.repo))
+  end
+  table.insert(args, "--json")
+  table.insert(args, "nameWithOwner,defaultBranchRef,url")
+  local res = M.run(args, { cwd = cwd, timeout_ms = opts.timeout_ms })
   if not res.ok then
     return {
       ok = false,
@@ -1065,6 +1135,25 @@ local function normalize_pr_record(item)
     state = state:upper()
   end
 
+  local mergeable = util.non_empty(item.mergeable)
+  if mergeable then
+    mergeable = mergeable:upper()
+  end
+
+  local is_cross_repository = nil
+  if item.isCrossRepository ~= nil and item.isCrossRepository ~= vim.NIL then
+    is_cross_repository = item.isCrossRepository == true
+  end
+
+  local auto_merge_enabled = type(item.autoMergeRequest) == "table"
+  local merge_queue_entry = nil
+  if type(item.mergeQueueEntry) == "table" then
+    merge_queue_entry = {
+      state = util.non_empty(item.mergeQueueEntry.state),
+      position = tonumber(item.mergeQueueEntry.position),
+    }
+  end
+
   local body = type(item.body) == "string" and item.body or nil
   local status_check_rollup = nil
   if type(item.statusCheckRollup) == "table" then
@@ -1080,7 +1169,11 @@ local function normalize_pr_record(item)
     draft = draft,
     is_draft = draft == true,
     review_decision = util.non_empty(item.reviewDecision),
+    mergeable = mergeable,
     merge_state_status = util.non_empty(item.mergeStateStatus),
+    is_cross_repository = is_cross_repository,
+    auto_merge_enabled = auto_merge_enabled,
+    merge_queue_entry = merge_queue_entry,
     head_ref = util.non_empty(item.headRefName),
     head_sha = util.non_empty(item.headRefOid),
     head_repo = head_repo,
@@ -1204,6 +1297,341 @@ function M.pr_view(cwd, ref_or_url, opts)
   return { ok = true, pr = normalize_pr_record(decoded), error = nil, not_found = false }
 end
 
+---@param res PideGhResult
+---@return table
+local function parse_pr_view_result(res)
+  if not res.ok then
+    local kind = matches_error_patterns(res, NO_PR_PATTERNS) and "no_pr" or res.error_kind
+    return {
+      ok = false,
+      pr = nil,
+      error = res.error,
+      error_kind = kind,
+      not_found = res.not_found,
+      timed_out = res.timed_out,
+      unknown_outcome = res.unknown_outcome,
+    }
+  end
+  local trimmed = vim.trim(res.stdout or "")
+  if trimmed == "" then
+    return {
+      ok = false,
+      pr = nil,
+      error = "empty gh pr view output",
+      error_kind = "parse_error",
+      not_found = false,
+      timed_out = false,
+      unknown_outcome = false,
+    }
+  end
+  local ok_json, decoded = pcall(vim.json.decode, trimmed)
+  if not ok_json or not util.is_json_object(decoded) then
+    return {
+      ok = false,
+      pr = nil,
+      error = "failed to decode gh pr view JSON",
+      error_kind = "parse_error",
+      not_found = false,
+      timed_out = false,
+      unknown_outcome = false,
+    }
+  end
+  return {
+    ok = true,
+    pr = normalize_pr_record(decoded),
+    error = nil,
+    error_kind = nil,
+    not_found = false,
+    timed_out = false,
+    unknown_outcome = false,
+  }
+end
+
+---@param res PideGhResult
+---@return PideGhPrChecksAsyncResult
+local function parse_pr_checks_result(res)
+  local trimmed = vim.trim(res.stdout or "")
+  if not res.ok then
+    if matches_error_patterns(res, NO_CHECKS_PATTERNS) then
+      return {
+        ok = true,
+        checks = M.summarize_checks({}),
+        error = nil,
+        error_kind = nil,
+        not_found = false,
+      }
+    end
+    -- `gh pr checks` may exit 1 (failed checks) or 8 (pending checks) while still emitting JSON.
+    if (res.code == 1 or res.code == 8) and trimmed ~= "" then
+      local ok_json, decoded = pcall(vim.json.decode, trimmed)
+      if ok_json and type(decoded) == "table" and vim.islist(decoded) then
+        return {
+          ok = true,
+          checks = M.summarize_checks(decoded),
+          error = nil,
+          error_kind = nil,
+          not_found = false,
+        }
+      end
+    end
+    return {
+      ok = false,
+      checks = nil,
+      error = res.error,
+      error_kind = res.error_kind,
+      not_found = res.not_found,
+    }
+  end
+  if trimmed == "" then
+    return {
+      ok = true,
+      checks = M.summarize_checks({}),
+      error = nil,
+      error_kind = nil,
+      not_found = false,
+    }
+  end
+  local ok_json, decoded = pcall(vim.json.decode, trimmed)
+  if not ok_json or type(decoded) ~= "table" or not vim.islist(decoded) then
+    return {
+      ok = false,
+      checks = nil,
+      error = "failed to decode gh pr checks JSON",
+      error_kind = "parse_error",
+      not_found = false,
+    }
+  end
+  return {
+    ok = true,
+    checks = M.summarize_checks(decoded),
+    error = nil,
+    error_kind = nil,
+    not_found = false,
+  }
+end
+
+---@param cwd string
+---@param ref_or_url string|integer
+---@param opts? { repo?: string, timeout_ms?: integer }
+---@return table
+function M.pr_view_detailed(cwd, ref_or_url, opts)
+  opts = opts or {}
+  local target = tostring(ref_or_url or "")
+  local args = { "pr", "view", target }
+  if util.non_empty(opts.repo) and not target:match("^https?://") then
+    table.insert(args, "--repo")
+    table.insert(args, tostring(opts.repo))
+  end
+  table.insert(args, "--json")
+  table.insert(args, PR_DELIVERY_VIEW_FIELDS)
+
+  return parse_pr_view_result(M.run(args, { cwd = cwd, timeout_ms = opts.timeout_ms }))
+end
+
+---@param cwd string
+---@param ref_or_url string|integer
+---@param opts? { repo?: string, timeout_ms?: integer }
+---@return PideGhPrChecksAsyncResult
+function M.pr_checks(cwd, ref_or_url, opts)
+  opts = opts or {}
+  local target = tostring(ref_or_url or "")
+  local args = { "pr", "checks", target }
+  if util.non_empty(opts.repo) and not target:match("^https?://") then
+    table.insert(args, "--repo")
+    table.insert(args, tostring(opts.repo))
+  end
+  table.insert(args, "--json")
+  table.insert(args, PR_CHECKS_FIELDS)
+
+  return parse_pr_checks_result(M.run(args, { cwd = cwd, timeout_ms = opts.timeout_ms }))
+end
+
+---@param sha any
+---@return string|nil
+local function validate_commit_sha(sha)
+  local s = util.non_empty(type(sha) == "string" and vim.trim(sha) or nil)
+  if not s or #s < 7 or not s:match("^[0-9a-fA-F]+$") then
+    return nil
+  end
+  return s:lower()
+end
+
+---@param cwd string
+---@param ref_or_url string|integer
+---@param opts? { repo?: string, timeout_ms?: integer }
+---@return PideGhResult
+function M.pr_ready(cwd, ref_or_url, opts)
+  opts = opts or {}
+  local target = tostring(ref_or_url or "")
+  if vim.trim(target) == "" then
+    return normalize_result({ ok = false, code = -1, error = "missing_pr_target" })
+  end
+  local args = { "pr", "ready", target }
+  if util.non_empty(opts.repo) and not target:match("^https?://") then
+    table.insert(args, "--repo")
+    table.insert(args, tostring(opts.repo))
+  end
+  return M.run(args, { cwd = cwd, timeout_ms = opts.timeout_ms })
+end
+
+---@class PideGhPrMergeOpts
+---@field repo? string
+---@field method "squash"|"merge"|"rebase"
+---@field match_head_commit string
+---@field timeout_ms? integer
+
+---@class PideGhPrMergeResult : PideGhResult
+---@field merge_signal "queued"|"accepted"|"failed"|"unknown"
+---@field method string|nil
+---@field match_head_commit string|nil
+
+local VALID_MERGE_METHODS = {
+  squash = "--squash",
+  merge = "--merge",
+  rebase = "--rebase",
+}
+
+---@param cwd string
+---@param ref_or_url string|integer
+---@param opts PideGhPrMergeOpts
+---@return PideGhPrMergeResult
+function M.pr_merge(cwd, ref_or_url, opts)
+  assert(type(opts) == "table", "pr_merge opts must be a table")
+  local target = tostring(ref_or_url or "")
+  if vim.trim(target) == "" then
+    local err_res = normalize_result({ ok = false, code = -1, error = "missing_pr_target" })
+    err_res.merge_signal = "failed"
+    return err_res
+  end
+  local method_flag = VALID_MERGE_METHODS[opts.method]
+  if not method_flag then
+    local err_res = normalize_result({ ok = false, code = -1, error = "invalid_merge_method" })
+    err_res.merge_signal = "failed"
+    return err_res
+  end
+  local head_sha = validate_commit_sha(opts.match_head_commit)
+  if not head_sha then
+    local err_res = normalize_result({ ok = false, code = -1, error = "missing_match_head_commit" })
+    err_res.merge_signal = "failed"
+    return err_res
+  end
+
+  local args = { "pr", "merge", target }
+  if util.non_empty(opts.repo) and not target:match("^https?://") then
+    table.insert(args, "--repo")
+    table.insert(args, tostring(opts.repo))
+  end
+  table.insert(args, method_flag)
+  table.insert(args, "--match-head-commit")
+  table.insert(args, head_sha)
+
+  local res = M.run(args, { cwd = cwd, timeout_ms = opts.timeout_ms })
+  res.method = opts.method
+  res.match_head_commit = head_sha
+  if res.ok then
+    res.merge_signal = matches_error_patterns(res, MERGE_QUEUE_PATTERNS) and "queued" or "accepted"
+  elseif res.unknown_outcome then
+    res.merge_signal = "unknown"
+  else
+    res.merge_signal = "failed"
+  end
+  return res
+end
+
+---@param cwd string
+---@param ref_or_url string|integer
+---@param opts? { repo?: string, timeout_ms?: integer }
+---@return PideGhResult
+function M.pr_reopen(cwd, ref_or_url, opts)
+  opts = opts or {}
+  local target = tostring(ref_or_url or "")
+  if vim.trim(target) == "" then
+    return normalize_result({ ok = false, code = -1, error = "missing_pr_target" })
+  end
+  local args = { "pr", "reopen", target }
+  if util.non_empty(opts.repo) and not target:match("^https?://") then
+    table.insert(args, "--repo")
+    table.insert(args, tostring(opts.repo))
+  end
+  return M.run(args, { cwd = cwd, timeout_ms = opts.timeout_ms })
+end
+
+---@param value string
+---@return string
+local function url_encode_component(value)
+  return (
+    value:gsub("([^%w%-%._~])", function(c)
+      return string.format("%%%02X", string.byte(c))
+    end)
+  )
+end
+
+---@param cwd string
+---@param repo string
+---@param branch string
+---@param opts? { hostname?: string, timeout_ms?: integer }
+---@return table
+function M.branch_info(cwd, repo, branch, opts)
+  opts = opts or {}
+  local clean_repo = util.non_empty(repo and vim.trim(repo) or nil)
+  local clean_branch = util.non_empty(branch and vim.trim(branch) or nil)
+  if not clean_repo or not clean_repo:match("^[^/%s]+/[^/%s]+$") or not clean_branch then
+    return {
+      ok = false,
+      exists = false,
+      protected = nil,
+      sha = nil,
+      name = clean_branch,
+      error = "invalid_branch_info_target",
+      error_kind = "invalid_input",
+    }
+  end
+  local endpoint =
+    string.format("repos/%s/branches/%s", clean_repo, url_encode_component(clean_branch))
+  local res = M.rest_get(cwd, endpoint, {
+    hostname = opts.hostname,
+    timeout_ms = opts.timeout_ms,
+  })
+  if not res.ok then
+    if matches_error_patterns({ error = res.error }, BRANCH_NOT_FOUND_PATTERNS) then
+      return {
+        ok = true,
+        exists = false,
+        protected = false,
+        sha = nil,
+        name = clean_branch,
+        error = nil,
+        error_kind = nil,
+      }
+    end
+    return {
+      ok = false,
+      exists = false,
+      protected = nil,
+      sha = nil,
+      name = clean_branch,
+      error = res.error or "failed to inspect remote branch",
+      error_kind = res.error_kind,
+    }
+  end
+  local data = type(res.data) == "table" and res.data or {}
+  local commit = type(data.commit) == "table" and data.commit or nil
+  local sha = commit and validate_commit_sha(commit.sha) or nil
+  local protected = nil
+  if data.protected ~= nil and data.protected ~= vim.NIL then
+    protected = data.protected == true
+  end
+  return {
+    ok = true,
+    exists = true,
+    protected = protected,
+    sha = sha,
+    name = util.non_empty(data.name) or clean_branch,
+    error = nil,
+    error_kind = nil,
+  }
+end
+
 ---@class PideGhPrViewAsyncResult
 ---@field ok boolean
 ---@field pr table|nil
@@ -1233,46 +1661,7 @@ function M.pr_view_async(cwd, ref_or_url, opts, on_done)
   table.insert(args, PR_STATUS_VIEW_FIELDS)
 
   return M.run_async(args, { cwd = cwd, timeout_ms = opts.timeout_ms }, function(res)
-    if not res.ok then
-      local kind = matches_error_patterns(res, NO_PR_PATTERNS) and "no_pr" or res.error_kind
-      on_done({
-        ok = false,
-        pr = nil,
-        error = res.error,
-        error_kind = kind,
-        not_found = res.not_found,
-      })
-      return
-    end
-    local trimmed = vim.trim(res.stdout or "")
-    if trimmed == "" then
-      on_done({
-        ok = false,
-        pr = nil,
-        error = "empty gh pr view output",
-        error_kind = "parse_error",
-        not_found = false,
-      })
-      return
-    end
-    local ok_json, decoded = pcall(vim.json.decode, trimmed)
-    if not ok_json or not util.is_json_object(decoded) then
-      on_done({
-        ok = false,
-        pr = nil,
-        error = "failed to decode gh pr view JSON",
-        error_kind = "parse_error",
-        not_found = false,
-      })
-      return
-    end
-    on_done({
-      ok = true,
-      pr = normalize_pr_record(decoded),
-      error = nil,
-      error_kind = nil,
-      not_found = false,
-    })
+    on_done(parse_pr_view_result(res))
   end)
 end
 
@@ -1299,69 +1688,7 @@ function M.pr_checks_async(cwd, ref_or_url, opts, on_done)
   table.insert(args, PR_CHECKS_FIELDS)
 
   return M.run_async(args, { cwd = cwd, timeout_ms = opts.timeout_ms }, function(res)
-    local trimmed = vim.trim(res.stdout or "")
-    if not res.ok then
-      if matches_error_patterns(res, NO_CHECKS_PATTERNS) then
-        on_done({
-          ok = true,
-          checks = M.summarize_checks({}),
-          error = nil,
-          error_kind = nil,
-          not_found = false,
-        })
-        return
-      end
-      -- `gh pr checks` may exit 1 (failed checks) or 8 (pending checks) while still emitting JSON.
-      if (res.code == 1 or res.code == 8) and trimmed ~= "" then
-        local ok_json, decoded = pcall(vim.json.decode, trimmed)
-        if ok_json and type(decoded) == "table" and vim.islist(decoded) then
-          on_done({
-            ok = true,
-            checks = M.summarize_checks(decoded),
-            error = nil,
-            error_kind = nil,
-            not_found = false,
-          })
-          return
-        end
-      end
-      on_done({
-        ok = false,
-        checks = nil,
-        error = res.error,
-        error_kind = res.error_kind,
-        not_found = res.not_found,
-      })
-      return
-    end
-    if trimmed == "" then
-      on_done({
-        ok = true,
-        checks = M.summarize_checks({}),
-        error = nil,
-        error_kind = nil,
-        not_found = false,
-      })
-      return
-    end
-    local ok_json, decoded = pcall(vim.json.decode, trimmed)
-    if not ok_json or type(decoded) ~= "table" or not vim.islist(decoded) then
-      on_done({
-        ok = false,
-        checks = nil,
-        error = "failed to decode gh pr checks JSON",
-        error_kind = "parse_error",
-        not_found = false,
-      })
-      return
-    end
-    on_done({
-      ok = true,
-      checks = M.summarize_checks(decoded),
-      error = nil,
-      error_kind = nil,
-      not_found = false,
-    })
+    on_done(parse_pr_checks_result(res))
   end)
 end
 
@@ -1457,6 +1784,88 @@ function M.git_push(cwd, opts)
     code = res.code or -1,
     stdout = res.stdout or "",
     stderr = res.stderr or "",
+  })
+end
+
+--- Delete a remote branch ref only if the remote tip still matches the confirmed commit SHA.
+---@param cwd string
+---@param opts PideGitDeleteBranchOpts
+---@return PideGhResult
+function M.git_delete_remote_branch(cwd, opts)
+  assert(type(opts) == "table", "git_delete_remote_branch opts must be a table")
+  local branch = util.non_empty(opts.branch and vim.trim(opts.branch) or nil)
+  local target_ref = util.non_empty(opts.target_ref and vim.trim(opts.target_ref) or nil)
+    or (branch and ("refs/heads/" .. branch) or nil)
+  local remote = util.non_empty(opts.remote and vim.trim(opts.remote) or nil)
+  local push_url = util.non_empty(opts.push_url and vim.trim(opts.push_url) or nil)
+  local target = util.non_empty(opts.target and vim.trim(opts.target) or nil) or push_url or remote
+  local expected_sha = validate_commit_sha(opts.expected_sha)
+
+  if not target then
+    return normalize_result({ ok = false, code = -1, error = "missing_delete_target" })
+  end
+  if
+    not target_ref
+    or not vim.startswith(target_ref, "refs/heads/")
+    or target_ref:find("[%s:+]")
+  then
+    return normalize_result({ ok = false, code = -1, error = "invalid_delete_target_ref" })
+  end
+  if not expected_sha then
+    return normalize_result({ ok = false, code = -1, error = "missing_expected_remote_sha" })
+  end
+
+  local lease = string.format("--force-with-lease=%s:%s", target_ref, expected_sha)
+  local refspec = ":" .. target_ref
+  local args = { "push", lease, target, refspec }
+  local run_opts = {
+    cwd = util.non_empty(cwd) or vim.fn.getcwd(),
+    remote = remote,
+    push_url = push_url,
+    target = target,
+    branch = branch,
+    target_ref = target_ref,
+    expected_sha = expected_sha,
+    refspec = refspec,
+    timeout_ms = tonumber(opts.timeout_ms) or DEFAULT_TIMEOUT_MS,
+  }
+
+  local runner = type(opts.delete_branch_runner) == "function" and opts.delete_branch_runner
+    or custom_delete_branch_runner
+  if runner then
+    local ok_call, res = pcall(runner, vim.list_slice(args), run_opts)
+    if not ok_call then
+      return normalize_result({ ok = false, code = -1, error = tostring(res) })
+    end
+    return normalize_result(res)
+  end
+
+  local is_local_dir = vim.fn.isdirectory(target) == 1
+  local in_mock_mode = custom_runner ~= nil
+    or custom_async_runner ~= nil
+    or custom_push_runner ~= nil
+  if in_mock_mode and not is_local_dir then
+    return normalize_result({
+      ok = false,
+      code = -1,
+      error = "mock_mode_without_delete_branch_runner",
+    })
+  end
+
+  local cmd = { "git", "-C", run_opts.cwd }
+  for _, arg in ipairs(args) do
+    table.insert(cmd, arg)
+  end
+  local res = vim.system(cmd, { text = true }):wait(run_opts.timeout_ms)
+  local timed_out = res.code == 124
+  return normalize_result({
+    ok = res.code == 0,
+    code = res.code or -1,
+    stdout = res.stdout or "",
+    stderr = res.stderr or "",
+    error = timed_out and "git delete remote branch timed out" or nil,
+    timed_out = timed_out,
+    unknown_outcome = timed_out,
   })
 end
 
@@ -1616,6 +2025,7 @@ function M.query_remote_head(cwd, opts)
   local is_local_dir = vim.fn.isdirectory(target) == 1
   local in_mock_mode = custom_runner ~= nil
     or custom_push_runner ~= nil
+    or custom_delete_branch_runner ~= nil
     or opts.push_was_mocked == true
   -- Never issue real network ls-remote calls while test doubles are active.
   if in_mock_mode and (not is_local_dir or opts.push_was_mocked == true) then

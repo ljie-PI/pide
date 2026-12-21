@@ -265,6 +265,36 @@ end, {
   desc = "Load, preview, confirm, and update an existing PR title and body",
 })
 
+vim.api.nvim_create_user_command("PidePrMerge", function(command)
+  local arg = vim.trim(command.args or "")
+  local opts = {}
+  if arg == "squash" or arg == "merge" or arg == "rebase" then
+    opts.method = arg
+  elseif arg ~= "" then
+    local method, rest = arg:match("^(%S+)%s+(.+)$")
+    if (method == "squash" or method == "merge" or method == "rebase") and rest then
+      opts.method = method
+      local num = tonumber(vim.trim(rest))
+      if num then
+        opts.pr_number = num
+      else
+        opts.pr_ref = vim.trim(rest)
+      end
+    else
+      local num = tonumber(arg)
+      if num then
+        opts.pr_number = num
+      else
+        opts.pr_ref = arg
+      end
+    end
+  end
+  require("pide.pr").merge(opts)
+end, {
+  nargs = "*",
+  desc = "Inspect fresh PR merge checklist, confirm method, and merge PR",
+})
+
 vim.api.nvim_create_user_command("PidePrWatch", function()
   local ok, err = require("pide.pr").start_watch()
   if not ok then

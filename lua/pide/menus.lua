@@ -1196,6 +1196,15 @@ local function register_default_items()
         require("pide.pr").update(ctx.ws_id)
       end,
     },
+    {
+      id = "pr_merge",
+      label = "Merge PR (:PidePrMerge)",
+      group = "pr",
+      order = 70,
+      handler = function(ctx)
+        require("pide.pr").merge(ctx.ws_id)
+      end,
+    },
   }
   for _, spec in ipairs(defaults) do
     M.register_item(spec)

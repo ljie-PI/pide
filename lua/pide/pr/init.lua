@@ -1,6 +1,7 @@
 --- Public PR orchestration facade (rank 50 closed domain; L4 entry points call only this module).
 local pr_body = require("pide.pr.body")
 local pr_comments = require("pide.pr.comments")
+local pr_delivery = require("pide.pr.delivery")
 local pr_gh = require("pide.pr.gh")
 local pr_investigate = require("pide.pr.investigate")
 local pr_panel = require("pide.pr.panel")
@@ -29,6 +30,7 @@ end
 function M.reset()
   settings = nil
   pr_panel.reset()
+  pr_delivery.reset()
   pr_sync_base.reset()
   pr_investigate.reset()
   pr_comments.reset()
@@ -166,9 +168,127 @@ function M.set_fetch_runner(fn)
   pr_gh.set_fetch_runner(fn)
 end
 
+---@param fn (fun(args: string[], opts: PideGitDeleteBranchOpts): table)|nil
+function M.set_delete_branch_runner(fn)
+  pr_gh.set_delete_branch_runner(fn)
+end
+
 ---@param fn (fun(args: string[], opts: table): table)|nil
 function M.set_sync_runner(fn)
   pr_sync_base.set_sync_runner(fn)
+end
+
+---@param ws_id? string
+---@param opts? table
+---@return table
+function M.inspect_mark_ready(ws_id, opts)
+  return pr_preflight.inspect_mark_ready(ws_id, opts)
+end
+
+---@param info table
+---@param opts? table
+---@return PidePrConfirmation
+function M.build_mark_ready_confirmation(info, opts)
+  return pr_delivery.build_mark_ready_confirmation(info, opts)
+end
+
+---@param ws_id_or_opts? string|table
+---@param maybe_opts? table
+---@return table|nil, string|nil
+function M.mark_ready(ws_id_or_opts, maybe_opts)
+  return pr_delivery.mark_ready(ws_id_or_opts, maybe_opts)
+end
+
+---@param ws_id? string
+---@param opts? table
+---@return table, string|nil
+function M.execute_mark_ready(ws_id, opts)
+  return pr_delivery.execute_mark_ready(ws_id, opts)
+end
+
+---@param ws_id? string
+---@param opts? table
+---@return table
+function M.inspect_merge(ws_id, opts)
+  return pr_preflight.inspect_merge(ws_id, opts)
+end
+
+---@param info table
+---@param method "squash"|"merge"|"rebase"
+---@param opts? table
+---@return PidePrConfirmation
+function M.build_merge_confirmation(info, method, opts)
+  return pr_delivery.build_merge_confirmation(info, method, opts)
+end
+
+---@param ws_id_or_opts? string|table
+---@param maybe_opts? table
+---@return table|nil, string|nil
+function M.merge(ws_id_or_opts, maybe_opts)
+  return pr_delivery.merge(ws_id_or_opts, maybe_opts)
+end
+
+---@param ws_id? string
+---@param opts? table
+---@return table, string|nil
+function M.execute_merge(ws_id, opts)
+  return pr_delivery.execute_merge(ws_id, opts)
+end
+
+---@param ws_id? string
+---@param opts? table
+---@return table
+function M.inspect_reopen(ws_id, opts)
+  return pr_preflight.inspect_reopen(ws_id, opts)
+end
+
+---@param info table
+---@param opts? table
+---@return PidePrConfirmation
+function M.build_reopen_confirmation(info, opts)
+  return pr_delivery.build_reopen_confirmation(info, opts)
+end
+
+---@param ws_id_or_opts? string|table
+---@param maybe_opts? table
+---@return table|nil, string|nil
+function M.reopen(ws_id_or_opts, maybe_opts)
+  return pr_delivery.reopen(ws_id_or_opts, maybe_opts)
+end
+
+---@param ws_id? string
+---@param opts? table
+---@return table, string|nil
+function M.execute_reopen(ws_id, opts)
+  return pr_delivery.execute_reopen(ws_id, opts)
+end
+
+---@param ws_id? string
+---@param opts? table
+---@return table
+function M.inspect_delete_remote_branch(ws_id, opts)
+  return pr_preflight.inspect_delete_remote_branch(ws_id, opts)
+end
+
+---@param info table
+---@param opts? table
+---@return PidePrConfirmation
+function M.build_delete_remote_branch_confirmation(info, opts)
+  return pr_delivery.build_delete_remote_branch_confirmation(info, opts)
+end
+
+---@param ws_id_or_opts? string|table
+---@param maybe_opts? table
+---@return table|nil, string|nil
+function M.delete_remote_branch(ws_id_or_opts, maybe_opts)
+  return pr_delivery.delete_remote_branch(ws_id_or_opts, maybe_opts)
+end
+
+---@param ws_id? string
+---@param opts? table
+---@return table, string|nil
+function M.execute_delete_remote_branch(ws_id, opts)
+  return pr_delivery.execute_delete_remote_branch(ws_id, opts)
 end
 
 ---@param kind? "create"|"update"

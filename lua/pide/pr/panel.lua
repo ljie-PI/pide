@@ -1,6 +1,7 @@
 --- Dockable PR status panel (`pide://pr/<tab>`) over `pide.ui.panel` and `pide.ui.list`.
 local comments = require("pide.comments")
 local pr_comments = require("pide.pr.comments")
+local pr_delivery = require("pide.pr.delivery")
 local pr_investigate = require("pide.pr.investigate")
 local pr_status = require("pide.pr.status")
 local pr_sync_base = require("pide.pr.sync_base")
@@ -165,6 +166,34 @@ local function build_actions(ws_id, status)
   local update_reason = not has_ws and "no active workspace"
     or (not has_pr and "no PR loaded (press r to refresh)" or nil)
 
+  local pr_state = has_pr and status.pr.state or nil
+  local is_draft = has_pr and status.pr.is_draft == true
+
+  local mark_ready_ok = has_pr and pr_state == "OPEN" and is_draft
+  local mark_ready_reason = not has_ws and "no active workspace"
+    or (not has_pr and "no PR loaded (press r to refresh)")
+    or (pr_state ~= "OPEN" and ("PR is " .. tostring(pr_state or "not open")))
+    or (not is_draft and "PR is not a draft" or nil)
+
+  local merge_ok = has_pr and pr_state == "OPEN" and not is_draft
+  local merge_reason = not has_ws and "no active workspace"
+    or (not has_pr and "no PR loaded (press r to refresh)")
+    or (pr_state ~= "OPEN" and ("PR is " .. tostring(pr_state or "not open")))
+    or (is_draft and "PR is a draft (mark ready first)" or nil)
+
+  local reopen_ok = has_pr and pr_state == "CLOSED"
+  local reopen_reason = not has_ws and "no active workspace"
+    or (not has_pr and "no PR loaded (press r to refresh)")
+    or (pr_state == "MERGED" and "merged PR cannot be reopened")
+    or (pr_state == "OPEN" and "PR is already open")
+    or (pr_state ~= "CLOSED" and "PR is not closed" or nil)
+
+  local delete_branch_ok = has_pr and (pr_state == "MERGED" or pr_state == "CLOSED")
+  local delete_branch_reason = not has_ws and "no active workspace"
+    or (not has_pr and "no PR loaded (press r to refresh)")
+    or (pr_state == "OPEN" and "refused while PR is open")
+    or (pr_state ~= "MERGED" and pr_state ~= "CLOSED" and "PR state is not merged or closed" or nil)
+
   local actions = {
     {
       id = "refresh",
@@ -274,6 +303,80 @@ local function build_actions(ws_id, status)
           return
         end
         pr_update.update(ws_id, {
+          pr_number = status.pr.number,
+          repo = status.pr.base_repo,
+        })
+      end,
+    },
+    {
+      id = "mark_ready",
+      key = "R",
+      label = "Mark PR ready for review",
+      available = mark_ready_ok,
+      reason = mark_ready_reason,
+      handler = function()
+        if not mark_ready_ok then
+          util.notify(
+            "Mark ready unavailable: " .. tostring(mark_ready_reason),
+            vim.log.levels.INFO
+          )
+          return
+        end
+        pr_delivery.mark_ready(ws_id, {
+          pr_number = status.pr.number,
+          repo = status.pr.base_repo,
+        })
+      end,
+    },
+    {
+      id = "merge_pr",
+      key = "M",
+      label = "Merge PR (checklist & method)",
+      available = merge_ok,
+      reason = merge_reason,
+      handler = function()
+        if not merge_ok then
+          util.notify("Merge PR unavailable: " .. tostring(merge_reason), vim.log.levels.INFO)
+          return
+        end
+        pr_delivery.merge(ws_id, {
+          pr_number = status.pr.number,
+          repo = status.pr.base_repo,
+        })
+      end,
+    },
+    {
+      id = "reopen_pr",
+      key = "o",
+      label = "Reopen closed PR",
+      available = reopen_ok,
+      reason = reopen_reason,
+      handler = function()
+        if not reopen_ok then
+          util.notify("Reopen PR unavailable: " .. tostring(reopen_reason), vim.log.levels.INFO)
+          return
+        end
+        pr_delivery.reopen(ws_id, {
+          pr_number = status.pr.number,
+          repo = status.pr.base_repo,
+        })
+      end,
+    },
+    {
+      id = "delete_remote_branch",
+      key = "B",
+      label = "Delete remote branch",
+      available = delete_branch_ok,
+      reason = delete_branch_reason,
+      handler = function()
+        if not delete_branch_ok then
+          util.notify(
+            "Delete remote branch unavailable: " .. tostring(delete_branch_reason),
+            vim.log.levels.INFO
+          )
+          return
+        end
+        pr_delivery.delete_remote_branch(ws_id, {
           pr_number = status.pr.number,
           repo = status.pr.base_repo,
         })
@@ -579,6 +682,34 @@ local function bind_panel_keys(st)
         invoke_action_by_id(st, "update_pr")
       end,
       desc = "Edit existing PR title and body",
+    },
+    {
+      "R",
+      function()
+        invoke_action_by_id(st, "mark_ready")
+      end,
+      desc = "Mark open draft PR ready for review",
+    },
+    {
+      "M",
+      function()
+        invoke_action_by_id(st, "merge_pr")
+      end,
+      desc = "Inspect merge checklist and merge PR",
+    },
+    {
+      "o",
+      function()
+        invoke_action_by_id(st, "reopen_pr")
+      end,
+      desc = "Reopen closed PR",
+    },
+    {
+      "B",
+      function()
+        invoke_action_by_id(st, "delete_remote_branch")
+      end,
+      desc = "Delete verified remote branch",
     },
     {
       "<CR>",
