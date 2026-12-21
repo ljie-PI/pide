@@ -1,4 +1,5 @@
 --- Markdown transcript and runtime-evidence formatter for Thread buffers.
+local composer_refs = require("pide.thread.composer_refs")
 local subagents = require("pide.subagents")
 local thread_plan = require("pide.thread.plan")
 local transcript = require("pide.thread.transcript")
@@ -156,7 +157,15 @@ function M.format_message(msg)
   local text, thinking, tool_calls, images = resolve_message_parts(msg)
   if role == "user" then
     table.insert(out, "### You")
-    append_lines(out, M.split_lines(text))
+    local parsed_ctx = composer_refs.parse_context_block(text)
+    if parsed_ctx then
+      table.insert(out, "> " .. parsed_ctx.summary .. " (<CR> expand)")
+      if parsed_ctx.display_text ~= "" then
+        append_lines(out, M.split_lines(parsed_ctx.display_text))
+      end
+    else
+      append_lines(out, M.split_lines(text))
+    end
     append_image_summaries(out, images)
   elseif role == "assistant" then
     append_lines(out, M.format_assistant_block(text, thinking, tool_calls, images))

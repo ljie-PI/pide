@@ -6008,6 +6008,431 @@ test(
   end
 )
 
+local function is_valid_utf8(s)
+  local i, len = 1, #s
+  while i <= len do
+    local b1 = s:byte(i)
+    if b1 < 0x80 then
+      i = i + 1
+    elseif b1 >= 0xC2 and b1 <= 0xDF then
+      local b2 = s:byte(i + 1)
+      if not b2 or b2 < 0x80 or b2 > 0xBF then
+        return false
+      end
+      i = i + 2
+    elseif b1 >= 0xE0 and b1 <= 0xEF then
+      local b2, b3 = s:byte(i + 1), s:byte(i + 2)
+      if not b2 or not b3 or b2 < 0x80 or b2 > 0xBF or b3 < 0x80 or b3 > 0xBF then
+        return false
+      end
+      i = i + 3
+    elseif b1 >= 0xF0 and b1 <= 0xF4 then
+      local b2, b3, b4 = s:byte(i + 1), s:byte(i + 2), s:byte(i + 3)
+      if
+        not b2
+        or not b3
+        or not b4
+        or b2 < 0x80
+        or b2 > 0xBF
+        or b3 < 0x80
+        or b3 > 0xBF
+        or b4 < 0x80
+        or b4 > 0xBF
+      then
+        return false
+      end
+      i = i + 4
+    else
+      return false
+    end
+  end
+  return true
+end
+
+test(
+  "composer refs support file, unsaved buffer, diagnostics, and git diff with summary parity",
+  function()
+    with_workspace("th-ctx-four-kinds", function(ws, repo)
+      local thread = require("pide.thread")
+
+      vim.fn.writefile({ "local x = 1", "return x" }, repo .. "/lib.lua")
+      vim.fn.writefile({ "initial", "changed line" }, repo .. "/app.lua")
+
+      vim.cmd("edit " .. vim.fn.fnameescape(repo .. "/lib.lua"))
+      local buf = vim.api.nvim_get_current_buf()
+      vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "local x = 999 -- unsaved", "return x" })
+      assert(vim.bo[buf].modified == true)
+
+      local th = assert(thread.create({ ws_id = ws.id, title = "CtxKinds" }))
+      assert(thread.add_composer_ref(th.id, { kind = "file", ws_id = ws.id, path = "app.lua" }))
+      assert(thread.add_composer_ref(th.id, {
+        kind = "buffer",
+        ws_id = ws.id,
+        bufnr = buf,
+        path = "lib.lua",
+        modified = true,
+        content = "local x = 999 -- unsaved\nreturn x",
+      }))
+      assert(thread.add_composer_ref(th.id, {
+        kind = "diagnostics",
+        ws_id = ws.id,
+        diagnostics = {
+          {
+            path = "lib.lua",
+            lnum = 1,
+            col = 7,
+            severity = vim.diagnostic.severity.ERROR,
+            source = "lua_ls",
+            message = "unused local x",
+          },
+        },
+      }))
+      assert(
+        thread.add_composer_ref(th.id, { kind = "git_diff", ws_id = ws.id, scope = "working_tree" })
+      )
+      assert(#thread.composer_refs(th.id) == 4)
+
+      local sent = assert(thread.send(th.id, "inspect all four", { consume_composer_refs = true }))
+      assert(vim.wait(3000, function()
+        return th.status == "idle"
+      end))
+      assert(#thread.composer_refs(th.id) == 0, "confirmed acceptance must clear draft refs")
+
+      local snap = assert(sent.frozen_snapshot)
+      assert(#snap.entries == 4)
+      assert(snap.summary == sent.context_summary)
+      assert(snap.context_block:find(snap.summary, 1, true), "wire block must embed exact summary")
+      assert(snap.context_block:find("changed line", 1, true))
+      assert(snap.context_block:find("local x = 999 -- unsaved", 1, true))
+      assert(snap.summary:find("lib.lua [+]", 1, true))
+      assert(snap.context_block:find("unused local x", 1, true))
+      assert(snap.context_block:find("+changed line", 1, true))
+
+      local wire_msg = assert(th.messages[1].text)
+      assert(wire_msg:find(snap.summary, 1, true))
+      assert(wire_msg:find("inspect all four", 1, true))
+    end)
+  end
+)
+
+test(
+  "composer refs detect stale or deleted file and buffer and surface selection-to-send changes",
+  function()
+    with_workspace("th-ctx-stale-changed", function(ws, repo)
+      local thread = require("pide.thread")
+
+      vim.fn.writefile({ "gone soon" }, repo .. "/temp.lua")
+      vim.fn.writefile({ "before edit" }, repo .. "/edit.lua")
+      vim.cmd("edit " .. vim.fn.fnameescape(repo .. "/temp.lua"))
+      local temp_buf = vim.api.nvim_get_current_buf()
+      vim.api.nvim_buf_set_lines(temp_buf, 0, -1, false, { "unsaved temp" })
+
+      local th = assert(thread.create({ ws_id = ws.id, title = "CtxStale" }))
+      assert(thread.add_composer_ref(th.id, { kind = "file", ws_id = ws.id, path = "temp.lua" }))
+      assert(thread.add_composer_ref(th.id, { kind = "file", ws_id = ws.id, path = "edit.lua" }))
+      assert(thread.add_composer_ref(th.id, {
+        kind = "buffer",
+        ws_id = ws.id,
+        bufnr = temp_buf,
+        path = "temp.lua",
+      }))
+
+      assert(os.remove(repo .. "/temp.lua"))
+      vim.fn.writefile({ "after edit on disk" }, repo .. "/edit.lua")
+      vim.api.nvim_buf_delete(temp_buf, { force = true })
+
+      local preview = assert(thread.preview_composer_context(th.id, { text = "check stale" }))
+      assert(preview.stale_count == 2)
+      assert(preview.changed_count == 1)
+      assert(
+        preview.entries[1].stale == true and preview.entries[1].reason:find("not found", 1, true)
+      )
+      assert(
+        preview.entries[2].changed == true
+          and preview.entries[2].content:find("after edit", 1, true)
+      )
+      assert(
+        preview.entries[3].stale == true
+          and preview.entries[3].reason:find("no longer exists", 1, true)
+      )
+      assert(preview.summary:find("stale:", 1, true) and preview.summary:find("changed", 1, true))
+    end)
+  end
+)
+
+test("composer refs enforce cross-workspace guard and exclude .git and .pide paths", function()
+  with_workspace("th-ctx-cross-ws", function(ws1, repo1, run_dir)
+    local thread = require("pide.thread")
+    local workspace = require("pide.workspace")
+
+    local ws2 = assert(workspace.create_managed({
+      source_root = repo1,
+      name = "other-ws",
+      branch = "feat/other-ws",
+      worktree_base = run_dir .. "/wt",
+      silent = true,
+    }))
+    vim.fn.writefile({ "secret from ws2" }, ws2.root .. "/ws2.lua")
+
+    local th1 = assert(thread.create({ ws_id = ws1.id, title = "Ws1Thread" }))
+
+    local r1, err1 = thread.add_composer_ref(th1.id, {
+      kind = "file",
+      ws_id = ws2.id,
+      path = "ws2.lua",
+    })
+    assert(r1 == nil and err1:find("different workspace", 1, true))
+
+    local r2, err2 = thread.add_composer_ref(th1.id, {
+      kind = "file",
+      path = ws2.root .. "/ws2.lua",
+    })
+    assert(r2 == nil and err2:find("different workspace", 1, true))
+
+    local r3, err3 = thread.add_composer_ref(th1.id, {
+      kind = "file",
+      ws_id = ws1.id,
+      path = ".git/HEAD",
+    })
+    assert(r3 == nil and err3:find("excluded", 1, true))
+
+    local r4, err4 = thread.add_composer_ref(th1.id, {
+      kind = "file",
+      ws_id = ws1.id,
+      path = ".pide/threads.json",
+    })
+    assert(r4 == nil and err4:find("excluded", 1, true))
+
+    local r5, err5 = thread.add_composer_ref(th1.id, {
+      kind = "file",
+      ws_id = ws1.id,
+      path = "nested/.git/config",
+    })
+    assert(r5 == nil and err5:find("excluded", 1, true))
+
+    local r6, err6 = thread.add_composer_ref(th1.id, {
+      kind = "file",
+      ws_id = ws1.id,
+      path = "nested/.pide/state.json",
+    })
+    assert(r6 == nil and err6:find("excluded", 1, true))
+
+    local th2 = assert(thread.create({ ws_id = ws2.id, title = "Ws2Thread" }))
+    local r7, err7 = thread.add_composer_ref(th2.id, {
+      kind = "file",
+      ws_id = ws2.id,
+      path = ".git",
+    })
+    assert(r7 == nil and err7:find("excluded", 1, true))
+
+    -- Even if a cross-workspace ref is passed directly to send, snapshot freeze marks it invalid.
+    local snap = assert(thread.preview_composer_context(th1.id, {
+      text = "check",
+      refs = { { kind = "file", ws_id = ws2.id, path = "ws2.lua", source_id = "file:ws2.lua" } },
+    }))
+    assert(snap.invalid_count == 1 and snap.total_bytes == 0)
+    assert(not snap.body_text:find("secret from ws2", 1, true))
+  end)
+end)
+
+test(
+  "composer refs truncate on UTF-8 boundaries and enforce 4 KiB per-ref and 12 KiB total budgets",
+  function()
+    with_workspace("th-ctx-budget-utf8", function(ws, repo)
+      local thread = require("pide.thread")
+      local cc = thread.composer_context
+
+      assert(cc.PER_REF_BUDGET_BYTES == 4096 and cc.TOTAL_BUDGET_BYTES == 12288)
+
+      -- Two ASCII bytes + repeated 3-byte CJK chars lands mid-codepoint at byte 4096.
+      local cjk_text = "ab" .. string.rep("中", 2000)
+      local emoji_text = "x" .. string.rep("🚀", 1500)
+      local big_ascii = string.rep("A", 5000)
+      local extra_text = "must be omitted after 12 KiB"
+
+      vim.fn.writefile({ cjk_text }, repo .. "/cjk.txt")
+      vim.fn.writefile({ emoji_text }, repo .. "/emoji.txt")
+      vim.fn.writefile({ big_ascii }, repo .. "/ascii.txt")
+      vim.fn.writefile({ extra_text }, repo .. "/extra.txt")
+
+      local th = assert(thread.create({ ws_id = ws.id, title = "CtxBudget" }))
+      for _, fname in ipairs({ "cjk.txt", "emoji.txt", "ascii.txt", "extra.txt" }) do
+        assert(thread.add_composer_ref(th.id, { kind = "file", ws_id = ws.id, path = fname }))
+      end
+
+      local snap = assert(thread.preview_composer_context(th.id, { text = "budget check" }))
+      assert(#snap.entries == 4)
+      assert(snap.entries[1].truncated == true and snap.entries[1].included_bytes <= 4096)
+      assert(is_valid_utf8(snap.entries[1].content), "CJK truncation must preserve valid UTF-8")
+      assert(snap.entries[2].truncated == true and snap.entries[2].included_bytes <= 4096)
+      assert(is_valid_utf8(snap.entries[2].content), "emoji truncation must preserve valid UTF-8")
+      assert(snap.entries[3].truncated == true and snap.entries[3].included_bytes <= 4096)
+      assert(snap.total_bytes <= 12288)
+
+      -- Ref 1 (4094 B) + Ref 2 (4093 B) + Ref 3 (4096 B) leaves 5 B for Ref 4.
+      -- Add a 5th file to verify full omission when 0 B remain.
+      vim.fn.writefile({ "fifth omitted file" }, repo .. "/fifth.txt")
+      assert(thread.add_composer_ref(th.id, { kind = "file", ws_id = ws.id, path = "fifth.txt" }))
+      local snap2 = assert(thread.preview_composer_context(th.id, { text = "budget check 2" }))
+      assert(snap2.total_bytes == 12288)
+      assert(snap2.omitted_count == 1 and snap2.entries[5].omitted == true)
+      assert(snap2.entries[5].included_bytes == 0)
+      assert(not snap2.body_text:find("fifth omitted file", 1, true))
+      assert(snap2.summary:find("truncated", 1, true) and snap2.summary:find("omitted:", 1, true))
+      assert(snap2.summary:find("12288/12288 B", 1, true))
+    end)
+  end
+)
+
+test(
+  "queued context snapshot stays frozen across source mutation, reroute, and system-fold replay",
+  function()
+    with_workspace("th-ctx-freeze-reroute", function(ws, repo)
+      local thread = require("pide.thread")
+
+      vim.fn.writefile({ "ORIGINAL_FROZEN_LINE_V1" }, repo .. "/app.lua")
+      local th = assert(thread.create({ ws_id = ws.id, title = "FreezeReroute" }))
+      assert(thread.add_composer_ref(th.id, { kind = "file", ws_id = ws.id, path = "app.lua" }))
+
+      assert(thread.send(th.id, "HOLD:freeze-reroute"))
+      local q_res = assert(thread.send(th.id, "review app", { consume_composer_refs = true }))
+      assert(q_res.queued == true and q_res.lane == "follow_up")
+      assert(#thread.composer_refs(th.id) == 0)
+      assert(q_res.item.wire_text:find("ORIGINAL_FROZEN_LINE_V1", 1, true))
+
+      -- Mutate file on disk AFTER queuing and BEFORE reroute + system update resync.
+      vim.fn.writefile({ "MUTATED_AFTER_QUEUE_V2" }, repo .. "/app.lua")
+
+      local rerouted = assert(thread.reroute_queue_item(th.id, "follow_up", q_res.item.id))
+      assert(rerouted.to_lane == "steering")
+      assert(rerouted.item.wire_text:find("ORIGINAL_FROZEN_LINE_V1", 1, true))
+      assert(not rerouted.item.wire_text:find("MUTATED_AFTER_QUEUE_V2", 1, true))
+
+      -- Enqueue a system update to force clear+replay resync; system fold must stay independent
+      -- while reusing the exact original frozen context snapshot.
+      assert(thread.enqueue_system(th.id, {
+        kind = "notice",
+        text = "independent system notice",
+        source = { domain = "thread", thread_id = th.id },
+        evidence = {},
+        dedupe_key = "ctx-sys-1",
+      }))
+      local replayed = assert(th.queue.steering[1])
+      assert(replayed.wire_text:find('<pide-system-updates version="1">', 1, true))
+      assert(replayed.wire_text:find("independent system notice", 1, true))
+      assert(replayed.wire_text:find("ORIGINAL_FROZEN_LINE_V1", 1, true))
+      assert(not replayed.wire_text:find("MUTATED_AFTER_QUEUE_V2", 1, true))
+
+      assert(thread.abort(th.id))
+    end)
+  end
+)
+
+test(
+  "send rejection and empty input retain draft refs while withdraw restores and dedupes refs",
+  function()
+    helpers.with_workspace({
+      prefix = "th-ctx-reject-withdraw",
+      files = {
+        ["app.lua"] = { "app v1" },
+        ["other.lua"] = { "other v1" },
+      },
+      reply_rules = {
+        command_faults = {
+          prompt = {
+            { action = "reject", error = "backend rejected prompt" },
+          },
+        },
+      },
+    }, function(ctx)
+      local thread = require("pide.thread")
+
+      local th = assert(thread.create({ ws_id = ctx.ws.id, title = "RejectWithdraw" }))
+      assert(thread.add_composer_ref(th.id, { kind = "file", ws_id = ctx.ws.id, path = "app.lua" }))
+
+      local empty_res, empty_err = thread.send(th.id, "   ", { consume_composer_refs = true })
+      assert(empty_res == nil and empty_err == "empty prompt")
+      assert(#thread.composer_refs(th.id) == 1, "empty input must retain draft refs")
+
+      local rej_res, rej_err = thread.send(th.id, "will reject", { consume_composer_refs = true })
+      assert(rej_res == nil and rej_err:find("backend rejected", 1, true))
+      assert(#thread.composer_refs(th.id) == 1, "rejected send must retain draft refs")
+
+      -- Next prompt succeeds (HOLD); queue a prompt carrying app.lua + other.lua.
+      assert(thread.send(th.id, "HOLD:withdraw-dedup"))
+      assert(
+        thread.add_composer_ref(th.id, { kind = "file", ws_id = ctx.ws.id, path = "other.lua" })
+      )
+      local q = assert(thread.send(th.id, "queued with two refs", { consume_composer_refs = true }))
+      assert(#thread.composer_refs(th.id) == 0)
+
+      -- Re-add app.lua to draft before withdrawing so withdraw must deduplicate app.lua.
+      assert(thread.add_composer_ref(th.id, { kind = "file", ws_id = ctx.ws.id, path = "app.lua" }))
+      local w = assert(thread.withdraw_queue_item(th.id, "follow_up", q.item.id))
+      assert(w.count == 1)
+      assert(th.composer_draft == "queued with two refs", "withdraw must restore composer_draft")
+      local restored_refs = thread.composer_refs(th.id)
+      assert(#restored_refs == 2, "withdraw must restore and deduplicate structured refs")
+      assert(restored_refs[1].path == "app.lua" and restored_refs[2].path == "other.lua")
+
+      -- Edit app.lua and remove other.lua, then re-send so the fresh snapshot reflects the edits.
+      vim.fn.writefile({ "app v2 after withdraw" }, ctx.repo .. "/app.lua")
+      assert(thread.remove_composer_ref(th.id, "file:other.lua"))
+      local q2 = assert(thread.send(th.id, th.composer_draft, { consume_composer_refs = true }))
+      assert(q2.item.frozen_snapshot ~= nil and #q2.item.frozen_snapshot.entries == 1)
+      assert(q2.item.wire_text:find("app v2 after withdraw", 1, true))
+      assert(not q2.item.wire_text:find("app v1", 1, true))
+      assert(not q2.item.wire_text:find("other v1", 1, true))
+      assert(#thread.composer_refs(th.id) == 0)
+      assert(thread.abort(th.id))
+    end)
+  end
+)
+
+test(
+  "restarted historical queue items strip frozen snapshots and do not auto-enter send paths",
+  function()
+    helpers.with_workspace({
+      prefix = "th-ctx-hist-isolation",
+      files = { ["app.lua"] = { "persisted v1" } },
+    }, function(ctx)
+      local pide = require("pide")
+      local thread = require("pide.thread")
+      local workspace = require("pide.workspace")
+
+      local th1 = assert(thread.create({ ws_id = ctx.ws.id, title = "HistCtx" }))
+      assert(
+        thread.add_composer_ref(th1.id, { kind = "file", ws_id = ctx.ws.id, path = "app.lua" })
+      )
+      assert(thread.send(th1.id, "HOLD:hist-ctx"))
+      local q = assert(thread.send(th1.id, "queued ctx item", { consume_composer_refs = true }))
+      assert(q.item.frozen_snapshot ~= nil)
+
+      local cur_ws = workspace.current()
+      if cur_ws and cur_ws.store then
+        cur_ws.store:close()
+      end
+      helpers.reset_all_modules()
+      pide.setup({ agent = { command = ctx.cmd } })
+      local ws2 = assert(workspace.open_default(ctx.repo, { silent = true }))
+      local restored = assert(thread.restore_workspace(ws2))
+      local th2 = assert(restored[1])
+      assert(#th2.queue.steering == 0 and #th2.queue.follow_up == 0)
+      assert(#th2.historical_queue == 1)
+      assert(th2.historical_queue[1].frozen_snapshot == nil)
+      assert(th2.historical_queue[1].wire_text == nil)
+      assert(
+        #th2.historical_queue[1].refs == 1 and th2.historical_queue[1].refs[1].path == "app.lua"
+      )
+
+      local copied = assert(thread.copy_historical_queue_item(th2.id, th2.historical_queue[1].id))
+      assert(
+        copied.text == "queued ctx item" and #copied.refs == 1 and copied.frozen_snapshot == nil
+      )
+    end)
+  end
+)
+
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)
   if not ok then

@@ -135,6 +135,7 @@ local function ensure_hooks()
           ev.type == "queue_changed"
           or ev.type == "thread_created"
           or ev.type == "attachments_changed"
+          or ev.type == "composer_refs_changed"
           or ev.type == "pi_subagents_detected"
         then
           vim.schedule(function()
@@ -280,6 +281,15 @@ local function format_composer_winbar(th, width)
         string.format("Img:%d", att_count)
       ))
     or ""
+  local ref_count = #(th.composer_refs or {})
+  local ref_seg = ref_count > 0
+      and (" · " .. util.click_seg(
+        "pide.ui",
+        "_click_composer_refs",
+        0,
+        string.format("refs(%d)", ref_count)
+      ))
+    or ""
   local q_count = thread.user_queue_count(th.id)
   local q_full = q_count > 0
       and (" · " .. util.click_seg(
@@ -302,16 +312,26 @@ local function format_composer_winbar(th, width)
   local w = width or 120
 
   if w < WINBAR_COMPACT then
-    return string.format(" %s%s%s%s%%=%s", model_seg, usage_seg, att_seg, q_short, more)
+    return string.format(" %s%s%s%s%s%%=%s", model_seg, usage_seg, ref_seg, att_seg, q_short, more)
   end
   if w < WINBAR_WIDE then
-    return string.format(" %s%s%s%s · %s%%=%s", model_seg, usage_seg, att_seg, q_short, hint, more)
+    return string.format(
+      " %s%s%s%s%s · %s%%=%s",
+      model_seg,
+      usage_seg,
+      ref_seg,
+      att_seg,
+      q_short,
+      hint,
+      more
+    )
   end
   return string.format(
-    " %s · %s%s%s%s · %s%%=%s",
+    " %s · %s%s%s%s%s · %s%%=%s",
     util.escape_statusline(tab_session.composer_uri(th.id)),
     model_seg,
     usage_seg,
+    ref_seg,
     att_seg,
     q_full,
     hint,

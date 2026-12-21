@@ -1,4 +1,5 @@
 --- Pure local thread user/system queue transforms, payload construction, dedupe, and rollback.
+local composer_refs = require("pide.thread.composer_refs")
 local system_delivery = require("pide.thread.system_delivery")
 local thread_attachments = require("pide.thread.attachments")
 local thread_plan = require("pide.thread.plan")
@@ -104,12 +105,14 @@ function M.normalize_input(input)
       origin = nil,
       rework = nil,
       metadata = nil,
+      context_snapshots = nil,
+      frozen_snapshot = nil,
     }
   end
   return {
     text = input.text or "",
     delivery_id = util.non_empty(input.delivery_id),
-    refs = vim.deepcopy(input.refs or {}),
+    refs = composer_refs.clone_list(input.refs),
     attachments = vim.deepcopy(input.attachments or {}),
     comment_ids = vim.deepcopy(input.comment_ids or {}),
     comment_dispatches = vim.deepcopy(input.comment_dispatches or {}),
@@ -117,6 +120,12 @@ function M.normalize_input(input)
     origin = input.origin ~= nil and vim.deepcopy(input.origin) or nil,
     rework = type(input.rework) == "table" and vim.deepcopy(input.rework) or nil,
     metadata = type(input.metadata) == "table" and vim.deepcopy(input.metadata) or nil,
+    context_snapshots = type(input.context_snapshots) == "table" and vim.deepcopy(
+      input.context_snapshots
+    ) or nil,
+    frozen_snapshot = type(input.frozen_snapshot) == "table" and vim.deepcopy(
+      input.frozen_snapshot
+    ) or nil,
   }
 end
 
@@ -307,9 +316,11 @@ end
 ---@field user_text string
 ---@field handoff_text string|nil
 ---@field folded_system_ids string[]|nil
+---@field frozen_snapshot table|nil
+---@field context_summary string|nil
 ---@field wire_text string
 
---- Build an outbound wire message separating user input, Plan snapshot, handoff, and system fold.
+--- Build outbound wire text separating user input, frozen context, Plan, handoff, and system fold.
 ---@param th table
 ---@param user_text string
 ---@param opts? table
@@ -317,9 +328,11 @@ end
 function M.build_outbound_payload(th, user_text, opts)
   opts = opts or {}
   local raw_user = type(user_text) == "string" and user_text or ""
-  local body = raw_user
+  local snapshot = type(opts.frozen_snapshot) == "table" and opts.frozen_snapshot or nil
+  local body = (snapshot and type(snapshot.body_text) == "string") and snapshot.body_text
+    or raw_user
   if not opts.skip_plan_snapshot and th and th.plan ~= nil then
-    body = thread_plan.attach_snapshot(th.plan, raw_user)
+    body = thread_plan.attach_snapshot(th.plan, body)
   end
 
   local handoff_text = nil
@@ -344,6 +357,8 @@ function M.build_outbound_payload(th, user_text, opts)
     user_text = raw_user,
     handoff_text = handoff_text,
     folded_system_ids = folded_ids,
+    frozen_snapshot = snapshot,
+    context_summary = snapshot and snapshot.summary or nil,
     wire_text = wire_text,
   }
 end
@@ -353,7 +368,10 @@ function M.strip_system_folds(th)
   for _, lane in ipairs({ "steering", "follow_up" }) do
     for _, item in ipairs(th.queue[lane] or {}) do
       if not M.is_historical(item) then
-        local built = M.build_outbound_payload(th, item.text, { skip_system_fold = true })
+        local built = M.build_outbound_payload(th, item.text, {
+          skip_system_fold = true,
+          frozen_snapshot = item.frozen_snapshot,
+        })
         item.folded_system_ids = nil
         item.wire_text = built.wire_text
       end
@@ -369,9 +387,13 @@ end
 function M.enqueue(th, lane, payload, opts)
   opts = opts or {}
   local id = next_user_queue_id(th)
+  local snapshot = type(payload.frozen_snapshot) == "table"
+      and vim.deepcopy(payload.frozen_snapshot)
+    or nil
   local built = M.build_outbound_payload(th, payload.text, {
     skip_system_fold = opts.skip_system_fold == true,
     excluded_system_ids = opts.excluded_system_ids,
+    frozen_snapshot = snapshot,
   })
   local item = {
     id = id,
@@ -383,7 +405,9 @@ function M.enqueue(th, lane, payload, opts)
     text = payload.text,
     wire_text = built.wire_text,
     folded_system_ids = built.folded_system_ids,
-    refs = vim.deepcopy(payload.refs or {}),
+    frozen_snapshot = snapshot,
+    context_summary = built.context_summary,
+    refs = composer_refs.clone_list(payload.refs),
     attachments = thread_attachments.clone_metadata_list(payload.attachments),
     comment_ids = vim.deepcopy(payload.comment_ids or {}),
     comment_dispatches = vim.deepcopy(payload.comment_dispatches or {}),
@@ -429,9 +453,14 @@ function M.item_identity_key(item)
       )
     end
   end
+  local ref_keys = {}
+  for _, ref in ipairs(item.refs or {}) do
+    table.insert(ref_keys, composer_refs.ref_key(ref))
+  end
   return vim.json.encode({
     attachments = att_keys,
-    refs = item.refs or {},
+    refs = ref_keys,
+    context_summary = item.context_summary or "",
     comment_ids = item.comment_ids or {},
     comment_dispatches = disp_keys,
     dedupe_key = item.dedupe_key or "",
@@ -498,7 +527,7 @@ function M.copy_historical_item(th, index_or_id)
   end
   return {
     text = type(target.text) == "string" and target.text or "",
-    refs = type(target.refs) == "table" and vim.deepcopy(target.refs) or {},
+    refs = composer_refs.clone_list(target.refs),
     attachments = thread_attachments.clone_metadata_list(target.attachments),
   },
     nil
@@ -529,6 +558,7 @@ function M.recompute_local_system_folds(th, in_flight_system_ids)
       if not M.is_historical(item) and item.phase ~= "unknown" then
         local built = M.build_outbound_payload(th, item.text, {
           excluded_system_ids = excluded,
+          frozen_snapshot = item.frozen_snapshot,
         })
         item.wire_text = built.wire_text
         item.folded_system_ids = built.folded_system_ids
@@ -715,20 +745,6 @@ function M.mark_items_historical(th, opts)
   return marked
 end
 
-local function merge_refs_dedup(existing, additions)
-  local seen = {}
-  local out = {}
-  for _, list in ipairs({ existing or {}, additions or {} }) do
-    for _, ref in ipairs(list) do
-      if not seen[ref] then
-        seen[ref] = true
-        table.insert(out, ref)
-      end
-    end
-  end
-  return out
-end
-
 ---@param th table
 ---@param items table[]
 ---@return string[] comment_ids, table[] comment_dispatches
@@ -783,7 +799,7 @@ function M.refill_composer_draft(th, items)
     end
   end
   th.composer_draft = table.concat(draft_parts, "\n")
-  th.composer_refs = merge_refs_dedup(th.composer_refs, all_refs)
+  th.composer_refs = composer_refs.merge_dedup(th.composer_refs, all_refs)
   th.draft_attachments = thread_attachments.merge_dedup(th.draft_attachments, all_attachments)
   return {
     count = #items,

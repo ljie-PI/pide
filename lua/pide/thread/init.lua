@@ -6,6 +6,7 @@ local subagents = require("pide.subagents")
 local system_delivery = require("pide.thread.system_delivery")
 local thread_adopt = require("pide.thread.adopt")
 local thread_attachments = require("pide.thread.attachments")
+local thread_composer_refs = require("pide.thread.composer_refs")
 local thread_delivery_status = require("pide.thread.delivery_status")
 local thread_fork = require("pide.thread.fork")
 local thread_lineage = require("pide.thread.lineage")
@@ -64,6 +65,18 @@ M.attachments = {
   normalize = thread_attachments.normalize,
   build_payload = thread_attachments.build_images_payload,
   validate_model = thread_attachments.validate_model_supports_images,
+}
+M.composer_context = {
+  PER_REF_BUDGET_BYTES = thread_composer_refs.PER_REF_BUDGET_BYTES,
+  TOTAL_BUDGET_BYTES = thread_composer_refs.TOTAL_BUDGET_BYTES,
+  truncate_utf8_bytes = thread_composer_refs.truncate_utf8_bytes,
+  parse_context_block = thread_composer_refs.parse_context_block,
+  format_summary = thread_composer_refs.format_summary,
+  format_diagnostics = thread_composer_refs.format_diagnostics,
+  format_bytes = thread_composer_refs.format_bytes,
+  collect_diagnostics = thread_composer_refs.collect_diagnostics,
+  is_excluded_workspace_path = thread_composer_refs.is_excluded_workspace_path,
+  ref_key = thread_composer_refs.ref_key,
 }
 
 local threads = {}
@@ -756,9 +769,44 @@ local function normalize_payload_attachments(th, payload)
   return true, nil
 end
 
+local function has_expandable_refs(refs)
+  for _, ref in ipairs(refs or {}) do
+    if thread_composer_refs.is_expandable(ref) then
+      return true
+    end
+  end
+  return false
+end
+
+local function consume_composer_ref_keys(th, keys)
+  if not th or type(keys) ~= "table" or #keys == 0 then
+    return
+  end
+  local drop = {}
+  for _, k in ipairs(keys) do
+    if type(k) == "string" and k ~= "" then
+      drop[k] = true
+    end
+  end
+  local next_refs = {}
+  local removed_any = false
+  for _, ref in ipairs(th.composer_refs or {}) do
+    if drop[thread_composer_refs.ref_key(ref)] then
+      removed_any = true
+    else
+      table.insert(next_refs, ref)
+    end
+  end
+  if removed_any then
+    th.composer_refs = next_refs
+    persist_workspace(th.ws_id)
+    event_emitter.emit({ type = "composer_refs_changed", thread_id = th.id })
+  end
+end
+
 ---@param thread_id string
 ---@param input string|table
----@param opts? { steer?: boolean, mode?: "prompt"|"follow_up"|"steer" }
+---@param opts? table
 ---@return table|nil, PideRunGateError|string|nil
 function M.send(thread_id, input, opts)
   opts = opts or {}
@@ -776,6 +824,45 @@ function M.send(thread_id, input, opts)
     return nil, "empty prompt"
   end
 
+  local consume_refs = opts.consume_composer_refs == true
+    or (type(input) == "table" and input.consume_composer_refs == true)
+  local consumed_keys = nil
+  if consume_refs then
+    if #payload.refs == 0 and type(th.composer_refs) == "table" and #th.composer_refs > 0 then
+      payload.refs = thread_composer_refs.clone_list(th.composer_refs)
+    end
+    if type(opts.consumed_ref_keys) == "table" then
+      consumed_keys = vim.deepcopy(opts.consumed_ref_keys)
+    else
+      consumed_keys = {}
+      for _, ref in ipairs(payload.refs) do
+        table.insert(consumed_keys, thread_composer_refs.ref_key(ref))
+      end
+    end
+  end
+
+  local caller_on_accepted = opts.on_accepted
+  local function handle_accepted()
+    if consumed_keys and #consumed_keys > 0 then
+      consume_composer_ref_keys(th, consumed_keys)
+    end
+    if type(caller_on_accepted) == "function" then
+      pcall(caller_on_accepted)
+    end
+  end
+  local dispatch_opts = opts
+  if (consumed_keys and #consumed_keys > 0) or type(caller_on_accepted) == "function" then
+    dispatch_opts = vim.tbl_extend("force", {}, opts, { on_accepted = handle_accepted })
+  end
+
+  if payload.frozen_snapshot == nil and has_expandable_refs(payload.refs) then
+    payload.frozen_snapshot = thread_composer_refs.freeze_snapshot(th, payload.text, payload.refs, {
+      context_snapshots = payload.context_snapshots,
+      per_ref_budget = opts.per_ref_budget,
+      total_budget = opts.total_budget,
+    })
+  end
+
   if thread_run_binding.is_bound(thread_id) then
     local cmd
     if opts.steer or opts.mode == "steer" then
@@ -785,7 +872,10 @@ function M.send(thread_id, input, opts)
     else
       cmd = "prompt"
     end
-    local _, res, gate_err = thread_run_binding.gate(thread_id, cmd, payload, opts)
+    local _, res, gate_err = thread_run_binding.gate(thread_id, cmd, payload, dispatch_opts)
+    if res and not gate_err then
+      handle_accepted()
+    end
     return res, gate_err
   end
 
@@ -827,11 +917,11 @@ function M.send(thread_id, input, opts)
 
   if th.status == "running" and rt.pi_streaming then
     local lane = (opts.steer or opts.mode == "steer") and "steering" or "follow_up"
-    return thread_queue_ops.send_queued(th, rt, lane, payload, opts, queue_hooks())
+    return thread_queue_ops.send_queued(th, rt, lane, payload, dispatch_opts, queue_hooks())
   end
 
   -- Idle/unread/interrupted/failed: always use `prompt`, never idle `steer`/`follow_up`.
-  local send_res, p_err = rt:start_prompt(payload, opts)
+  local send_res, p_err = rt:start_prompt(payload, dispatch_opts)
   local has_override_confirmed = override_confirmed ~= nil
     and (#override_confirmed.steering > 0 or #override_confirmed.follow_up > 0)
   local same_override_client = has_override_confirmed
@@ -1035,8 +1125,10 @@ end
 
 ---@param thread_id string
 ---@param new_input string|table
+---@param opts? { consume_composer_refs?: boolean }
 ---@return table|nil, PideRunGateError|string|nil
-function M.interrupt(thread_id, new_input)
+function M.interrupt(thread_id, new_input, opts)
+  opts = opts or {}
   local normalized = thread_queue.normalize_input(new_input)
   local th, rt, gate_res, err = gate_writable_thread(thread_id, "interrupt", normalized)
   if not th then
@@ -1054,6 +1146,12 @@ function M.interrupt(thread_id, new_input)
     if not cap_ok then
       return nil, cap_err
     end
+  end
+  local consume_refs = opts.consume_composer_refs == true
+    or (type(new_input) == "table" and new_input.consume_composer_refs == true)
+  local pre_drain_refs = consume_refs and thread_composer_refs.clone_list(th.composer_refs) or nil
+  if consume_refs and #normalized.refs == 0 and pre_drain_refs and #pre_drain_refs > 0 then
+    normalized.refs = thread_composer_refs.clone_list(pre_drain_refs)
   end
   local was_active = th.status == "running" or th.status == "needs_input" or rt.pi_streaming
   local had_active_queue = thread_queue.has_active_user_items(th)
@@ -1074,7 +1172,25 @@ function M.interrupt(thread_id, new_input)
   end
   rt:set_status("idle")
   event_emitter.emit({ type = "aborted", thread_id = th.id })
-  local sent, send_err = M.send(thread_id, normalized)
+  local send_opts = nil
+  if consume_refs and pre_drain_refs and #pre_drain_refs > 0 then
+    local restored_keys = {}
+    for _, r in ipairs(rolled and rolled.refs or {}) do
+      restored_keys[thread_composer_refs.ref_key(r)] = true
+    end
+    local to_consume = {}
+    for _, r in ipairs(pre_drain_refs) do
+      local k = thread_composer_refs.ref_key(r)
+      if not restored_keys[k] then
+        table.insert(to_consume, k)
+      end
+    end
+    send_opts = {
+      consume_composer_refs = true,
+      consumed_ref_keys = to_consume,
+    }
+  end
+  local sent, send_err = M.send(thread_id, normalized, send_opts)
   if not sent then
     return nil, send_err
   end
@@ -1085,6 +1201,8 @@ function M.interrupt(thread_id, new_input)
     submitted = sent.submitted,
     accepted = sent.accepted,
     status = sent.status,
+    frozen_snapshot = sent.frozen_snapshot,
+    context_summary = sent.context_summary,
   },
     nil
 end
@@ -2115,6 +2233,107 @@ function M.draft_attachments(thread_id)
     return {}
   end
   return thread_attachments.clone_metadata_list(th.draft_attachments)
+end
+
+---@param thread_id string
+---@param ref_spec string|table
+---@return string|table|nil, string|nil
+function M.add_composer_ref(thread_id, ref_spec)
+  local th, _, err = require_writable_thread(thread_id)
+  if not th then
+    return nil, err
+  end
+  local ws = workspace.get(th.ws_id)
+  if not ws then
+    return nil, "unknown workspace: " .. tostring(th.ws_id)
+  end
+  local prev = thread_composer_refs.clone_list(th.composer_refs)
+  th.composer_refs = th.composer_refs or {}
+  local added_ref, changed, add_err = thread_composer_refs.add(th.composer_refs, ref_spec, ws)
+  if not added_ref then
+    th.composer_refs = prev
+    return nil, add_err
+  end
+  if changed then
+    local ok_save, save_err = persist_workspace(th.ws_id)
+    if not ok_save then
+      th.composer_refs = prev
+      return nil, save_err
+    end
+    event_emitter.emit({ type = "composer_refs_changed", thread_id = th.id })
+  end
+  return added_ref, nil
+end
+
+---@param thread_id string
+---@param index_or_key integer|string
+---@return string|table|nil, string|nil
+function M.remove_composer_ref(thread_id, index_or_key)
+  local th, _, err = require_writable_thread(thread_id)
+  if not th then
+    return nil, err
+  end
+  local prev = thread_composer_refs.clone_list(th.composer_refs)
+  local removed, rem_err = thread_composer_refs.remove(th.composer_refs, index_or_key)
+  if not removed then
+    return nil, rem_err
+  end
+  local ok_save, save_err = persist_workspace(th.ws_id)
+  if not ok_save then
+    th.composer_refs = prev
+    return nil, save_err
+  end
+  event_emitter.emit({ type = "composer_refs_changed", thread_id = th.id })
+  return removed, nil
+end
+
+---@param thread_id string
+---@return (string|table)[]|nil, string|nil
+function M.clear_composer_refs(thread_id)
+  local th, _, err = require_writable_thread(thread_id)
+  if not th then
+    return nil, err
+  end
+  local prev = thread_composer_refs.clone_list(th.composer_refs)
+  if #prev > 0 then
+    th.composer_refs = {}
+    local ok_save, save_err = persist_workspace(th.ws_id)
+    if not ok_save then
+      th.composer_refs = prev
+      return nil, save_err
+    end
+    event_emitter.emit({ type = "composer_refs_changed", thread_id = th.id })
+  end
+  return prev, nil
+end
+
+---@param thread_id string
+---@return (string|table)[]
+function M.composer_refs(thread_id)
+  local th = threads[thread_id]
+  if not th then
+    return {}
+  end
+  return thread_composer_refs.clone_list(th.composer_refs)
+end
+
+---@param thread_id string
+---@param opts? table
+---@return PideFrozenContextSnapshot|nil, string|nil
+function M.preview_composer_context(thread_id, opts)
+  opts = opts or {}
+  local th = threads[thread_id]
+  if not th then
+    return nil, "unknown thread: " .. tostring(thread_id)
+  end
+  local refs = opts.refs ~= nil and opts.refs or th.composer_refs
+  local text = opts.text ~= nil and opts.text or (th.composer_draft or "")
+  return thread_composer_refs.freeze_snapshot(th, text, refs, {
+    context_snapshots = opts.context_snapshots,
+    per_ref_budget = opts.per_ref_budget,
+    total_budget = opts.total_budget,
+  }),
+    nil
 end
 
 ---@param thread_id string
