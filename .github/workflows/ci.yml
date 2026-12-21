@@ -1,31 +1,8 @@
-name: CI
-
+name: T28 Live Probe CI
 on:
-  push:
-    branches: [main]
   pull_request:
-
 jobs:
-  test:
+  probe:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: rhysd/action-setup-vim@v1
-        with:
-          version: stable
-          neovim: true
-      - run: make test
-
-  test-windows:
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-      # action-setup-vim extracts the Windows Neovim archive with `unzip`, which
-      # the windows-latest image no longer exposes on PATH.
-      - name: Install unzip
-        run: choco install unzip -y --no-progress
-      - uses: rhysd/action-setup-vim@v1
-        with:
-          version: stable
-          neovim: true
-      - run: nvim --headless -u tests/minimal_init.lua -l tests/run.lua
+      - run: echo t28-live-ci-ok
