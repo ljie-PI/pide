@@ -602,6 +602,20 @@ function M.send_comments(opts)
     return nil, batch_err
   end
 
+  if not opts.target_thread_id and not opts.create_new_thread then
+    for _, c in ipairs(sendable) do
+      if c.target_thread_id and not thread.get(c.target_thread_id) then
+        local msg = string.format(
+          "comment %s targets removed thread %s; explicitly select a new target thread",
+          c.id,
+          c.target_thread_id
+        )
+        warn(msg)
+        return nil, msg
+      end
+    end
+  end
+
   local target, target_err = resolve_target_thread(ws, opts)
   if not target then
     warn("Failed to resolve target Thread: " .. tostring(target_err))

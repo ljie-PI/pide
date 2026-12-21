@@ -1365,12 +1365,17 @@ function M.run_ephemeral(opts)
 end
 
 ---@param thread_id string
-function M.drop(thread_id)
+---@param opts? { stop_idle_client?: boolean }
+function M.drop(thread_id, opts)
   thread_ui_requests.drop_thread(thread_id)
   local rt = runtimes[thread_id]
   if rt then
+    local client = rt.client
     rt:detach_client()
     runtimes[thread_id] = nil
+    if opts and opts.stop_idle_client and client then
+      pcall(client.stop, client, { grace_ms = 50, term_ms = 100 })
+    end
   end
 end
 

@@ -863,12 +863,12 @@ test("Thread buffer f keymap and ⋯ menu Fork / Thread Tree work end-to-end", f
     local child2 = assert(thread.get(child2_id))
     assert(child2.parent_id == child1_id and child2.origin == "fork")
 
-    -- Open `⋯` menu -> navigate to Thread Tree (item #7) and confirm.
+    -- Open `⋯` menu -> navigate to Thread Tree (item #10) and confirm.
     layout = assert(ui.current_thread_windows())
     vim.api.nvim_set_current_win(layout.twin)
     vim.api.nvim_feedkeys(".", "x", false)
     local menu2 = assert(ui.floats.active_floats()[1])
-    for _ = 1, 6 do
+    for _ = 1, 9 do
       menu2.move(1)
     end
     menu2.confirm()

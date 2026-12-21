@@ -24,11 +24,13 @@ local listener_disposables = util.new_disposables()
 
 local active_dialog = nil
 local active_conflict_dialog = nil
+local active_conflict_thread_id = nil
 local statuses_by_target = {}
 local widgets_by_target = {}
 local titles_by_target = {}
 local notified_keys = {}
 local received_at_by_key = {}
+local keys_by_target = {}
 local pending_editor_texts = {}
 local last_applied_editor_text = {}
 local suppress_auto_open = false
@@ -151,6 +153,15 @@ local function can_auto_open_thread(thread_id)
   return is_operating_thread(thread_id)
 end
 
+local function track_target_key(kind, id, key)
+  if type(key) ~= "string" or key == "" then
+    return
+  end
+  local tkey = target_key(kind, id)
+  keys_by_target[tkey] = keys_by_target[tkey] or {}
+  keys_by_target[tkey][key] = true
+end
+
 local function notify_pending_once(kind, id, req, req_key)
   local key = util.non_empty(req_key)
     or (type(req) == "table" and util.non_empty(req.request_key))
@@ -159,6 +170,7 @@ local function notify_pending_once(kind, id, req, req_key)
     return
   end
   notified_keys[key] = true
+  track_target_key(kind, id, key)
   local title = type(req) == "table"
       and (util.non_empty(req.title) or util.non_empty(req.message) or util.non_empty(req.method))
     or "input requested"
@@ -379,7 +391,7 @@ local function build_session_shell(kind, id, req, req_key, origin_win, origin_ta
       refresh_chrome()
     end
 
-    if settle_kind ~= "reset" and settle_kind ~= "dismiss" then
+    if settle_kind ~= "reset" and settle_kind ~= "dismiss" and settle_kind ~= "deleted" then
       schedule_next_for_target(kind, id, {
         was_explicit = session.opened_explicitly,
         user_in_dialog = user_in_dialog,
@@ -817,6 +829,7 @@ end
 local function close_conflict_dialog(restore_focus)
   local dlg = active_conflict_dialog
   active_conflict_dialog = nil
+  active_conflict_thread_id = nil
   if dlg and dlg.is_open() then
     local prev_suppress = suppress_auto_open
     suppress_auto_open = true
@@ -869,6 +882,7 @@ local function open_editor_text_conflict(thread_id)
     on_select = function(item)
       if active_conflict_dialog == handle then
         active_conflict_dialog = nil
+        active_conflict_thread_id = nil
       end
       if item.action == "adopt" then
         apply_thread_draft(thread_id, suggested)
@@ -882,11 +896,13 @@ local function open_editor_text_conflict(thread_id)
     on_cancel = function()
       if active_conflict_dialog == handle then
         active_conflict_dialog = nil
+        active_conflict_thread_id = nil
       end
       pending_editor_texts[thread_id] = nil
     end,
   })
   active_conflict_dialog = handle
+  active_conflict_thread_id = thread_id
   return handle, nil
 end
 
@@ -1089,6 +1105,7 @@ local function handle_needs_input_event(kind, id, ev)
   local req_key = util.non_empty(ev.request_key) or util.non_empty(req.request_key)
   if req_key and not received_at_by_key[req_key] then
     received_at_by_key[req_key] = monotonic_ms()
+    track_target_key(kind, id, req_key)
   end
   refresh_chrome()
 
@@ -1326,6 +1343,50 @@ function M.dismiss_local_dialogs()
   close_conflict_dialog(false)
 end
 
+local function cleanup_thread(thread_id)
+  if type(thread_id) ~= "string" or thread_id == "" then
+    return
+  end
+  local tkey = target_key("thread", thread_id)
+
+  if
+    active_dialog
+    and active_dialog.target_kind == "thread"
+    and active_dialog.target_id == thread_id
+  then
+    local dlg = active_dialog
+    pcall(dlg.settle, "deleted", nil, { restore_focus = false })
+  end
+
+  if active_conflict_thread_id == thread_id then
+    close_conflict_dialog(false)
+  end
+
+  if type(hooks.get_buffers) == "function" then
+    local bufs = hooks.get_buffers(thread_id)
+    if bufs and bufs.cbuf and vim.api.nvim_buf_is_valid(bufs.cbuf) then
+      pcall(vim.api.nvim_buf_clear_namespace, bufs.cbuf, WIDGET_NS, 0, -1)
+    end
+  end
+
+  statuses_by_target[tkey] = nil
+  widgets_by_target[tkey] = nil
+  titles_by_target[tkey] = nil
+  pending_editor_texts[thread_id] = nil
+  last_applied_editor_text[thread_id] = nil
+
+  local tracked = keys_by_target[tkey]
+  if tracked then
+    for k in pairs(tracked) do
+      notified_keys[k] = nil
+      received_at_by_key[k] = nil
+    end
+    keys_by_target[tkey] = nil
+  end
+
+  refresh_chrome()
+end
+
 function M.enable()
   if enabled then
     return
@@ -1343,8 +1404,10 @@ function M.enable()
       handle_resolved_event("thread", ev.thread_id, ev)
     elseif ev.type == "extension_ui_notification" then
       handle_non_blocking_request("thread", ev.thread_id, ev.request)
-    elseif ev.type == "status_changed" then
+    elseif ev.type == "status_changed" or ev.type == "thread_renamed" then
       refresh_chrome()
+    elseif ev.type == "thread_deleted" then
+      cleanup_thread(ev.thread_id)
     end
   end))
 
@@ -1456,8 +1519,10 @@ function M.reset()
   titles_by_target = {}
   notified_keys = {}
   received_at_by_key = {}
+  keys_by_target = {}
   pending_editor_texts = {}
   last_applied_editor_text = {}
+  active_conflict_thread_id = nil
   suppress_auto_open = false
 end
 

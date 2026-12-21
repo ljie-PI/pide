@@ -308,6 +308,55 @@ local function restore_docks(snap, tab, focus_win)
   end
 end
 
+local function switch_off_buf(buf, preferred_win, tab)
+  if not buf or not vim.api.nvim_buf_is_valid(buf) then
+    return
+  end
+  local fallback_buf = nil
+  local function ensure_fallback()
+    if not fallback_buf or not vim.api.nvim_buf_is_valid(fallback_buf) then
+      fallback_buf = vim.api.nvim_create_buf(true, false)
+    end
+    return fallback_buf
+  end
+  for _, win in ipairs(vim.fn.win_findbuf(buf)) do
+    if vim.api.nvim_win_is_valid(win) then
+      util.clear_panel_window_opts(win)
+      vim.api.nvim_win_set_buf(win, ensure_fallback())
+    end
+  end
+  if
+    preferred_win
+    and tab
+    and util.is_valid_win_in_tab(preferred_win, tab)
+    and vim.api.nvim_win_get_buf(preferred_win) == buf
+  then
+    util.clear_panel_window_opts(preferred_win)
+    vim.api.nvim_win_set_buf(preferred_win, ensure_fallback())
+  end
+end
+
+local function activate_fallback_tab(ws_id, tried_idx)
+  if not ws_id then
+    return false
+  end
+  local cur_idx = tabline.active_tab(ws_id)
+  if cur_idx and cur_idx ~= tried_idx then
+    if tabline.activate_tab(cur_idx, ws_id) ~= nil then
+      return true
+    end
+  end
+  local tab_list = tabline.list_tabs(ws_id)
+  for idx = 1, #tab_list do
+    if idx ~= tried_idx and idx ~= cur_idx then
+      if tabline.activate_tab(idx, ws_id) ~= nil then
+        return true
+      end
+    end
+  end
+  return false
+end
+
 local function restore_snapshot(frame, tab)
   local snap = frame.snapshot
   local target_win = util.is_valid_win_in_tab(frame.win, tab) and frame.win
@@ -357,7 +406,16 @@ local function restore_snapshot(frame, tab)
       restored = views.show_thread(snap.thread_id, snap.thread_view) ~= nil
     end
     if not restored and snap.active_tab_idx then
-      tabline.activate_tab(snap.active_tab_idx, snap.ws_id)
+      restored = tabline.activate_tab(snap.active_tab_idx, snap.ws_id) ~= nil
+    end
+    if not restored then
+      restored = activate_fallback_tab(snap.ws_id, snap.active_tab_idx)
+    end
+    if not restored then
+      switch_off_buf(frame.buf, target_win, tab)
+      if util.is_valid_win_in_tab(target_win, tab) then
+        vim.api.nvim_set_current_win(target_win)
+      end
     end
     restore_docks(snap, tab, vim.api.nvim_get_current_win())
     return
@@ -365,6 +423,7 @@ local function restore_snapshot(frame, tab)
 
   if snap.kind == "file" then
     local focus_win = target_win
+    local restored = false
     if snap.bufnr and vim.api.nvim_buf_is_valid(snap.bufnr) then
       vim.wo[target_win].winfixbuf = false
       vim.api.nvim_win_set_buf(target_win, snap.bufnr)
@@ -375,12 +434,33 @@ local function restore_snapshot(frame, tab)
           pcall(vim.fn.winrestview, snap.view)
         end)
       end
+      restored = true
     elseif snap.active_tab_idx then
-      tabline.activate_tab(snap.active_tab_idx, snap.ws_id)
+      restored = tabline.activate_tab(snap.active_tab_idx, snap.ws_id) ~= nil
       focus_win = vim.api.nvim_get_current_win()
     end
+    if not restored then
+      if activate_fallback_tab(snap.ws_id, snap.active_tab_idx) then
+        focus_win = vim.api.nvim_get_current_win()
+      else
+        switch_off_buf(frame.buf, target_win, tab)
+        if util.is_valid_win_in_tab(target_win, tab) then
+          vim.api.nvim_set_current_win(target_win)
+          focus_win = target_win
+        end
+      end
+    end
     restore_docks(snap, tab, focus_win)
+    return
   end
+
+  if not activate_fallback_tab(snap.ws_id, snap.active_tab_idx) then
+    switch_off_buf(frame.buf, target_win, tab)
+    if util.is_valid_win_in_tab(target_win, tab) then
+      vim.api.nvim_set_current_win(target_win)
+    end
+  end
+  restore_docks(snap, tab, vim.api.nvim_get_current_win())
 end
 
 ---@param tabpage? integer
@@ -444,9 +524,25 @@ function M.drop_frame(tabpage, target_frame)
   end
   for i = #stack, 1, -1 do
     if stack[i] == target_frame then
+      if i == #stack then
+        return M.pop_view(tab)
+      end
       table.remove(stack, i)
+      local above = stack[i]
+      if
+        above
+        and above.snapshot
+        and above.snapshot.kind == "stacked"
+        and above.snapshot.prev_frame == target_frame
+      then
+        above.snapshot = target_frame.snapshot
+      end
       if #stack == 0 then
         stacks[tab] = nil
+      end
+      switch_off_buf(target_frame.buf, nil, tab)
+      if type(target_frame.on_pop) == "function" then
+        pcall(target_frame.on_pop, target_frame, "drop")
       end
       util.safe_delete_buf(target_frame.buf)
       return true

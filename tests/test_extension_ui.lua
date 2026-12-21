@@ -1173,6 +1173,96 @@ test(
   end
 )
 
+test(
+  "thread_deleted cleans up extension_ui dialogs, timers, statuses, widgets, and titles",
+  function()
+    helpers.with_workspace({
+      prefix = "ext-ui-delete-cleanup",
+      reply_rules = {
+        rules = {
+          {
+            contains = "POPULATE_UI",
+            before_events = {
+              {
+                type = "extension_ui_request",
+                id = "st-1",
+                method = "setStatus",
+                statusKey = "lint",
+                statusText = "Linting",
+              },
+              {
+                type = "extension_ui_request",
+                id = "wg-1",
+                method = "setWidget",
+                widgetKey = "hint",
+                widgetLines = { "Widget Line" },
+                widgetPlacement = "aboveEditor",
+              },
+              {
+                type = "extension_ui_request",
+                id = "ti-1",
+                method = "setTitle",
+                title = "CustomExtTitle",
+              },
+              {
+                type = "extension_ui_request",
+                id = "ed-1",
+                method = "set_editor_text",
+                text = "suggested draft",
+              },
+            },
+          },
+          {
+            contains = "TIMED_DIALOG",
+            concurrent_ui_requests = {
+              {
+                id = "tm-1",
+                method = "confirm",
+                title = "Timed Confirm",
+                message = "Waiting with timer",
+                timeout = 5000,
+              },
+            },
+          },
+        },
+      },
+    }, function(ctx)
+      local th1 = assert(ui.open_thread(nil, { create_new = true }))
+      local th2 = assert(thread.create({ ws_id = ctx.ws.id, title = "Sibling" }))
+
+      -- Non-empty user draft makes set_editor_text open a conflict dialog and store pending text.
+      ui.buffers.set_composer_text(th1.id, "user draft")
+      assert(thread.send(th1.id, "POPULATE_UI"))
+      helpers.wait_for(function()
+        return th1.status == "idle"
+      end, 3000, "non-blocking UI updates turn should settle")
+
+      assert(ui.extension_status_segment(th1):find("Linting", 1, true))
+      assert(ui._render_tabline():find("CustomExtTitle", 1, true))
+      assert(#get_widget_marks(assert(ui.buffers.get_buffers(th1.id)).cbuf) > 0)
+      assert(#ui.floats.active_floats() == 1, "draft conflict dialog should be open")
+
+      assert(thread.delete(th1.id))
+      assert(#ui.floats.active_floats() == 0, "conflict dialog for deleted thread must close")
+      assert(ui.extension_status_segment(th1.id) == "", "statuses for deleted thread must clear")
+      assert(not ui._render_tabline():find("CustomExtTitle", 1, true), "title suffix must clear")
+      local pend_res, pend_err = ui.open_pending_ui_request({ thread_id = th1.id })
+      assert(pend_res == nil and pend_err == "no pending ui request")
+
+      -- Open a timed dialog on th2, stop it cleanly, then delete th2.
+      assert(ui.open_thread(th2.id))
+      assert(thread.send(th2.id, "TIMED_DIALOG"))
+      helpers.wait_for(function()
+        return #ui.floats.active_floats() == 1
+      end, 3000, "timed confirm dialog should open")
+      assert(thread.stop(th2.id))
+      assert(thread.delete(th2.id))
+      assert(#ui.floats.active_floats() == 0, "timed dialog must be closed after delete")
+      assert(ui.extension_status_segment(th2.id) == "")
+    end)
+  end
+)
+
 print(string.format("extension_ui tests passed (%d/%d)", passed, passed + failed))
 if failed > 0 then
   vim.cmd("cquit 1")

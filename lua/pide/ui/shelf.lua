@@ -149,6 +149,20 @@ local function resolve_active_ws()
   return ws_id and workspace.get(ws_id) or nil
 end
 
+local function format_background_thread_target(task)
+  local tid = type(task) == "table"
+      and (util.non_empty(task.thread_id) or util.non_empty(task.parent_thread_id))
+    or nil
+  if not tid then
+    return nil
+  end
+  local th = thread.get(tid)
+  if th then
+    return string.format("%s (%s)", th.title or tid, tid)
+  end
+  return string.format("%s (removed)", tid)
+end
+
 local function format_background_task_line(task)
   local parts = {
     string.format("[%s]", tostring(task.status or "unknown")),
@@ -158,6 +172,10 @@ local function format_background_task_line(task)
     table.insert(parts, string.format("exit=%d", task.exit_code))
   elseif task.signal ~= nil then
     table.insert(parts, string.format("sig=%d", task.signal))
+  end
+  local target = format_background_thread_target(task)
+  if target then
+    table.insert(parts, "thread=" .. target)
   end
   local reason = tostring(task.reason or ""):gsub("%s+", " ")
   if reason ~= "" then
@@ -236,6 +254,10 @@ local function open_task_log_preview(task_id)
     "Exit code: " .. exit_str,
     "Reason:    " .. tostring(out.reason or ""),
   }
+  local target = format_background_thread_target(task)
+  if target then
+    table.insert(lines, "Thread:    " .. target)
+  end
   if task and task.command then
     table.insert(lines, "Command:   " .. format_command(task.command))
   end
@@ -798,6 +820,8 @@ local function ensure_hooks()
             or ev.type == "queue_changed"
             or ev.type == "queue_modes_changed"
             or ev.type == "thread_created"
+            or ev.type == "thread_renamed"
+            or ev.type == "thread_deleted"
           )
         then
           vim.schedule(refresh_open_shelf)

@@ -100,6 +100,9 @@ workspace.switch(ws.id)
 | `:PideSubagent` | Open the subagent task creation float. |
 | `:PideBackground` | Open the bottom Shelf directly on the Background tasks page (`pide://background/<tab>`). |
 | `:PideThread` | Open or switch to the active Thread (opens the Workspace binding picker if no Workspace is active). |
+| `:PideThreadSearch [query]` | Open Thread Nav and live-filter Threads by title, Workspace name, or status. |
+| `:PideThreadRename [title]` | Rename the active or Nav-selected Thread title without changing its ID or session file (prompts when `[title]` is omitted). |
+| `:PideThreadDelete` | Remove an idle active or Nav-selected Thread from the list after confirmation, preserving JSONL session files and worktrees. |
 | `:PideTabNext` | Switch to the next peer tab (code, Diff, Thread) in the active Workspace. |
 | `:PideTabPrev` | Switch to the previous peer tab (code, Diff, Thread) in the active Workspace. |
 | `:PideTab <n>` | Switch to peer tab `<n>` in the active Workspace (e.g., `:PideTab 1` to return to code). |
@@ -148,7 +151,7 @@ Insert-mode `<CR>` stays a normal newline by default.
 | --- | --- |
 | **Thread transcript** | `i` focus composer · `<Tab>`/`<S-Tab>` switch Thread within Workspace · `n`/`N` native Vim search · `a` attach/manage images · `r` withdraw queued prompt · `f` fork · `s` split skill into subagent · `P` open Plan view · `X` stop subagent run · `.` actions menu (`n` new Thread, `:PideTabPrev`/`:PideTabNext`/`:PideTab 1` back to code/Diff) · `<CR>`/`gf` jump to `file:line` |
 | **Plan view (`pide://plan/<id>`)** | `j`/`k` move · `g` edit goal · `a`/`A` add item/loose item · `e` edit item · `c` edit completion · `x` set status · `b` edit `blocked_by` · `m` move item/loose · `d` remove item · `s` dispatch item to subagent · `S` dispatch all unblocked items · `q`/`<Esc>` back |
-| **Thread Nav (`pide://nav/<tab>`)** | `j`/`k` move · `<CR>` open · `X` stop subagent run · `q`/`<Esc>` close |
+| **Thread Nav (`pide://nav/<tab>`)** | `j`/`k` move · `/` live filter · `<Esc>` clear filter / close · `<CR>` open · `R` rename · `D` remove idle Thread · `X` stop subagent run · `q` close |
 | **Bottom Shelf (`pide://queue/<tab>` ⇄ `pide://background/<tab>`)** | `j`/`k` move · `<Tab>`/`1`/`2` switch Queue ⇄ Background · `r` withdraw / `d` remove / `D` clear (confirm) / `m` reroute lane / `y` copy (Queue) · `<CR>` view bounded log / `X` stop task (Background) · `q`/`<Esc>` close |
 | **Comment Dock** | `j`/`k` move · `<Space>` select · `e` edit/follow-up · `T` target Thread · `s`/`S` batch-send (Follow-up/Steer) · `a` dispatch subagent (combined/fan-out or review finding) · `<CR>` jump & view · `t` open Thread · `r`/`R` resolve/reopen · `d` dismiss · `q`/`<Esc>` close |
 | **Comment float** | `e` edit/follow-up · `r`/`R` resolve/reopen · `t` open Thread · `q`/`<Esc>` close |

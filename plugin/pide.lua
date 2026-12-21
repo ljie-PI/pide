@@ -53,6 +53,26 @@ vim.api.nvim_create_user_command("PideThread", function()
   require("pide.menus").open_thread_interactive()
 end, { desc = "Open or switch to active Pide Thread (guides Workspace binding if unbound)" })
 
+vim.api.nvim_create_user_command("PideThreadSearch", function(command)
+  require("pide.ui").open_thread_search(command.args)
+end, {
+  nargs = "?",
+  desc = "Search and filter Threads in left Thread Nav",
+})
+
+vim.api.nvim_create_user_command("PideThreadRename", function(command)
+  require("pide.ui").rename_thread({ title = command.args })
+end, {
+  nargs = "?",
+  desc = "Rename the active or selected Pide Thread title",
+})
+
+vim.api.nvim_create_user_command("PideThreadDelete", function()
+  require("pide.ui").delete_thread()
+end, {
+  desc = "Remove the active or selected idle Pide Thread from the Thread list",
+})
+
 vim.api.nvim_create_user_command("PideTabNext", function()
   local _, err = require("pide.ui").cycle_tab(1)
   if err then

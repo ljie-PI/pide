@@ -5812,6 +5812,202 @@ test("compact refills Composer draft only with confirmed-unconsumed live user it
   end)
 end)
 
+test(
+  "thread.rename validates input, enforces read-only, rolls back write failure, and persists",
+  function()
+    with_workspace("th-rename", function(ws, repo)
+      local thread = require("pide.thread")
+      local workspace = require("pide.workspace")
+
+      local th = assert(thread.create({ ws_id = ws.id, title = "Initial Title" }))
+      assert(thread.send(th.id, "hello rename"))
+      assert(vim.wait(3000, function()
+        return th.status == "idle" and #th.messages >= 2
+      end))
+      local orig_id = th.id
+      local orig_session = th.session_file
+      assert(orig_session ~= nil and vim.fn.filereadable(orig_session) == 1)
+
+      local events = {}
+      thread.on_event(function(ev)
+        if ev.type == "thread_renamed" then
+          table.insert(events, ev)
+        end
+      end)
+
+      local empty_ok, empty_err = thread.rename(th.id, "   \n  ")
+      assert(empty_ok == nil and tostring(empty_err):find("empty", 1, true))
+      assert(th.title == "Initial Title" and #events == 0)
+
+      ws.store.read_only = true
+      local ro_ok, ro_err = thread.rename(th.id, "Blocked Title")
+      ws.store.read_only = false
+      assert(ro_ok == nil and ro_err == "read_only")
+      assert(th.title == "Initial Title" and #events == 0)
+
+      local orig_write = ws.store.write_json
+      ws.store.write_json = function()
+        return false, "disk full"
+      end
+      local fail_ok, fail_err = thread.rename(th.id, "Rollback Title")
+      ws.store.write_json = orig_write
+      assert(fail_ok == nil and tostring(fail_err):find("disk full", 1, true))
+      assert(th.title == "Initial Title" and #events == 0)
+
+      local renamed = assert(thread.rename(th.id, "  Renamed Auth  "))
+      assert(renamed.title == "Renamed Auth")
+      assert(renamed.id == orig_id and renamed.session_file == orig_session)
+      assert(
+        #events == 1
+          and events[1].old_title == "Initial Title"
+          and events[1].title == "Renamed Auth"
+      )
+
+      helpers.reset_all_modules()
+      local ws2 = assert(workspace.open_default(repo, { silent = true }))
+      assert(thread.restore_workspace(ws2))
+      local restored = assert(thread.get(orig_id))
+      assert(restored.title == "Renamed Auth")
+      assert(restored.session_file == orig_session)
+    end)
+  end
+)
+
+test(
+  "idle thread.delete guards read-only and write-failure, skips stop RPCs, and preserves JSONL",
+  function()
+    helpers.with_workspace({
+      prefix = "th-delete-idle-guards",
+      trace_log = true,
+    }, function(ctx)
+      local thread = require("pide.thread")
+      local workspace = require("pide.workspace")
+
+      local t_idle = assert(thread.create({ ws_id = ctx.ws.id, title = "IdleThread" }))
+      assert(thread.send(t_idle.id, "idle turn"))
+      assert(vim.wait(3000, function()
+        return t_idle.status == "idle" and #t_idle.messages >= 2
+      end))
+      local idle_session = assert(t_idle.session_file)
+      assert(vim.fn.filereadable(idle_session) == 1)
+
+      t_idle.historical_queue = {
+        {
+          id = "q1",
+          lane = "follow_up",
+          text = "old snapshot",
+          historical = true,
+          status = "incomplete",
+        },
+      }
+
+      local deleted_events = {}
+      thread.on_event(function(ev)
+        if ev.type == "thread_deleted" then
+          table.insert(deleted_events, ev)
+        end
+      end)
+
+      ctx.ws.store.read_only = true
+      local ro_del, ro_err = thread.delete(t_idle.id)
+      ctx.ws.store.read_only = false
+      assert(ro_del == nil and ro_err == "read_only" and thread.get(t_idle.id) ~= nil)
+
+      local orig_write = ctx.ws.store.write_json
+      ctx.ws.store.write_json = function()
+        return false, "io error"
+      end
+      local wf_del, wf_err = thread.delete(t_idle.id)
+      ctx.ws.store.write_json = orig_write
+      assert(wf_del == nil and tostring(wf_err):find("io error", 1, true))
+      assert(thread.get(t_idle.id) ~= nil and #deleted_events == 0)
+
+      local trace_before_idle_del = #helpers.read_jsonl(ctx.trace_log)
+      local idle_meta = assert(thread.delete(t_idle.id))
+      assert(idle_meta.id == t_idle.id and thread.get(t_idle.id) == nil)
+      assert(#deleted_events == 1 and deleted_events[1].thread_id == t_idle.id)
+      assert(vim.fn.filereadable(idle_session) == 1, "JSONL session file must be preserved")
+      local trace_after_idle_del = helpers.read_jsonl(ctx.trace_log)
+      for i = trace_before_idle_del + 1, #trace_after_idle_del do
+        local rec = trace_after_idle_del[i]
+        assert(
+          not (rec.kind == "command" and (rec.type == "abort" or rec.type == "clear_queue")),
+          "idle delete must not send abort or clear_queue RPC"
+        )
+      end
+
+      helpers.reset_all_modules()
+      local ws2 = assert(workspace.open_default(ctx.repo, { silent = true }))
+      assert(thread.restore_workspace(ws2))
+      assert(#thread.list(ws2.id) == 0)
+      assert(vim.fn.filereadable(idle_session) == 1)
+    end)
+  end
+)
+
+test(
+  "thread.delete blocks running, needs_input, stop failure, and bound runs until cleanly stopped",
+  function()
+    helpers.with_workspace({
+      prefix = "th-delete-active-guards",
+      reply_rules = {
+        command_faults = {
+          clear_queue = {
+            { action = "reject", error = "queue busy" },
+          },
+        },
+      },
+    }, function(ctx)
+      local thread = require("pide.thread")
+
+      local t_run = assert(thread.create({ ws_id = ctx.ws.id, title = "RunningThread" }))
+      assert(thread.send(t_run.id, "HOLD:del-guard"))
+      assert(thread.send(t_run.id, "queued prompt"))
+
+      local run_del, run_err = thread.delete(t_run.id)
+      assert(run_del == nil and tostring(run_err):find("stop", 1, true))
+      assert(thread.get(t_run.id) ~= nil)
+
+      local s_fail = assert(thread.stop(t_run.id))
+      assert(s_fail.queue_clear_failed == true)
+      local post_fail_del, post_fail_err = thread.delete(t_run.id)
+      assert(post_fail_del == nil and tostring(post_fail_err):find("stop", 1, true))
+      assert(thread.get(t_run.id) ~= nil)
+
+      local s_ok = assert(thread.stop(t_run.id))
+      assert(s_ok.queue_clear_failed ~= true)
+      local run_session = t_run.session_file
+      assert(thread.delete(t_run.id))
+      assert(thread.get(t_run.id) == nil)
+      assert(run_session == nil or vim.fn.filereadable(run_session) == 1)
+
+      local t_ui = assert(thread.create({ ws_id = ctx.ws.id, title = "NeedsInputThread" }))
+      assert(thread.send(t_ui.id, "NEEDS_INPUT:confirm"))
+      assert(vim.wait(3000, function()
+        return t_ui.status == "needs_input"
+      end))
+      local ui_del, ui_err = thread.delete(t_ui.id)
+      assert(ui_del == nil and tostring(ui_err):find("stop", 1, true))
+      local ui_s1 = assert(thread.stop(t_ui.id))
+      assert(ui_s1.queue_clear_failed == true)
+      assert(
+        thread.delete(t_ui.id) == nil,
+        "unconfirmed stop clear must still reject delete even without local queue"
+      )
+      local ui_s2 = assert(thread.stop(t_ui.id))
+      assert(ui_s2.queue_clear_failed ~= true)
+      assert(thread.delete(t_ui.id))
+
+      local t_bound = assert(thread.create({ ws_id = ctx.ws.id, title = "BoundThread" }))
+      assert(thread.bind_run("run-del-1", t_bound.id))
+      local b_del, b_err = thread.delete(t_bound.id)
+      assert(b_del == nil and tostring(b_err):find("stop", 1, true))
+      assert(thread.unbind_run("run-del-1"))
+      assert(thread.delete(t_bound.id))
+    end)
+  end
+)
+
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)
   if not ok then
