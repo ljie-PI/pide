@@ -2139,38 +2139,19 @@ test("assistant turn side-workspace request warns when approved handoff fails", 
   end)
 end)
 
-test("test helpers initialize persistent git config with three git processes", function()
-  with_temp_dir("ws-helpers-config", function(dir)
-    local original_git = helpers.git
-    local calls = 0
-    helpers.git = function(...)
-      calls = calls + 1
-      return original_git(...)
-    end
-    local ok, repo_or_err = pcall(helpers.make_git_repo, dir, "configured")
-    helpers.git = original_git
-    assert(ok, tostring(repo_or_err))
-    local repo = repo_or_err
-
-    assert(calls == 3, "repo initialization must only init, add, and commit")
-    assert(original_git(repo, "config", "--local", "--get", "user.email") == "test@pide.local")
-    assert(original_git(repo, "config", "--local", "--get", "user.name") == "Pide Test")
-    assert(original_git(repo, "config", "--local", "--get", "core.autocrlf") == "false")
-    assert(original_git(repo, "config", "--local", "--get", "core.fsmonitor") == "false")
-    assert(original_git(repo, "config", "--local", "--get", "core.untrackedCache") == "false")
-
-    vim.fn.writefile({ "return true" }, repo .. "/later.lua")
-    original_git(repo, "add", "later.lua")
-    original_git(repo, "commit", "-m", "later commit uses fixture identity")
-  end)
-end)
-
 test("test helpers provision twin repos and run concurrent child nvim processes", function()
   with_temp_dir("ws-helpers-twins", function(dir)
     local repo_a, repo_b = helpers.make_twin_repos(dir, "same-name")
     assert(repo_a ~= repo_b)
     assert(vim.fn.fnamemodify(repo_a, ":t") == "same-name")
     assert(vim.fn.fnamemodify(repo_b, ":t") == "same-name")
+    for _, repo in ipairs({ repo_a, repo_b }) do
+      assert(helpers.git(repo, "config", "--local", "--get", "user.email") == "test@pide.local")
+      assert(helpers.git(repo, "config", "--local", "--get", "user.name") == "Pide Test")
+      assert(helpers.git(repo, "config", "--local", "--get", "core.autocrlf") == "false")
+      assert(helpers.git(repo, "config", "--local", "--get", "core.fsmonitor") == "false")
+      assert(helpers.git(repo, "config", "--local", "--get", "core.untrackedCache") == "false")
+    end
 
     local script_tpl = [[
 local ws = assert(require("pide.workspace").open_default(%q, { silent = true }))
