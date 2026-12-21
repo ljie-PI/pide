@@ -80,7 +80,8 @@ workspace.switch(ws.id)
 
 | Command | Description |
 | --- | --- |
-| `:PideSend[!] [--steer\|--interrupt] [text]` | Send composer draft (or inline `[text]`) to the active Thread; `!` or `--interrupt` aborts and re-prompts; `--steer` steers a running turn. Also submits or saves an active Comment, Merge summary, or PR preview editor. |
+| `:PideSend[!] [--steer\|--interrupt] [text]` | Send composer draft (or inline `[text]`) to the active Thread; `!` or `--interrupt` aborts and re-prompts; `--steer` steers a running turn. Also submits or saves an active Comment, Merge summary, PR preview, or Extension editor. |
+| `:PideRespondUi [target]` | Open the earliest pending Extension UI dialog (`confirm`, `select`, `input`, or `editor`) for the active Thread, a specified `[target]` Thread/subagent id, or any waiting Thread/subagent (or open a pending draft conflict compare/adopt prompt). |
 | `:PideAttachImage [path]` | Attach an image file (`png`, `jpg`/`jpeg`, `gif`, `webp`) to the active Thread draft, or open the image picker when `[path]` is omitted. |
 | `:PideReview [scope\|file]` | Open Git diff review for the active Workspace (defaults to uncommitted; accepts `branch=<ref>`, `commit=<ref>`, `merge_base=<base>..<head>`, `refs=<base>..<head>`, or `[file]`). |
 | `:PideReviewScope` | Open the floating review scope picker for the active Workspace (also available in the `⋯` actions menu). |

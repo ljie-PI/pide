@@ -712,6 +712,21 @@ local function register_default_items()
       end,
     },
     {
+      id = "respond_ui",
+      label = "Respond to pending Extension UI",
+      group = "run",
+      order = 5,
+      when = function(ctx)
+        return ctx.thread_id ~= nil and thread.pending_ui_request(ctx.thread_id) ~= nil
+      end,
+      handler = function(ctx)
+        local _, err = ui.open_pending_ui_request({ thread_id = ctx.thread_id })
+        if err then
+          util.notify("Respond UI: " .. tostring(err), vim.log.levels.INFO)
+        end
+      end,
+    },
+    {
       id = "steer",
       label = "Steer active run",
       group = "run",

@@ -25,6 +25,170 @@ local HIGH_RISK_LEVELS = {
   destructive = true,
 }
 
+local BENIGN_PLAIN_PHRASES = {
+  -- Coverage metrics (not file/state overwrites).
+  "测试覆盖率",
+  "代码覆盖率",
+  "分支覆盖率",
+  "行覆盖率",
+  "语句覆盖率",
+  "函数覆盖率",
+  "覆盖率",
+  "测试覆盖",
+  "代码覆盖",
+  "分支覆盖",
+  "行覆盖",
+  "语句覆盖",
+  "函数覆盖",
+  "覆盖度",
+  "覆盖范围",
+  "覆盖情况",
+  "覆盖报告",
+  "覆盖统计",
+  -- Delete UI control references (not destructive actions).
+  "删除按钮",
+  "删除图标",
+  "删除键",
+  "删除快捷键",
+  -- Read-only deploy / publish status or docs queries.
+  "查看部署状态",
+  "查看部署日志",
+  "查看部署历史",
+  "查看部署说明",
+  "查看部署文档",
+  "查看部署摘要",
+  "检查部署状态",
+  "检查部署日志",
+  "阅读部署文档",
+  "查看发布状态",
+  "查看发布日志",
+  "查看发布历史",
+  "查看发布说明",
+  "查看发布文档",
+  "查看发布摘要",
+  "阅读发布说明",
+}
+
+local DELETE_UI_NOUNS = {
+  "button",
+  "icon",
+  "shortcut",
+  "tooltip",
+  "badge",
+}
+
+local READONLY_PR_VERBS = {
+  "view",
+  "show",
+  "read",
+  "inspect",
+  "check",
+  "list",
+  "display",
+  "preview",
+  "summarize",
+  "get",
+  "fetch",
+  "browse",
+}
+
+local READONLY_PR_NOUNS = {
+  "summary",
+  "status",
+  "diff",
+  "details",
+  "info",
+  "comments",
+  "checks",
+  "history",
+  "log",
+  "overview",
+  "report",
+  "preview",
+}
+
+local READONLY_PR_ZH_VERBS = {
+  "查看",
+  "浏览",
+  "阅读",
+  "显示",
+  "展示",
+  "列出",
+  "检查",
+  "预览",
+  "获取",
+  "汇总",
+  "总结",
+}
+
+local READONLY_PR_ZH_NOUNS = {
+  "摘要",
+  "详情",
+  "状态",
+  "列表",
+  "评论",
+  "差异",
+  "信息",
+  "链接",
+  "说明",
+  "概览",
+  "报告",
+}
+
+local BENIGN_PATTERNS = {}
+for _, noun in ipairs(DELETE_UI_NOUNS) do
+  table.insert(BENIGN_PATTERNS, "%f[%a]delete%s+" .. noun .. "%f[%A]")
+end
+for _, verb in ipairs({ "show", "view", "read" }) do
+  for _, det in ipairs({ "", "the%s+" }) do
+    for _, noun in ipairs({ "help", "docs?", "documentation", "guide" }) do
+      table.insert(
+        BENIGN_PATTERNS,
+        "%f[%a]" .. verb .. "%s+" .. det .. "delete%s+" .. noun .. "%f[%A]"
+      )
+    end
+  end
+end
+for _, verb in ipairs({ "查看", "显示", "阅读" }) do
+  for _, noun in ipairs({ "删除帮助", "删除说明", "删除文档" }) do
+    table.insert(BENIGN_PATTERNS, verb .. "%s*" .. noun)
+  end
+end
+for _, verb in ipairs(READONLY_PR_VERBS) do
+  for _, det in ipairs({ "", "the%s+", "this%s+", "current%s+", "latest%s+", "open%s+" }) do
+    table.insert(BENIGN_PATTERNS, "%f[%a]" .. verb .. "%s+" .. det .. "pull%s+requests?%f[%A]")
+    table.insert(BENIGN_PATTERNS, "%f[%a]" .. verb .. "%s+" .. det .. "prs?%f[%A]")
+  end
+end
+for _, noun in ipairs(READONLY_PR_NOUNS) do
+  table.insert(BENIGN_PATTERNS, "%f[%a]pull%s+requests?%s+" .. noun .. "%f[%A]")
+  table.insert(BENIGN_PATTERNS, "%f[%a]prs?%s+" .. noun .. "%f[%A]")
+end
+for _, verb in ipairs(READONLY_PR_ZH_VERBS) do
+  table.insert(BENIGN_PATTERNS, verb .. "%s*pull%s*requests?%f[%A]")
+  table.insert(BENIGN_PATTERNS, verb .. "%s*prs?%f[%A]")
+  table.insert(BENIGN_PATTERNS, verb .. "%s*拉取请求")
+end
+for _, noun in ipairs(READONLY_PR_ZH_NOUNS) do
+  table.insert(BENIGN_PATTERNS, "%f[%a]pull%s*requests?%s*" .. noun)
+  table.insert(BENIGN_PATTERNS, "%f[%a]prs?%s*" .. noun)
+  table.insert(BENIGN_PATTERNS, "拉取请求%s*" .. noun)
+end
+for _, verb in ipairs({ "view", "show", "check", "read", "inspect" }) do
+  for _, target in ipairs({ "deploy", "deployment", "publish" }) do
+    for _, noun in ipairs({ "status", "logs?", "history", "docs?", "guide", "summary" }) do
+      table.insert(
+        BENIGN_PATTERNS,
+        "%f[%a]" .. verb .. "%s+" .. target .. "%s+" .. noun .. "%f[%A]"
+      )
+      table.insert(
+        BENIGN_PATTERNS,
+        "%f[%a]" .. verb .. "%s+the%s+" .. target .. "%s+" .. noun .. "%f[%A]"
+      )
+    end
+  end
+end
+
 local HIGH_RISK_PATTERNS = {
   { label = "git push", pattern = "git%s+push%f[%A]" },
   { label = "force push", pattern = "force[%s%-]+push%f[%A]" },
@@ -51,6 +215,12 @@ local HIGH_RISK_PATTERNS = {
   { label = "create pr", pattern = "create%s+pr%f[%A]" },
   { label = "open pr", pattern = "open%s+pr%f[%A]" },
   { label = "merge pr", pattern = "merge%s+pr%f[%A]" },
+  { label = "submit pr", pattern = "submit%s+pr%f[%A]" },
+  { label = "close pr", pattern = "close%s+pr%f[%A]" },
+  { label = "create pull request", pattern = "create%s+pull%s+request%f[%A]" },
+  { label = "open pull request", pattern = "open%s+pull%s+request%f[%A]" },
+  { label = "merge pull request", pattern = "merge%s+pull%s+request%f[%A]" },
+  { label = "submit pull request", pattern = "submit%s+pull%s+request%f[%A]" },
   { label = "pull request", pattern = "pull%s+request%f[%A]" },
   { label = "side workspace", pattern = "side%s+workspace%f[%A]" },
   { label = "overwrite", pattern = "%f[%a]overwrit" },
@@ -84,6 +254,11 @@ local HIGH_RISK_PATTERNS = {
   { label = "创建 PR", pattern = "创建%s*pr%f[%A]" },
   { label = "提交 PR", pattern = "提交%s*pr%f[%A]" },
   { label = "合并 PR", pattern = "合并%s*pr%f[%A]" },
+  { label = "发起 PR", pattern = "发起%s*pr%f[%A]" },
+  { label = "关闭 PR", pattern = "关闭%s*pr%f[%A]" },
+  { label = "创建拉取请求", pattern = "创建%s*拉取请求" },
+  { label = "提交拉取请求", pattern = "提交%s*拉取请求" },
+  { label = "合并拉取请求", pattern = "合并%s*拉取请求" },
   { label = "强行重置", pattern = "强行重置", plain = true },
   { label = "硬重置", pattern = "硬重置", plain = true },
 }
@@ -112,13 +287,32 @@ M.AUTONOMY_POLICY = table.concat({
     .. " credentials/secrets/tokens).",
 }, "\n")
 
+local function escape_lua_pattern(s)
+  return (s:gsub("([%(%)%.%%%+%-%*%?%[%]%^%$])", "%%%1"))
+end
+
+-- Mask explicitly non-destructive informational/UI/metric phrases so destructive verbs
+-- elsewhere in the same prompt still trigger manual confirmation.
+local function strip_benign_phrases(lower)
+  local out = lower
+  for _, phrase in ipairs(BENIGN_PLAIN_PHRASES) do
+    if out:find(phrase, 1, true) then
+      out = out:gsub(escape_lua_pattern(phrase), " ")
+    end
+  end
+  for _, pattern in ipairs(BENIGN_PATTERNS) do
+    out = out:gsub(pattern, " ")
+  end
+  return out
+end
+
 local function match_high_risk_text(text)
   if type(text) ~= "string" or text == "" then
     return nil
   end
-  local lower = text:lower()
+  local normalized = strip_benign_phrases(text:lower())
   for _, spec in ipairs(HIGH_RISK_PATTERNS) do
-    if lower:find(spec.pattern, 1, spec.plain == true) then
+    if normalized:find(spec.pattern, 1, spec.plain == true) then
       return spec.label
     end
   end
@@ -165,14 +359,44 @@ local function option_search_text(opt)
   return ""
 end
 
+local function structured_risk_reason(tbl)
+  if type(tbl) ~= "table" then
+    return nil
+  end
+  if tbl.irreversible == true then
+    return "flag:irreversible"
+  end
+  if tbl.destructive == true then
+    return "flag:destructive"
+  end
+  if tbl.high_risk == true or tbl.highRisk == true then
+    return "flag:high_risk"
+  end
+  if tbl.requires_confirmation == true or tbl.requiresConfirmation == true then
+    return "flag:requires_confirmation"
+  end
+  for _, key in ipairs({ "risk", "risk_level", "riskLevel" }) do
+    if type(tbl[key]) == "string" then
+      local level = tbl[key]:lower()
+      if HIGH_RISK_LEVELS[level] then
+        return "flag:risk=" .. level
+      end
+    end
+  end
+  for _, key in ipairs({ "side_effects", "sideEffects" }) do
+    if type(tbl[key]) == "string" then
+      local level = tbl[key]:lower()
+      if HIGH_RISK_LEVELS[level] then
+        return "flag:side_effects=" .. level
+      end
+    end
+  end
+  return nil
+end
+
 local function option_is_high_risk(opt)
-  if type(opt) == "table" then
-    if opt.destructive == true or opt.irreversible == true then
-      return true
-    end
-    if type(opt.risk) == "string" and HIGH_RISK_LEVELS[opt.risk:lower()] then
-      return true
-    end
+  if structured_risk_reason(opt) ~= nil then
+    return true
   end
   return match_high_risk_text(option_search_text(opt)) ~= nil
 end
@@ -238,20 +462,9 @@ function M.is_high_risk(req)
   if type(req) ~= "table" then
     return false, nil
   end
-  if req.irreversible == true then
-    return true, "flag:irreversible"
-  end
-  if req.destructive == true then
-    return true, "flag:destructive"
-  end
-  if req.requires_confirmation == true or req.requiresConfirmation == true then
-    return true, "flag:requires_confirmation"
-  end
-  if type(req.risk) == "string" then
-    local level = req.risk:lower()
-    if HIGH_RISK_LEVELS[level] then
-      return true, "flag:risk=" .. level
-    end
+  local flag_reason = structured_risk_reason(req)
+  if flag_reason then
+    return true, flag_reason
   end
 
   local matched = match_high_risk_text(collect_request_text(req))
@@ -309,8 +522,8 @@ function M.evaluate_request(req)
     }
   end
 
-  -- B0-4: non-interactive subagents reply fail-closed `{ cancelled = true }` to all 4
-  -- non-high-risk blocking dialog methods (confirm -> false, select/input/editor -> undefined).
+  -- Non-interactive subagents reply fail-closed `{ cancelled = true }` to non-high-risk
+  -- blocking dialog methods (confirm -> false, select/input/editor -> undefined).
   return {
     method = info.method,
     category = "dialog",

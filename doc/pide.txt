@@ -65,8 +65,15 @@ COMMANDS                                                      *pide-commands*
     With `!` or `--interrupt`, abort the running turn, roll queued user
     prompts back into the composer draft, and send immediately. With
     `--steer`, steer a running Thread. When focus is inside an open Comment,
-    Merge summary, or PR preview editor float, `:PideSend` submits or saves
-    that editor instead.
+    Merge summary, PR preview, or Extension editor float, `:PideSend` submits
+    or saves that editor instead.
+
+:PideRespondUi [target]                                     *:PideRespondUi*
+    Open the earliest pending Extension UI dialog (`confirm`, `select`,
+    `input`, or `editor`) for the active Thread, an explicit `[target]`
+    Thread/subagent run id, or any waiting Thread/subagent. When no blocking
+    dialog is waiting and a conflicting draft suggestion is queued, opens the
+    compare/adopt prompt.
 
 :PideAttachImage [path]                                   *:PideAttachImage*
     Attach an image file (`png`, `jpg`/`jpeg`, `gif`, `webp`) to the active

@@ -10,6 +10,9 @@ local M = {}
 ---| "toggle_comments"
 ---| "format_comments_badge"
 ---| "format_pr_badge"
+---| "save_active_comment_editor"
+---| "save_active_merge_editor"
+---| "save_active_pr_editor"
 
 ---@class PideUiActions
 ---@field open_more_menu? fun(thread_id?: string): any
@@ -18,6 +21,9 @@ local M = {}
 ---@field toggle_comments? fun(): any
 ---@field format_comments_badge? fun(th: table): string
 ---@field format_pr_badge? fun(ws_id: string): string
+---@field save_active_comment_editor? fun(): boolean
+---@field save_active_merge_editor? fun(): boolean
+---@field save_active_pr_editor? fun(): boolean
 
 local ALLOWED_FIELDS = {
   open_more_menu = true,
@@ -26,6 +32,9 @@ local ALLOWED_FIELDS = {
   toggle_comments = true,
   format_comments_badge = true,
   format_pr_badge = true,
+  save_active_comment_editor = true,
+  save_active_merge_editor = true,
+  save_active_pr_editor = true,
 }
 
 ---@type PideUiActions

@@ -17,6 +17,17 @@ local state_by_tab = {}
 local views_augroup = nil
 local listeners_bound = false
 local listener_disposables = util.new_disposables()
+local extension_hooks = {}
+
+---@class PideViewsExtensionHooks
+---@field status_segment? fun(th: table): string
+---@field title_suffix? fun(th: table): string|nil
+---@field on_before_close_overlays? fun()
+
+---@param spec? PideViewsExtensionHooks
+function M.set_extension_hooks(spec)
+  extension_hooks = type(spec) == "table" and spec or {}
+end
 
 local function ensure_highlights()
   vim.api.nvim_set_hl(0, HL_USAGE_WARN, { default = true, link = "WarningMsg" })
@@ -146,7 +157,11 @@ local function format_thread_winbar(th, width)
   local active_plain = ""
   for idx, item in ipairs(ws_threads) do
     local marker = item.id == th.id and "*" or ""
-    local plain = string.format("#%d%s %s", idx, marker, item.title)
+    local suffix = type(extension_hooks.title_suffix) == "function"
+        and extension_hooks.title_suffix(item)
+      or nil
+    local display_title = suffix and (item.title .. " · " .. suffix) or item.title
+    local plain = string.format("#%d%s %s", idx, marker, display_title)
     local label = util.escape_statusline(plain)
     local seg = util.click_seg("pide.ui", "_click_thread_chip", idx, label)
     table.insert(chips, { seg = seg, plain = plain, active = item.id == th.id })
@@ -161,13 +176,20 @@ local function format_thread_winbar(th, width)
   local pi_sub = thread.pi_subagents_status(th.id)
   local subagents_note = (pi_sub and pi_sub.enabled) and " · [pi-subagents]" or ""
   local conflict_note = has_pending_plan_conflict(th) and " · [Plan conflict]" or ""
-  local notes = ts_note .. subagents_note .. conflict_note
+  local ext_seg = type(extension_hooks.status_segment) == "function"
+      and extension_hooks.status_segment(th)
+    or ""
+  local ext_note = ext_seg ~= "" and (" · " .. ext_seg) or ""
+  local notes = ts_note .. subagents_note .. conflict_note .. ext_note
   local badge_provider = ui_actions.get("format_comments_badge")
   local comments_seg = type(badge_provider) == "function" and badge_provider(th) or ""
   local right_tail = (comments_seg ~= "" and (comments_seg .. " · ") or "")
     .. util.click_seg("pide.ui", "_click_more_menu", 0, " ⋯ ")
   local w = width or 120
-  local reserved = vim.fn.strdisplaywidth(notes) + (comments_seg ~= "" and 16 or 0) + 8
+  local reserved = vim.fn.strdisplaywidth(ts_note .. subagents_note .. conflict_note)
+    + (ext_seg ~= "" and 24 or 0)
+    + (comments_seg ~= "" and 16 or 0)
+    + 8
 
   -- Trim lower-priority segments dynamically by display width so winbar stays single-line.
   if w < WINBAR_COMPACT then
@@ -342,6 +364,9 @@ local function ensure_dual_layout(st, tab)
 end
 
 function M.close_floating_overlays()
+  if type(extension_hooks.on_before_close_overlays) == "function" then
+    pcall(extension_hooks.on_before_close_overlays)
+  end
   local tab = vim.api.nvim_get_current_tabpage()
   for _, win in ipairs(vim.api.nvim_tabpage_list_wins(tab)) do
     -- Close only Pide-owned overlays so LSP hover/diagnostic/notification floats stay intact.
