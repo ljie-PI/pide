@@ -16,6 +16,16 @@ jobs:
           neovim: true
       - run: make test
 
+  test-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: rhysd/action-setup-vim@v1
+        with:
+          version: stable
+          neovim: true
+      - run: make test
+
   test-windows:
     runs-on: windows-latest
     steps:

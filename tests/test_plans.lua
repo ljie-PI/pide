@@ -815,7 +815,7 @@ test(
       files = { ["app.lua"] = { "initial" } },
       reply_rules = {
         rules = {
-          { contains = "slow first turn", delay_ms = 400, reply = "first done" },
+          { contains = "slow first turn", delay_ms = 1200, reply = "first done" },
           { contains = "queued follow-up", reply = "second done" },
         },
       },
@@ -2475,7 +2475,7 @@ test(
       files = { ["app.lua"] = { "initial" } },
       reply_rules = {
         rules = {
-          { contains = "first turn", delay_ms = 350, reply = "done 1" },
+          { contains = "first turn", delay_ms = 1200, reply = "done 1" },
           { contains = "steer msg", reply = "done steer" },
           { contains = "followup msg", reply = "done follow" },
           { contains = "/help", disposition = "handled" },
