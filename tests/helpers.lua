@@ -125,10 +125,7 @@ function M.make_git_repo(parent_or_dir, name_or_opts, maybe_opts)
     opts = name_or_opts
   end
   assert(vim.fn.mkdir(dir, "p") == 1, "failed to create repo dir: " .. dir)
-  M.git(dir, "init", "-b", "main")
-  M.git(dir, "config", "user.email", "test@pide.local")
-  M.git(dir, "config", "user.name", "Pide Test")
-  M.git(dir, "config", "core.autocrlf", "false")
+  M.git(dir, "init", "-b", "main", "--template=" .. tests_dir .. "/git_template")
 
   local files = opts.files
     or {

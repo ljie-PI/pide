@@ -1,0 +1,5 @@
+[user]
+	email = test@pide.local
+	name = Pide Test
+[core]
+	autocrlf = false
