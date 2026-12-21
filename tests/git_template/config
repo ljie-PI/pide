@@ -3,3 +3,6 @@
 	name = Pide Test
 [core]
 	autocrlf = false
+	# Host images may enable fsmonitor globally; its daemon races temp-dir cleanup.
+	fsmonitor = false
+	untrackedCache = false

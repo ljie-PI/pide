@@ -2156,6 +2156,8 @@ test("test helpers initialize persistent git config with three git processes", f
     assert(original_git(repo, "config", "--local", "--get", "user.email") == "test@pide.local")
     assert(original_git(repo, "config", "--local", "--get", "user.name") == "Pide Test")
     assert(original_git(repo, "config", "--local", "--get", "core.autocrlf") == "false")
+    assert(original_git(repo, "config", "--local", "--get", "core.fsmonitor") == "false")
+    assert(original_git(repo, "config", "--local", "--get", "core.untrackedCache") == "false")
 
     vim.fn.writefile({ "return true" }, repo .. "/later.lua")
     original_git(repo, "add", "later.lua")
