@@ -40,7 +40,29 @@ local META_KEYS = {
   "initial_prompt",
   "archived",
   "archived_at",
+  "settled",
+  "settled_at",
+  "settled_reason",
+  "settled_pr_key",
 }
+
+---@param meta any
+---@return boolean, string|nil
+function M.validate_meta_version(meta)
+  if not util.is_json_object(meta) then
+    return false,
+      string.format("corrupt metadata in %s: expected JSON object", M.WORKSPACE_META_PATH)
+  end
+  if meta.version ~= nil and meta.version ~= 1 then
+    return false,
+      string.format(
+        "unsupported metadata version in %s: %s",
+        M.WORKSPACE_META_PATH,
+        tostring(meta.version)
+      )
+  end
+  return true, nil
+end
 
 ---@param ws table
 ---@param fields? string[]
@@ -62,13 +84,17 @@ function M.persist_meta(ws, fields)
     initial_prompt = ws.initial_prompt,
     archived = ws.archived == true,
     archived_at = ws.archived_at,
+    settled = ws.settled == true,
+    settled_at = ws.settled_at,
+    settled_reason = ws.settled_reason,
+    settled_pr_key = ws.settled_pr_key,
   }
   if status == "missing" then
     return ws.store:write_json(M.WORKSPACE_META_PATH, all)
   end
-  if not util.is_json_object(existing) then
-    return false,
-      string.format("corrupt metadata in %s: expected JSON object", M.WORKSPACE_META_PATH)
+  local valid, val_err = M.validate_meta_version(existing)
+  if not valid then
+    return false, val_err
   end
   local keys = type(fields) == "table" and fields or META_KEYS
   for _, key in ipairs(keys) do

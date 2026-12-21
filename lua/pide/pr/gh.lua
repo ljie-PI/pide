@@ -1612,16 +1612,7 @@ function M.parse_repo_web_url(remote_url)
   return nil
 end
 
----@param remote_url string|nil
----@return string|nil
-function M.parse_repo_slug(remote_url)
-  local web = M.parse_repo_web_url(remote_url)
-  if not web then
-    return nil
-  end
-  local _, path = web:match("^https?://([^/%s]+)/(.+)$")
-  return util.non_empty(path)
-end
+M.parse_repo_slug = util.parse_repo_slug
 
 ---@param ref string
 ---@return string

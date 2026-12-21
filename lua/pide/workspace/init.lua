@@ -3,6 +3,7 @@ local buffer_guard = require("pide.workspace.buffer_guard")
 local git_cache = require("pide.workspace.git_cache")
 local index_guard = require("pide.workspace.index_guard")
 local lifecycle = require("pide.workspace.lifecycle")
+local settled = require("pide.workspace.settled")
 local storage = require("pide.workspace.storage")
 local util = require("pide.util")
 local workspace_source = require("pide.workspace.source")
@@ -35,6 +36,7 @@ local ws_seq = 0
 local restore_provider = nil
 local thread_status_provider = nil
 local active_tasks_provider = nil
+local pr_state_provider = nil
 local tab_augroup_id = nil
 local last_tab_ws_id = nil
 local in_switch = false
@@ -43,11 +45,32 @@ local hook_disposables = util.new_disposables()
 local event_emitter = util.new_emitter()
 local open_emitter = util.new_emitter()
 
+local function settled_providers()
+  return {
+    active_tasks = active_tasks_provider,
+    pr_state = pr_state_provider,
+  }
+end
+
 git_cache.configure({
   get_workspace = function(ws_id)
     return workspaces[ws_id]
   end,
-  emit = event_emitter.emit,
+  emit = function(ev)
+    event_emitter.emit(ev)
+    if
+      type(ev) == "table"
+      and ev.type == "workspace_status_changed"
+      and ev.ws_id
+      and type(ev.status) == "table"
+      and ev.status.dirty == false
+    then
+      local ws = workspaces[ev.ws_id]
+      if ws and ws.kind == "managed" and not ws.archived and not ws.settled then
+        M.evaluate_settled(ev.ws_id)
+      end
+    end
+  end,
 })
 
 local function slugify(text)
@@ -151,6 +174,7 @@ end
 local function build_workspace_record(spec)
   local root = util.normalize_path(spec.root)
   local name = spec.name or vim.fn.fnamemodify(root, ":t")
+  local settled_meta = settled.extract_meta(spec, spec.kind)
   return {
     id = next_workspace_id(spec.kind, name),
     project_id = spec.project_id,
@@ -163,6 +187,10 @@ local function build_workspace_record(spec)
     initial_prompt = spec.initial_prompt,
     archived = spec.archived == true,
     archived_at = spec.archived_at,
+    settled = settled_meta.settled,
+    settled_at = settled_meta.settled_at,
+    settled_reason = settled_meta.settled_reason,
+    settled_pr_key = settled_meta.settled_pr_key,
     tabpage = nil,
     active = false,
     read_only = spec.store.read_only,
@@ -305,6 +333,7 @@ local function ensure_tab_autocmds()
       end
       local ws = M.find_workspace_for_path(name)
       if ws then
+        M.touch_activity(ws.id, "file_save")
         M.refresh_status_async(ws.id)
       end
     end,
@@ -315,6 +344,16 @@ local function ensure_tab_autocmds()
       local ws = M.current()
       if ws then
         M.refresh_status_async(ws.id)
+      end
+    end,
+  })
+  vim.api.nvim_create_autocmd("VimLeavePre", {
+    group = tab_augroup_id,
+    callback = function()
+      if tab_augroup_id then
+        local grp = tab_augroup_id
+        tab_augroup_id = nil
+        pcall(vim.api.nvim_del_augroup_by_id, grp)
       end
     end,
   })
@@ -508,13 +547,14 @@ local function read_workspace_meta(root)
   if status == "missing" then
     return nil, nil, "missing"
   end
-  if not util.is_json_object(raw_meta) then
-    return nil,
-      string.format("corrupt metadata in %s: expected JSON object", WORKSPACE_META_PATH),
-      "corrupt"
+  local valid, val_err = lifecycle.validate_meta_version(raw_meta)
+  if not valid then
+    return nil, val_err, "corrupt"
   end
   return raw_meta, nil, "ok"
 end
+
+local switch_workspace
 
 ---@class PideWorkspacePathInfo
 ---@field path string
@@ -617,9 +657,12 @@ local function open_existing_workspace(root, expected_kind, opts)
   local existing = find_by_root(id_info.root)
   if existing then
     if existing.archived then
-      return M.restore_archived(existing.id)
+      return M.restore_archived(existing.id, { switch = opts.switch })
     end
-    return M.switch(existing.id)
+    if opts.switch ~= false then
+      return M.switch(existing.id)
+    end
+    return existing, nil
   end
 
   local store = storage.open(id_info.root, { silent = opts.silent })
@@ -633,6 +676,10 @@ local function open_existing_workspace(root, expected_kind, opts)
     base_name = base_name,
     initial_prompt = meta.initial_prompt,
     archived = false,
+    settled = meta.settled,
+    settled_at = meta.settled_at,
+    settled_reason = meta.settled_reason,
+    settled_pr_key = meta.settled_pr_key,
     store = store,
   }, opts)
   if meta.archived and not M.is_read_only(ws) then
@@ -644,18 +691,22 @@ local function open_existing_workspace(root, expected_kind, opts)
       )
     end
   end
-  return M.switch(ws.id)
+  if opts.switch ~= false then
+    return switch_workspace(ws.id, { touch = false })
+  end
+  M.refresh_status_async(ws.id)
+  return ws, nil
 end
 
 ---@param root string
----@param opts? { name?: string, silent?: boolean }
+---@param opts? { name?: string, silent?: boolean, switch?: boolean }
 ---@return table|nil, string|nil
 function M.open_default(root, opts)
   return open_existing_workspace(root, "default", opts)
 end
 
 ---@param root string
----@param opts? { name?: string, base_ref?: string, silent?: boolean }
+---@param opts? { name?: string, base_ref?: string, silent?: boolean, switch?: boolean }
 ---@return table|nil, string|nil
 function M.open_managed(root, opts)
   return open_existing_workspace(root, "managed", opts)
@@ -804,6 +855,7 @@ function M.create_managed(opts)
     base_name = base_name,
     initial_prompt = opts.initial_prompt,
     archived = false,
+    settled = false,
   })
   if not wrote_meta and not opts.silent then
     util.notify(
@@ -988,8 +1040,10 @@ function M.restore_archived(ws_id, opts)
 end
 
 ---@param ws_id string
+---@param opts? { touch?: boolean }
 ---@return table|nil, string|nil
-function M.switch(ws_id)
+switch_workspace = function(ws_id, opts)
+  opts = type(opts) == "table" and opts or {}
   local ws = workspaces[ws_id]
   if not ws then
     return nil, "unknown workspace: " .. tostring(ws_id)
@@ -1019,8 +1073,63 @@ function M.switch(ws_id)
   vim.cmd("tcd " .. vim.fn.fnameescape(ws.root))
   mark_active(ws.id)
   last_tab_ws_id = ws.id
+  if opts.touch ~= false then
+    M.touch_activity(ws.id, "switch")
+  end
   M.refresh_status_async(ws.id)
   return ws, nil
+end
+
+---@param ws_id string
+---@return table|nil, string|nil
+function M.switch(ws_id)
+  return switch_workspace(ws_id, { touch = true })
+end
+
+---@param ws_id? string
+---@return table|nil, string|nil
+function M.park(ws_id)
+  local ws, err = M.resolve(ws_id, { writable = true })
+  if not ws then
+    return nil, err
+  end
+  return settled.park(ws, event_emitter.emit)
+end
+
+---@param ws_id? string
+---@param opts? { source?: string, switch?: boolean }
+---@return table|nil, string|nil
+function M.reactivate(ws_id, opts)
+  opts = type(opts) == "table" and opts or {}
+  local ws, err = M.resolve(ws_id, { writable = true })
+  if not ws then
+    return nil, err
+  end
+  local reactivated, react_err =
+    settled.reactivate(ws, settled_providers(), event_emitter.emit, opts)
+  if not reactivated then
+    return nil, react_err
+  end
+  if opts.switch == true then
+    return switch_workspace(reactivated.id, { touch = false })
+  end
+  return reactivated, nil
+end
+
+---@param ws_id? string
+---@param source? string
+---@return boolean, string|nil
+function M.touch_activity(ws_id, source)
+  local ws = ws_id ~= nil and workspaces[ws_id] or M.current()
+  return settled.touch_activity(ws, source, settled_providers(), event_emitter.emit)
+end
+
+---@param ws_id? string
+---@param opts? { pr_state?: table, ws?: table, max_age_ms?: integer }
+---@return { settled: boolean, changed: boolean, reason: string, ws_id: string|nil, error?: string }
+function M.evaluate_settled(ws_id, opts)
+  local ws = ws_id ~= nil and workspaces[ws_id] or M.current()
+  return settled.evaluate(ws, settled_providers(), event_emitter.emit, opts)
 end
 
 ---@param fn fun(ws: table): table
@@ -1036,6 +1145,11 @@ end
 ---@param fn fun(ws_id: string): table
 function M.set_active_tasks_provider(fn)
   active_tasks_provider = fn
+end
+
+---@param fn (fun(ws_id: string): table|nil)|nil
+function M.set_pr_state_provider(fn)
+  pr_state_provider = fn
 end
 
 ---@param fn fun(ev: table)
@@ -1173,6 +1287,44 @@ function M.list()
     end
   end
   return out
+end
+
+---@return table[]
+function M.list_settled()
+  local out = {}
+  for _, id in ipairs(workspace_order) do
+    local ws = workspaces[id]
+    if ws and not ws.archived and ws.settled == true then
+      table.insert(out, ws)
+    end
+  end
+  return out
+end
+
+---@param id_or_name string
+---@return table|nil
+function M.find_settled(id_or_name)
+  if type(id_or_name) ~= "string" or id_or_name == "" then
+    return nil
+  end
+  local by_id = workspaces[id_or_name]
+  if by_id and not by_id.archived and by_id.settled == true then
+    return by_id
+  end
+  for _, id in ipairs(workspace_order) do
+    local ws = workspaces[id]
+    if ws and not ws.archived and ws.settled == true and ws.name == id_or_name then
+      return ws
+    end
+  end
+  return nil
+end
+
+---@param ws_or_id table|string|nil
+---@return boolean
+function M.is_settled(ws_or_id)
+  local ws = type(ws_or_id) == "string" and workspaces[ws_or_id] or ws_or_id
+  return type(ws) == "table" and not ws.archived and ws.settled == true
 end
 
 ---@return table[]
@@ -1356,6 +1508,7 @@ function M.reset()
   restore_provider = nil
   thread_status_provider = nil
   active_tasks_provider = nil
+  pr_state_provider = nil
   event_emitter.clear()
   open_emitter.clear()
 end

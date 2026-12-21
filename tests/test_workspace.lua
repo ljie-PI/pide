@@ -3377,6 +3377,609 @@ test(
   end
 )
 
+local function make_verified_pr_state(ws, overrides)
+  local head_sha = helpers.git(ws.root, "rev-parse", "HEAD")
+  local branch = helpers.git(ws.root, "rev-parse", "--abbrev-ref", "HEAD")
+  local state = {
+    ws_id = ws.id,
+    status = "ready",
+    target = {
+      ws_id = ws.id,
+      root = ws.root,
+      project_id = ws.project_id,
+      remote = "origin",
+      remote_url = "https://github.com/pide-test/demo.git",
+      repo = "pide-test/demo",
+      branch = branch,
+      pr_number = 42,
+      head_sha = head_sha,
+      local_head_sha = head_sha,
+    },
+    pr = {
+      number = 42,
+      state = "MERGED",
+      head_ref = branch,
+      head_sha = head_sha,
+      base_repo = "pide-test/demo",
+      repo = "pide-test/demo",
+      merged_at = "2026-04-01T12:00:00Z",
+      closed_at = "2026-04-01T12:00:00Z",
+    },
+    sampled_at = os.time(),
+    sampled_at_ms = uv.now(),
+    stale = false,
+    error = nil,
+  }
+  if type(overrides) == "table" then
+    for k, v in pairs(overrides) do
+      if k == "pr" and type(v) == "table" then
+        for pk, pv in pairs(v) do
+          state.pr[pk] = pv == "__NIL__" and nil or pv
+        end
+      elseif k == "target" and type(v) == "table" then
+        for tk, tv in pairs(v) do
+          state.target[tk] = tv == "__NIL__" and nil or tv
+        end
+      else
+        state[k] = v == "__NIL__" and nil or v
+      end
+    end
+  end
+  return state
+end
+
+test("settled: default and external workspaces forbid manual park and auto-settle", function()
+  helpers.with_workspace({
+    prefix = "ws-settled-kinds",
+    external_temp = true,
+  }, function(ctx)
+    local workspace = require("pide.workspace")
+    helpers.git(ctx.repo, "remote", "add", "origin", "https://github.com/pide-test/demo.git")
+
+    local ext_path = ctx.track_path(helpers.make_external_temp_dir("ws-settled-ext") .. "/wt")
+    helpers.git(ctx.repo, "worktree", "add", "-b", "feat/ext-kind", ext_path, "HEAD")
+    local ext_ws = assert(workspace.attach_external(ext_path, { name = "ExtKind", switch = false }))
+
+    local events = {}
+    workspace.on_event(function(ev)
+      if ev.type == "workspace_settled" or ev.type == "workspace_reactivated" then
+        table.insert(events, ev)
+      end
+    end)
+
+    local d_park, d_err = workspace.park(ctx.ws.id)
+    assert(d_park == nil and type(d_err) == "string" and d_err:find("default", 1, true))
+    assert(ctx.ws.settled == false)
+
+    local e_park, e_err = workspace.park(ext_ws.id)
+    assert(e_park == nil and type(e_err) == "string" and e_err:find("external", 1, true))
+    assert(ext_ws.settled == false)
+
+    local d_eval = workspace.evaluate_settled(ctx.ws.id, {
+      pr_state = make_verified_pr_state(ctx.ws),
+    })
+    assert(d_eval.settled == false and d_eval.changed == false)
+    assert(d_eval.reason == "unsupported_kind")
+
+    local e_eval = workspace.evaluate_settled(ext_ws.id, {
+      pr_state = make_verified_pr_state(ext_ws),
+    })
+    assert(e_eval.settled == false and e_eval.changed == false)
+    assert(e_eval.reason == "unsupported_kind")
+    assert(#events == 0)
+  end)
+end)
+
+test("settled: managed manual park, reactivate, idempotency, and history preservation", function()
+  helpers.with_workspace({
+    prefix = "ws-settled-manual",
+    external_temp = true,
+  }, function(ctx)
+    local comments = require("pide.comments")
+    local thread = require("pide.thread")
+    local workspace = require("pide.workspace")
+
+    local wt_base = ctx.track_path(helpers.make_external_temp_dir("ws-settled-wt"))
+    local managed = assert(workspace.create_managed({
+      source_root = ctx.repo,
+      branch = "feat/manual-park",
+      name = "Park Target",
+      worktree_base = wt_base,
+      silent = true,
+    }))
+    assert(workspace.switch(managed.id))
+
+    local th = assert(thread.create({ ws_id = managed.id, title = "Keep History" }))
+    local c = assert(comments.create_comment({
+      ws_id = managed.id,
+      file = "README.md",
+      start_line = 1,
+      end_line = 1,
+      text = "keep this comment",
+    }))
+    local managed_tab = managed.tabpage
+
+    local events = {}
+    workspace.on_event(function(ev)
+      if ev.type == "workspace_settled" or ev.type == "workspace_reactivated" then
+        table.insert(events, ev)
+      end
+    end)
+
+    vim.cmd("PideWorkspacePark")
+    assert(managed.settled == true and managed.settled_reason == "manual")
+    assert(type(managed.settled_at) == "number")
+    assert(managed.archived == false)
+    assert(vim.fn.isdirectory(managed.root) == 1)
+    assert(managed.store.closed == false)
+    assert(managed.tabpage == managed_tab)
+    assert(#events == 1 and events[1].type == "workspace_settled" and events[1].reason == "manual")
+
+    -- Idempotent second park emits no duplicate event.
+    assert(workspace.park(managed.id) == managed)
+    assert(#events == 1)
+
+    assert(workspace.reactivate(managed.id) == managed)
+    assert(managed.settled == false and managed.settled_reason == nil and managed.settled_at == nil)
+    assert(#events == 2 and events[2].type == "workspace_reactivated")
+
+    -- Idempotent second reactivate and touch_activity on unsettled emit no duplicate event.
+    assert(workspace.reactivate(managed.id) == managed)
+    assert(workspace.touch_activity(managed.id, "manual") == false)
+    assert(#events == 2)
+
+    -- Thread and comment history remain intact.
+    assert(thread.get(th.id) ~= nil)
+    assert(comments.get(c.id) ~= nil)
+    local disk_meta = assert(managed.store:read_json("artifacts/workspace.json"))
+    assert(disk_meta.settled == false and disk_meta.settled_reason == nil)
+  end)
+end)
+
+test("settled: tabline badge, menu visibility, and reactivate picker keep focus", function()
+  helpers.with_workspace({
+    prefix = "ws-settled-ui",
+    external_temp = true,
+  }, function(ctx)
+    local menus = require("pide.menus")
+    local ui = require("pide.ui")
+    local workspace = require("pide.workspace")
+
+    local wt_base = ctx.track_path(helpers.make_external_temp_dir("ws-settled-wt"))
+    local managed = assert(workspace.create_managed({
+      source_root = ctx.repo,
+      branch = "feat/ui-park",
+      name = "UI Park Target",
+      worktree_base = wt_base,
+      silent = true,
+    }))
+    assert(workspace.switch(managed.id))
+    ui.enable()
+
+    local items_before = menus.list_items({ ws_id = managed.id })
+    local has_park_before, has_react_before = false, false
+    for _, it in ipairs(items_before) do
+      if it.id == "workspace_park" then
+        has_park_before = true
+      elseif it.id == "workspace_reactivate" then
+        has_react_before = true
+      end
+    end
+    assert(has_park_before and not has_react_before)
+
+    assert(workspace.park(managed.id))
+
+    local tabline_settled = ui._render_tabline()
+    assert(
+      tabline_settled:find("[settled]", 1, true),
+      "tabline missing [settled]: " .. tabline_settled
+    )
+
+    -- Switch back to Default; tabline reports 1 settled without stealing focus on reactivate.
+    assert(workspace.switch(ctx.ws.id))
+    local tab_before = vim.api.nvim_get_current_tabpage()
+    local win_before = vim.api.nvim_get_current_win()
+    local default_tabline = ui._render_tabline()
+    assert(
+      default_tabline:find("1 settled", 1, true),
+      "tabline missing settled count: " .. default_tabline
+    )
+
+    local items_after_park = menus.list_items({ ws_id = ctx.ws.id })
+    local has_react_after = false
+    for _, it in ipairs(items_after_park) do
+      if it.id == "workspace_reactivate" then
+        has_react_after = true
+      end
+    end
+    assert(has_react_after)
+
+    -- Open reactivate picker and select entry via <CR>; focus stays on Default workspace.
+    local picker = assert(menus.workspace_reactivate())
+    assert(picker and picker.win and vim.api.nvim_win_is_valid(picker.win))
+    vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<CR>", true, false, true), "xt", false)
+    assert(managed.settled == false and managed.settled_reason == nil and managed.settled_at == nil)
+    assert(vim.api.nvim_get_current_tabpage() == tab_before)
+    assert(vim.api.nvim_get_current_win() == win_before)
+    assert(workspace.current().id == ctx.ws.id)
+  end)
+end)
+
+test(
+  "settled: legacy metadata defaults to unsettled and settled state restores across reopen",
+  function()
+    helpers.with_workspace({
+      prefix = "ws-settled-persist",
+      external_temp = true,
+    }, function(ctx)
+      local pide = require("pide")
+      local workspace = require("pide.workspace")
+
+      local wt_base = ctx.track_path(helpers.make_external_temp_dir("ws-settled-wt"))
+      local managed = assert(workspace.create_managed({
+        source_root = ctx.repo,
+        branch = "feat/legacy-meta",
+        name = "Legacy Managed",
+        worktree_base = wt_base,
+        silent = true,
+      }))
+      local managed_root = managed.root
+      local meta_path = managed_root .. "/.pide/artifacts/workspace.json"
+
+      -- Write legacy metadata omitting settled fields and carrying an extra custom field.
+      vim.fn.writefile({
+        vim.json.encode({
+          kind = "managed",
+          name = "Legacy Managed",
+          branch = "feat/legacy-meta",
+          archived = false,
+          custom_tag = "preserve-me",
+        }),
+      }, meta_path)
+      local raw_before = table.concat(vim.fn.readfile(meta_path), "\n")
+
+      pide.reset_all()
+      pide.setup()
+      local reopened = assert(workspace.open_managed(managed_root, { silent = true }))
+      assert(reopened.settled == false)
+      assert(reopened.settled_at == nil and reopened.settled_reason == nil)
+      assert(table.concat(vim.fn.readfile(meta_path), "\n") == raw_before)
+
+      -- Park, verify extra field preserved, restart, and confirm settled state restores.
+      assert(workspace.park(reopened.id))
+      local after_park = assert(reopened.store:read_json("artifacts/workspace.json"))
+      assert(after_park.settled == true and after_park.settled_reason == "manual")
+      assert(after_park.custom_tag == "preserve-me")
+
+      pide.reset_all()
+      pide.setup()
+      local restored = assert(workspace.open_managed(managed_root, { silent = true }))
+      assert(restored.settled == true and restored.settled_reason == "manual")
+      assert(type(restored.settled_at) == "number")
+    end)
+  end
+)
+
+test(
+  "settled: read-only workspace and corrupt or unknown-version metadata refuse mutations",
+  function()
+    helpers.with_workspace({
+      prefix = "ws-settled-guard",
+      external_temp = true,
+    }, function(ctx)
+      local workspace = require("pide.workspace")
+      helpers.git(ctx.repo, "remote", "add", "origin", "https://github.com/pide-test/demo.git")
+
+      local wt_base = ctx.track_path(helpers.make_external_temp_dir("ws-settled-wt"))
+      local managed = assert(workspace.create_managed({
+        source_root = ctx.repo,
+        branch = "feat/guard-meta",
+        name = "Guard Meta",
+        worktree_base = wt_base,
+        silent = true,
+      }))
+      local meta_path = managed.root .. "/.pide/artifacts/workspace.json"
+      local events = {}
+      workspace.on_event(function(ev)
+        if ev.type == "workspace_settled" or ev.type == "workspace_reactivated" then
+          table.insert(events, ev)
+        end
+      end)
+
+      -- Read-only workspace refuses park and auto-settle.
+      managed.read_only = true
+      managed.store.read_only = true
+      local ro_park, ro_err = workspace.park(managed.id)
+      assert(ro_park == nil and ro_err == "read_only")
+      local ro_eval = workspace.evaluate_settled(managed.id, {
+        pr_state = make_verified_pr_state(managed),
+      })
+      assert(
+        ro_eval.settled == false and ro_eval.changed == false and ro_eval.reason == "read_only"
+      )
+      assert(#events == 0)
+
+      -- Restore writable and corrupt workspace.json with invalid JSON.
+      managed.read_only = false
+      managed.store.read_only = false
+      vim.fn.writefile({ "{corrupt-json" }, meta_path)
+      local c_park, c_err = workspace.park(managed.id)
+      assert(c_park == nil and type(c_err) == "string")
+      assert(managed.settled == false)
+      assert(table.concat(vim.fn.readfile(meta_path), "\n") == "{corrupt-json")
+      local c_eval = workspace.evaluate_settled(managed.id, {
+        pr_state = make_verified_pr_state(managed),
+      })
+      assert(c_eval.settled == false and c_eval.reason == "persist_failed")
+      assert(table.concat(vim.fn.readfile(meta_path), "\n") == "{corrupt-json")
+      assert(#events == 0)
+
+      -- Unknown metadata version is also preserved untouched.
+      local unknown_ver = vim.json.encode({ version = 99, kind = "managed", name = "Future" })
+      vim.fn.writefile({ unknown_ver }, meta_path)
+      local v_park, v_err = workspace.park(managed.id)
+      assert(v_park == nil and type(v_err) == "string" and v_err:find("version", 1, true))
+      assert(managed.settled == false)
+      assert(table.concat(vim.fn.readfile(meta_path), "\n") == unknown_ver)
+      assert(#events == 0)
+    end)
+  end
+)
+
+test(
+  "settled: BufWritePost, switch, thread, background, and subagent reactivate settled workspace",
+  function()
+    helpers.with_workspace({
+      prefix = "ws-settled-activity",
+      external_temp = true,
+    }, function(ctx)
+      local background = require("pide.background")
+      local subagents = require("pide.subagents")
+      local thread = require("pide.thread")
+      local workspace = require("pide.workspace")
+
+      local wt_base = ctx.track_path(helpers.make_external_temp_dir("ws-settled-wt"))
+      local managed = assert(workspace.create_managed({
+        source_root = ctx.repo,
+        branch = "feat/activity-touch",
+        name = "Activity Touch",
+        worktree_base = wt_base,
+        silent = true,
+      }))
+
+      -- 1. Explicit workspace.switch reactivates settled workspace.
+      assert(workspace.park(managed.id))
+      assert(managed.settled == true)
+      assert(workspace.switch(managed.id))
+      assert(managed.settled == false)
+
+      -- 2. File save (BufWritePost) reactivates settled workspace.
+      local file = managed.root .. "/README.md"
+      vim.cmd("edit " .. vim.fn.fnameescape(file))
+      assert(workspace.park(managed.id))
+      assert(managed.settled == true)
+      vim.api.nvim_buf_set_lines(0, 0, -1, false, { "saved line" })
+      vim.cmd("silent write")
+      assert(managed.settled == false)
+
+      -- 3. New thread message reactivates settled workspace.
+      local th = assert(thread.create({ ws_id = managed.id, title = "Touch Thread" }))
+      assert(workspace.park(managed.id))
+      assert(managed.settled == true)
+      assert(thread.send(th.id, "wake up workspace"))
+      assert(managed.settled == false)
+      helpers.wait_for(function()
+        return thread.get(th.id).status ~= "running"
+      end, 5000, "thread settle")
+
+      -- 4. Background task start reactivates settled workspace.
+      assert(workspace.park(managed.id))
+      assert(managed.settled == true)
+      local bg = assert(background.start({
+        ws_id = managed.id,
+        command = { helpers.PYTHON, "-c", "print('hi')" },
+        reason = "activity touch test",
+      }))
+      assert(managed.settled == false)
+      helpers.wait_for(function()
+        local cur = background.get(bg.task_id)
+        return cur and cur.status ~= "running"
+      end, 5000, "background task finish")
+
+      -- 5. Subagent start reactivates settled workspace.
+      assert(workspace.park(managed.id))
+      assert(managed.settled == true)
+      local run = assert(subagents.spawn({
+        goal = "inspect README",
+      }, {
+        source_workspace_id = managed.id,
+        parent_thread_id = th.id,
+      }))
+      assert(managed.settled == false)
+      helpers.wait_for(function()
+        local cur = subagents.get(run.run_id)
+        return cur and cur.status ~= "running" and cur.status ~= "queued"
+      end, 5000, "subagent finish")
+    end)
+  end
+)
+
+test("settled: workspace.reset() cleans up BufWritePost autocmd group", function()
+  helpers.with_workspace({
+    prefix = "ws-settled-reset-autocmd",
+    external_temp = true,
+  }, function()
+    local workspace = require("pide.workspace")
+    assert(vim.fn.exists("#PideWorkspaceTabs") == 1)
+    workspace.reset()
+    assert(vim.fn.exists("#PideWorkspaceTabs") == 0)
+  end)
+end)
+
+test(
+  "settled: busy, dirty, unsaved buffer, active delivery, and unknown status block auto-settle",
+  function()
+    helpers.with_workspace({
+      prefix = "ws-settled-blockers",
+      external_temp = true,
+    }, function(ctx)
+      local workspace = require("pide.workspace")
+      helpers.git(ctx.repo, "remote", "add", "origin", "https://github.com/pide-test/demo.git")
+
+      local wt_base = ctx.track_path(helpers.make_external_temp_dir("ws-settled-wt"))
+      local managed = assert(workspace.create_managed({
+        source_root = ctx.repo,
+        branch = "feat/blockers",
+        name = "Blockers",
+        worktree_base = wt_base,
+        silent = true,
+      }))
+      assert(workspace.switch(managed.id))
+
+      local pr_state = make_verified_pr_state(managed)
+      local tasks_resp = {
+        threads = {},
+        deliveries = {},
+        subagents = {},
+        background = {},
+        thread_state = "loaded",
+        query_failed = false,
+        query_errors = {},
+      }
+      workspace.set_active_tasks_provider(function()
+        return tasks_resp
+      end)
+
+      -- Running thread blocks.
+      tasks_resp.threads = { { id = "t1", status = "running" } }
+      assert(workspace.evaluate_settled(managed.id, { pr_state = pr_state }).reason == "busy")
+
+      -- Needs-input thread blocks.
+      tasks_resp.threads = { { id = "t1", status = "needs_input" } }
+      assert(workspace.evaluate_settled(managed.id, { pr_state = pr_state }).reason == "busy")
+      tasks_resp.threads = {}
+
+      -- Active delivery blocks.
+      tasks_resp.deliveries = { { thread_id = "t1", kind = "in_flight" } }
+      assert(workspace.evaluate_settled(managed.id, { pr_state = pr_state }).reason == "busy")
+      tasks_resp.deliveries = {}
+
+      -- Active subagent blocks.
+      tasks_resp.subagents = { { run_id = "r1", status = "running" } }
+      assert(workspace.evaluate_settled(managed.id, { pr_state = pr_state }).reason == "busy")
+      tasks_resp.subagents = {}
+
+      -- Active background job blocks.
+      tasks_resp.background = { { id = "bg1", status = "running" } }
+      assert(workspace.evaluate_settled(managed.id, { pr_state = pr_state }).reason == "busy")
+      tasks_resp.background = {}
+
+      -- Unknown / failed task query blocks.
+      tasks_resp.query_failed = true
+      assert(
+        workspace.evaluate_settled(managed.id, { pr_state = pr_state }).reason == "status_unknown"
+      )
+      tasks_resp.query_failed = false
+
+      -- Dirty working tree (untracked file) blocks.
+      local dirty_file = managed.root .. "/untracked.tmp"
+      vim.fn.writefile({ "dirty" }, dirty_file)
+      assert(
+        workspace.evaluate_settled(managed.id, { pr_state = pr_state }).reason == "dirty_worktree"
+      )
+      vim.fn.delete(dirty_file)
+
+      -- Unsaved modified buffer blocks.
+      vim.cmd("edit " .. vim.fn.fnameescape(managed.root .. "/README.md"))
+      vim.api.nvim_buf_set_lines(0, 0, -1, false, { "unsaved edit" })
+      assert(vim.bo.modified == true)
+      assert(
+        workspace.evaluate_settled(managed.id, { pr_state = pr_state }).reason == "unsaved_buffers"
+      )
+      vim.cmd("edit!")
+      assert(managed.settled == false)
+
+      -- Once clean and idle, settles cleanly.
+      local ok_res = workspace.evaluate_settled(managed.id, { pr_state = pr_state })
+      assert(ok_res.settled == true and ok_res.changed == true and ok_res.reason == "pr_merged")
+    end)
+  end
+)
+
+test(
+  "settled: no PR, non-terminal PR, stale cache, and identity mismatch never auto-settle",
+  function()
+    helpers.with_workspace({
+      prefix = "ws-settled-pr-guards",
+      external_temp = true,
+    }, function(ctx)
+      local workspace = require("pide.workspace")
+      helpers.git(ctx.repo, "remote", "add", "origin", "https://github.com/pide-test/demo.git")
+
+      local wt_base = ctx.track_path(helpers.make_external_temp_dir("ws-settled-wt"))
+      local managed = assert(workspace.create_managed({
+        source_root = ctx.repo,
+        branch = "feat/pr-guards",
+        name = "PR Guards",
+        worktree_base = wt_base,
+        silent = true,
+      }))
+
+      -- No PR never auto-settles regardless of timestamp age.
+      local no_pr = make_verified_pr_state(managed, {
+        status = "no_pr",
+        pr = "__NIL__",
+        sampled_at = 1,
+      })
+      assert(workspace.evaluate_settled(managed.id, { pr_state = no_pr }).reason == "pr_not_ready")
+
+      -- Unknown status never auto-settles.
+      local unknown = make_verified_pr_state(managed, { status = "unknown", pr = "__NIL__" })
+      assert(
+        workspace.evaluate_settled(managed.id, { pr_state = unknown }).reason == "pr_not_ready"
+      )
+
+      -- Open / merge-requested PR never auto-settles.
+      local open_pr = make_verified_pr_state(managed, { pr = { state = "OPEN" } })
+      assert(
+        workspace.evaluate_settled(managed.id, { pr_state = open_pr }).reason == "pr_not_terminal"
+      )
+      local req_pr = make_verified_pr_state(managed, { pr = { state = "MERGE_REQUESTED" } })
+      assert(
+        workspace.evaluate_settled(managed.id, { pr_state = req_pr }).reason == "pr_not_terminal"
+      )
+
+      -- Stale cache never auto-settles.
+      local stale_pr = make_verified_pr_state(managed, { stale = true })
+      assert(workspace.evaluate_settled(managed.id, { pr_state = stale_pr }).reason == "pr_stale")
+
+      -- Wrong workspace id / repo / branch never auto-settle.
+      local wrong_ws = make_verified_pr_state(managed, { target = { ws_id = "ws-other" } })
+      assert(
+        workspace.evaluate_settled(managed.id, { pr_state = wrong_ws }).reason
+          == "workspace_instance_mismatch"
+      )
+      local wrong_repo = make_verified_pr_state(managed, {
+        pr = { base_repo = "other/repo", repo = "other/repo" },
+        target = { repo = "other/repo" },
+      })
+      assert(
+        workspace.evaluate_settled(managed.id, { pr_state = wrong_repo }).reason == "repo_mismatch"
+      )
+
+      local wrong_branch = make_verified_pr_state(managed, {
+        pr = { head_ref = "feat/other" },
+        target = { branch = "feat/other" },
+      })
+      assert(
+        workspace.evaluate_settled(managed.id, { pr_state = wrong_branch }).reason
+          == "branch_mismatch"
+      )
+      assert(managed.settled == false)
+    end)
+  end
+)
+
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)
   if not ok then

@@ -659,6 +659,9 @@ function M.format_workspace_status(ws, st)
 
   if st == nil or st.status == "unknown" then
     table.insert(parts, "?")
+    if ws.settled then
+      table.insert(parts, "[settled]")
+    end
     return table.concat(parts, " ")
   end
 
@@ -678,6 +681,10 @@ function M.format_workspace_status(ws, st)
 
   if st.status == "stale" or st.stale == true then
     table.insert(parts, "[stale]")
+  end
+
+  if ws.settled then
+    table.insert(parts, "[settled]")
   end
 
   return table.concat(parts, " ")
@@ -721,8 +728,22 @@ function M.render()
     else
       right_label = ws_label .. tab_indicator
     end
+    local other_settled = 0
+    for _, item in ipairs(workspace.list_settled()) do
+      if item.id ~= ws.id then
+        other_settled = other_settled + 1
+      end
+    end
+    if other_settled > 0 then
+      right_label = right_label .. string.format(" · %d settled", other_settled)
+    end
   else
-    right_label = "pide" .. tab_indicator
+    local settled_count = #workspace.list_settled()
+    if settled_count > 0 then
+      right_label = string.format("pide · %d settled%s", settled_count, tab_indicator)
+    else
+      right_label = "pide" .. tab_indicator
+    end
   end
 
   return table.concat(left_parts, "") .. "%#TabLineFill#%=" .. "%#TabLine# " .. right_label .. " "

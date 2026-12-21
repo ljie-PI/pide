@@ -176,6 +176,19 @@ COMMANDS                                                      *pide-commands*
     Rename the active Workspace display name without changing its path on
     disk. Prompts for [name] when omitted.
 
+:PideWorkspacePark [id|name]                             *:PideWorkspacePark*
+    Park (settle) the active or named Managed Workspace without archiving,
+    deleting its worktree, or removing sessions and comments. Managed
+    Workspaces also settle automatically when their verified PR is merged or
+    closed with matching local HEAD and no active tasks or unsaved edits.
+    Default and External Workspaces cannot be parked.
+
+:PideWorkspaceReactivate [id|name]                 *:PideWorkspaceReactivate*
+    Reactivate a settled Workspace by id, display name, or interactive picker
+    without changing focus. Settled Workspaces also reactivate automatically
+    on explicit switch, file save, new Thread message, subagent start, or
+    background task start.
+
 :PideWorkspaceArchive[!]                              *:PideWorkspaceArchive*
     Archive the active Workspace and hide it from active tabs without
     deleting External worktrees on disk. Displays running Threads, subagents,

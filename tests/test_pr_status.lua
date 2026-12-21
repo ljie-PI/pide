@@ -1313,6 +1313,403 @@ test("changing explicit pr_number bypasses cached snapshot and stale fallback", 
   end)
 end)
 
+local function with_managed_pr_worktree(prefix, branch, fn)
+  helpers.with_workspace({
+    prefix = prefix,
+    external_temp = true,
+  }, function(ctx)
+    local workspace = require("pide.workspace")
+    helpers.git(ctx.repo, "remote", "add", "origin", "https://github.com/pide-test/demo.git")
+    local wt_base = ctx.track_path(helpers.make_external_temp_dir(prefix .. "-wt"))
+    local managed = assert(workspace.create_managed({
+      source_root = ctx.repo,
+      branch = branch,
+      name = "Managed " .. branch,
+      base_ref = "main",
+      worktree_base = wt_base,
+      silent = true,
+    }))
+    vim.fn.writefile({ "feature line 1" }, managed.root .. "/feature.lua")
+    helpers.git(managed.root, "add", "feature.lua")
+    helpers.git(managed.root, "commit", "-m", "feat: commit 1")
+    vim.fn.writefile({ "feature line 1", "feature line 2" }, managed.root .. "/feature.lua")
+    helpers.git(managed.root, "add", "feature.lua")
+    helpers.git(managed.root, "commit", "-m", "feat: commit 2")
+    ctx.managed = managed
+    ctx.head_sha = helpers.git(managed.root, "rev-parse", "HEAD")
+    fn(ctx)
+  end)
+end
+
+test(
+  "settled: normal, squash, and rebase merge auto-settle when local HEAD matches PR headRefOid",
+  function()
+    local modes = { "normal", "squash", "rebase" }
+    for _, mode in ipairs(modes) do
+      with_managed_pr_worktree("pr-settle-" .. mode, "feat/" .. mode, function(ctx)
+        local pr = require("pide.pr")
+        local workspace = require("pide.workspace")
+        local managed = ctx.managed
+
+        if mode == "normal" then
+          helpers.git(ctx.repo, "merge", "--no-ff", "-m", "merge normal", "feat/" .. mode)
+        elseif mode == "squash" then
+          helpers.git(ctx.repo, "merge", "--squash", "feat/" .. mode)
+          helpers.git(ctx.repo, "commit", "-m", "squash merge")
+          local st = assert(workspace.get_status(managed.id))
+          assert(st.ahead > 0, "squash merge should leave local branch ahead of main")
+        elseif mode == "rebase" then
+          local base_sha = helpers.git(ctx.repo, "rev-parse", "main")
+          vim.fn.writefile({ "main advanced" }, ctx.repo .. "/main_only.txt")
+          helpers.git(ctx.repo, "add", "main_only.txt")
+          helpers.git(ctx.repo, "commit", "-m", "main: advance base")
+          helpers.git(ctx.repo, "cherry-pick", base_sha .. "..feat/" .. mode)
+          local st = assert(workspace.get_status(managed.id))
+          assert(st.ahead > 0, "rebase merge should leave local branch ahead of main")
+        end
+
+        local settled_events = {}
+        workspace.on_event(function(ev)
+          if ev.type == "workspace_settled" and ev.ws_id == managed.id then
+            table.insert(settled_events, ev)
+          end
+        end)
+
+        pr.set_async_gh_runner(function(_, _, cb)
+          cb({
+            ok = true,
+            code = 0,
+            stdout = make_pr_view_payload({
+              number = 77,
+              state = "MERGED",
+              headRefName = "feat/" .. mode,
+              headRefOid = ctx.head_sha,
+              mergedAt = "2026-04-01T10:00:00Z",
+              closedAt = "2026-04-01T10:00:00Z",
+            }),
+          })
+        end)
+
+        assert(pr.refresh_status(managed.id, { force = true }).started == true)
+        assert(managed.settled == true, mode .. " merge should auto-settle")
+        assert(managed.settled_reason == "pr_merged")
+        assert(#settled_events == 1)
+        assert(pr.is_watching(managed.id) == false)
+      end)
+    end
+  end
+)
+
+test(
+  "settled: local commit after merge, missing headRefOid, and reused branch block auto-settle",
+  function()
+    with_managed_pr_worktree("pr-settle-head-mismatch", "feat/head-check", function(ctx)
+      local pr = require("pide.pr")
+      local managed = ctx.managed
+      local merged_sha = ctx.head_sha
+
+      -- 1. Missing headRefOid must not auto-settle.
+      pr.set_async_gh_runner(function(_, _, cb)
+        cb({
+          ok = true,
+          code = 0,
+          stdout = make_pr_view_payload({
+            number = 81,
+            state = "MERGED",
+            headRefName = "feat/head-check",
+            headRefOid = "__OMIT__",
+            mergedAt = "2026-04-01T11:00:00Z",
+          }),
+        })
+      end)
+      assert(pr.refresh_status(managed.id, { force = true }).started == true)
+      assert(managed.settled == false)
+
+      -- 2. Adding +1 local commit after PR merge blocks auto-settle.
+      vim.fn.writefile({ "extra local commit" }, managed.root .. "/extra.lua")
+      helpers.git(managed.root, "add", "extra.lua")
+      helpers.git(managed.root, "commit", "-m", "feat: local follow-up")
+      assert(helpers.git(managed.root, "rev-parse", "HEAD") ~= merged_sha)
+
+      pr.set_async_gh_runner(function(_, _, cb)
+        cb({
+          ok = true,
+          code = 0,
+          stdout = make_pr_view_payload({
+            number = 81,
+            state = "MERGED",
+            headRefName = "feat/head-check",
+            headRefOid = merged_sha,
+            mergedAt = "2026-04-01T11:00:00Z",
+          }),
+        })
+      end)
+      assert(pr.refresh_status(managed.id, { force = true }).started == true)
+      assert(managed.settled == false)
+
+      -- 3. Reusing workspace on another branch also blocks auto-settle.
+      helpers.git(managed.root, "checkout", "-b", "feat/reused-other")
+      assert(pr.refresh_status(managed.id, { force = true }).started == true)
+      assert(managed.settled == false)
+    end)
+  end
+)
+
+test("settled: closed PR auto-settles and preserves worktree, tabpage, and history", function()
+  with_managed_pr_worktree("pr-settle-closed", "feat/closed-pr", function(ctx)
+    local comments = require("pide.comments")
+    local pr = require("pide.pr")
+    local thread = require("pide.thread")
+    local workspace = require("pide.workspace")
+    local managed = ctx.managed
+
+    assert(workspace.switch(managed.id))
+    local th = assert(thread.create({ ws_id = managed.id, title = "Closed PR Thread" }))
+    local c = assert(comments.create_comment({
+      ws_id = managed.id,
+      file = "feature.lua",
+      start_line = 1,
+      end_line = 1,
+      text = "comment survives settle",
+    }))
+    local tab_before = managed.tabpage
+
+    pr.set_async_gh_runner(function(_, _, cb)
+      cb({
+        ok = true,
+        code = 0,
+        stdout = make_pr_view_payload({
+          number = 82,
+          state = "CLOSED",
+          headRefName = "feat/closed-pr",
+          headRefOid = ctx.head_sha,
+          closedAt = "2026-04-01T12:30:00Z",
+        }),
+      })
+    end)
+
+    assert(pr.refresh_status(managed.id, { force = true }).started == true)
+    assert(managed.settled == true and managed.settled_reason == "pr_closed")
+    assert(managed.archived == false)
+    assert(managed.tabpage == tab_before)
+    assert(vim.fn.isdirectory(managed.root) == 1)
+    assert(thread.get(th.id) ~= nil and comments.get(c.id) ~= nil)
+  end)
+end)
+
+test(
+  "settled: busy-to-idle and dirty-to-clean re-evaluate cached PR state without starting watch",
+  function()
+    with_managed_pr_worktree("pr-settle-busy-idle", "feat/busy-idle", function(ctx)
+      local background = require("pide.background")
+      local pr = require("pide.pr")
+      local workspace = require("pide.workspace")
+      local managed = ctx.managed
+
+      local dirty_file = managed.root .. "/scratch.tmp"
+      vim.fn.writefile({ "uncommitted" }, dirty_file)
+
+      local bg = assert(background.start({
+        ws_id = managed.id,
+        command = { helpers.PYTHON, "-c", "import time; time.sleep(0.25)" },
+        reason = "busy-to-idle re-evaluation test",
+      }))
+      assert(bg.status == "running")
+
+      local gh_calls = 0
+      pr.set_async_gh_runner(function(_, _, cb)
+        gh_calls = gh_calls + 1
+        cb({
+          ok = true,
+          code = 0,
+          stdout = make_pr_view_payload({
+            number = 83,
+            state = "MERGED",
+            headRefName = "feat/busy-idle",
+            headRefOid = ctx.head_sha,
+            mergedAt = "2026-04-01T13:00:00Z",
+          }),
+        })
+      end)
+
+      assert(pr.refresh_status(managed.id, { force = true }).started == true)
+      assert(gh_calls == 1)
+      assert(managed.settled == false, "must not settle while busy and dirty")
+      assert(pr.is_watching(managed.id) == false)
+
+      -- Wait for background task to finish: still dirty, so remains unsettled.
+      helpers.wait_for(function()
+        local cur = background.get(bg.task_id)
+        return cur and cur.status ~= "running"
+      end, 5000, "background task finish")
+      assert(managed.settled == false, "must not settle while worktree is dirty")
+      assert(gh_calls == 1)
+
+      -- Cleaning the worktree and refreshing async git status settles using cached PR state.
+      vim.fn.delete(dirty_file)
+      assert(workspace.refresh_status_async(managed.id, { force = true }))
+      helpers.wait_for(function()
+        return managed.settled == true
+      end, 5000, "dirty->clean settle")
+      assert(managed.settled_reason == "pr_merged")
+      assert(gh_calls == 1, "re-evaluation must not call gh again")
+      assert(pr.is_watching(managed.id) == false, "must never start an implicit watch")
+    end)
+  end
+)
+
+test(
+  "settled: post-reactivation refresh, stale callback, restart re-refresh, and reopen-reclose",
+  function()
+    with_managed_pr_worktree("pr-settle-reactivate-guard", "feat/react-guard", function(ctx)
+      local pide = require("pide")
+      local pr = require("pide.pr")
+      local workspace = require("pide.workspace")
+      local managed = ctx.managed
+      local managed_root = managed.root
+
+      local closed_t1 = make_pr_view_payload({
+        number = 84,
+        state = "CLOSED",
+        headRefName = "feat/react-guard",
+        headRefOid = ctx.head_sha,
+        closedAt = "2026-04-01T14:00:00Z",
+      })
+      local closed_t2 = make_pr_view_payload({
+        number = 84,
+        state = "CLOSED",
+        headRefName = "feat/react-guard",
+        headRefOid = ctx.head_sha,
+        closedAt = "2026-04-02T09:00:00Z",
+      })
+
+      local ctrl = make_controllable_async_runner()
+      pr.set_async_gh_runner(ctrl.runner)
+
+      -- First terminal close settles workspace.
+      assert(pr.refresh_status(managed.id, { force = true }).started == true)
+      ctrl.pending[1].resolve({ ok = true, code = 0, stdout = closed_t1 })
+      assert(managed.settled == true and managed.settled_reason == "pr_closed")
+
+      -- Start an in-flight refresh BEFORE manual reactivation; resolve it AFTER reactivation.
+      assert(pr.refresh_status(managed.id, { force = true }).started == true)
+      assert(workspace.reactivate(managed.id))
+      assert(managed.settled == false)
+      ctrl.pending[2].resolve({ ok = true, code = 0, stdout = closed_t1 })
+      assert(managed.settled == false, "stale post-reactivation callback must not re-settle")
+
+      -- Repeated fresh refresh for the same terminal event still must not re-settle.
+      assert(pr.refresh_status(managed.id, { force = true }).started == true)
+      ctrl.pending[3].resolve({ ok = true, code = 0, stdout = closed_t1 })
+      assert(managed.settled == false, "repeated refresh of same terminal PR must not re-settle")
+
+      -- Restart and refresh again with the same terminal PR event: still must not re-settle.
+      pide.reset_all()
+      pide.setup()
+      local reopened = assert(workspace.open_managed(managed_root, { silent = true }))
+      assert(reopened.settled == false)
+
+      local ctrl2 = make_controllable_async_runner()
+      pr.set_async_gh_runner(ctrl2.runner)
+      assert(pr.refresh_status(reopened.id, { force = true }).started == true)
+      ctrl2.pending[1].resolve({ ok = true, code = 0, stdout = closed_t1 })
+      assert(reopened.settled == false, "restart re-refresh of handled PR event must not re-settle")
+
+      -- Reopened and later closed again (new closedAt) is a new terminal event -> settles.
+      assert(pr.refresh_status(reopened.id, { force = true }).started == true)
+      ctrl2.pending[2].resolve({ ok = true, code = 0, stdout = closed_t2 })
+      assert(reopened.settled == true and reopened.settled_reason == "pr_closed")
+    end)
+  end
+)
+
+test("settled: repeated setup stays idempotent and emits workspace_settled once", function()
+  with_managed_pr_worktree("pr-settle-setup-idempotent", "feat/idempotent-setup", function(ctx)
+    local pide = require("pide")
+    local pr = require("pide.pr")
+    local workspace = require("pide.workspace")
+    local managed = ctx.managed
+
+    pide.setup()
+    pide.setup()
+
+    local settled_events = {}
+    workspace.on_event(function(ev)
+      if ev.type == "workspace_settled" and ev.ws_id == managed.id then
+        table.insert(settled_events, ev)
+      end
+    end)
+
+    pr.set_async_gh_runner(function(_, _, cb)
+      cb({
+        ok = true,
+        code = 0,
+        stdout = make_pr_view_payload({
+          number = 85,
+          state = "MERGED",
+          headRefName = "feat/idempotent-setup",
+          headRefOid = ctx.head_sha,
+          mergedAt = "2026-04-01T15:00:00Z",
+        }),
+      })
+    end)
+
+    assert(pr.refresh_status(managed.id, { force = true }).started == true)
+    assert(managed.settled == true and managed.settled_reason == "pr_merged")
+    assert(
+      #settled_events == 1,
+      "expected exactly 1 workspace_settled event, got " .. #settled_events
+    )
+  end)
+end)
+
+test(
+  "settled: withdrawing active delivery on idle thread triggers auto-settle end-to-end",
+  function()
+    with_managed_pr_worktree("pr-settle-delivery-outcome", "feat/delivery-outcome", function(ctx)
+      local pr = require("pide.pr")
+      local thread = require("pide.thread")
+      local managed = ctx.managed
+
+      local th = assert(thread.create({ ws_id = managed.id, title = "Idle Queued Delivery" }))
+      assert(th.status == "idle")
+      th.queue.follow_up = {
+        { id = "q1", lane = "follow_up", text = "pending delivery" },
+      }
+      assert(#thread.active_deliveries(managed.id) == 1)
+
+      local gh_calls = 0
+      pr.set_async_gh_runner(function(_, _, cb)
+        gh_calls = gh_calls + 1
+        cb({
+          ok = true,
+          code = 0,
+          stdout = make_pr_view_payload({
+            number = 86,
+            state = "MERGED",
+            headRefName = "feat/delivery-outcome",
+            headRefOid = ctx.head_sha,
+            mergedAt = "2026-04-01T16:00:00Z",
+          }),
+        })
+      end)
+
+      assert(pr.refresh_status(managed.id, { force = true }).started == true)
+      assert(gh_calls == 1)
+      assert(managed.settled == false, "active delivery on idle thread must block auto-settle")
+
+      -- Withdrawing the queued delivery leaves thread status idle and triggers
+      -- composition-root thread.on_delivery_outcome(th, outcome) re-evaluation.
+      assert(thread.withdraw_queue_item(th.id, "follow_up", "q1"))
+      assert(th.status == "idle")
+      assert(#thread.active_deliveries(managed.id) == 0)
+      assert(managed.settled == true, "delivery outcome on idle thread should auto-settle")
+      assert(managed.settled_reason == "pr_merged")
+      assert(gh_calls == 1, "re-evaluation must reuse cached PR status")
+    end)
+  end
+)
+
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)
   if not ok then

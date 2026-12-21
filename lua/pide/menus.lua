@@ -336,6 +336,101 @@ function M.workspace_archive(opts)
 end
 
 ---@param query? string
+---@param opts? { ws_id?: string }
+---@return table|nil, string|nil
+function M.workspace_park(query, opts)
+  opts = type(opts) == "table" and opts or {}
+  local target = type(query) == "string" and vim.trim(query) or ""
+  local target_ws_id = opts.ws_id
+  if target ~= "" then
+    local match = workspace.get(target)
+    if not match or match.archived then
+      match = nil
+      for _, ws in ipairs(workspace.list()) do
+        if ws.name == target then
+          match = ws
+          break
+        end
+      end
+    end
+    if not match then
+      util.notify("Workspace not found: " .. target, vim.log.levels.WARN)
+      return nil, "workspace not found: " .. target
+    end
+    target_ws_id = match.id
+  end
+
+  local parked, err = workspace.park(target_ws_id)
+  if not parked then
+    util.notify("Park workspace failed: " .. tostring(err), vim.log.levels.WARN)
+    return nil, err
+  end
+  util.notify("Parked workspace: " .. parked.name, vim.log.levels.INFO)
+  return parked, nil
+end
+
+---@param ws_id string
+---@return table|nil, string|nil
+local function reactivate_by_id(ws_id)
+  local reactivated, err = workspace.reactivate(ws_id)
+  if not reactivated then
+    util.notify("Reactivate workspace failed: " .. tostring(err), vim.log.levels.WARN)
+    return nil, err
+  end
+  util.notify("Reactivated workspace: " .. reactivated.name, vim.log.levels.INFO)
+  return reactivated, nil
+end
+
+---@param query? string
+---@param opts? { ws_id?: string }
+---@return table|nil, string|nil
+function M.workspace_reactivate(query, opts)
+  opts = type(opts) == "table" and opts or {}
+  if util.non_empty(opts.ws_id) then
+    return reactivate_by_id(opts.ws_id)
+  end
+
+  local settled_list = workspace.list_settled()
+  if #settled_list == 0 then
+    util.notify("No settled workspaces", vim.log.levels.INFO)
+    return nil, "no settled workspaces"
+  end
+
+  local target = type(query) == "string" and vim.trim(query) or ""
+  if target ~= "" then
+    local match = workspace.find_settled(target)
+    if not match then
+      util.notify("Settled workspace not found: " .. target, vim.log.levels.WARN)
+      return nil, "settled workspace not found: " .. target
+    end
+    return reactivate_by_id(match.id)
+  end
+
+  local items = {}
+  for _, ws in ipairs(settled_list) do
+    table.insert(items, {
+      ws_id = ws.id,
+      label = string.format(
+        "%s (%s · %s · %s)",
+        ws.name,
+        ws.kind,
+        ws.branch or "HEAD",
+        ws.settled_reason or "settled"
+      ),
+    })
+  end
+  return ui.floats.open_picker({
+    title = "Reactivate Settled Workspace",
+    footer = "j/k move · Enter reactivate · Esc close",
+    items = items,
+    on_select = function(item)
+      M.workspace_reactivate(item.ws_id)
+    end,
+  }),
+    nil
+end
+
+---@param query? string
 ---@return table|nil, string|nil
 function M.workspace_restore(query)
   local archived = workspace.list_archived()
@@ -887,6 +982,35 @@ local function register_default_items()
       order = 20,
       handler = function(ctx)
         M.workspace_rename(nil, { ws_id = ctx.ws_id })
+      end,
+    },
+    {
+      id = "workspace_park",
+      label = "Park Workspace",
+      group = "workspace",
+      order = 25,
+      when = function(ctx)
+        local ws = (ctx and ctx.ws_id and workspace.get(ctx.ws_id)) or workspace.current()
+        return ws ~= nil
+          and ws.kind == "managed"
+          and not ws.archived
+          and not ws.settled
+          and not workspace.is_read_only(ws)
+      end,
+      handler = function(ctx)
+        M.workspace_park(nil, { ws_id = ctx.ws_id })
+      end,
+    },
+    {
+      id = "workspace_reactivate",
+      label = "Reactivate Settled Workspace",
+      group = "workspace",
+      order = 26,
+      when = function()
+        return #workspace.list_settled() > 0
+      end,
+      handler = function()
+        M.workspace_reactivate()
       end,
     },
     {

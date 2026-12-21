@@ -41,9 +41,10 @@ local function render_nav(st)
     for _, th in ipairs(all_threads) do
       local ws = workspace.get(th.ws_id)
       local ws_name = ws and ws.name or th.ws_id
+      local settled_tag = (ws and ws.settled) and " [settled]" or ""
       local status = STATUS_LABELS[th.status] or tostring(th.status or "Idle")
       local row_nr = #lines + 1
-      table.insert(lines, string.format(" [%s] %s · %s", status, th.title, ws_name))
+      table.insert(lines, string.format(" [%s] %s · %s%s", status, th.title, ws_name, settled_tag))
       rows[row_nr] = th.id
     end
   end
@@ -95,6 +96,18 @@ local function ensure_hooks()
       end),
       tabline.on_after_switch(function()
         vim.schedule(refresh_open_panels)
+      end),
+      workspace.on_event(function(ev)
+        if
+          ev
+          and (
+            ev.type == "workspace_settled"
+            or ev.type == "workspace_reactivated"
+            or ev.type == "workspace_renamed"
+          )
+        then
+          vim.schedule(refresh_open_panels)
+        end
       end),
     })
     listeners_bound = true

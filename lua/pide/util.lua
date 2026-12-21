@@ -280,6 +280,151 @@ function M.run_git(cwd, args, opts)
   return res.stdout or "", nil
 end
 
+---@param s string
+---@return boolean
+local function is_remote_url(s)
+  return s:match("^[%a][%w+.-]*://") ~= nil or s:match("^[^@%s]+@[^:/%s]+:") ~= nil
+end
+
+---@param value any
+---@return string|nil
+function M.normalize_remote_url(value)
+  local s = type(value) == "string" and M.non_empty(vim.trim(value)) or nil
+  if not s then
+    return nil
+  end
+  if not is_remote_url(s) and M.is_abs_path(s) then
+    return M.normalize_path(s)
+  end
+  return s
+end
+
+---@param a any
+---@param b any
+---@return boolean
+function M.remote_url_eq(a, b)
+  local na = M.normalize_remote_url(a)
+  local nb = M.normalize_remote_url(b)
+  if na == nil and nb == nil then
+    return a == nil and b == nil
+  end
+  if na == nil or nb == nil then
+    return false
+  end
+  if
+    not is_remote_url(na)
+    and not is_remote_url(nb)
+    and M.is_abs_path(na)
+    and M.is_abs_path(nb)
+  then
+    return M.path_eq(na, nb)
+  end
+  return na == nb
+end
+
+---@param path string|nil
+---@return string|nil
+local function clean_repo_path(path)
+  local cleaned = vim.trim(type(path) == "string" and path or "")
+  cleaned = cleaned:gsub("^/+", "")
+  cleaned = cleaned:gsub("/+$", "")
+  cleaned = cleaned:gsub("%.git$", "")
+  cleaned = cleaned:gsub("/+$", "")
+  if cleaned == "" or not cleaned:find("/", 1, true) or cleaned:find("%s") then
+    return nil
+  end
+  return cleaned
+end
+
+---@param remote_url string|nil
+---@return string|nil
+function M.parse_repo_slug(remote_url)
+  local trimmed = type(remote_url) == "string" and M.non_empty(vim.trim(remote_url)) or nil
+  if not trimmed then
+    return nil
+  end
+
+  local http_rest = trimmed:match("^https?://(.+)$")
+  if http_rest then
+    local authority, path = http_rest:match("^([^/%s]+)/(.+)$")
+    if authority and path then
+      local host = authority:gsub("^[^@]+@", "")
+      return host ~= "" and clean_repo_path(path) or nil
+    end
+    return nil
+  end
+
+  local ssh_rest = trimmed:match("^ssh://(.+)$")
+  if ssh_rest then
+    local authority, path = ssh_rest:match("^([^/%s]+)/(.+)$")
+    if authority and path then
+      local host = authority:gsub("^[^@]+@", ""):gsub(":%d+$", "")
+      return host ~= "" and clean_repo_path(path) or nil
+    end
+    return nil
+  end
+
+  local _, scp_path = trimmed:match("^[^@%s]+@([^:/%s]+):(.+)$")
+  if scp_path then
+    return clean_repo_path(scp_path)
+  end
+
+  local _, git_path = trimmed:match("^git://([^/%s]+)/(.+)$")
+  if git_path then
+    return clean_repo_path(git_path)
+  end
+
+  return nil
+end
+
+---@param cwd string
+---@param branch string
+---@param explicit_remote? string
+---@return string remote, string|nil remote_url
+function M.read_git_remote(cwd, branch, explicit_remote)
+  local cfg_out = M.run_git(cwd, {
+    "config",
+    "--get-regexp",
+    "^(branch\\..*\\.remote|remote\\..*\\.url)$",
+  })
+  local branch_remote = nil
+  local remote_urls = {}
+  local first_remote = nil
+  local branch_key = (type(branch) == "string" and branch ~= "" and branch ~= "HEAD")
+      and ("branch." .. branch .. ".remote")
+    or nil
+
+  if type(cfg_out) == "string" and cfg_out ~= "" then
+    for line in cfg_out:gmatch("[^\r\n]+") do
+      local key, val = line:match("^(%S+)%s+(.*)$")
+      if key and val then
+        val = M.non_empty(vim.trim(val))
+        if val then
+          if branch_key and key == branch_key then
+            branch_remote = val
+          else
+            local rname = key:match("^remote%.(.+)%.url$")
+            if rname and not remote_urls[rname] then
+              remote_urls[rname] = val
+              if not first_remote then
+                first_remote = rname
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+
+  local remote = (type(explicit_remote) == "string" and M.non_empty(vim.trim(explicit_remote)))
+    or branch_remote
+    or (remote_urls["origin"] and "origin")
+    or first_remote
+    or "origin"
+
+  return remote, M.normalize_remote_url(remote_urls[remote])
+end
+
 ---@param val any
 ---@return string|nil  -- val when it is a non-empty string, otherwise nil
 function M.non_empty(val)
