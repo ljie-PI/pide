@@ -2,6 +2,7 @@
 --- incremental scope computation (including uncommitted snapshots), D16 blast radius,
 --- and incremental re-review execution.
 local comments = require("pide.comments")
+local review_evidence = require("pide.review.evidence")
 local review_reviewer = require("pide.review.reviewer")
 local review_run = require("pide.review.run")
 local review_snapshot = require("pide.review.snapshot")
@@ -15,6 +16,9 @@ local workspace = require("pide.workspace")
 local M = {}
 
 M.STEER_FORBIDDEN_ERROR = "rework must use follow_up or subagent; steer interruption is forbidden"
+
+local delivery_unsub = nil
+local pending_submissions = {}
 
 local DEFAULT_MAX_TERMS = 12
 local DEFAULT_MAX_HITS = 50
@@ -134,43 +138,118 @@ local function resolve_prior_baseline(prior_run)
     or trim_non_empty(scope.head_ref)
 end
 
-local function is_finding_open(ws_id, finding)
+local CLOSED_FINDING_STATUSES = {
+  resolved = true,
+  closed = true,
+  dismissed = true,
+}
+
+local function validate_finding_for_rework(ws, rev_run, run_rev, finding, opts)
+  if type(finding) ~= "table" then
+    return false, "invalid finding"
+  end
+  if finding.review_run_id ~= rev_run.review_run_id then
+    return false,
+      string.format("finding does not belong to review run %s", tostring(rev_run.review_run_id))
+  end
+
+  local f_rev = trim_non_empty(finding.revision)
+  if run_rev and f_rev and f_rev ~= run_rev then
+    return false, string.format("finding revision mismatch: expected %s, got %s", run_rev, f_rev)
+  end
+  if run_rev and not f_rev then
+    local f_head = trim_non_empty(finding.head_ref)
+    if f_head and f_head ~= run_rev then
+      return false, string.format("finding revision mismatch: expected %s, got %s", run_rev, f_head)
+    end
+  end
+
+  if CLOSED_FINDING_STATUSES[finding.status] then
+    return false, "finding is closed (" .. tostring(finding.status) .. ")"
+  end
+
   local cid = trim_non_empty(finding.comment_id)
-  if not cid then
-    return true
+  if cid then
+    local c = comments.get(cid, ws.id)
+    if c then
+      local c_run_id = trim_non_empty(c.review_run_id)
+      if c_run_id and c_run_id ~= rev_run.review_run_id then
+        return false, "finding comment belongs to different review run"
+      end
+      local c_rev = trim_non_empty(c.revision)
+      if c_rev and f_rev and c_rev ~= f_rev then
+        return false, "finding comment revision mismatch"
+      end
+      if c_rev and run_rev and c_rev ~= run_rev then
+        return false, "finding comment revision mismatch"
+      end
+      if c.persisted == "dismissed" then
+        return false, "finding is dismissed"
+      end
+      if c.confirmation == "resolved" then
+        return false, "finding is resolved; reopen before routing rework"
+      end
+    end
   end
-  local c = comments.get(cid, ws_id)
-  if not c then
-    return true
+
+  local ev_res = review_evidence.verify_finding(ws, rev_run, finding, {
+    command_outputs = opts and opts.command_outputs or nil,
+    requirement_text = opts and opts.requirement_text or nil,
+  })
+  if not ev_res.ok then
+    return false,
+      string.format("finding evidence invalid (%s)", tostring(ev_res.reason or "unverified"))
   end
-  return c.persisted ~= "dismissed" and c.confirmation ~= "resolved"
+
+  return true, nil
 end
 
-local function collect_rework_findings(ws_id, review_run_id, requested_ids)
-  local all = review_run.list_findings(review_run_id, ws_id)
-  if type(requested_ids) == "table" and #requested_ids > 0 then
-    local by_id = {}
-    for _, f in ipairs(all) do
-      by_id[f.finding_id] = f
+local function collect_rework_findings(ws, rev_run, requested_ids, opts)
+  local run_rev = run_store.run_revision(rev_run)
+  if opts and opts.revision ~= nil then
+    local expected_rev = trim_non_empty(opts.revision)
+    if not expected_rev or expected_rev ~= run_rev then
+      return nil,
+        string.format(
+          "review run revision mismatch: expected %s, current is %s",
+          tostring(opts.revision),
+          tostring(run_rev)
+        )
+    end
+  end
+
+  if requested_ids ~= nil then
+    if type(requested_ids) ~= "table" or not vim.islist(requested_ids) or #requested_ids == 0 then
+      return nil, "finding_ids must be a non-empty list when provided"
     end
     local selected = {}
     local seen = {}
     for _, raw_id in ipairs(requested_ids) do
       local fid = trim_non_empty(raw_id)
-      if not fid or not by_id[fid] then
+      if not fid then
+        return nil, "unknown finding in review run: " .. tostring(raw_id)
+      end
+      local finding = review_run.get_finding(fid, ws.id)
+      if not finding then
         return nil, "unknown finding in review run: " .. tostring(raw_id)
       end
       if not seen[fid] then
+        local ok, reason = validate_finding_for_rework(ws, rev_run, run_rev, finding, opts)
+        if not ok then
+          return nil, string.format("%s (%s)", tostring(reason), fid)
+        end
         seen[fid] = true
-        table.insert(selected, by_id[fid])
+        table.insert(selected, finding)
       end
     end
     return selected, nil
   end
 
+  local all = review_run.list_findings(rev_run.review_run_id, ws.id)
   local open = {}
   for _, f in ipairs(all) do
-    if is_finding_open(ws_id, f) then
+    local ok = validate_finding_for_rework(ws, rev_run, run_rev, f, opts)
+    if ok then
       table.insert(open, f)
     end
   end
@@ -431,113 +510,273 @@ local function build_rework_subagent_package(ws_id, rev_run, findings, prompt, p
   return pkg, title, nil
 end
 
----@param ws_id string|nil
----@param review_run_id string
----@param opts? table
----@return table|nil, string|nil
-function M.route_rework(ws_id, review_run_id, opts)
-  opts = opts or {}
-  if type(opts) ~= "table" then
-    return nil, "rework options must be a table"
+local function append_rework_dispatch(existing_list, entry)
+  local out = type(existing_list) == "table" and vim.deepcopy(existing_list) or {}
+  table.insert(out, entry)
+  return out
+end
+
+local function make_rework_dispatch(spec)
+  local now = spec.now or os.time()
+  return {
+    dispatch_id = spec.dispatch_id,
+    review_run_id = spec.review_run_id,
+    revision = spec.revision,
+    finding_ids = spec.finding_ids,
+    route = spec.route,
+    target = spec.target,
+    delivery_id = spec.delivery_id,
+    status = spec.status,
+    reason = spec.reason,
+    created_at = now,
+    updated_at = now,
+  }
+end
+
+local function find_dispatch_match(delivery_id, expected_run_id, expected_rev, ws_hint)
+  for _, item in ipairs(run_store.iter_stores(ws_hint)) do
+    local st = item.store
+    for _, rev_id in ipairs(st.run_order) do
+      local run = st.runs[rev_id]
+      if
+        run
+        and (not expected_run_id or run.review_run_id == expected_run_id)
+        and type(run.rework_dispatches) == "table"
+      then
+        for idx = #run.rework_dispatches, 1, -1 do
+          local entry = run.rework_dispatches[idx]
+          if
+            type(entry) == "table"
+            and entry.delivery_id == delivery_id
+            and (expected_rev == nil or entry.revision == expected_rev)
+          then
+            return run, item.ws_id, idx
+          end
+        end
+      end
+    end
+  end
+  return nil, nil, nil
+end
+
+---@param th table|nil
+---@param ev table
+local function handle_delivery_outcome(th, ev)
+  if type(ev) ~= "table" then
+    return
+  end
+  local delivery_id = trim_non_empty(ev.delivery_id)
+  local outcome = trim_non_empty(ev.outcome)
+  if not delivery_id or not outcome then
+    return
   end
 
-  if opts.steer == true or opts.mode == "steer" then
-    return nil, M.STEER_FORBIDDEN_ERROR
+  local pending = pending_submissions[delivery_id]
+  if pending then
+    table.insert(pending.buffered, { th = th, ev = vim.deepcopy(ev) })
+    return
   end
 
-  local rev_run, _, found_ws_id = run_store.find_run_location(review_run_id, ws_id)
-  if not rev_run then
-    return nil, "unknown review run: " .. tostring(review_run_id)
+  local meta = type(ev.metadata) == "table" and ev.metadata or nil
+  local meta_kind = meta and trim_non_empty(meta.kind) or nil
+  if meta_kind and meta_kind ~= "review_rework" then
+    return
+  end
+  local meta_run_id = meta and trim_non_empty(meta.review_run_id) or nil
+  local meta_rev = trim_non_empty(ev.revision) or (meta and trim_non_empty(meta.revision)) or nil
+  local ws_hint = (meta and trim_non_empty(meta.ws_id)) or (th and trim_non_empty(th.ws_id)) or nil
+
+  local rev_run, found_ws_id, match_idx =
+    find_dispatch_match(delivery_id, meta_run_id, meta_rev, ws_hint)
+  if not rev_run and ws_hint ~= nil then
+    rev_run, found_ws_id, match_idx = find_dispatch_match(delivery_id, meta_run_id, meta_rev, nil)
+  end
+  if not rev_run or not found_ws_id or not match_idx then
+    return
   end
 
   local ws = workspace.get(found_ws_id)
-  if not ws then
-    return nil, "unknown workspace: " .. tostring(found_ws_id)
-  end
-  if workspace.is_read_only(ws) then
-    return nil, "workspace is read-only"
+  if not ws or workspace.is_read_only(ws) then
+    return
   end
 
-  local findings, find_err = collect_rework_findings(ws.id, rev_run.review_run_id, opts.finding_ids)
-  if not findings then
-    return nil, find_err
+  local dispatches = vim.deepcopy(rev_run.rework_dispatches)
+  local entry = dispatches[match_idx]
+  if not entry then
+    return
   end
 
-  local decision, dec_err = M.decide_rework_route(ws.id, rev_run, opts)
-  if not decision then
-    return nil, dec_err
+  local next_state = thread.transition_delivery_status(entry.status, ev)
+  if not next_state then
+    return
   end
 
-  local finding_ids = {}
-  for _, f in ipairs(findings) do
-    table.insert(finding_ids, f.finding_id)
-  end
-  local prompt = build_rework_prompt(rev_run, findings, opts.instructions)
+  local is_current = rev_run.rework_delivery_id == entry.delivery_id
+    and (
+      rev_run.rework_revision == nil
+      or entry.revision == nil
+      or rev_run.rework_revision == entry.revision
+    )
 
-  if decision.route == "follow_up" then
-    -- Follow-up lane when running, normal prompt when idle — NEVER steer.
-    local send_res, send_err = thread.send(decision.thread_id, {
-      text = prompt,
-      dedupe_key = opts.dedupe_key,
-      origin = { domain = "review", review_run_id = rev_run.review_run_id },
-      rework = {
-        review_run_id = rev_run.review_run_id,
-        finding_ids = finding_ids,
-      },
-      metadata = {
-        kind = "review_rework",
-        review_run_id = rev_run.review_run_id,
-        finding_ids = finding_ids,
-      },
-    }, { steer = false, ack_timeout_ms = opts.ack_timeout_ms })
-    if not send_res then
-      return nil, send_err or "failed to send rework follow-up"
+  entry.status = next_state.status
+  entry.reason = next_state.reason
+  entry.updated_at = os.time()
+  local patch = { rework_dispatches = dispatches }
+  if is_current then
+    if next_state.rollback then
+      patch.clear_active_rework = true
+    else
+      patch.rework_status = next_state.status
+      patch.rework_reason = next_state.reason or false
     end
+  end
 
-    local rework_patch = {
-      rework_route = "follow_up",
-      rework_thread_id = decision.thread_id,
-      rework_run_id = false,
-      rework_finding_ids = finding_ids,
-      rework_target_origin = workspace.origin_of(ws),
-    }
-    local updated_run = rev_run
-    if send_res.accepted == true then
-      local upd_err
-      updated_run, upd_err =
-        review_run.update_review_run(rev_run.review_run_id, rework_patch, ws.id)
-      if not updated_run then
-        return nil, upd_err
-      end
-    elseif send_res.delivery_id then
-      local target_tid = decision.thread_id
-      local run_id_key = rev_run.review_run_id
-      local ws_key = ws.id
-      thread.watch_delivery(target_tid, send_res.delivery_id, {
-        queued = send_res.queued == true,
-        on_accepted = function()
-          review_run.update_review_run(run_id_key, rework_patch, ws_key)
-        end,
-        on_rejected = function(ev)
-          util.notify("Rework prompt rejected: " .. tostring(ev.error), vim.log.levels.WARN)
-        end,
-      })
-    end
+  pcall(review_run.update_review_run, rev_run.review_run_id, patch, found_ws_id)
+end
 
-    return {
-      route = "follow_up",
-      reason = decision.reason,
+local function ensure_delivery_listener()
+  if not delivery_unsub then
+    delivery_unsub = thread.on_delivery_outcome(handle_delivery_outcome)
+  end
+end
+
+function M.enable()
+  ensure_delivery_listener()
+end
+
+function M.reset()
+  if delivery_unsub then
+    local unsub = delivery_unsub
+    delivery_unsub = nil
+    pcall(unsub)
+  end
+  pending_submissions = {}
+end
+
+local function route_follow_up_rework(ws, rev_run, decision, finding_ids, run_rev, prompt, opts)
+  ensure_delivery_listener()
+  local delivery_id = "d-" .. util.unique_token()
+  local origin = workspace.origin_of(ws)
+  pending_submissions[delivery_id] = { buffered = {} }
+
+  -- Follow-up lane when running, normal prompt when idle — NEVER steer.
+  local send_res, send_err = thread.send(decision.thread_id, {
+    delivery_id = delivery_id,
+    text = prompt,
+    dedupe_key = opts.dedupe_key,
+    origin = { domain = "review", review_run_id = rev_run.review_run_id },
+    rework = {
       review_run_id = rev_run.review_run_id,
-      thread_id = decision.thread_id,
-      run_id = nil,
+      revision = run_rev,
       finding_ids = finding_ids,
-      prompt = prompt,
-      send_result = send_res,
-      review_run = updated_run,
     },
-      nil
+    metadata = {
+      kind = "review_rework",
+      ws_id = ws.id,
+      review_run_id = rev_run.review_run_id,
+      revision = run_rev,
+      finding_ids = finding_ids,
+    },
+  }, { steer = false, ack_timeout_ms = opts.ack_timeout_ms })
+
+  local pending = pending_submissions[delivery_id]
+  pending_submissions[delivery_id] = nil
+
+  local target = {
+    kind = "thread",
+    thread_id = decision.thread_id,
+    run_id = nil,
+    origin = origin,
+  }
+
+  if not send_res then
+    local err_msg = send_err or "failed to send rework follow-up"
+    if send_err ~= "duplicate_queue_item" then
+      local latest = review_run.get_review_run(rev_run.review_run_id, ws.id) or rev_run
+      local rejected_entry = make_rework_dispatch({
+        dispatch_id = delivery_id,
+        review_run_id = rev_run.review_run_id,
+        revision = run_rev,
+        finding_ids = finding_ids,
+        route = "follow_up",
+        target = target,
+        delivery_id = delivery_id,
+        status = "rejected",
+        reason = tostring(err_msg),
+      })
+      pcall(review_run.update_review_run, rev_run.review_run_id, {
+        rework_dispatches = append_rework_dispatch(latest.rework_dispatches, rejected_entry),
+      }, ws.id)
+    end
+    return nil, err_msg
   end
 
+  local effective_delivery_id = trim_non_empty(send_res.delivery_id) or delivery_id
+  local init_status = thread.derive_initial_dispatch_status(send_res)
+  local latest = review_run.get_review_run(rev_run.review_run_id, ws.id) or rev_run
+  local dispatch_entry = make_rework_dispatch({
+    dispatch_id = effective_delivery_id,
+    review_run_id = rev_run.review_run_id,
+    revision = run_rev,
+    finding_ids = finding_ids,
+    route = "follow_up",
+    target = target,
+    delivery_id = effective_delivery_id,
+    status = init_status,
+    reason = trim_non_empty(send_res.reason),
+  })
+  local updated_run, upd_err = review_run.update_review_run(rev_run.review_run_id, {
+    rework_route = "follow_up",
+    rework_thread_id = decision.thread_id,
+    rework_run_id = false,
+    rework_finding_ids = finding_ids,
+    rework_target_origin = origin,
+    rework_delivery_id = effective_delivery_id,
+    rework_revision = run_rev or false,
+    rework_status = init_status,
+    rework_reason = trim_non_empty(send_res.reason) or false,
+    rework_dispatches = append_rework_dispatch(latest.rework_dispatches, dispatch_entry),
+  }, ws.id)
+  if not updated_run then
+    return nil, upd_err
+  end
+
+  if pending and #pending.buffered > 0 then
+    for _, rec in ipairs(pending.buffered) do
+      if rec.ev.delivery_id == delivery_id then
+        rec.ev.delivery_id = effective_delivery_id
+      end
+      handle_delivery_outcome(rec.th, rec.ev)
+    end
+    updated_run = review_run.get_review_run(rev_run.review_run_id, ws.id) or updated_run
+  end
+
+  return {
+    route = "follow_up",
+    reason = decision.reason,
+    review_run_id = rev_run.review_run_id,
+    revision = run_rev,
+    thread_id = decision.thread_id,
+    run_id = nil,
+    delivery_id = effective_delivery_id,
+    finding_ids = finding_ids,
+    prompt = prompt,
+    send_result = send_res,
+    review_run = updated_run,
+  },
+    nil
+end
+
+local function route_subagent_rework(
+  ws,
+  rev_run,
+  decision,
+  findings,
+  finding_ids,
+  run_rev,
+  prompt,
+  opts
+)
   local parent_id = resolve_rework_parent_thread(ws.id, rev_run, opts)
   local task_package, title, pkg_err =
     build_rework_subagent_package(ws.id, rev_run, findings, prompt, parent_id, opts)
@@ -591,12 +830,36 @@ function M.route_rework(ws_id, review_run_id, opts)
   end
   comments.refresh_dock()
 
+  local latest = review_run.get_review_run(rev_run.review_run_id, ws.id) or rev_run
+  local sub_entry = make_rework_dispatch({
+    dispatch_id = run.run_id,
+    review_run_id = rev_run.review_run_id,
+    revision = run_rev,
+    finding_ids = finding_ids,
+    route = "subagent",
+    target = {
+      kind = "subagent",
+      thread_id = child_thread.id,
+      run_id = run.run_id,
+      origin = exec_origin,
+    },
+    delivery_id = nil,
+    status = "dispatched",
+    reason = nil,
+    now = now,
+  })
+
   local updated_run, upd_err = review_run.update_review_run(rev_run.review_run_id, {
     rework_route = "subagent",
     rework_thread_id = child_thread.id,
     rework_run_id = run.run_id,
     rework_finding_ids = finding_ids,
     rework_target_origin = exec_origin,
+    rework_delivery_id = false,
+    rework_revision = run_rev or false,
+    rework_status = "dispatched",
+    rework_reason = false,
+    rework_dispatches = append_rework_dispatch(latest.rework_dispatches, sub_entry),
   }, ws.id)
   if not updated_run then
     return nil, upd_err
@@ -606,6 +869,7 @@ function M.route_rework(ws_id, review_run_id, opts)
     route = "subagent",
     reason = decision.reason,
     review_run_id = rev_run.review_run_id,
+    revision = run_rev,
     thread_id = child_thread.id,
     run_id = run.run_id,
     finding_ids = finding_ids,
@@ -616,6 +880,56 @@ function M.route_rework(ws_id, review_run_id, opts)
     review_run = updated_run,
   },
     nil
+end
+
+---@param ws_id string|nil
+---@param review_run_id string
+---@param opts? table
+---@return table|nil, string|nil
+function M.route_rework(ws_id, review_run_id, opts)
+  opts = opts or {}
+  if type(opts) ~= "table" then
+    return nil, "rework options must be a table"
+  end
+
+  if opts.steer == true or opts.mode == "steer" then
+    return nil, M.STEER_FORBIDDEN_ERROR
+  end
+
+  local rev_run, _, found_ws_id = run_store.find_run_location(review_run_id, ws_id)
+  if not rev_run then
+    return nil, "unknown review run: " .. tostring(review_run_id)
+  end
+
+  local ws = workspace.get(found_ws_id)
+  if not ws then
+    return nil, "unknown workspace: " .. tostring(found_ws_id)
+  end
+  if workspace.is_read_only(ws) then
+    return nil, "workspace is read-only"
+  end
+
+  local findings, find_err = collect_rework_findings(ws, rev_run, opts.finding_ids, opts)
+  if not findings then
+    return nil, find_err
+  end
+
+  local decision, dec_err = M.decide_rework_route(ws.id, rev_run, opts)
+  if not decision then
+    return nil, dec_err
+  end
+
+  local finding_ids = {}
+  for _, f in ipairs(findings) do
+    table.insert(finding_ids, f.finding_id)
+  end
+  local run_rev = run_store.run_revision(rev_run)
+  local prompt = build_rework_prompt(rev_run, findings, opts.instructions)
+
+  if decision.route == "follow_up" then
+    return route_follow_up_rework(ws, rev_run, decision, finding_ids, run_rev, prompt, opts)
+  end
+  return route_subagent_rework(ws, rev_run, decision, findings, finding_ids, run_rev, prompt, opts)
 end
 
 ---@class PideIncrementalScope

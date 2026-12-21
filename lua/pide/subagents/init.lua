@@ -496,6 +496,29 @@ function M.active_runs(ws_id)
 end
 
 ---@param run_id string|nil
+---@return boolean
+function M.is_live_run(run_id)
+  local run = registry.get(run_id)
+  if not run then
+    return false
+  end
+  if limits.is_queued(run.run_id) then
+    return true
+  end
+  if run.provider == "pide" then
+    return native.has_live_handle(run.run_id)
+  end
+  local impl = provider.get(run.provider)
+  if impl and type(impl.has_live_handle) == "function" then
+    return impl.has_live_handle(run.run_id) == true
+  end
+  return registry.is_active_status(run.status)
+    and run.recovered_state ~= "detached_running"
+    and run.recovered_state ~= "incomplete"
+    and run.read_only ~= true
+end
+
+---@param run_id string|nil
 ---@return string|nil
 function M.status(run_id)
   local run, impl = resolve_run_provider(run_id)

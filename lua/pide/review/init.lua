@@ -51,8 +51,27 @@ M.get_finding = review_run.get_finding
 M.list_findings = review_run.list_findings
 M.record_finding_dispatch = review_run.record_finding_dispatch
 M.get_finding_dispatches = review_run.get_finding_dispatches
+M.get_rework_dispatches = review_run.get_rework_dispatches
 M.find_by_run_id = review_run.find_by_run_id
-M.restore_workspace = review_run.restore_workspace
+
+---@param ws_or_id table|string
+---@return { review_runs: PideReviewRun[], findings: PideFinding[] }|nil, string|nil
+function M.restore_workspace(ws_or_id)
+  local res, err = review_run.restore_workspace(ws_or_id)
+  if not res then
+    return nil, err
+  end
+  review_reviewer.reconcile_workspace(ws_or_id)
+  local ws = type(ws_or_id) == "table" and ws_or_id or workspace.get(ws_or_id)
+  if ws then
+    return {
+      review_runs = review_run.list_review_runs(ws.id),
+      findings = review_run.list_findings({ ws_id = ws.id }),
+    },
+      nil
+  end
+  return res, nil
+end
 
 M.format_finding_dispatch_badge = review_subagent.format_dispatch_badge
 M.format_comment_dispatch_badge = review_subagent.format_comment_dispatch_badge
@@ -70,6 +89,8 @@ M.verify_finding_evidence = review_evidence.verify_finding
 M.verify_findings = review_evidence.verify_findings
 M.land_findings = review_reviewer.land_findings
 M.start_reviewer_run = review_reviewer.start_reviewer_run
+M.restart_review_run = review_reviewer.restart_review_run
+M.reconcile_workspace = review_reviewer.reconcile_workspace
 M.get_reviewer_result = review_reviewer.get_result
 
 M.STEER_FORBIDDEN_ERROR = review_fix_loop.STEER_FORBIDDEN_ERROR
@@ -616,6 +637,7 @@ function M.enable()
   ensure_hooks()
   bind_listeners()
   review_reviewer.enable()
+  review_fix_loop.enable()
 end
 
 function M.reset()
@@ -631,6 +653,7 @@ function M.reset()
     session:teardown()
   end
   active_reviews = {}
+  review_fix_loop.reset()
   review_reviewer.reset()
   review_run.reset()
   review_session.set_columns_override(nil)

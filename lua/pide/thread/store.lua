@@ -1,6 +1,7 @@
 --- Thread schema construction and atomic `.pide/threads.json` persistence.
 local thread_attachments = require("pide.thread.attachments")
 local thread_plan = require("pide.thread.plan")
+local thread_plan_steps = require("pide.thread.plan_steps")
 local util = require("pide.util")
 local workspace = require("pide.workspace")
 
@@ -471,6 +472,14 @@ function M.build_thread(ws, spec, opts)
     plan_pr_report_history = type(spec.plan_pr_report_history) == "table" and vim.deepcopy(
       spec.plan_pr_report_history
     ) or {},
+    plan_dispatch = thread_plan_steps.normalize_dispatch(
+      spec.plan_dispatch,
+      { restored = restored }
+    ),
+    plan_dispatches = thread_plan_steps.normalize_dispatches(
+      spec.plan_dispatches,
+      { restored = restored }
+    ),
     backend_session_id = spec.backend_session_id,
     session_file = spec.session_file,
     leaf_entry_id = spec.leaf_entry_id,
@@ -539,6 +548,10 @@ function M.serialize(th)
       type(th.plan_pr_report_history) == "table" and #th.plan_pr_report_history > 0
     )
         and th.plan_pr_report_history
+      or nil,
+    plan_dispatch = type(th.plan_dispatch) == "table" and vim.deepcopy(th.plan_dispatch) or nil,
+    plan_dispatches = (type(th.plan_dispatches) == "table" and #th.plan_dispatches > 0)
+        and vim.deepcopy(th.plan_dispatches)
       or nil,
     backend_session_id = th.backend_session_id,
     session_file = th.session_file,

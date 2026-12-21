@@ -6,6 +6,7 @@ local subagents = require("pide.subagents")
 local system_delivery = require("pide.thread.system_delivery")
 local thread_adopt = require("pide.thread.adopt")
 local thread_attachments = require("pide.thread.attachments")
+local thread_delivery_status = require("pide.thread.delivery_status")
 local thread_fork = require("pide.thread.fork")
 local thread_lineage = require("pide.thread.lineage")
 local thread_pi_subagents = require("pide.thread.pi_subagents")
@@ -45,6 +46,11 @@ M.ready_plan_items = thread_plan.ready_items
 M.next_plan_item_id = thread_plan.next_item_id
 M.normalize_plan = thread_plan.normalize
 M.parse_plan_patch = thread_plan_patch.parse_plan_patch
+M.VALID_DISPATCH_STATUSES = thread_delivery_status.VALID_DISPATCH_STATUSES
+M.IN_FLIGHT_DISPATCH_STATUSES = thread_delivery_status.IN_FLIGHT_DISPATCH_STATUSES
+M.TERMINAL_NO_REVERT = thread_delivery_status.TERMINAL_NO_REVERT
+M.derive_initial_dispatch_status = thread_delivery_status.derive_initial_dispatch_status
+M.transition_delivery_status = thread_delivery_status.transition_delivery_status
 M.transcript_format = {
   format_plan_lines = transcript_format.format_plan_lines,
   render_thread_lines = transcript_format.render_thread_lines,
@@ -225,11 +231,19 @@ local function handle_turn_complete(th, turn_info)
   turn_complete_emitter.emit(th, turn_info)
 end
 
+local function handle_delivery_outcome(th, payload)
+  thread_plan_steps.handle_delivery_outcome(th, payload, {
+    on_persist = persist_workspace,
+    on_event = event_emitter.emit,
+  })
+  return delivery_outcome_emitter.emit(th, payload)
+end
+
 local function queue_hooks()
   return {
     on_event = event_emitter.emit,
     on_comment_rollback = comment_rollback_emitter.emit,
-    on_delivery_outcome = delivery_outcome_emitter.emit,
+    on_delivery_outcome = handle_delivery_outcome,
     on_persist = persist_workspace,
   }
 end
@@ -308,7 +322,7 @@ local runtime_hooks = {
   on_event = handle_runtime_event,
   on_turn_complete = handle_turn_complete,
   on_comment_rollback = comment_rollback_emitter.emit,
-  on_delivery_outcome = delivery_outcome_emitter.emit,
+  on_delivery_outcome = handle_delivery_outcome,
   on_persist = persist_workspace,
   on_client_exit = function(th, res)
     clear_delivery_watchers(th.id, {
@@ -1775,7 +1789,33 @@ function M.nudge_plan(thread_id, opts)
   end
   return thread_plan_steps.route_nudge(th, plan, opts, function(payload, send_opts)
     return M.send(th.id, payload, send_opts)
-  end)
+  end, {
+    on_persist = persist_workspace,
+    on_event = event_emitter.emit,
+  })
+end
+
+---@param thread_id string
+---@return table|nil, string|nil
+function M.get_plan_dispatch(thread_id)
+  local th = threads[thread_id]
+  if not th then
+    return nil, "unknown thread: " .. tostring(thread_id)
+  end
+  if type(th.plan_dispatch) ~= "table" then
+    return nil, nil
+  end
+  return vim.deepcopy(th.plan_dispatch), nil
+end
+
+---@param thread_id string
+---@return table[]|nil, string|nil
+function M.get_plan_dispatches(thread_id)
+  local th = threads[thread_id]
+  if not th then
+    return nil, "unknown thread: " .. tostring(thread_id)
+  end
+  return vim.deepcopy(th.plan_dispatches or {}), nil
 end
 
 ---@param thread_id string
@@ -2308,6 +2348,7 @@ function M.reset()
   thread_run_binding.reset()
   thread_runtime.reset()
   thread_step_commit.reset()
+  thread_plan_steps.reset()
   agent.stop_all({ grace_ms = 50, term_ms = 100 })
   thread_queue_ops.reset()
   thread_queue.reset()

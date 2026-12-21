@@ -1,7 +1,13 @@
 --- Step execution record transitions and thread-state-aware Plan Nudge routing.
+local delivery_status = require("pide.thread.delivery_status")
 local thread_plan = require("pide.thread.plan")
+local util = require("pide.util")
 
 local M = {}
+
+local pending_submissions = {}
+
+M.VALID_DISPATCH_STATUSES = delivery_status.VALID_DISPATCH_STATUSES
 
 ---@class PidePlanStepRecordOpts
 ---@field expected_revision? integer
@@ -28,11 +34,28 @@ local M = {}
 ---@field now? integer
 ---@field sync_doc? boolean
 
+---@class PidePlanDispatch
+---@field dispatch_id string
+---@field item_id string
+---@field plan_revision integer
+---@field step_revision? integer
+---@field target_thread_id? string
+---@field mode "prompt"|"follow_up"
+---@field delivery_id? string
+---@field status string
+---@field reason? string
+---@field created_at integer
+---@field updated_at integer
+
 ---@class PidePlanNudgeOpts
 ---@field item_id? string
 ---@field message? string
 ---@field reason? string
 ---@field dedupe_key? string
+---@field expected_revision? integer
+---@field ack_timeout_ms? integer
+---@field mode? "prompt"|"follow_up"
+---@field steer? boolean
 
 ---@class PidePlanNudgeResult
 ---@field action "sent"|"queued_follow_up"|"skipped"
@@ -42,6 +65,10 @@ local M = {}
 ---@field item_id? string
 ---@field revision integer
 ---@field prompt? string
+---@field delivery_id? string
+---@field submitted? boolean
+---@field accepted? boolean
+---@field dispatch? PidePlanDispatch
 ---@field send_result? table
 
 local FINALIZED_STEP_STATUSES = {
@@ -387,6 +414,10 @@ local function select_nudge_item(plan, item_id)
     if not item then
       return nil, "unknown plan item: " .. tostring(item_id)
     end
+    if item.status == "done" or item.status == "dropped" then
+      return nil,
+        string.format("plan item %q is closed (%s); reopen before nudging", item.id, item.status)
+    end
     return item, nil
   end
 
@@ -442,13 +473,187 @@ local function build_nudge_prompt(plan, item, opts)
   return table.concat(lines, "\n")
 end
 
+local function nil_if_json_null(v)
+  if v == nil or v == vim.NIL then
+    return nil
+  end
+  return v
+end
+
+---@param raw any
+---@param opts? { restored?: boolean }
+---@return table|nil
+function M.normalize_dispatch(raw, opts)
+  raw = nil_if_json_null(raw)
+  if type(raw) ~= "table" then
+    return nil
+  end
+  local item_id = util.non_empty(nil_if_json_null(raw.item_id))
+  local rev = tonumber(nil_if_json_null(raw.plan_revision))
+  local status = util.non_empty(nil_if_json_null(raw.status))
+  if not item_id or not rev or not status or not M.VALID_DISPATCH_STATUSES[status] then
+    return nil
+  end
+  local delivery_id = util.non_empty(nil_if_json_null(raw.delivery_id))
+  local dispatch_id = util.non_empty(nil_if_json_null(raw.dispatch_id))
+    or delivery_id
+    or ("pd-" .. util.unique_token())
+  local mode = nil_if_json_null(raw.mode) == "follow_up" and "follow_up" or "prompt"
+  local reason = util.non_empty(nil_if_json_null(raw.reason))
+  local created_at = math.floor(tonumber(nil_if_json_null(raw.created_at)) or 0)
+  local updated_at = math.floor(tonumber(nil_if_json_null(raw.updated_at)) or created_at)
+  local step_rev = tonumber(nil_if_json_null(raw.step_revision))
+
+  if
+    type(opts) == "table"
+    and opts.restored == true
+    and delivery_status.IN_FLIGHT_DISPATCH_STATUSES[status]
+  then
+    status = "unknown"
+    reason = reason or "interrupted_after_restart"
+  end
+
+  return {
+    dispatch_id = dispatch_id,
+    item_id = item_id,
+    plan_revision = math.floor(rev),
+    step_revision = step_rev and math.floor(step_rev) or nil,
+    target_thread_id = util.non_empty(nil_if_json_null(raw.target_thread_id)),
+    mode = mode,
+    delivery_id = delivery_id,
+    status = status,
+    reason = reason,
+    created_at = created_at,
+    updated_at = updated_at,
+  }
+end
+
+---@param list any
+---@param opts? { restored?: boolean }
+---@return table[]
+function M.normalize_dispatches(list, opts)
+  list = nil_if_json_null(list)
+  if type(list) ~= "table" or not vim.islist(list) then
+    return {}
+  end
+  local out = {}
+  for _, raw in ipairs(list) do
+    local entry = M.normalize_dispatch(raw, opts)
+    if entry then
+      table.insert(out, entry)
+    end
+  end
+  return out
+end
+
+---@param th table
+---@param ev table
+---@param hooks? { on_persist?: fun(ws_id: string), on_event?: fun(ev: table) }
+function M.handle_delivery_outcome(th, ev, hooks)
+  if type(th) ~= "table" or type(ev) ~= "table" then
+    return
+  end
+  local delivery_id = util.non_empty(ev.delivery_id)
+  local outcome = util.non_empty(ev.outcome)
+  if not delivery_id or not outcome then
+    return
+  end
+
+  local pending = pending_submissions[delivery_id]
+  if pending then
+    table.insert(pending.buffered, vim.deepcopy(ev))
+    return
+  end
+
+  local meta = type(ev.metadata) == "table" and ev.metadata or nil
+  local meta_kind = meta and util.non_empty(meta.kind) or nil
+  if meta_kind and meta_kind ~= "plan_nudge" then
+    return
+  end
+
+  local dispatches = type(th.plan_dispatches) == "table" and th.plan_dispatches or nil
+  if not dispatches or #dispatches == 0 then
+    return
+  end
+
+  local meta_rev = meta and tonumber(meta.plan_revision) or nil
+  local meta_item = meta and util.non_empty(meta.item_id) or nil
+
+  local match_idx = nil
+  for idx = #dispatches, 1, -1 do
+    local entry = dispatches[idx]
+    if
+      type(entry) == "table"
+      and entry.delivery_id == delivery_id
+      and (meta_rev == nil or entry.plan_revision == meta_rev)
+      and (meta_item == nil or entry.item_id == meta_item)
+    then
+      match_idx = idx
+      break
+    end
+  end
+  if not match_idx then
+    return
+  end
+
+  local entry = dispatches[match_idx]
+  local is_current = type(th.plan_dispatch) == "table"
+    and th.plan_dispatch.delivery_id == entry.delivery_id
+    and th.plan_dispatch.plan_revision == entry.plan_revision
+    and th.plan_dispatch.item_id == entry.item_id
+
+  local next_state = delivery_status.transition_delivery_status(entry.status, ev)
+  if not next_state then
+    return
+  end
+
+  entry.status = next_state.status
+  entry.reason = next_state.reason
+  entry.updated_at = os.time()
+  if is_current then
+    if next_state.rollback then
+      th.plan_dispatch = nil
+    else
+      th.plan_dispatch = vim.deepcopy(entry)
+    end
+  end
+
+  if hooks and type(hooks.on_persist) == "function" then
+    pcall(hooks.on_persist, th.ws_id)
+  end
+  if hooks and type(hooks.on_event) == "function" then
+    pcall(hooks.on_event, {
+      type = "plan_dispatch_changed",
+      thread_id = th.id,
+      delivery_id = entry.delivery_id,
+      item_id = entry.item_id,
+      plan_revision = entry.plan_revision,
+      status = entry.status,
+      reason = entry.reason,
+    })
+  end
+end
+
 ---@param th table
 ---@param plan PidePlan
 ---@param opts? PidePlanNudgeOpts
 ---@param send_fn fun(payload: table, send_opts: table): table|nil, any
+---@param hooks? { on_persist?: fun(ws_id: string), on_event?: fun(ev: table) }
 ---@return PidePlanNudgeResult|nil, any
-function M.route_nudge(th, plan, opts, send_fn)
+function M.route_nudge(th, plan, opts, send_fn, hooks)
   opts = opts or {}
+  if opts.steer == true or opts.mode == "steer" then
+    return nil, "plan nudge must use prompt or follow_up; steer interruption is forbidden"
+  end
+  if opts.expected_revision ~= nil and opts.expected_revision ~= plan.revision then
+    return nil,
+      string.format(
+        "plan revision conflict: expected %s, current is %d",
+        tostring(opts.expected_revision),
+        plan.revision
+      )
+  end
+
   local item, item_err = select_nudge_item(plan, opts.item_id)
   if item_err then
     return nil, item_err
@@ -482,34 +687,107 @@ function M.route_nudge(th, plan, opts, send_fn)
       nil
   end
 
+  local latest_step = item.steps and item.steps[#item.steps] or nil
+  local step_rev = latest_step and latest_step.revision or nil
   local prompt = build_nudge_prompt(plan, item, opts)
+  local delivery_id = "d-" .. util.unique_token()
+  pending_submissions[delivery_id] = { buffered = {} }
+
   local sent, send_err = send_fn({
+    delivery_id = delivery_id,
     text = prompt,
     dedupe_key = opts.dedupe_key,
     metadata = {
       kind = "plan_nudge",
       item_id = item.id,
       plan_revision = plan.revision,
+      step_revision = step_rev,
     },
-  }, { mode = mode })
+  }, { mode = mode, ack_timeout_ms = opts.ack_timeout_ms })
+
+  local pending = pending_submissions[delivery_id]
+  pending_submissions[delivery_id] = nil
+
   if not sent then
+    local is_gate_or_dup = send_err == "duplicate_queue_item"
+      or (type(send_err) == "table" and send_err.code == "run_active")
+    if not is_gate_or_dup then
+      local now = os.time()
+      th.plan_dispatches = type(th.plan_dispatches) == "table" and th.plan_dispatches or {}
+      table.insert(th.plan_dispatches, {
+        dispatch_id = delivery_id,
+        item_id = item.id,
+        plan_revision = plan.revision,
+        step_revision = step_rev,
+        target_thread_id = th.id,
+        mode = mode,
+        delivery_id = delivery_id,
+        status = "rejected",
+        reason = tostring(send_err or "send_failed"),
+        created_at = now,
+        updated_at = now,
+      })
+      if hooks and type(hooks.on_persist) == "function" then
+        pcall(hooks.on_persist, th.ws_id)
+      end
+    end
     return nil, send_err
   end
 
   local immediate = mode == "prompt" or (type(sent) == "table" and sent.immediate == true)
+  local effective_mode = immediate and "prompt" or "follow_up"
+  local effective_delivery_id = (type(sent) == "table" and util.non_empty(sent.delivery_id))
+    or delivery_id
+  local init_status = delivery_status.derive_initial_dispatch_status(sent)
+  local now = os.time()
+  local entry = {
+    dispatch_id = effective_delivery_id,
+    item_id = item.id,
+    plan_revision = plan.revision,
+    step_revision = step_rev,
+    target_thread_id = th.id,
+    mode = effective_mode,
+    delivery_id = effective_delivery_id,
+    status = init_status,
+    reason = type(sent) == "table" and util.non_empty(sent.reason) or nil,
+    created_at = now,
+    updated_at = now,
+  }
+  th.plan_dispatches = type(th.plan_dispatches) == "table" and th.plan_dispatches or {}
+  table.insert(th.plan_dispatches, entry)
+  th.plan_dispatch = vim.deepcopy(entry)
+
+  if hooks and type(hooks.on_persist) == "function" then
+    pcall(hooks.on_persist, th.ws_id)
+  end
+
+  if pending and #pending.buffered > 0 then
+    for _, buffered_ev in ipairs(pending.buffered) do
+      if buffered_ev.delivery_id == delivery_id then
+        buffered_ev.delivery_id = effective_delivery_id
+      end
+      M.handle_delivery_outcome(th, buffered_ev, hooks)
+    end
+  end
+
   return {
     action = immediate and "sent" or "queued_follow_up",
-    mode = immediate and "prompt" or "follow_up",
+    mode = effective_mode,
     status = status,
     item_id = item.id,
     revision = plan.revision,
     prompt = prompt,
-    delivery_id = type(sent) == "table" and sent.delivery_id or nil,
+    delivery_id = effective_delivery_id,
     submitted = type(sent) == "table" and sent.submitted or nil,
     accepted = type(sent) == "table" and sent.accepted or nil,
+    dispatch = th.plan_dispatch and vim.deepcopy(th.plan_dispatch) or nil,
     send_result = sent,
   },
     nil
+end
+
+function M.reset()
+  pending_submissions = {}
 end
 
 return M
