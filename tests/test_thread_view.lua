@@ -1000,6 +1000,287 @@ test(
   end
 )
 
+local function select_shelf_row(shelf, needle)
+  local lines = vim.api.nvim_buf_get_lines(shelf.buf, 0, -1, false)
+  for idx, line in ipairs(lines) do
+    if line:find(needle, 1, true) then
+      vim.api.nvim_win_set_cursor(shelf.win, { idx, 0 })
+      return
+    end
+  end
+  error("row not found: " .. needle)
+end
+
+local function write_sample_png(path)
+  local png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwC"
+    .. "AAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+  local fd = assert(io.open(path, "wb"))
+  fd:write(vim.base64.decode(png_b64))
+  fd:close()
+end
+
+test(
+  "Queue Shelf m moves queued rework across lanes without rollback or changing Composer",
+  function()
+    helpers.with_workspace({
+      prefix = "tv-shelf-m",
+      files = REPO_FILES,
+    }, function(ctx)
+      local review = require("pide.review")
+      local thread = require("pide.thread")
+      local ui = require("pide.ui")
+
+      local th = assert(ui.open_thread())
+      local rev_run = assert(review.create_review_run({
+        ws_id = ctx.ws.id,
+        thread_id = th.id,
+        axes = { standards = true, spec = false },
+      }))
+      local landed = assert(review.land_findings(rev_run.review_run_id, {
+        {
+          axis = "standards",
+          severity = "must_fix",
+          file = "app.lua",
+          range = { start_line = 1, end_line = 1 },
+          summary = "Rework for shelf m",
+          evidence = { kind = "file_line", ref = "app.lua:1", text = "local a = 1" },
+        },
+      }, { ws_id = ctx.ws.id }))
+      local finding = assert(landed.findings[1])
+
+      ui.buffers.set_composer_text(th.id, "existing composer")
+      assert(thread.send(th.id, "HOLD:shelf-m"))
+      assert(thread.send(th.id, { text = "existing-steer" }, { steer = true }))
+      local rw = assert(review.route_rework(ctx.ws.id, rev_run.review_run_id, {
+        thread_id = th.id,
+        finding_ids = { finding.finding_id },
+      }))
+
+      local shelf = assert(ui.toggle_queue_shelf())
+      select_shelf_row(shelf, "Rework requested")
+      vim.api.nvim_feedkeys("m", "x", false)
+
+      assert(#th.queue.steering == 2 and th.queue.steering[2].id == rw.send_result.item.id)
+      assert(ui.buffers.composer_text(th.id) == "existing composer")
+      local run_mid = assert(review.get_review_run(rev_run.review_run_id, ctx.ws.id))
+      assert(run_mid.rework_delivery_id == rw.delivery_id and run_mid.rework_status == "queued")
+      assert(thread.abort(th.id))
+    end)
+  end
+)
+
+test(
+  "Queue Shelf d removes queued comment follow-up back to draft without changing Composer",
+  function()
+    helpers.with_workspace({
+      prefix = "tv-shelf-d",
+      files = REPO_FILES,
+      reply_rules = {
+        rules = {
+          { contains = "seed-comment", reply = "[C-1] initial archived reply" },
+        },
+      },
+    }, function(ctx)
+      local comments = require("pide.comments")
+      local thread = require("pide.thread")
+      local ui = require("pide.ui")
+
+      local th = assert(ui.open_thread())
+      local c1 = assert(comments.create_comment({
+        ws_id = ctx.ws.id,
+        file = "app.lua",
+        side = "modified",
+        start_line = 1,
+        end_line = 1,
+        text = "seed-comment",
+      }))
+      assert(comments.send_comments({
+        ws_id = ctx.ws.id,
+        target_thread_id = th.id,
+        comment_ids = { c1.id },
+        notify = false,
+      }))
+      helpers.wait_for(function()
+        local cur = comments.get(c1.id, ctx.ws.id)
+        return th.status == "idle" and cur and #cur.messages == 2
+      end, 4000, "initial comment reply should archive")
+      assert(comments.set_follow_up(c1.id, "follow-up question", ctx.ws.id))
+
+      ui.buffers.set_composer_text(th.id, "existing composer")
+      assert(thread.send(th.id, "HOLD:shelf-d"))
+      assert(comments.send_comments({
+        ws_id = ctx.ws.id,
+        target_thread_id = th.id,
+        comment_ids = { c1.id },
+        notify = false,
+      }))
+
+      local shelf = assert(ui.toggle_queue_shelf())
+      select_shelf_row(shelf, "follow-up question")
+      vim.api.nvim_feedkeys("d", "x", false)
+
+      assert(#th.queue.follow_up == 0)
+      assert(ui.buffers.composer_text(th.id) == "existing composer")
+      local c_after_d = assert(comments.get(c1.id, ctx.ws.id))
+      assert(
+        c_after_d.persisted == "sent"
+          and c_after_d.draft_follow_up == "follow-up question"
+          and #c_after_d.messages == 2
+      )
+      assert(thread.abort(th.id))
+    end)
+  end
+)
+
+test(
+  "Queue Shelf r withdraws queued item and merges text, refs, and attachments into Composer",
+  function()
+    helpers.with_workspace({
+      prefix = "tv-shelf-r",
+      files = REPO_FILES,
+    }, function(ctx)
+      local thread = require("pide.thread")
+      local ui = require("pide.ui")
+
+      local img_path = ctx.repo .. "/shot.png"
+      write_sample_png(img_path)
+
+      local th = assert(ui.open_thread())
+      ui.buffers.set_composer_text(th.id, "existing composer")
+      th.composer_refs = { "app.lua:1" }
+
+      assert(thread.send(th.id, "HOLD:shelf-r"))
+      local q_s = assert(thread.send(th.id, {
+        text = "steer-withdraw",
+        refs = { "app.lua:1", "app.lua:2" },
+        attachments = { img_path },
+      }, { steer = true }))
+
+      local shelf = assert(ui.toggle_queue_shelf())
+      select_shelf_row(shelf, "steer-withdraw")
+      vim.api.nvim_feedkeys("r", "x", false)
+
+      assert(q_s.item.phase == "withdrawn")
+      assert(ui.buffers.composer_text(th.id) == "existing composer\nsteer-withdraw")
+      assert(vim.deep_equal(th.composer_refs, { "app.lua:1", "app.lua:2" }))
+      assert(#th.draft_attachments == 1 and th.draft_attachments[1].name == "shot.png")
+      assert(thread.abort(th.id))
+    end)
+  end
+)
+
+test(
+  "Queue Shelf D clears active queued rework after confirmation without changing Composer",
+  function()
+    helpers.with_workspace({
+      prefix = "tv-shelf-D",
+      files = REPO_FILES,
+    }, function(ctx)
+      local review = require("pide.review")
+      local thread = require("pide.thread")
+      local ui = require("pide.ui")
+
+      local th = assert(ui.open_thread())
+      local rev_run = assert(review.create_review_run({
+        ws_id = ctx.ws.id,
+        thread_id = th.id,
+        axes = { standards = true, spec = false },
+      }))
+      local landed = assert(review.land_findings(rev_run.review_run_id, {
+        {
+          axis = "standards",
+          severity = "must_fix",
+          file = "app.lua",
+          range = { start_line = 1, end_line = 1 },
+          summary = "Rework for shelf D",
+          evidence = { kind = "file_line", ref = "app.lua:1", text = "local a = 1" },
+        },
+      }, { ws_id = ctx.ws.id }))
+      local finding = assert(landed.findings[1])
+
+      ui.buffers.set_composer_text(th.id, "existing composer")
+      assert(thread.send(th.id, "HOLD:shelf-D"))
+      assert(review.route_rework(ctx.ws.id, rev_run.review_run_id, {
+        thread_id = th.id,
+        finding_ids = { finding.finding_id },
+      }))
+
+      assert(ui.toggle_queue_shelf())
+      vim.api.nvim_feedkeys("D", "x", false)
+      local picker = assert(ui.floats.active_floats()[1])
+      assert(helpers.buf_text(picker.buf):find("0 steer, 1 follow-up", 1, true))
+      vim.api.nvim_feedkeys("y", "x", false)
+
+      assert(#th.queue.steering == 0 and #th.queue.follow_up == 0)
+      assert(ui.buffers.composer_text(th.id) == "existing composer")
+      local run_done = assert(review.get_review_run(rev_run.review_run_id, ctx.ws.id))
+      assert(run_done.rework_delivery_id == nil)
+      assert(thread.abort(th.id))
+    end)
+  end
+)
+
+test(
+  "Queue Shelf r/d/m error paths sync open Composer buffer when sibling replay rolls back",
+  function()
+    helpers.with_workspace({
+      prefix = "tv-shelf-err-sync",
+      files = REPO_FILES,
+      reply_rules = {
+        command_faults = {
+          clear_queue = {
+            {
+              action = "accept",
+              rewrite_removed = { steering = {}, followUp = { "sib-r", "mismatch-r" } },
+            },
+            {
+              action = "accept",
+              rewrite_removed = { steering = {}, followUp = { "sib-d", "mismatch-d" } },
+            },
+            {
+              action = "accept",
+              rewrite_removed = { steering = {}, followUp = { "sib-m", "mismatch-m" } },
+            },
+          },
+        },
+      },
+    }, function(ctx)
+      local thread = require("pide.thread")
+      local ui = require("pide.ui")
+
+      local th = assert(ui.open_thread())
+      assert(thread.send(th.id, "HOLD:shelf-err-sync"))
+      local shelf = assert(ui.toggle_queue_shelf())
+
+      for _, case in ipairs({
+        { key = "r", sib = "sib-r", tgt = "tgt-r" },
+        { key = "d", sib = "sib-d", tgt = "tgt-d" },
+        { key = "m", sib = "sib-m", tgt = "tgt-m" },
+      }) do
+        ui.buffers.set_composer_text(th.id, "base-" .. case.key)
+        local img_path = ctx.repo .. "/" .. case.sib .. ".png"
+        write_sample_png(img_path)
+        assert(thread.send(th.id, { text = case.sib, attachments = { img_path } }))
+        assert(thread.send(th.id, { text = case.tgt }))
+        helpers.wait_for(function()
+          return helpers.buf_text(shelf.buf):find(case.tgt, 1, true) ~= nil
+        end, 500, "Shelf should render target " .. case.tgt)
+
+        assert(os.remove(img_path))
+        select_shelf_row(shelf, case.tgt)
+        vim.api.nvim_feedkeys(case.key, "x", false)
+
+        assert(
+          ui.buffers.composer_text(th.id) == ("base-" .. case.key .. "\n" .. case.sib),
+          "Composer buffer must sync rolled-back sibling on " .. case.key .. " error path"
+        )
+        th.queue.follow_up = {}
+      end
+      assert(thread.abort(th.id))
+    end)
+  end
+)
+
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)
   if not ok then

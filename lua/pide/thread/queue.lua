@@ -505,13 +505,50 @@ function M.copy_historical_item(th, index_or_id)
 end
 
 ---@param th table
+---@param in_flight_system_ids? string[]
+function M.recompute_local_system_folds(th, in_flight_system_ids)
+  local excluded = {}
+  for _, id in ipairs(in_flight_system_ids or {}) do
+    if type(id) == "string" and id ~= "" then
+      excluded[id] = true
+    end
+  end
+  for _, lane in ipairs({ "steering", "follow_up" }) do
+    for _, item in ipairs(th.queue[lane] or {}) do
+      if not M.is_historical(item) and item.phase == "unknown" then
+        for _, sid in ipairs(item.folded_system_ids or {}) do
+          if type(sid) == "string" and sid ~= "" then
+            excluded[sid] = true
+          end
+        end
+      end
+    end
+  end
+  for _, lane in ipairs({ "steering", "follow_up" }) do
+    for _, item in ipairs(th.queue[lane] or {}) do
+      if not M.is_historical(item) and item.phase ~= "unknown" then
+        local built = M.build_outbound_payload(th, item.text, {
+          excluded_system_ids = excluded,
+        })
+        item.wire_text = built.wire_text
+        item.folded_system_ids = built.folded_system_ids
+        for _, sid in ipairs(built.folded_system_ids or {}) do
+          excluded[sid] = true
+        end
+      end
+    end
+  end
+end
+
+---@param th table
 ---@param lane "steering"|"follow_up"
 ---@param index_or_id integer|string
----@param opts? { active_only?: boolean, client_id?: string }
+---@param opts? { active_only?: boolean, client_id?: string, action?: string }
 ---@return table|nil item, integer|nil idx, string|nil err
 function M.find_item(th, lane, index_or_id, opts)
+  local action = (opts and opts.action) or "withdraw"
   if lane ~= "steering" and lane ~= "follow_up" then
-    return nil, nil, "cannot withdraw from lane: " .. tostring(lane)
+    return nil, nil, "cannot " .. action .. " from lane: " .. tostring(lane)
   end
   local list = th.queue[lane]
   local idx = nil
@@ -541,7 +578,9 @@ function M.find_item(th, lane, index_or_id, opts)
     end
     if idx == nil and historical_match ~= nil then
       if opts and opts.active_only then
-        return nil, nil, "cannot withdraw historical queue item: " .. tostring(historical_match.id)
+        return nil,
+          nil,
+          "cannot " .. action .. " historical queue item: " .. tostring(historical_match.id)
       end
       return nil, nil, "queue item not found"
     end
@@ -551,7 +590,7 @@ function M.find_item(th, lane, index_or_id, opts)
     return nil, nil, "queue item not found"
   end
   if opts and opts.active_only and M.is_historical(item) then
-    return nil, nil, "cannot withdraw historical queue item: " .. tostring(item.id)
+    return nil, nil, "cannot " .. action .. " historical queue item: " .. tostring(item.id)
   end
   if
     opts
@@ -559,7 +598,7 @@ function M.find_item(th, lane, index_or_id, opts)
     and item.client_id ~= nil
     and item.client_id ~= opts.client_id
   then
-    return nil, nil, "cannot withdraw queue item from prior client: " .. tostring(item.id)
+    return nil, nil, "cannot " .. action .. " queue item from prior client: " .. tostring(item.id)
   end
   return item, idx, nil
 end
@@ -567,7 +606,7 @@ end
 ---@param th table
 ---@param lane "steering"|"follow_up"
 ---@param index_or_id integer|string
----@param opts? { active_only?: boolean, client_id?: string }
+---@param opts? { active_only?: boolean, client_id?: string, action?: string }
 ---@return table|nil, string|nil
 function M.remove_item(th, lane, index_or_id, opts)
   local _, idx, err = M.find_item(th, lane, index_or_id, opts)
@@ -575,6 +614,25 @@ function M.remove_item(th, lane, index_or_id, opts)
     return nil, err
   end
   return table.remove(th.queue[lane], idx), nil
+end
+
+---@param th table
+---@param from_lane "steering"|"follow_up"
+---@param to_lane "steering"|"follow_up"
+---@param index_or_id integer|string
+---@param opts? { active_only?: boolean, client_id?: string, action?: string }
+---@return table|nil, string|nil
+function M.move_item(th, from_lane, to_lane, index_or_id, opts)
+  if to_lane ~= "steering" and to_lane ~= "follow_up" then
+    return nil, "cannot reroute to lane: " .. tostring(to_lane)
+  end
+  local removed, err = M.remove_item(th, from_lane, index_or_id, opts)
+  if not removed then
+    return nil, err
+  end
+  removed.lane = to_lane
+  table.insert(th.queue[to_lane], removed)
+  return removed, nil
 end
 
 ---@param th table

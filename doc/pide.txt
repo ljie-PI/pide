@@ -281,6 +281,14 @@ Bottom Shelf (`pide://queue/<tab>` ⇄ `pide://background/<tab>`):
     1 / 2           Jump directly to Queue (`1`) or Background (`2`) page
     r               Withdraw selected active item back to Composer / comment
                     draft (Queue page)
+    d               Remove selected active item and roll back its comment,
+                    rework, or plan nudge without refilling Composer (Queue
+                    page)
+    D               Clear active queued prompts after confirmation (defaults
+                    to cancel; does not refill Composer or remove historical
+                    items) (Queue page)
+    m               Move selected active item to the end of the other lane
+                    (Steer <-> Follow-up) (Queue page)
     y               Copy selected queued or historical prompt text to register
                     (Queue page)
     <CR>            Inspect bounded log output for selected task (Background

@@ -1333,6 +1333,177 @@ test("ui.floats tabclose prunes surviving float after an earlier same-tab float 
   end)
 end)
 
+test(
+  "Queue Shelf D confirmation shows both lane counts, defaults to cancel, and clears on confirm",
+  function()
+    with_workspace("knf-shelf-clear-confirm", function()
+      local thread = require("pide.thread")
+      local ui = require("pide.ui")
+
+      local notes = {}
+      vim.notify = function(msg, level)
+        table.insert(notes, { msg = tostring(msg), level = level })
+      end
+
+      local th = assert(ui.open_thread())
+      ui.buffers.set_composer_text(th.id, "keep-me")
+      table.insert(th.queue.system, { id = "sys-d", text = "keep-system" })
+      assert(thread.send(th.id, "HOLD:shelf-D"))
+      assert(thread.send(th.id, { text = "s-item-1" }, { steer = true }))
+      assert(thread.send(th.id, { text = "f-item-1" }))
+      assert(thread.send(th.id, { text = "f-item-2" }))
+
+      local shelf = assert(ui.toggle_queue_shelf())
+      vim.api.nvim_feedkeys("D", "x", false)
+      local picker = assert(ui.floats.active_floats()[1], "D must open confirmation float")
+      local picker_text = helpers.buf_text(picker.buf)
+      assert(picker_text:find("Cancel", 1, true))
+      assert(picker_text:find("1 steer, 2 follow-up", 1, true))
+
+      -- Default selection is Cancel: pressing confirm (<CR>) leaves queue completely intact.
+      picker.confirm()
+      assert(#ui.floats.active_floats() == 0)
+      assert(#th.queue.steering == 1 and #th.queue.follow_up == 2)
+      assert(ui.buffers.composer_text(th.id) == "keep-me")
+
+      -- Re-open D confirmation and confirm clear via 'y'.
+      vim.api.nvim_feedkeys("D", "x", false)
+      assert(#ui.floats.active_floats() == 1)
+      vim.api.nvim_feedkeys("y", "x", false)
+      assert(#ui.floats.active_floats() == 0)
+      assert(#th.queue.steering == 0 and #th.queue.follow_up == 0)
+      assert(#th.queue.system == 1 and th.queue.system[1].id == "sys-d")
+      assert(ui.buffers.composer_text(th.id) == "keep-me")
+      assert(helpers.buf_text(shelf.buf):find("(queue empty)", 1, true))
+      assert(notes[#notes] and notes[#notes].msg:find("Cleared 3 queued user item", 1, true))
+      assert(thread.abort(th.id))
+    end)
+  end
+)
+
+test("Queue Shelf isolates historical items as read-only on r/d/m/D and allows y copy", function()
+  helpers.with_workspace({
+    prefix = "knf-shelf-hist-readonly",
+    files = { ["app.lua"] = { "initial" } },
+  }, function(ctx)
+    local pide = require("pide")
+    local thread = require("pide.thread")
+    local ui = require("pide.ui")
+    local workspace = require("pide.workspace")
+
+    local th1 = assert(thread.create({ ws_id = ctx.ws.id, title = "HistShelf" }))
+    assert(thread.send(th1.id, "HOLD:hist-seed"))
+    assert(thread.send(th1.id, { text = "hist-readonly-item" }))
+
+    local cur_ws = workspace.current()
+    if cur_ws and cur_ws.store then
+      cur_ws.store:close()
+    end
+    helpers.reset_all_modules()
+    pide.setup({ agent = { command = ctx.cmd } })
+    local ws2 = assert(workspace.open_default(ctx.repo, { silent = true }))
+    local restored = assert(thread.restore_workspace(ws2))
+    local th = assert(restored[1])
+    assert(#th.historical_queue == 1)
+
+    local notes = {}
+    vim.notify = function(msg, level)
+      table.insert(notes, { msg = tostring(msg), level = level })
+    end
+
+    assert(ui.open_thread(th.id))
+    local shelf = assert(ui.toggle_queue_shelf())
+    local lines = vim.api.nvim_buf_get_lines(shelf.buf, 0, -1, false)
+    for idx, line in ipairs(lines) do
+      if line:find("hist-readonly-item", 1, true) then
+        vim.api.nvim_win_set_cursor(shelf.win, { idx, 0 })
+        break
+      end
+    end
+
+    for _, key in ipairs({ "r", "d", "m" }) do
+      vim.api.nvim_feedkeys(key, "x", false)
+      assert(notes[#notes] and notes[#notes].msg:find("read-only", 1, true))
+    end
+    vim.api.nvim_feedkeys("D", "x", false)
+    assert(#ui.floats.active_floats() == 0)
+    assert(notes[#notes] and notes[#notes].msg:find("No active user queue items", 1, true))
+    vim.api.nvim_feedkeys("y", "x", false)
+    assert(vim.fn.getreg('"') == "hist-readonly-item")
+    assert(#th.historical_queue == 1)
+  end)
+end)
+
+test(
+  "Queue Shelf D warns with remaining unknown IDs on partial clear and preserves history",
+  function()
+    helpers.with_workspace({
+      prefix = "knf-shelf-partial-clear",
+      files = { ["app.lua"] = { "initial" } },
+      reply_rules = {
+        command_faults = {
+          clear_queue = {
+            {
+              action = "accept",
+              rewrite_removed = {
+                steering = {},
+                followUp = { "live-ok", "rewritten-other" },
+              },
+            },
+          },
+        },
+      },
+    }, function(ctx)
+      local pide = require("pide")
+      local thread = require("pide.thread")
+      local ui = require("pide.ui")
+      local workspace = require("pide.workspace")
+
+      local th1 = assert(thread.create({ ws_id = ctx.ws.id, title = "PartialShelf" }))
+      assert(thread.send(th1.id, "HOLD:hist-seed"))
+      assert(thread.send(th1.id, { text = "hist-preserve-item" }))
+
+      local cur_ws = workspace.current()
+      if cur_ws and cur_ws.store then
+        cur_ws.store:close()
+      end
+      helpers.reset_all_modules()
+      pide.setup({ agent = { command = ctx.cmd } })
+      local ws2 = assert(workspace.open_default(ctx.repo, { silent = true }))
+      local restored = assert(thread.restore_workspace(ws2))
+      local th = assert(restored[1])
+      assert(#th.historical_queue == 1)
+
+      local notes = {}
+      vim.notify = function(msg, level)
+        table.insert(notes, { msg = tostring(msg), level = level })
+      end
+
+      assert(ui.open_thread(th.id))
+      local shelf = assert(ui.toggle_queue_shelf())
+      assert(thread.send(th.id, "HOLD:partial-shelf"))
+      assert(thread.send(th.id, { text = "live-ok" }))
+      local q_unk = assert(thread.send(th.id, { text = "live-unk" }))
+      helpers.wait_for(function()
+        return helpers.buf_text(shelf.buf):find("live-unk", 1, true) ~= nil
+      end, 500, "Queue Shelf should render live items")
+
+      vim.api.nvim_feedkeys("D", "x", false)
+      assert(#ui.floats.active_floats() == 1)
+      vim.api.nvim_feedkeys("y", "x", false)
+
+      assert(#th.queue.follow_up == 1 and th.queue.follow_up[1].id == q_unk.item.id)
+      assert(th.queue.follow_up[1].phase == "unknown")
+      assert(#th.historical_queue == 1 and th.historical_queue[1].text == "hist-preserve-item")
+      local last = notes[#notes]
+      assert(last and last.level == vim.log.levels.WARN)
+      assert(last.msg:find("remaining/unknown:", 1, true) and last.msg:find(q_unk.item.id, 1, true))
+      assert(helpers.buf_text(shelf.buf):find("[unknown:", 1, true))
+      assert(thread.abort(th.id))
+    end)
+  end
+)
+
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)
   if not ok then

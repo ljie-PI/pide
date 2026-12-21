@@ -86,7 +86,9 @@ local function render_queue(st)
   local th = tabline.resolve_active_thread()
   st.thread_id = th and th.id or nil
   local header = th and ("Queue · " .. th.title) or "Queue · (no active thread)"
-  local lines = { header .. "  (r withdraw · <Tab> background · q close)" }
+  local lines = {
+    header .. "  (r withdraw · d remove · D clear · m reroute · y copy · <Tab> bg · q close)",
+  }
   if th then
     local modes = thread.queue_modes(th.id)
     table.insert(
@@ -323,6 +325,217 @@ local function selected_task(tab)
   return cur, task_id
 end
 
+local function lane_label(lane)
+  return lane == "steering" and "steer" or "follow-up"
+end
+
+local function format_target_label(target)
+  return string.format("%s (%s)", tostring(target.id or "?"), lane_label(target.lane))
+end
+
+local function count_live_user_lanes(th)
+  local steering, follow_up = 0, 0
+  if not th or type(th.queue) ~= "table" then
+    return 0, 0
+  end
+  for _, item in ipairs(th.queue.steering or {}) do
+    if item.historical ~= true then
+      steering = steering + 1
+    end
+  end
+  for _, item in ipairs(th.queue.follow_up or {}) do
+    if item.historical ~= true then
+      follow_up = follow_up + 1
+    end
+  end
+  return steering, follow_up
+end
+
+local function notify_replay_outcome(success_msg, reconciliation)
+  local failed_n = reconciliation and #(reconciliation.failed or {}) or 0
+  local unknown_n = reconciliation and #(reconciliation.unknown or {}) or 0
+  if failed_n > 0 or unknown_n > 0 then
+    util.notify(
+      string.format(
+        "%s, but replay had %d failed and %d unknown item(s)",
+        success_msg,
+        failed_n,
+        unknown_n
+      ),
+      vim.log.levels.WARN
+    )
+    return failed_n, unknown_n
+  end
+  util.notify(success_msg, vim.log.levels.INFO)
+  return 0, 0
+end
+
+local function notify_queue_op_error(op_label, target_label, err)
+  local msg = tostring(err)
+  if msg:find("already consumed", 1, true) then
+    util.notify(
+      string.format("Queued prompt %s was already consumed", target_label),
+      vim.log.levels.INFO
+    )
+    return
+  end
+  util.notify(
+    string.format("%s failed for %s: %s", op_label, target_label, msg),
+    vim.log.levels.WARN
+  )
+end
+
+local function has_failed_replay(detail)
+  return detail ~= nil
+    and detail.reconciliation ~= nil
+    and #(detail.reconciliation.failed or {}) > 0
+end
+
+local function refresh_after_queue_op(tab, thread_id, sync_composer)
+  if sync_composer and thread_id then
+    buffers.sync_composer_from_thread(thread_id)
+  end
+  local cur = panel.current("shelf", tab)
+  if cur then
+    render_shelf(cur)
+  end
+  views.refresh_winbars()
+end
+
+local function require_live_queue_target(tab)
+  local cur, target = selected_queue_item(tab)
+  if not cur or not target then
+    return nil, nil
+  end
+  if target.historical then
+    util.notify(
+      string.format(
+        "Historical queue item %s is read-only (y to copy)",
+        tostring(target.id or target.index or "?")
+      ),
+      vim.log.levels.INFO
+    )
+    return nil, nil
+  end
+  return cur, target
+end
+
+local function open_clear_confirm(tab, thread_id, steer_n, follow_n)
+  local total = steer_n + follow_n
+  return floats.open_picker({
+    title = string.format("Clear Queue · %d steer · %d follow-up", steer_n, follow_n),
+    footer = "j/k move · Enter confirm (default: Cancel) · Esc close",
+    items = {
+      { label = "Cancel (keep queued items)", key = "n", action = "cancel" },
+      {
+        label = string.format(
+          "Clear %d active user item(s) (%d steer, %d follow-up)",
+          total,
+          steer_n,
+          follow_n
+        ),
+        key = "y",
+        action = "confirm",
+      },
+    },
+    on_select = function(choice)
+      if not choice or choice.action ~= "confirm" then
+        return
+      end
+      local res, err, detail = thread.clear_user_queue(thread_id)
+      if not res then
+        local rem = detail and detail.remaining_ids or nil
+        local suffix = (type(rem) == "table" and #rem > 0)
+            and (" (remaining: " .. table.concat(rem, ", ") .. ")")
+          or ""
+        util.notify("Clear queue failed: " .. tostring(err) .. suffix, vim.log.levels.WARN)
+      elseif res.status == "partial" then
+        local rem = res.remaining_ids or res.unknown_ids or {}
+        util.notify(
+          string.format(
+            "Cleared %d queued item(s); remaining/unknown: %s",
+            res.count,
+            table.concat(rem, ", ")
+          ),
+          vim.log.levels.WARN
+        )
+      elseif res.status == "consumed" then
+        util.notify("Queued items were already consumed", vim.log.levels.INFO)
+      else
+        util.notify(string.format("Cleared %d queued user item(s)", res.count), vim.log.levels.INFO)
+      end
+      refresh_after_queue_op(tab, thread_id, false)
+    end,
+  })
+end
+
+local function handle_withdraw_queue_item(tab)
+  local cur, target = require_live_queue_target(tab)
+  if not cur or not target then
+    return
+  end
+  local label = format_target_label(target)
+  local rolled, err, detail = thread.withdraw_queue_item(cur.thread_id, target.lane, target.id)
+  if not rolled then
+    notify_queue_op_error("Withdraw", label, err)
+    refresh_after_queue_op(tab, cur.thread_id, has_failed_replay(detail))
+    return
+  end
+  notify_replay_outcome("Withdrew " .. label .. " into Composer draft", rolled.reconciliation)
+  refresh_after_queue_op(tab, cur.thread_id, true)
+end
+
+local function handle_remove_queue_item(tab)
+  local cur, target = require_live_queue_target(tab)
+  if not cur or not target then
+    return
+  end
+  local label = format_target_label(target)
+  local removed, err, detail = thread.remove_queue_item(cur.thread_id, target.lane, target.id)
+  if not removed then
+    notify_queue_op_error("Remove", label, err)
+    refresh_after_queue_op(tab, cur.thread_id, has_failed_replay(detail))
+    return
+  end
+  local failed_n = notify_replay_outcome("Removed queued item " .. label, removed.reconciliation)
+  refresh_after_queue_op(tab, cur.thread_id, failed_n > 0)
+end
+
+local function handle_clear_user_queue(tab)
+  local cur = panel.current("shelf", tab)
+  if not cur or not cur.thread_id then
+    util.notify("No active thread", vim.log.levels.INFO)
+    return
+  end
+  local th = thread.get(cur.thread_id)
+  local steer_n, follow_n = count_live_user_lanes(th)
+  if steer_n + follow_n == 0 then
+    util.notify("No active user queue items to clear", vim.log.levels.INFO)
+    return
+  end
+  open_clear_confirm(tab, cur.thread_id, steer_n, follow_n)
+end
+
+local function handle_reroute_queue_item(tab)
+  local cur, target = require_live_queue_target(tab)
+  if not cur or not target then
+    return
+  end
+  local label = format_target_label(target)
+  local moved, err, detail = thread.reroute_queue_item(cur.thread_id, target.lane, target.id)
+  if not moved then
+    notify_queue_op_error("Reroute", label, err)
+    refresh_after_queue_op(tab, cur.thread_id, has_failed_replay(detail))
+    return
+  end
+  local dest = lane_label(moved.to_lane)
+  local prefix = moved.status == "handled"
+      and string.format("Rerouted %s -> %s (handled)", label, dest)
+    or string.format("Rerouted %s -> %s", label, dest)
+  local failed_n = notify_replay_outcome(prefix, moved.reconciliation)
+  refresh_after_queue_op(tab, cur.thread_id, failed_n > 0)
+end
+
 local function bind_page_keys(tab, page, buf)
   local keys = {
     {
@@ -392,41 +605,30 @@ local function bind_page_keys(tab, page, buf)
     table.insert(keys, {
       "r",
       function()
-        local cur, target = selected_queue_item(tab)
-        if not cur or not target then
-          return
-        end
-        local rolled, err = thread.withdraw_queue_item(cur.thread_id, target.lane, target.id)
-        if not rolled then
-          local msg = tostring(err)
-          if msg:find("already consumed", 1, true) then
-            util.notify("Queued prompt was already consumed", vim.log.levels.INFO)
-          else
-            util.notify("Withdraw failed: " .. msg, vim.log.levels.WARN)
-          end
-          render_shelf(cur)
-          views.refresh_winbars()
-          return
-        end
-        if rolled.reconciliation then
-          local failed_n = #(rolled.reconciliation.failed or {})
-          local unknown_n = #(rolled.reconciliation.unknown or {})
-          if failed_n > 0 or unknown_n > 0 then
-            util.notify(
-              string.format(
-                "Withdrew item, but replay had %d failed and %d unknown item(s)",
-                failed_n,
-                unknown_n
-              ),
-              vim.log.levels.WARN
-            )
-          end
-        end
-        buffers.sync_composer_from_thread(cur.thread_id)
-        render_shelf(cur)
-        views.refresh_winbars()
+        handle_withdraw_queue_item(tab)
       end,
-      desc = "Withdraw selected queued item",
+      desc = "Withdraw selected queued item into Composer draft",
+    })
+    table.insert(keys, {
+      "d",
+      function()
+        handle_remove_queue_item(tab)
+      end,
+      desc = "Remove selected queued item without refilling Composer",
+    })
+    table.insert(keys, {
+      "D",
+      function()
+        handle_clear_user_queue(tab)
+      end,
+      desc = "Clear active user queue items after confirmation",
+    })
+    table.insert(keys, {
+      "m",
+      function()
+        handle_reroute_queue_item(tab)
+      end,
+      desc = "Move selected queued item to the other user lane",
     })
     table.insert(keys, {
       "y",
