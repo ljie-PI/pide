@@ -111,8 +111,8 @@ pide 是一个以 Neovim 为中心的 Agentic IDE：用户从需求或 issue 出
 
 ### 4.4 Settled 生命周期
 
-- PR 已合并或关闭、长期无活动的 Workspace 可进入 Settled。
-- 新消息、文件变化、终端工作或用户操作会重新激活它。
+- 当已核实的 PR 已合并或关闭且无活动任务或未保存修改时，Managed Workspace 可自动进入 Settled；不按空闲时长自动收起。
+- 新消息、文件保存、后台任务或子代理启动、显式切换与恢复操作会重新激活它。
 - 用户可手动 park 或恢复。
 - Default 和 External 不被自动回收。
 - 归档前明确展示仍运行的 thread、子代理和后台命令，避免误删工作。
