@@ -18,7 +18,7 @@ local function test(name, fn)
 end
 
 test(
-  "<leader>ar opens Dock, hides IDs, highlights multi-line records, and j/k never jumps code",
+  "<leader>aR opens Dock, hides IDs, highlights multi-line records, and j/k never jumps code",
   function()
     with_workspace("dock-ui", function(ws, repo)
       local comments = require("pide.comments")
@@ -48,8 +48,8 @@ test(
       assert(comments.set_resolved(c2.id))
 
       keys.arm_leader_seq()
-      keys.dispatch_key("r")
-      local st = assert(comments.current_dock(), "Dock must open on <leader>ar")
+      keys.dispatch_key("R")
+      local st = assert(comments.current_dock(), "Dock must open on <leader>aR")
       assert(vim.api.nvim_get_current_win() == st.win and vim.wo[st.win].winfixbuf == true)
       assert(vim.api.nvim_buf_get_name(st.buf) == "pide://comments")
 

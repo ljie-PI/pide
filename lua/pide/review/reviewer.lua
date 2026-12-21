@@ -2,11 +2,13 @@
 local comments = require("pide.comments")
 local review_evidence = require("pide.review.evidence")
 local review_refs = require("pide.review.refs")
+local review_requirement = require("pide.review.requirement")
 local review_run = require("pide.review.run")
 local review_snapshot = require("pide.review.snapshot")
 local run_store = require("pide.review.run_store")
 local subagents = require("pide.subagents")
 local thread = require("pide.thread")
+local ui = require("pide.ui")
 local util = require("pide.util")
 local workspace = require("pide.workspace")
 
@@ -1672,8 +1674,12 @@ local function resolve_initiating_thread_id(ws, opts)
   if explicit then
     return explicit
   end
-  local ws_threads = thread.list(ws.id)
-  return ws_threads[1] and ws_threads[1].id or nil
+  local active_id = ui.active_thread_id()
+  local active_th = active_id and thread.get(active_id) or nil
+  if active_th and active_th.ws_id == ws.id then
+    return active_th.id
+  end
+  return nil
 end
 
 ---@param opts table
@@ -1696,12 +1702,24 @@ function M.start_reviewer_run(opts)
     return nil, "thread_id is required"
   end
 
-  -- Validate axes and requirement before capturing snapshots or spawning worktrees.
-  local axes, axes_err = run_store.validate_axes(opts.axes)
+  -- Resolve requirement fallback and validate axes/requirement before snapshots or worktrees.
+  local req_res, req_res_err = review_requirement.resolve_requirement_fallback({
+    ws = ws,
+    ws_id = ws.id,
+    thread_id = thread_id,
+    target_thread_id = opts.target_thread_id,
+    axes = opts.axes,
+    requirement = opts.requirement,
+    requirement_text = opts.requirement_text,
+  })
+  if not req_res then
+    return nil, req_res_err
+  end
+  local axes, axes_err = run_store.validate_axes(req_res.axes)
   if not axes then
     return nil, axes_err
   end
-  local _, req_err = run_store.validate_requirement(opts.requirement, axes.spec)
+  local _, req_err = run_store.validate_requirement(req_res.requirement, axes.spec)
   if req_err then
     return nil, req_err
   end
@@ -1732,13 +1750,13 @@ function M.start_reviewer_run(opts)
     thread_id = thread_id,
     target_thread_id = opts.target_thread_id,
     run_id = pre_run_id,
-    requirement = opts.requirement,
-    requirement_text = opts.requirement_text,
+    requirement = req_res.requirement,
+    requirement_text = req_res.requirement_text,
     command_outputs = opts.command_outputs,
     scope = opts.scope,
     frozen_scope = frozen_scope,
     coverage = materialization.coverage,
-    axes = opts.axes,
+    axes = req_res.axes,
     status = "running",
     parent_review_run_id = opts.parent_review_run_id,
     incremental = opts.incremental,
@@ -1755,7 +1773,7 @@ function M.start_reviewer_run(opts)
     goal = opts.goal,
     completion = opts.completion,
     changed_files = opts.changed_files,
-    requirement_text = opts.requirement_text,
+    requirement_text = req_res.requirement_text,
     materialization = materialization,
     materialization_opts = opts.materialization_opts,
     extra_sections = opts.extra_sections,
@@ -1778,7 +1796,7 @@ function M.start_reviewer_run(opts)
     on_complete = opts.on_complete,
     coverage = materialization.coverage,
     command_outputs = opts.command_outputs,
-    requirement_text = opts.requirement_text,
+    requirement_text = req_res.requirement_text,
   }
 
   local spawn_opts = {
@@ -1824,6 +1842,11 @@ function M.start_reviewer_run(opts)
     return nil, launch_err
   end
 
+  -- Emit degradation notice only after launch succeeds.
+  if req_res.degraded and req_res.notice and opts.silent ~= true then
+    util.notify(req_res.notice, vim.log.levels.WARN)
+  end
+
   local latest_run = review_run.get_review_run(rev_run.review_run_id, ws.id) or rev_run
   local landing = results_by_review_run[rev_run.review_run_id]
   return {
@@ -1834,6 +1857,7 @@ function M.start_reviewer_run(opts)
     materialization = materialization,
     coverage = materialization.coverage,
     landing = landing and vim.deepcopy(landing) or nil,
+    requirement_resolution = vim.deepcopy(req_res),
   },
     nil
 end

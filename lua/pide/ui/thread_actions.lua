@@ -215,6 +215,7 @@ function M.send_command(cmd_opts)
     "save_active_comment_editor",
     "save_active_merge_editor",
     "save_active_pr_editor",
+    "save_active_review_editor",
   }) do
     local check_fn = ui_actions.get(action_name)
     if type(check_fn) == "function" and check_fn() then

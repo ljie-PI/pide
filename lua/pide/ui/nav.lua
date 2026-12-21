@@ -1,4 +1,4 @@
---- Left Thread navigation (`<leader>al`) dock panel.
+--- Left Thread navigation (`<leader>aL`) dock panel.
 local list = require("pide.ui.list")
 local panel = require("pide.ui.panel")
 local tab_session = require("pide.ui.tab_session")

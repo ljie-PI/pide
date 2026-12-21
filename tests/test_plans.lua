@@ -599,7 +599,7 @@ test(
 
 test("plan view opens via Thread P, :PidePlan, toggle_plan_view, and actions menu", function()
   with_workspace("plan-view-entry", function(ws)
-    assert(#keys.LEADER_ITEMS == 11)
+    assert(#keys.LEADER_ITEMS == 13)
 
     local th = assert(thread.create({ ws_id = ws.id, title = "EntryThread" }))
     assert(ui.open_thread(th.id))

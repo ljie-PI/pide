@@ -74,10 +74,15 @@ test("leader guide dismisses cleanly on unmatched exits and dispatches valid key
     assert(vim.api.nvim_buf_get_lines(code_buf, 0, 1, false)[1] == "local a = 1")
 
     keys.arm_leader_seq()
-    vim.api.nvim_feedkeys("dj", "x", false)
+    vim.api.nvim_feedkeys("yj", "x", false)
     assert(
       not keys.is_armed() and vim.fn.mode() == "n" and vim.api.nvim_buf_line_count(code_buf) == 4
     )
+
+    -- Former lowercase `l` is no longer a valid leader suffix and dismisses without toggling Nav.
+    keys.arm_leader_seq()
+    vim.api.nvim_feedkeys("l", "x", false)
+    assert(not keys.is_armed() and ui.current_nav() == nil)
 
     keys.arm_leader_seq()
     vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Esc>", true, false, true), "x", false)
@@ -507,6 +512,9 @@ test(
       "create_subagent",
       "split_skill",
       "review_scope",
+      "review_run",
+      "review_rework",
+      "review_rereview",
       "workspace_attach",
       "workspace_rename",
       "workspace_archive",
@@ -579,6 +587,9 @@ test(
       "create_subagent",
       "split_skill",
       "review_scope",
+      "review_run",
+      "review_rework",
+      "review_rereview",
       "workspace_attach",
       "workspace_rename",
       "workspace_archive",
@@ -597,7 +608,7 @@ test(
     )
 
     menus.reset()
-    assert(#menus.list_items() == 25, "reset must restore only the 25 default menu items")
+    assert(#menus.list_items() == 28, "reset must restore only the 28 default menu items")
   end
 )
 

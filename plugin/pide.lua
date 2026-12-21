@@ -16,7 +16,7 @@ vim.api.nvim_create_user_command("PideSend", function(command)
 end, {
   nargs = "*",
   bang = true,
-  desc = "Send prompt to active Pide thread or save active comment/merge/PR/extension editor",
+  desc = "Send prompt to active Pide thread or submit active editor float",
 })
 
 vim.api.nvim_create_user_command("PideRespondUi", function(command)
@@ -92,6 +92,34 @@ end, { nargs = "*", desc = "Open Git diff review for active workspace (optional 
 vim.api.nvim_create_user_command("PideReviewScope", function()
   require("pide.review").open_scope_picker()
 end, { desc = "Open review scope picker for active workspace" })
+
+vim.api.nvim_create_user_command("PideReviewRun", function(command)
+  local review = require("pide.review")
+  local raw = vim.trim(command.args or "")
+  if raw == "" then
+    review.open_reviewer_launcher()
+    return
+  end
+  local parsed, err = review.parse_review_args(raw)
+  if not parsed or not parsed.scope then
+    require("pide.util").notify(
+      "PideReviewRun: " .. tostring(err or ("invalid scope: " .. raw)),
+      vim.log.levels.WARN
+    )
+    return
+  end
+  review.open_reviewer_launcher({ scope = parsed.scope })
+end, { nargs = "*", desc = "Open Reviewer launcher confirmation UI (optional scope)" })
+
+vim.api.nvim_create_user_command("PideReviewRework", function(command)
+  local run_id = vim.trim(command.args or "")
+  require("pide.review").open_rework_picker(run_id ~= "" and { review_run_id = run_id } or nil)
+end, { nargs = "?", desc = "Pick historical ReviewRun and route open findings for rework" })
+
+vim.api.nvim_create_user_command("PideReviewRereview", function(command)
+  local run_id = vim.trim(command.args or "")
+  require("pide.review").open_rereview_picker(run_id ~= "" and { review_run_id = run_id } or nil)
+end, { nargs = "?", desc = "Pick historical ReviewRun and launch incremental re-review" })
 
 vim.api.nvim_create_user_command("PideReviewClose", function()
   require("pide.review").close()

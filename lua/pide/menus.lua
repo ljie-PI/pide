@@ -967,6 +967,36 @@ local function register_default_items()
       end,
     },
     {
+      id = "review_run",
+      label = "Run Reviewer (:PideReviewRun)",
+      group = "review",
+      order = 20,
+      handler = function(ctx)
+        require("pide.review").open_reviewer_launcher({
+          thread_id = ctx.thread_id,
+          ws_id = ctx.ws_id,
+        })
+      end,
+    },
+    {
+      id = "review_rework",
+      label = "Rework review findings (:PideReviewRework)",
+      group = "review",
+      order = 30,
+      handler = function(ctx)
+        require("pide.review").open_rework_picker({ ws_id = ctx.ws_id })
+      end,
+    },
+    {
+      id = "review_rereview",
+      label = "Incremental re-review (:PideReviewRereview)",
+      group = "review",
+      order = 40,
+      handler = function(ctx)
+        require("pide.review").open_rereview_picker({ ws_id = ctx.ws_id })
+      end,
+    },
+    {
       id = "workspace_attach",
       label = "Attach External Workspace",
       group = "workspace",

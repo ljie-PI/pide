@@ -4,8 +4,10 @@ local review_diff = require("pide.review.diff")
 local review_evidence = require("pide.review.evidence")
 local review_fix_loop = require("pide.review.fix_loop")
 local review_refs = require("pide.review.refs")
+local review_requirement = require("pide.review.requirement")
 local review_reviewer = require("pide.review.reviewer")
 local review_run = require("pide.review.run")
+local review_run_ui = require("pide.review.run_ui")
 local review_scope_ui = require("pide.review.scope_ui")
 local review_session = require("pide.review.session")
 local review_snapshot = require("pide.review.snapshot")
@@ -101,6 +103,14 @@ M.compute_blast_radius = review_fix_loop.compute_blast_radius
 M.format_incremental_context = review_fix_loop.format_incremental_context
 M.start_incremental_rereview = review_fix_loop.start_incremental_rereview
 
+M.resolve_requirement_fallback = review_requirement.resolve_requirement_fallback
+M.diff_requirements = review_requirement.diff_requirements
+M.truncate_utf8 = review_requirement.truncate_utf8
+M.open_rework_picker = review_run_ui.open_rework_picker
+M.open_rereview_picker = review_run_ui.open_rereview_picker
+M.save_active_editor = review_run_ui.save_active_editor
+M.current_launcher = review_run_ui.current_launcher
+
 local function has_visible_review()
   for _, session in pairs(active_reviews) do
     if session:is_visible() then
@@ -169,6 +179,13 @@ local function bind_readonly_keys(tab)
           )
         end,
         desc = "Dispatch fix subagent for review finding",
+      },
+      {
+        "R",
+        function()
+          M.open_reviewer_launcher()
+        end,
+        desc = "Open Reviewer launcher for current review scope",
       },
     })
   end
@@ -616,6 +633,12 @@ function M.open_scope_picker(opts)
   return review_scope_ui.open_scope_picker(ws, opts, M.open)
 end
 
+---@param opts? table
+---@return table|nil, string|nil
+function M.open_reviewer_launcher(opts)
+  return review_run_ui.open_reviewer_launcher(opts, { current_diff = M.current() })
+end
+
 -- Statusline `%@` click handlers receive `(minwid, clicks, button, mods)`; discard them.
 function M._toggle_side()
   M.toggle_side()
@@ -653,6 +676,7 @@ function M.reset()
     session:teardown()
   end
   active_reviews = {}
+  review_run_ui.reset()
   review_fix_loop.reset()
   review_reviewer.reset()
   review_run.reset()
