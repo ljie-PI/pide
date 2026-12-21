@@ -28,7 +28,47 @@ local CONTENT_FIELDS = {
 
 M.ALL_FIELDS = vim.list_extend(vim.list_slice(M.TARGET_FIELDS), CONTENT_FIELDS)
 
+M.CREATE_FIELDS = vim.list_extend({ "operation" }, vim.list_slice(M.ALL_FIELDS))
+
+M.SYNC_BASE_FIELDS = {
+  "operation",
+  "project_id",
+  "ws_id",
+  "root",
+  "remote",
+  "push_url",
+  "branch",
+  "target_ref",
+  "base_ref",
+  "base_branch",
+  "base_sha",
+  "head_sha",
+  "sync_mode",
+}
+
+M.UPDATE_FIELDS = {
+  "operation",
+  "project_id",
+  "ws_id",
+  "root",
+  "remote",
+  "push_url",
+  "target_repo",
+  "branch",
+  "pr_number",
+  "pr_url",
+  "remote_title",
+  "remote_body",
+  "remote_head_sha",
+  "title",
+  "body",
+}
+
+local invalidated_confirmations = {}
+
 ---@class PidePrConfirmation
+---@field operation? "create"|"update"|"sync_base"
+---@field sync_mode? "merge"|"rebase"
 ---@field project_id string|nil
 ---@field ws_id string|nil
 ---@field root string|nil
@@ -41,6 +81,14 @@ M.ALL_FIELDS = vim.list_extend(vim.list_slice(M.TARGET_FIELDS), CONTENT_FIELDS)
 ---@field base_branch string|nil
 ---@field base_sha string|nil
 ---@field head_sha string|nil
+---@field pr_number integer|nil
+---@field pr_url string|nil
+---@field remote_title string|nil
+---@field remote_body string|nil
+---@field remote_head_sha string|nil
+---@field remote_base_ref string|nil
+---@field remote_state string|nil
+---@field remote_updated_at string|nil
 ---@field title string|nil
 ---@field body string|nil
 ---@field draft boolean|nil
@@ -94,6 +142,64 @@ function M.full_branch_ref(branch)
   return "refs/heads/" .. clean
 end
 
+---@param sha string|nil
+---@return string
+function M.short_sha(sha)
+  if type(sha) ~= "string" or sha == "" then
+    return "?"
+  end
+  return sha:sub(1, 7)
+end
+
+---@param value any
+---@return string|nil
+function M.normalize_body(value)
+  if type(value) ~= "string" then
+    return nil
+  end
+  return vim.trim((value:gsub("\r\n", "\n"):gsub("\r", "\n")))
+end
+
+---@param confirmation_id string|nil
+---@param reason? string
+function M.invalidate(confirmation_id, reason)
+  local id = clean_str(confirmation_id)
+  if not id then
+    return
+  end
+  invalidated_confirmations[id] = clean_str(reason) or "invalidated"
+end
+
+---@param confirmation_id string|nil
+---@return string|nil
+function M.invalidated_reason(confirmation_id)
+  local id = clean_str(confirmation_id)
+  if not id then
+    return nil
+  end
+  return invalidated_confirmations[id]
+end
+
+---@param confirmation table|nil
+---@return string|nil
+function M.check_invalidated(confirmation)
+  if type(confirmation) ~= "table" then
+    return nil
+  end
+  local reason = M.invalidated_reason(confirmation.confirmation_id)
+  if reason then
+    return reason
+  end
+  if confirmation.invalidated == true then
+    return clean_str(confirmation.invalidated_reason) or "invalidated"
+  end
+  return nil
+end
+
+function M.reset()
+  invalidated_confirmations = {}
+end
+
 ---@param fields? table
 ---@return PidePrConfirmation
 function M.build_snapshot(fields)
@@ -104,16 +210,20 @@ function M.build_snapshot(fields)
   if type(fields.title) == "string" then
     title = vim.trim(fields.title)
   end
-  local body = nil
-  if type(fields.body) == "string" then
-    body = vim.trim(fields.body)
+  local body = M.normalize_body(fields.body)
+  local remote_title = nil
+  if type(fields.remote_title) == "string" then
+    remote_title = vim.trim(fields.remote_title)
   end
+  local remote_body = M.normalize_body(fields.remote_body)
   local draft = nil
   if fields.draft ~= nil then
     draft = fields.draft == true
   end
 
   return {
+    operation = clean_str(fields.operation),
+    sync_mode = clean_str(fields.sync_mode),
     project_id = normalize_optional_path(fields.project_id),
     ws_id = clean_str(fields.ws_id),
     root = normalize_optional_path(fields.root),
@@ -126,6 +236,14 @@ function M.build_snapshot(fields)
     base_branch = clean_str(fields.base_branch),
     base_sha = clean_str(fields.base_sha),
     head_sha = clean_str(fields.head_sha),
+    pr_number = tonumber(fields.pr_number),
+    pr_url = clean_str(fields.pr_url),
+    remote_title = remote_title,
+    remote_body = remote_body,
+    remote_head_sha = clean_str(fields.remote_head_sha),
+    remote_base_ref = clean_str(fields.remote_base_ref),
+    remote_state = clean_str(fields.remote_state),
+    remote_updated_at = clean_str(fields.remote_updated_at),
     title = title,
     body = body,
     draft = draft,
@@ -156,7 +274,7 @@ local function values_equal(field, a, b)
   if field == "push_url" then
     return M.remote_url_eq(a, b)
   end
-  if field == "head_sha" or field == "base_sha" then
+  if field == "head_sha" or field == "base_sha" or field == "remote_head_sha" then
     if type(a) ~= "string" or type(b) ~= "string" then
       return false
     end

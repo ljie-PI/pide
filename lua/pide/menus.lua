@@ -1133,6 +1133,24 @@ local function register_default_items()
         require("pide.pr").investigate_ci(ctx.ws_id)
       end,
     },
+    {
+      id = "pr_sync_base",
+      label = "Sync PR base (merge / rebase)",
+      group = "pr",
+      order = 50,
+      handler = function(ctx)
+        require("pide.pr").sync_base(ctx.ws_id)
+      end,
+    },
+    {
+      id = "pr_update",
+      label = "Edit PR (title & body)",
+      group = "pr",
+      order = 60,
+      handler = function(ctx)
+        require("pide.pr").update(ctx.ws_id)
+      end,
+    },
   }
   for _, spec in ipairs(defaults) do
     M.register_item(spec)

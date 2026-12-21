@@ -3,6 +3,9 @@ local comments = require("pide.comments")
 local pr_comments = require("pide.pr.comments")
 local pr_investigate = require("pide.pr.investigate")
 local pr_status = require("pide.pr.status")
+local pr_sync_base = require("pide.pr.sync_base")
+local pr_target = require("pide.pr.target")
+local pr_update = require("pide.pr.update")
 local ui = require("pide.ui")
 local util = require("pide.util")
 local workspace = require("pide.workspace")
@@ -36,15 +39,6 @@ local custom_actions = {}
 local panel_augroup = nil
 local listeners_bound = false
 local listener_disposables = util.new_disposables()
-
----@param sha string|nil
----@return string
-local function short_sha(sha)
-  if type(sha) ~= "string" or sha == "" then
-    return "?"
-  end
-  return sha:sub(1, 7)
-end
 
 ---@param tab integer
 ---@param pinned_ws_id? string
@@ -164,6 +158,13 @@ local function build_actions(ws_id, status)
   local investigate_reason = not has_ws and "no active workspace"
     or (not has_pr and "no PR loaded (press r to refresh)" or "no failed checks")
 
+  local sync_ok = has_ws and not detached
+  local sync_reason = not has_ws and "no active workspace" or (detached and "detached HEAD" or nil)
+
+  local update_ok = has_pr and status.pr.number ~= nil
+  local update_reason = not has_ws and "no active workspace"
+    or (not has_pr and "no PR loaded (press r to refresh)" or nil)
+
   local actions = {
     {
       id = "refresh",
@@ -248,6 +249,37 @@ local function build_actions(ws_id, status)
       end,
     },
     {
+      id = "sync_base",
+      key = "s",
+      label = "Sync base (merge / rebase)",
+      available = sync_ok,
+      reason = sync_reason,
+      handler = function()
+        if not sync_ok then
+          util.notify("Sync base unavailable: " .. tostring(sync_reason), vim.log.levels.INFO)
+          return
+        end
+        pr_sync_base.sync_base(ws_id)
+      end,
+    },
+    {
+      id = "update_pr",
+      key = "e",
+      label = "Edit PR (title & body)",
+      available = update_ok,
+      reason = update_reason,
+      handler = function()
+        if not update_ok then
+          util.notify("Edit PR unavailable: " .. tostring(update_reason), vim.log.levels.INFO)
+          return
+        end
+        pr_update.update(ws_id, {
+          pr_number = status.pr.number,
+          repo = status.pr.base_repo,
+        })
+      end,
+    },
+    {
       id = "close",
       key = "q",
       label = "Close panel",
@@ -320,7 +352,7 @@ local function append_pr_header_lines(lines, ws_id, status, pr, target)
         "Branch: %s -> %s @ %s",
         tostring(pr.head_ref or (target and target.branch) or "?"),
         tostring(pr.base_ref or "?"),
-        short_sha(pr.head_sha or (target and target.head_sha))
+        pr_target.short_sha(pr.head_sha or (target and target.head_sha))
       )
     )
   end
@@ -533,6 +565,20 @@ local function bind_panel_keys(st)
         invoke_action_by_id(st, "investigate_ci")
       end,
       desc = "Investigate failed CI check",
+    },
+    {
+      "s",
+      function()
+        invoke_action_by_id(st, "sync_base")
+      end,
+      desc = "Confirm and sync branch with base (merge or rebase)",
+    },
+    {
+      "e",
+      function()
+        invoke_action_by_id(st, "update_pr")
+      end,
+      desc = "Edit existing PR title and body",
     },
     {
       "<CR>",

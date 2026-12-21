@@ -232,6 +232,39 @@ end, {
   desc = "Preview and locally import GitHub PR review comments for active Pide Workspace",
 })
 
+vim.api.nvim_create_user_command("PidePrSyncBase", function(command)
+  local arg = vim.trim(command.args or "")
+  local opts = {}
+  if arg == "merge" or arg == "rebase" then
+    opts.mode = arg
+  elseif arg ~= "" then
+    local mode, base_ref = arg:match("^(%S+)%s+(.+)$")
+    if (mode == "merge" or mode == "rebase") and base_ref then
+      opts.mode = mode
+      opts.base_ref = vim.trim(base_ref)
+    else
+      opts.base_ref = arg
+    end
+  end
+  require("pide.pr").sync_base(opts)
+end, {
+  nargs = "*",
+  desc = "Confirm and sync active Pide Workspace branch with latest base (merge or rebase)",
+})
+
+vim.api.nvim_create_user_command("PidePrUpdate", function(command)
+  local arg = vim.trim(command.args or "")
+  local opts = nil
+  if arg ~= "" then
+    local num = tonumber(arg)
+    opts = num and { pr_number = num } or { pr_ref = arg }
+  end
+  require("pide.pr").update(opts)
+end, {
+  nargs = "?",
+  desc = "Load, preview, confirm, and update an existing PR title and body",
+})
+
 vim.api.nvim_create_user_command("PidePrWatch", function()
   local ok, err = require("pide.pr").start_watch()
   if not ok then
