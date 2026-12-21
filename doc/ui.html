@@ -184,6 +184,8 @@
     --tui-lh: 20px;
     width: 100%;
     aspect-ratio: 4 / 3;
+    min-height: 520px;
+    max-height: 680px;
     display: flex;
     flex-direction: column;
     background: var(--base);
@@ -206,8 +208,9 @@
     background: #1d1b2d;
     border-bottom: 1px solid var(--hl-med);
     user-select: none;
+    min-width: 0;
   }
-  .tui-tabs { display: flex; overflow-x: auto; }
+  .tui-tabs { display: flex; flex: 1 1 auto; min-width: 0; overflow-x: auto; }
   .tui-tab {
     padding: 0 10px;
     color: var(--muted);
@@ -229,12 +232,15 @@
     gap: 10px;
     color: var(--subtle);
     white-space: nowrap;
+    flex-shrink: 0;
   }
 
   .tui-middle {
     display: flex;
     flex: 1 1 auto;
     min-height: 0;
+    min-width: 0;
+    overflow: hidden;
   }
 
   .tui-win {
@@ -243,6 +249,7 @@
     border-right: 1px solid var(--hl-med);
     min-width: 0;
     min-height: 0;
+    overflow: hidden;
     background: var(--base);
   }
   .tui-win:last-child { border-right: none; }
@@ -275,7 +282,7 @@
   }
 
   .win-nav {
-    width: 215px;
+    width: min(215px, 30%);
     flex-shrink: 0;
     background: #211f33;
   }
@@ -357,7 +364,7 @@
 
   /* Right Comments Dock */
   .win-dock {
-    width: 356px;
+    width: min(356px, 44%);
     flex-shrink: 0;
     background: #211f33;
   }
@@ -505,7 +512,8 @@
     right: 12px;
     bottom: 52px;
     z-index: 20;
-    min-width: 280px;
+    min-width: 260px;
+    max-width: calc(100% - 24px);
     padding: 4px 10px;
     background: var(--overlay);
     border: 1px solid var(--iris);
@@ -513,9 +521,11 @@
     pointer-events: none;
   }
   .leader-guide-title { color: var(--iris); font-weight: 700; }
-  .leader-guide-grid { display: grid; grid-template-columns: repeat(3, auto); gap: 0 18px; }
+  .leader-guide-grid { display: grid; grid-template-columns: repeat(3, auto); gap: 0 14px; }
+  @media (max-width: 820px) { .leader-guide-grid { grid-template-columns: repeat(2, auto); } }
   .leader-guide-grid span { white-space: nowrap; }
   .leader-guide-grid b { color: var(--foam); font-weight: 600; }
+  .leader-guide-footer { color: var(--muted); font-size: 11px; margin-top: 2px; border-top: 1px solid var(--hl-med); }
 
   /* Semantic Tags (Rosé Pine Moon) */
   .tag {
@@ -681,8 +691,8 @@
       <h3>1. 键位作用域边界（绝不污染原生 Vim 操作符） <span>PRD §14.1, §14.6</span></h3>
       <table class="tbl">
         <tr><th>Buffer 类型</th><th>允许的键位形式</th><th>禁止事项与作用域边界</th></tr>
-        <tr><td><strong>可编辑代码 / Diff / Plan Buffer</strong></td><td>仅注册 <code>&lt;leader&gt;a…</code> 13 项前缀命令（<code>s/S</code> 合算为 12 项）：<code>a</code> 打开 Thread、<code>c</code> 评论、<code>s/S</code> 选区快问（Follow-up/Steer）、<code>d</code> Diff 视图（<code>:PideReview</code>）、<code>r</code> AI 独立审查（<code>:PideReviewRun</code>）、<code>R</code> 评论栏、<code>L</code> 左导航、<code>q</code> 底部 Shelf（Queue ⇄ Background）、<code>t</code> Thread Tree、<code>m</code> Merge、<code>M</code> 模型、<code>p</code> 打开 Plan doc；窗口跳转沿用原生 <code>&lt;C-w&gt;h/j/k/l</code>，Workspace 切换沿用原生 <code>gt/gT</code></td><td>严禁占用 <code>c/C</code>（修改）、<code>r</code>（替换）、<code>gd</code>（跳定义）、<code>gt</code>（切 Tabpage）、<code>gq/gw</code>（排版）</td></tr>
-        <tr><td><strong>pide 只读插件 Buffer / 浮窗</strong></td><td>按各自 Buffer 局部绑定短键：<br>• <b>Thread Buffer</b>：<code>j/k</code>、<code>v</code>、<code>Esc</code>、<code>i</code> 进 composer、<code>Tab</code> 切 Thread、<code>n</code> 新建、<code>f</code> Fork、<code>s</code> 拆分 skill、<code>m</code> Merge、<code>r</code> 撤回队首、<code>1/2</code> 评论栏（不绑 <code>q</code>，切页签即返回）<br>• <b>右侧评论 Dock</b>：<code>j/k</code> 移动、<code>Space</code> 勾选待发、<code>e</code> 编辑草稿/追加追问、<code>T</code> 发送目标、<code>s/S</code> 批量发送、<code>Enter</code> 定位原文件弹多轮对话浮窗、<code>t</code> 查看所属 Thread、<code>r/R</code> Resolved/Reopen、<code>d</code> 清理、<code>q</code> 收起<br>• <b>底部 Shelf（Queue ⇄ Background）</b>：<code>j/k</code>、<code>Tab</code>（或 <code>1/2</code>）切页、<code>r</code> 撤回（Queue）、<code>Enter</code> 查看日志 / <code>X</code> 停止（Background）、<code>q</code>/<code>Esc</code> 收起<br>• <b>Thread Tree / Merge</b>：<code>j/k</code>、<code>&lt;CR&gt;/&lt;Space&gt;</code> 展开/折叠历史（Tree）、<code>p</code> 预览（Tree）、<code>f</code> Fork / <code>s</code> 子代理、<code>m</code> Merge、<code>q</code> 栈式返回</td><td>浮窗（评论查看、评论草稿/追问、Merge 摘要、发送目标、模型选择、选区快问）均支持纯键盘闭环；不设工作区选择器浮窗</td></tr>
+        <tr><td><strong>可编辑代码 / Diff / Plan Buffer</strong></td><td>仅注册 <code>&lt;leader&gt;a…</code> 13 项前缀命令（<code>s/S</code> 合算为 12 项）：<code>a</code> 打开 Thread、<code>c</code> 评论、<code>s/S</code> 选区快问（Follow-up/Steer）、<code>d</code> Diff 视图（<code>:PideReview</code>）、<code>r</code> Reviewer 确认启动界面（<code>:PideReviewRun</code>，不自动启动模型）、<code>R</code> 评论栏、<code>L</code> 左导航、<code>q</code> 底部 Shelf（Queue ⇄ Background）、<code>t</code> Thread Tree、<code>m</code> Merge、<code>M</code> 模型、<code>p</code> 打开 Plan doc；窗口跳转沿用原生 <code>&lt;C-w&gt;h/j/k/l</code>，Workspace 切换沿用原生 <code>gt/gT</code></td><td>严禁占用 <code>c/C</code>（修改）、<code>r</code>（替换）、<code>gd</code>（跳定义）、<code>gt</code>（切 Tabpage）、<code>gq/gw</code>（排版）</td></tr>
+        <tr><td><strong>pide 只读插件 Buffer / 浮窗</strong></td><td>按各自 Buffer 局部绑定短键：<br>• <b>Thread Buffer</b>：<code>j/k</code>、<code>v</code>、<code>Esc</code>、<code>i</code> 进 composer、<code>Tab</code>/<code>S-Tab</code> 切 Thread、<code>n/N</code> 原生搜索、<code>.</code> 菜单（<code>n</code> 新建 / 返回代码与 Diff 页签）、<code>f</code> Fork、<code>s</code> 拆分 skill、<code>P</code> Plan、<code>r</code> 撤回队首、<code>&lt;C-x&gt;f/b/d/g/r</code> Normal 模式上下文引用（winbar 显示 <code>refs(N)</code>，不绑 <code>q</code>）<br>• <b>左导航（Thread Nav）</b>：<code>j/k</code> 移动、<code>/</code> 实时过滤、<code>Esc</code> 清过滤/收起、<code>Enter</code> 打开、<code>R</code> 重命名、<code>D</code> 确认删除空闲 Thread、<code>q</code> 收起<br>• <b>右侧评论 Dock</b>：<code>j/k</code> 移动、<code>Space</code> 勾选待发、<code>e</code> 编辑草稿/追加追问、<code>T</code> 发送目标、<code>s/S</code> 批量发送、<code>Enter</code> 定位原文件弹多轮对话浮窗、<code>t</code> 查看所属 Thread、<code>r/R</code> Resolved（保留已存追问草稿且解决期间不可发）/Reopen、<code>d</code> 清理、<code>q</code> 收起<br>• <b>底部 Shelf（Queue ⇄ Background）</b>：<code>j/k</code>、<code>Tab</code>（或 <code>1/2</code>）切页、<code>r</code> 撤回回填 / <code>d</code> 删除不回填 / <code>D</code> 确认清空 / <code>m</code> 改道 / <code>y</code> 复制（Queue）、<code>Enter</code> 查看日志 / <code>X</code> 停止（Background）、<code>q</code>/<code>Esc</code> 收起<br>• <b>Thread Tree / Merge</b>：<code>j/k</code>、<code>&lt;CR&gt;/&lt;Space&gt;</code> 展开/折叠历史（Tree）、<code>p</code> 预览（Tree）、<code>f</code> Fork / <code>s</code> 子代理、<code>m</code> Merge、<code>q</code> 栈式返回</td><td>浮窗（评论查看、评论草稿/追问、Reviewer 启动确认、Merge 摘要、发送目标、模型选择、选区快问）均支持纯键盘闭环；不设工作区选择器浮窗</td></tr>
       </table>
     </div>
 
@@ -706,7 +716,7 @@
       <table class="tbl">
         <tr><th>场景</th><th>精确窗口行为</th></tr>
         <tr><td><strong>宽屏 Diff Review</strong></td><td><code>Base (可定位评论) | Modified (可定位评论) | 右侧复用 Dock 评论页</code>（严格最多三栏）；评论携带 <code>side: base | modified</code></td></tr>
-        <tr><td><strong>窄屏单栏 Diff</strong></td><td>有效代码列宽 <code>&lt; 78</code> 时切为单栏 Diff，仍通过可切换的右侧 Dock 查看评论，不设置底部 Comments Shelf。单栏顶栏提供 <code>Base 旧侧 ⇄ Modified 新侧</code> 切换；从 Dock 按 <code>Enter</code> 确认后自动定位到正确一侧并弹出多轮对话浮窗。</td></tr>
+        <tr><td><strong>窄屏单栏 Diff</strong></td><td>根据实际等宽字符宽度与可用区域动态计算有效列宽（对照 <code>review.session</code> 的 78 列阈值，随窗口 <code>resize</code> 与侧栏开闭重算且防止 Dock 开关振荡）：有效代码列宽 <code>&lt; 78</code> 时切为单栏 Diff，仍通过可切换的右侧 Dock 查看评论，不设置底部 Comments Shelf。单栏顶栏提供 <code>Base 旧侧 ⇄ Modified 新侧</code> 切换（支持 <code>&lt;Tab&gt;</code>）；从 Dock 按 <code>Enter</code> 确认后自动定位到正确一侧并弹出多轮对话浮窗。</td></tr>
         <tr><td><strong>统一 Comment 模型</strong></td><td>普通文件、Diff 与 Plan doc 共用同一多轮评论数据、草稿、分批发送、队列与回复归属；Diff 额外保存 <code>side</code> 与固定 <code>base_ref</code>（Base 锚定固定 commit），Plan 额外保存 <code>.pide/plans/</code> 文档路径与整篇文档内容 hash（<code>doc_hash</code>）。</td></tr>
         <tr><td><strong>quote/hash 与 outdated</strong></td><td>沿用创建时快照、内容 hash 与 text quote；结合 <code>vim.text.diff()</code> 与唯一匹配更新行号并标记 <code>moved</code>，原文不存在、匹配不唯一或文件删除时标记 <code>outdated</code> 并保留快照；发送前重新计算定位。</td></tr>
       </table>
@@ -719,7 +729,7 @@
         <tr><td><strong>Dock 摘要</strong></td><td>所有屏幕尺寸均使用可切换的右侧 Dock（<code>&lt;Space&gt;aR</code>）；每条仅显示行号、截断原文引用、最新摘要与状态，不显示 Comment ID。移动选择不自动跳转。</td></tr>
         <tr><td><strong>确认后浮窗展示多轮对话</strong></td><td>按 <code>Enter</code> 后复用已打开的原文窗口，或在主工作区打开原文（不覆盖 <code>[+]</code> 未保存窗口）并跳转；在评论行附近以统一 <code>minimal</code> 浮窗展示多轮「用户 / Agent」对话（内部 wrap），<strong>不使用 <code>virt_lines</code> 承载评论正文</strong>。</td></tr>
         <tr><td><strong>保留与清理</strong></td><td>Resolved 折叠保留且后续不再发送，可 <code>R</code> Reopen；Dismissed（<code>d</code>）才清理锚点。Dock 中 <code>q</code> 收起面板并归还焦点。</td></tr>
-        <tr><td><strong>底部 Shelf</strong></td><td><code>&lt;Space&gt;aq</code> 承载 Queue（<code>pide://queue/&lt;tab&gt;</code>，<code>r</code> 撤回）⇄ Background（<code>pide://background/&lt;tab&gt;</code>，<code>Enter</code> 查看有界日志、<code>X</code> 停止）双页，按 <code>Tab</code>（或 <code>1/2</code>）切页，<code>:PideBackground</code> 直达 Background 页；不承载 Comments。</td></tr>
+        <tr><td><strong>底部 Shelf</strong></td><td><code>&lt;Space&gt;aq</code> 承载 Queue（<code>pide://queue/&lt;tab&gt;</code>，<code>r</code> 撤回回填 / <code>d</code> 删除不回填 / <code>D</code> 确认清空 / <code>m</code> 改道 / <code>y</code> 复制）⇄ Background（<code>pide://background/&lt;tab&gt;</code>，<code>Enter</code> 查看有界日志、<code>X</code> 停止）双页，按 <code>Tab</code>（或 <code>1/2</code>）切页，<code>:PideBackground</code> 直达 Background 页；不承载 Comments。</td></tr>
         <tr><td><strong>winbar 约束</strong></td><td>winbar 为单行文本（<code>%@</code> 可点击段），操作段控制数量，低频操作收入 <code>⋯</code> 菜单或 <code>&lt;leader&gt;a</code> 前缀键；专用面板统一启用 <code>winfixbuf = true</code>。</td></tr>
       </table>
     </div>
@@ -756,6 +766,21 @@ const WORKSPACES = {
     name: "feat/auth",
     kind: "隔离分支 worktree",
     file: "lua/auth/jwt.lua",
+    planPath: ".pide/plans/t1.md",
+    planLines: [
+      "# Plan · 鉴权 Thread (t1)",
+      "",
+      "## Goal",
+      "加固 JWT Bearer 解析、过期校验与 30s 时钟偏移容差，并补齐回归单测。",
+      "",
+      "## Steps",
+      "- [x] 1. 提取 Bearer 令牌格式校验（lua/auth/jwt.lua:7）",
+      "- [>] 2. 校验 claims.exp 类型与 30s leeway（lua/auth/jwt.lua:12）",
+      "- [ ] 3. 补齐过期、空头与篡改签名回归用例（tests/auth_spec.lua）",
+      "",
+      "## Acceptance Criteria",
+      "- 仅在代码、Diff 与 Plan 统一走 [C-<id>] 评论流程；不覆盖未保存 buffer。"
+    ],
     baseLines: [
       "local M = {}",
       "",
@@ -795,6 +820,17 @@ const WORKSPACES = {
     name: "fix/retry-backoff",
     kind: "隔离分支 worktree",
     file: "lua/net/retry.lua",
+    planPath: ".pide/plans/rt1.md",
+    planLines: [
+      "# Plan · 重试 Thread (rt1)",
+      "",
+      "## Goal",
+      "为指数退避补充独立随机源与 cap_ms 上限保护。",
+      "",
+      "## Steps",
+      "- [ ] 1. 替换未播种 math.random，防止多 worker 惊群",
+      "- [ ] 2. 验证 cap_ms 硬上限与极端 attempt 溢出保护"
+    ],
     baseLines: [
       "local M = {}",
       "function M.next_delay_ms(attempt, base_ms)",
@@ -827,19 +863,61 @@ const MODELS = [
   { id: "gpt-5.4", label: "gpt-5.4 · thinking: high" }
 ];
 
+// Single canonical <leader>a (<Space>a) action table matching lua/pide/keys.lua (exact 13 keys).
+// Both the leader guide popup and key dispatch are derived exclusively from this table.
+const LEADER_ACTIONS = [
+  { key: "a", short: "打开 Thread", prototypeNote: null, run: () => openActiveThread() },
+  { key: "c", short: "评论", prototypeNote: null, run: () => openCommentCreator(true) },
+  { key: "s", short: "选区快问", prototypeNote: null, run: () => sendFromCode(false) },
+  { key: "S", short: "选区Steer", prototypeNote: null, run: () => sendFromCode(true) },
+  { key: "d", short: "Diff视图", prototypeNote: null, run: () => enterDiffReview() },
+  { key: "r", short: "Reviewer确认", prototypeNote: "原型模拟", run: () => openReviewerLauncher() },
+  { key: "R", short: "评论栏", prototypeNote: null, run: () => toggleDock() },
+  { key: "L", short: "左导航", prototypeNote: null, run: () => toggleLeftNav() },
+  { key: "q", short: "Shelf", prototypeNote: null, run: () => toggleShelf() },
+  { key: "t", short: "Thread Tree", prototypeNote: null, run: () => openThreadTree() },
+  { key: "m", short: "Merge", prototypeNote: null, run: () => openMergeView() },
+  { key: "M", short: "模型", prototypeNote: null, run: () => openModelFloat() },
+  { key: "p", short: "Plan文档", prototypeNote: null, run: () => openPlanReview() }
+];
+
+const THREAD_MENU_ACTIONS = [
+  { key: "n", label: "新建独立 Thread", run: () => { newIndependentThread(); openActiveThread(); } },
+  { key: "f", label: "Fork 当前 Thread", run: () => { forkActiveThread(); openActiveThread(); } },
+  { key: "s", label: "拆分 skill 派生子 Thread", run: () => splitActiveThreadWithSkill() },
+  { key: "m", label: "合并 Threads (Merge)", run: () => openMergeView() },
+  { key: "1", label: "返回代码页签 (:PideTab 1)", run: () => returnToCodeTab() },
+  { key: "[", label: "上一页签 (:PideTabPrev)", run: () => stepPeerTab(-1) },
+  { key: "]", label: "下一页签 (:PideTabNext)", run: () => stepPeerTab(1) }
+];
+
+const COMPOSER_CTRL_X_ACTIONS = [
+  { key: "f", label: () => "添加 Workspace 文件引用", run: () => addComposerContextRef("file") },
+  { key: "b", label: () => "添加 Buffer 引用", run: () => addComposerContextRef("buf") },
+  { key: "d", label: () => "添加 Diagnostics 引用", run: () => addComposerContextRef("diag") },
+  { key: "g", label: () => "添加 Git Diff 引用", run: () => addComposerContextRef("diff") },
+  { key: "r", label: (refCount) => `管理上下文引用 (refs(${refCount}))`, run: () => openComposerRefsManager() }
+];
+
+const REVIEW_NARROW_THRESHOLD = 78;
+
 let state = {};
 let leaderSeq = ""; // "" | "space" | "space_a"
-let leaderTimer = null;
+let ctrlXSeq = false; // Composer Normal-mode <C-x> prefix (f/b/d/g/r/<CR>)
+let resizeRaf = null;
 
 function createWorkspaceStore() {
   return {
     auth: {
       baseLines: [...WORKSPACES.auth.baseLines],
       codeLines: [...WORKSPACES.auth.lines],
+      planLines: [...WORKSPACES.auth.planLines],
+      planPath: WORKSPACES.auth.planPath,
       lineOffset: 0,
       bufferModified: false,
       cursorLine: 7,
       baseCursorLine: 5,
+      planCursorLine: 7,
       activeThreadId: "t1",
       threads: [
         {
@@ -861,6 +939,9 @@ function createWorkspaceStore() {
             ],
             system: [
               { id: "sys1", text: "子代理 scout 已完成 4 处调用点扫描（独立通道）" }
+            ],
+            historical: [
+              { id: "qh1", lane: "followUp", historical: true, text: "重启前历史排队项（只读，按 y 可复制，不自动重放）", refs: [], commentIds: [] }
             ]
           },
           plan: [
@@ -885,7 +966,7 @@ function createWorkspaceStore() {
           pendingQuestion: false,
           composerDraft: "",
           composerRefs: [],
-          queue: { steering: [], followUp: [], system: [] },
+          queue: { steering: [], followUp: [], system: [], historical: [] },
           chat: [
             { role: "系统", text: "从鉴权 Thread 的 n2 分叉；公共前缀保持只读。" },
             { role: "你", text: "单独核对旧版移动端请求头格式。" },
@@ -929,10 +1010,13 @@ function createWorkspaceStore() {
     retry: {
       baseLines: [...WORKSPACES.retry.baseLines],
       codeLines: [...WORKSPACES.retry.lines],
+      planLines: [...WORKSPACES.retry.planLines],
+      planPath: WORKSPACES.retry.planPath,
       lineOffset: 0,
       bufferModified: false,
       cursorLine: 4,
       baseCursorLine: 2,
+      planCursorLine: 4,
       activeThreadId: "rt1",
       threads: [
         {
@@ -947,7 +1031,7 @@ function createWorkspaceStore() {
           pendingQuestion: false,
           composerDraft: "",
           composerRefs: [],
-          queue: { steering: [], followUp: [], system: [] },
+          queue: { steering: [], followUp: [], system: [], historical: [] },
           chat: [
             { role: "你", text: "检查指数退避在高并发下的惊群风险。" },
             { role: "Agent", text: "当前 jitter 为 20%，建议确认随机数种子与 cap_ms 边界：", ref: { file: "lua/net/retry.lua", line: 5 } }
@@ -975,11 +1059,12 @@ function initState() {
   const core = {
     pageView: "sim",
     activeLoop: 1,
-    totalCols: 140,
     runningEnterPref: "followUp", // "followUp" | "steer"
     composerMenuOpen: false,
+    threadMenuOpen: false,
 
     activeTabIdx: 0,
+    lastFileTabIdx: 0,
     tabs: [
       { id: 1, wsId: "auth", isUserNative: false },
       { id: 2, wsId: null, isUserNative: true, label: "notes.md (用户独立 Tab)" }
@@ -987,6 +1072,7 @@ function initState() {
 
     leftNavOpen: false,
     leftNavIdx: 0,
+    navFilter: "",
 
     dockOpen: true,
     dockTab: "review",
@@ -1043,7 +1129,7 @@ function initState() {
   });
   core.activeThreadId = "t1";
 
-  const wsProps = ["baseLines", "codeLines", "lineOffset", "bufferModified", "cursorLine", "baseCursorLine", "comments", "mergeSources", "mergeSummary"];
+  const wsProps = ["baseLines", "codeLines", "planLines", "planPath", "lineOffset", "bufferModified", "cursorLine", "baseCursorLine", "planCursorLine", "comments", "mergeSources", "mergeSummary"];
   wsProps.forEach(prop => {
     Object.defineProperty(core, prop, {
       enumerable: true,
@@ -1078,25 +1164,98 @@ function initState() {
 function activeWsId() {
   const t = state.tabs[state.activeTabIdx];
   if (t?.wsId) return t.wsId;
-  if (t?.kind === "thread") return state.tabs[state.lastFileTabIdx ?? 0]?.wsId || "auth";
+  if (t?.kind === "thread" || t?.kind === "plan") return state.tabs[state.lastFileTabIdx ?? 0]?.wsId || "auth";
   return "auth";
 }
 
+function flushLiveComposerDraft() {
+  const el = document.getElementById("chatTextarea");
+  if (!el) return;
+  const tid = el.dataset.threadId || state.activeThreadId;
+  const th = state.threadRegistry[tid];
+  if (th) th.composerDraft = el.value;
+}
+
+function updateActiveComposerDraft(value) {
+  const th = currentThread();
+  if (!th) return;
+  th.composerDraft = value;
+  const gutter = document.getElementById("composerLineNums");
+  if (gutter) {
+    const count = Math.max(1, value.split("\n").length);
+    gutter.innerHTML = Array.from({ length: count }, (_, i) => `<div>${i + 1}</div>`).join("");
+  }
+}
+
+function syncThreadTabForActive(ensureOpen = false) {
+  const th = currentThread();
+  if (!th) return -1;
+  let idx = state.tabs.findIndex(t => t.kind === "thread" && t.threadId === th.id);
+  const onThreadTab = state.tabs[state.activeTabIdx]?.kind === "thread" || state.centerMode === "thread";
+  if (idx < 0 && (ensureOpen || onThreadTab)) {
+    state.tabs.push({ id: state.tabs.length + 1, kind: "thread", threadId: th.id });
+    idx = state.tabs.length - 1;
+  }
+  if (idx >= 0 && (ensureOpen || onThreadTab)) {
+    const old = state.tabs[state.activeTabIdx];
+    if (
+      old &&
+      old.kind !== "thread" &&
+      old.kind !== "plan" &&
+      state.centerMode !== "thread" &&
+      state.centerMode !== "plan"
+    ) {
+      old.centerMode = state.centerMode;
+    }
+    state.activeTabIdx = idx;
+    state.centerMode = "thread";
+  }
+  return idx;
+}
+
 function activateTab(idx) {
+  flushLiveComposerDraft();
   state.overlay = null;
+  state.threadMenuOpen = false;
+  state.composerMenuOpen = false;
   const old = state.tabs[state.activeTabIdx];
-  if (old && old.kind !== "thread") old.centerMode = state.centerMode;
+  if (
+    old &&
+    old.kind !== "thread" &&
+    old.kind !== "plan" &&
+    state.centerMode !== "thread" &&
+    state.centerMode !== "plan"
+  ) {
+    old.centerMode = state.centerMode;
+  }
   const t = state.tabs[idx];
   if (!t) return;
   if (t.kind === "thread") {
     state.activeThreadId = t.threadId;
     state.centerMode = "thread";
+    state.focusedPane = "thread";
+  } else if (t.kind === "plan") {
+    state.centerMode = "plan";
+    state.focusedPane = "code";
   } else {
     state.lastFileTabIdx = idx;
     state.centerMode = t.centerMode || "code";
+    state.focusedPane = "code";
   }
   state.activeTabIdx = idx;
+  if (state.centerMode === "diff") syncReviewLayoutForWidth(false);
   render();
+}
+
+function stepPeerTab(delta) {
+  if (!state.tabs.length) return;
+  const nextIdx = (state.activeTabIdx + delta + state.tabs.length) % state.tabs.length;
+  activateTab(nextIdx);
+}
+
+function returnToCodeTab() {
+  const idx = state.tabs.findIndex(t => !t.kind && !t.isUserNative);
+  if (idx >= 0) activateTab(idx);
 }
 
 function currentWsData() {
@@ -1105,6 +1264,11 @@ function currentWsData() {
 
 function allThreads() {
   return Object.values(state.threadRegistry);
+}
+
+function workspaceThreads(wsId = activeWsId()) {
+  const list = allThreads().filter(t => t.wsId === wsId);
+  return list.length ? list : allThreads();
 }
 
 function currentThread() {
@@ -1124,11 +1288,18 @@ function shortText(value, max = 72) {
   return text.length > max ? text.slice(0, max - 1) + "…" : text;
 }
 
-function switchActiveThread(threadId) {
+// Single atomic transition for activeThreadId: updates highlighted tab, transcript, composer draft,
+// queue display, and submit target together so they can never diverge.
+function switchActiveThread(threadId, opts = {}) {
   const target = state.threadRegistry[threadId];
   if (!target) return;
+  flushLiveComposerDraft();
+  state.threadMenuOpen = false;
+  state.composerMenuOpen = false;
   state.activeThreadId = target.id;
-  state.statusNotice = `当前发送目标 Thread 已切换为「${target.title}」（各自队列独立）`;
+  syncThreadTabForActive(Boolean(opts.openTab));
+  if (opts.focusPane) state.focusedPane = opts.focusPane;
+  state.statusNotice = `已切换至「${target.title}」(${target.id}) · 页签、正文、草稿、队列与提交目标已同步`;
   render();
 }
 
@@ -1206,31 +1377,112 @@ function toggleCommentSelection(id) {
   render();
 }
 
-function effectiveCodeCols() {
-  const navCols = state.leftNavOpen ? 26 : 0;
-  // In Review mode, measure against having Dock open so threshold doesn't oscillate
-  const dockCols = (state.dockOpen || state.centerMode === "diff") ? 42 : 0;
-  return Math.max(28, state.totalCols - navCols - dockCols);
+function measureMonoCharWidth() {
+  const tui = document.getElementById("nvimTui");
+  if (!tui) return 7.5;
+  let probe = document.getElementById("monoMeasureProbe");
+  if (!probe) {
+    probe = document.createElement("span");
+    probe.id = "monoMeasureProbe";
+    probe.textContent = "0".repeat(40);
+    probe.style.cssText = "position:absolute;visibility:hidden;pointer-events:none;white-space:pre;top:0;left:0;font-family:var(--mono);font-size:12.5px;";
+    tui.appendChild(probe);
+  }
+  const w = probe.getBoundingClientRect().width;
+  return w > 0 ? w / 40 : 7.5;
+}
+
+function computeViewportLayoutMetrics() {
+  const tui = document.getElementById("nvimTui");
+  const charWidth = measureMonoCharWidth();
+  const tuiWidthPx = tui ? Math.max(0, tui.clientWidth) : 1050;
+  const totalCols = Math.max(20, Math.floor(tuiWidthPx / charWidth));
+
+  const navEl = tui ? tui.querySelector(".win-nav") : null;
+  const dockEl = tui ? tui.querySelector(".win-dock") : null;
+
+  const navPx = navEl ? navEl.getBoundingClientRect().width : Math.min(215, Math.round(tuiWidthPx * 0.30));
+  const dockPx = dockEl ? dockEl.getBoundingClientRect().width : Math.min(356, Math.round(tuiWidthPx * 0.44));
+
+  const navCols = navPx > 0 ? Math.round(navPx / charWidth) + 1 : 0;
+  const dockCols = dockPx > 0 ? Math.round(dockPx / charWidth) + 1 : 0;
+
+  return { charWidth, tuiWidthPx, totalCols, navCols, dockCols };
+}
+
+// Mirrors lua/pide/review/session.lua plan_layout (78-col threshold + max-3-col wide budget).
+// In Review mode, Dock column budget is reserved so toggling Dock never oscillates wide <-> narrow.
+function planReviewLayout(opts = {}) {
+  const m = computeViewportLayoutMetrics();
+  const navOpen = opts.navOpen !== undefined ? opts.navOpen : state.leftNavOpen;
+  const dockOpen = opts.dockOpen !== undefined ? opts.dockOpen : state.dockOpen;
+  const inReview = opts.enteringReview || state.centerMode === "diff";
+  const reservedDockCols = (dockOpen || inReview) ? m.dockCols : 0;
+  const usedNavCols = navOpen ? m.navCols : 0;
+
+  let available = Math.max(0, m.totalCols - usedNavCols - reservedDockCols);
+  let mode = available < REVIEW_NARROW_THRESHOLD ? "narrow" : "wide";
+  let closeNav = false;
+
+  const narrowCols = 1 + (navOpen ? 1 : 0) + (dockOpen ? 1 : 0);
+  if (navOpen && (mode === "wide" || narrowCols > 3)) {
+    closeNav = true;
+    available = Math.max(0, m.totalCols - reservedDockCols);
+    mode = available < REVIEW_NARROW_THRESHOLD ? "narrow" : "wide";
+  }
+
+  return {
+    mode,
+    effectiveCols: available,
+    totalCols: m.totalCols,
+    charWidth: Number(m.charWidth.toFixed(3)),
+    tuiWidthPx: Math.round(m.tuiWidthPx),
+    navCols: usedNavCols,
+    dockCols: reservedDockCols,
+    closeNav
+  };
 }
 
 function isNarrowForReview() {
-  return effectiveCodeCols() < 78;
+  return planReviewLayout().mode === "narrow";
 }
 
 function syncReviewLayoutForWidth(entering) {
   if (state.centerMode !== "diff") return;
-  const nowNarrow = isNarrowForReview();
+  const plan = planReviewLayout({ enteringReview: entering });
+  if (plan.closeNav && state.leftNavOpen) {
+    state.leftNavOpen = false;
+    if (state.focusedPane === "nav") state.focusedPane = "code";
+    state.statusNotice = `宽屏 Diff 严格最多三栏（有效列宽 ${plan.effectiveCols} >= ${REVIEW_NARROW_THRESHOLD}），已自动收起左导航`;
+  }
+  const nowNarrow = plan.mode === "narrow";
   if (!entering && state.reviewLastNarrow === nowNarrow) return;
   state.reviewLastNarrow = nowNarrow;
   if (!entering) {
     state.statusNotice = nowNarrow
-      ? "已切换窄屏 Diff；评论仍通过可切换的右侧 Dock 查看"
-      : "已切换宽屏 Diff；右侧 Dock 状态保持不变";
+      ? `已切换窄屏单栏 Diff（有效列宽 ${plan.effectiveCols} < ${REVIEW_NARROW_THRESHOLD}）；评论仍通过可切换右侧 Dock 查看`
+      : `已恢复宽屏双栏 Diff（有效列宽 ${plan.effectiveCols} >= ${REVIEW_NARROW_THRESHOLD}）；选择与焦点已保留`;
   }
+}
+
+function handleViewportResize() {
+  if (resizeRaf) cancelAnimationFrame(resizeRaf);
+  resizeRaf = requestAnimationFrame(() => {
+    resizeRaf = null;
+    if (!state || state.pageView !== "sim") return;
+    if (state.centerMode === "diff") {
+      syncReviewLayoutForWidth(false);
+      render();
+    } else {
+      syncTuiDataAttributes();
+    }
+  });
 }
 
 function resetAll() {
   resetLeaderSeq();
+  ctrlXSeq = false;
+  composerInsertCtrlX = false;
   state = initState();
   render();
 }
@@ -1242,16 +1494,7 @@ function setPageView(v) {
   document.getElementById("atlasSection").classList.toggle("hidden", v !== "atlas");
   document.getElementById("tabSimBtn").classList.toggle("active", v === "sim");
   document.getElementById("tabAtlasBtn").classList.toggle("active", v === "atlas");
-}
-
-function setTotalCols(cols) {
-  state.totalCols = cols;
-  const pct = Math.min(100, Math.max(52, Math.round((cols / 140) * 100)));
-  document.getElementById("nvimTui").style.maxWidth = pct === 100 ? "100%" : pct + "%";
-  if (state.centerMode === "diff") {
-    syncReviewLayoutForWidth(false);
-  }
-  render();
+  if (v === "sim") handleViewportResize();
 }
 
 /* ==================== 3 CORE END-TO-END LOOPS ==================== */
@@ -1326,6 +1569,11 @@ function enterDiffReview() {
     popCenterView();
     return;
   }
+  flushLiveComposerDraft();
+  if (state.tabs[state.activeTabIdx]?.kind === "thread" || state.tabs[state.activeTabIdx]?.kind === "plan") {
+    const fileIdx = state.tabs.findIndex(t => !t.kind && !t.isUserNative);
+    if (fileIdx >= 0) state.activeTabIdx = fileIdx;
+  }
   state.preReviewSnapshot = {
     dockOpen: state.dockOpen,
     dockTab: state.dockTab,
@@ -1335,17 +1583,91 @@ function enterDiffReview() {
   state.centerMode = "diff";
   state.focusedPane = "code";
   syncReviewLayoutForWidth(true);
-  logEvent("info", `进入双侧 Diff Review（已记录原 Dock 页签 [${state.preReviewSnapshot.dockTab}] 以便退出时恢复）。`);
+  logEvent("info", `进入 Diff Review（已记录原 Dock 页签 [${state.preReviewSnapshot.dockTab}] 以便退出时恢复）。`);
+  render();
+}
+
+function openPlanReview() {
+  flushLiveComposerDraft();
+  const wsId = activeWsId();
+  const planPath = state.planPath || WORKSPACES[wsId]?.planPath || ".pide/plans/t1.md";
+  let idx = state.tabs.findIndex(t => t.kind === "plan" && t.wsId === wsId);
+  if (idx < 0) {
+    state.tabs.push({ id: state.tabs.length + 1, kind: "plan", wsId, planPath });
+    idx = state.tabs.length - 1;
+  }
+  state.statusNotice = `已打开 Plan 文档 (${planPath}) · 可按 Space a c 留 Plan 评论`;
+  activateTab(idx);
+}
+
+function openReviewerLauncher() {
+  const th = currentThread();
+  const ws = currentWs();
+  const planPath = state.planPath || ws.planPath || ".pide/plans/t1.md";
+  state.overlay = {
+    type: "reviewer_launcher",
+    returnPane: state.focusedPane,
+    idx: 0,
+    scope: "uncommitted (HEAD~1..worktree)",
+    worktreeMode: "worktree (isolated)",
+    axes: "Standards + Spec",
+    hasRequirement: true,
+    requirementSource: planPath,
+    threadId: th.id,
+    threadTitle: th.title,
+    modelIdx: threadModelIndex(th),
+    thinking: th.thinking || "high"
+  };
+  state.statusNotice = "已打开 Reviewer 确认启动界面（:PideReviewRun · 不会自动启动模型；Enter/Ctrl+Enter 确认，Esc 取消）";
+  render();
+}
+
+function confirmReviewerLaunch() {
+  const ov = state.overlay;
+  if (!ov || ov.type !== "reviewer_launcher") return;
+  const ret = ov.returnPane || "code";
+  const newId = "C-" + (state.comments.length + 1);
+  const effectiveAxes = ov.hasRequirement ? ov.axes : "Standards only (degraded)";
+  state.comments.push({
+    id: newId,
+    side: "modified",
+    base_ref: "HEAD~1",
+    line: 12,
+    origLine: 12,
+    selected: false,
+    persisted: "sent",
+    anchor: "anchored",
+    source: "reviewer",
+    quote: state.codeLines[11] ? state.codeLines[11].trim() : "if claims.exp < os.time() then",
+    messages: [
+      {
+        role: "agent",
+        text: `[Reviewer · ${effectiveAxes} · 原型模拟] claims.exp 缺少 30s 时钟偏移容差校验，建议核对边界并补齐回归用例。`,
+        threadId: ov.threadId
+      }
+    ],
+    draftFollowUp: null,
+    targetThreadId: ov.threadId,
+    targetLabel: ov.threadTitle,
+    confirmation: "pending"
+  });
+  state.overlay = null;
+  state.dockOpen = true;
+  state.dockTab = "review";
+  state.focusedPane = ret;
+  state.statusNotice = `Reviewer 确认完成 [原型模拟]：已按 ${effectiveAxes} 落入待确认 finding [${newId}]，按 Space a R 查看 Comment Dock`;
   render();
 }
 
 function openThreadTree() {
+  flushLiveComposerDraft();
   pushCenterView("tree");
   state.focusedPane = "code";
   render();
 }
 
 function openMergeView() {
+  flushLiveComposerDraft();
   pushCenterView("merge");
   state.mergeStep = 1;
   state.mergeTargetId = null;
@@ -1356,21 +1678,18 @@ function openMergeView() {
 }
 
 function openActiveThread() {
+  flushLiveComposerDraft();
   if (allThreads().length === 0) createThread({ activate: true });
-  const th = currentThread();
-  let idx = state.tabs.findIndex(t => t.kind === "thread" && t.threadId === th.id);
-  if (idx < 0) {
-    state.tabs.push({ id: state.tabs.length + 1, kind: "thread", threadId: th.id });
-    idx = state.tabs.length - 1;
-  }
+  const idx = syncThreadTabForActive(true);
   state.dockTab = "review";
   state.focusedPane = "thread";
-  activateTab(idx);
+  if (idx >= 0) activateTab(idx);
+  else render();
 }
 
 function focusChatInput() {
   openActiveThread();
-  state.statusNotice = "已聚焦当前 Thread 输入框（Esc 返回 Thread）";
+  state.statusNotice = "已聚焦当前 Thread 输入框（Esc 返回 Thread Normal 模式；Ctrl+Enter / Ctrl+x Enter 发送）";
   renderStatusAndCmd();
   setTimeout(() => {
     const el = document.getElementById("chatTextarea");
@@ -1378,19 +1697,22 @@ function focusChatInput() {
   }, 15);
 }
 
-/* ==================== CODE & DUAL-SIDE DIFF ACTIONS ==================== */
+/* ==================== CODE, PLAN & DUAL-SIDE DIFF ACTIONS ==================== */
 function activeCodeLines() {
+  if (state.centerMode === "plan") return state.planLines;
   return (state.centerMode === "diff" && state.diffSide === "base") ? state.baseLines : state.codeLines;
 }
 
 function activeCursorLine() {
+  if (state.centerMode === "plan") return state.planCursorLine;
   return (state.centerMode === "diff" && state.diffSide === "base") ? state.baseCursorLine : state.cursorLine;
 }
 
 function setActiveCursorLine(n) {
   const max = activeCodeLines().length;
   const clamped = Math.max(1, Math.min(max, n));
-  if (state.centerMode === "diff" && state.diffSide === "base") state.baseCursorLine = clamped;
+  if (state.centerMode === "plan") state.planCursorLine = clamped;
+  else if (state.centerMode === "diff" && state.diffSide === "base") state.baseCursorLine = clamped;
   else state.cursorLine = clamped;
 }
 
@@ -1489,14 +1811,19 @@ function dispatchCodePrompt(ref, question, explicitSteer) {
 /* ==================== COMMENTS LIFECYCLE & SEND TARGETS ==================== */
 function openCommentCreator(multiline, editCommentId) {
   const prev = state.focusedPane;
-  const currentSide = state.centerMode === "diff" ? state.diffSide : "modified";
+  const isPlan = !editCommentId && state.centerMode === "plan";
+  const currentSide = isPlan ? "plan" : (state.centerMode === "diff" ? state.diffSide : "modified");
   const [selS, selE] = getSelectionRange();
   const explicitTarget = Boolean(editCommentId);
   const inlineExisting = !editCommentId && state.visualAnchor === null
-    ? state.comments.find(c => c.side === currentSide && c.line === selS && c.persisted !== "dismissed")
+    ? state.comments.find(c => {
+        if (c.persisted === "dismissed" || c.line !== selS) return false;
+        return isPlan ? c.sourceType === "plan" : (c.sourceType !== "plan" && c.side === currentSide);
+      })
     : null;
   const existing = editCommentId ? state.comments.find(c => c.id === editCommentId) : inlineExisting;
-  const side = existing ? existing.side : currentSide;
+  const sourceType = existing ? (existing.sourceType || "file") : (isPlan ? "plan" : (state.centerMode === "diff" ? "diff" : "file"));
+  const side = existing ? existing.side : (isPlan ? "modified" : currentSide);
   const baseRef = existing ? existing.base_ref : (state.centerMode === "diff" ? "HEAD~1" : null);
   const [s, e] = existing ? [existing.line, existing.endLine || existing.line] : [selS, selE];
 
@@ -1521,12 +1848,13 @@ function openCommentCreator(multiline, editCommentId) {
     ? (existing.messages[0]?.text || "")
     : mode === "append_followup"
       ? (existing.draftFollowUp || "")
-      : "建议这里补充两项检查：\n1. 兼容大小写 Bearer 前缀\n2. 允许 30 秒时钟偏移容差";
+      : "";
 
   state.overlay = {
     type: "scratch",
     purpose: "comment",
     mode,
+    sourceType,
     editId: existing?.id || null,
     side,
     baseRef,
@@ -1568,13 +1896,20 @@ function saveCommentFromOverlay(rawText) {
       }
     }
   } else {
-    const clean = trimmed || "请确认此分支在异常输入下的行为";
+    if (!trimmed) {
+      state.statusNotice = "评论内容为空，未创建评论（按 Esc 关闭）";
+      render();
+      return;
+    }
     const id = "C-" + (state.comments.length + 1);
     savedId = id;
-    const linesArr = ov.side === "base" ? state.baseLines : state.codeLines;
+    const isPlan = ov.sourceType === "plan";
+    const linesArr = isPlan ? state.planLines : (ov.side === "base" ? state.baseLines : state.codeLines);
     const endLine = ov.endLine || ov.line;
     state.comments.push({
       id,
+      sourceType: ov.sourceType || "file",
+      planPath: isPlan ? (state.planPath || currentWs().planPath) : null,
       side: ov.side,
       base_ref: ov.baseRef,
       line: ov.line,
@@ -1585,14 +1920,14 @@ function saveCommentFromOverlay(rawText) {
       persisted: "draft",
       anchor: "anchored",
       quote: linesArr.slice(ov.line - 1, endLine).join("\n").trim(),
-      messages: [{ role: "user", text: clean }],
+      messages: [{ role: "user", text: trimmed }],
       draftFollowUp: null,
       targetThreadId: null,
       targetLabel: null,
       confirmation: null
     });
     state.statusNotice = `已添加草稿评论 ${id}`;
-    logEvent("info", `显式创建评论 ${id} [side=${ov.side}, L${ov.line}-${endLine}]。`);
+    logEvent("info", `显式创建评论 ${id} [type=${ov.sourceType || "file"}, side=${ov.side}, L${ov.line}-${endLine}]。`);
   }
   state.visualAnchor = null;
   const ret = ov.returnPane || "code";
@@ -1621,7 +1956,7 @@ function createThread(options = {}) {
     pendingQuestion: false,
     composerDraft: "",
     composerRefs: [],
-    queue: { steering: [], followUp: [], system: [] },
+    queue: { steering: [], followUp: [], system: [], historical: [] },
     chat: options.chat || []
   };
   state.threadRegistry[id] = thread;
@@ -1715,10 +2050,12 @@ function deliverCommentsToThread(targetThread, targets, explicitSteer) {
     const isFollowUp = c.persisted === "sent";
     const outgoingText = isFollowUp ? c.draftFollowUp.trim() : (c.messages[0]?.text || "");
     const endLine = c.endLine || c.line;
-    const lines = c.side === "base" ? state.baseLines : state.codeLines;
+    const isPlan = c.sourceType === "plan";
+    const lines = isPlan ? (state.planLines || []) : (c.side === "base" ? state.baseLines : state.codeLines);
+    const fileLabel = isPlan ? (c.planPath || state.planPath || currentWs().planPath) : currentWs().file;
     const snippet = lines.slice(c.line - 1, endLine).join("\n");
     dispatches.push({ id: c.id, isFollowUp, text: outgoingText });
-    return `[${c.id}] (${isFollowUp ? "追问" : "新评论"})\n  文件：${currentWs().file}:${c.line}${endLine > c.line ? "-" + endLine : ""}\n  side：${c.side}；base_ref：${c.base_ref || "worktree"}；锚点：${c.anchor}\n  原文：${snippet}\n  用户消息：${outgoingText}`;
+    return `[${c.id}] (${isFollowUp ? "追问" : "新评论"})\n  文件：${fileLabel}:${c.line}${endLine > c.line ? "-" + endLine : ""}\n  side：${c.side}；base_ref：${c.base_ref || "worktree"}；锚点：${c.anchor}\n  原文：${snippet}\n  用户消息：${outgoingText}`;
   });
   const text = `请处理以下 ${targets.length} 条评论，并按 [${tIds.join("] / [")}] 逐条分段回复：\n${blocks.join("\n")}`;
 
@@ -1899,11 +2236,10 @@ function simulateAgentReplyComments(rawTurnText) {
   render();
 }
 
-/* Unified Queue Rollback Pipeline (Shared by Withdraw / Stop / Compact / Interrupt) */
-function rollbackQueuedItemsToDraft(items) {
-  if (!items || items.length === 0) return { count: 0, commentIds: [] };
+/* Unified Queue Rollback Pipeline (Shared by Withdraw / Remove / Clear / Stop / Compact / Interrupt) */
+function rollbackCommentsForItems(items) {
   const rolledCommentIds = [];
-  items.forEach(it => {
+  (items || []).forEach(it => {
     const dispatches = it.commentDispatches || (it.commentIds || []).map(id => ({ id, isFollowUp: false, text: "" }));
     dispatches.forEach(d => {
       const c = state.comments.find(x => x.id === d.id);
@@ -1925,10 +2261,16 @@ function rollbackQueuedItemsToDraft(items) {
       rolledCommentIds.push(d.id);
     });
   });
+  return rolledCommentIds;
+}
+
+function rollbackQueuedItemsToDraft(items) {
+  if (!items || items.length === 0) return { count: 0, commentIds: [] };
+  const rolledCommentIds = rollbackCommentsForItems(items);
   state.composerDraft = [state.composerDraft, ...items.map(i => i.text)].filter(Boolean).join("\n");
   const mergedRefs = new Set([...state.composerRefs, ...items.flatMap(i => i.refs || [])]);
   state.composerRefs = [...mergedRefs];
-  // state.queue.system remains strictly isolated!
+  // state.queue.system and state.queue.historical remain strictly isolated!
   return { count: items.length, commentIds: rolledCommentIds };
 }
 
@@ -1939,10 +2281,31 @@ function drainAllUserQueuesToDraft() {
   return rollbackQueuedItemsToDraft(pendingUser);
 }
 
+function activeQueueItemsList(th = currentThread()) {
+  const q = th?.queue || { steering: [], followUp: [], historical: [] };
+  return [
+    ...(q.steering || []).map((it, idx) => ({ ...it, lane: "steering", idx, label: "Steer 插话", historical: false })),
+    ...(q.followUp || []).map((it, idx) => ({ ...it, lane: "followUp", idx, label: "Follow-up 后续", historical: false }))
+  ];
+}
+
+function allQueueShelfRows(th = currentThread()) {
+  const active = activeQueueItemsList(th);
+  const hist = ((th?.queue?.historical) || []).map((it, idx) => ({
+    ...it,
+    lane: it.lane || "followUp",
+    idx,
+    label: "历史(只读)",
+    historical: true
+  }));
+  return [...active, ...hist];
+}
+
 function withdrawQueueItem(lane, idx) {
   const item = state.queue[lane].splice(idx, 1)[0];
   if (!item) return;
   const { commentIds } = rollbackQueuedItemsToDraft([item]);
+  state.shelfIdx = Math.max(0, Math.min(state.shelfIdx, allQueueShelfRows().length - 1));
   if (commentIds.length > 0) {
     state.statusNotice = `已撤回排队评论 (${commentIds.join(", ")}) → 自动退回「草稿」并完整回填文字与引用`;
   } else {
@@ -1951,39 +2314,191 @@ function withdrawQueueItem(lane, idx) {
   render();
 }
 
-/* ==================== COMPOSER & THREAD CONTROLS ==================== */
+function removeQueueItem(lane, idx) {
+  const item = state.queue[lane].splice(idx, 1)[0];
+  if (!item) return;
+  const commentIds = rollbackCommentsForItems([item]);
+  state.shelfIdx = Math.max(0, Math.min(state.shelfIdx, allQueueShelfRows().length - 1));
+  state.statusNotice = commentIds.length > 0
+    ? `已删除排队项并回滚关联评论 (${commentIds.join(", ")})（不回填 Composer 草稿）`
+    : "已删除排队项（不回填 Composer 草稿）";
+  render();
+}
+
+function rerouteQueueItem(lane, idx) {
+  const item = state.queue[lane].splice(idx, 1)[0];
+  if (!item) return;
+  const nextLane = lane === "steering" ? "followUp" : "steering";
+  state.queue[nextLane].push(item);
+  state.statusNotice = `已将排队项改道至 ${nextLane === "steering" ? "Steer 插话" : "Follow-up 后续"} 通道末尾（保留冻结快照与评论关联）`;
+  render();
+}
+
+function copyQueueItem(item) {
+  if (!item) return;
+  state.statusNotice = `已复制${item.historical ? "历史" : "排队"}文本到寄存器：${shortText(item.text, 48)}`;
+  render();
+}
+
+function openClearQueueConfirm() {
+  const activeCount = state.queue.steering.length + state.queue.followUp.length;
+  if (activeCount === 0) {
+    state.statusNotice = "当前没有可清空的活动排队项（历史只读项与系统通道不受影响）";
+    render();
+    return;
+  }
+  state.overlay = {
+    type: "queue_clear_confirm",
+    returnPane: state.focusedPane,
+    activeCount,
+    confirmIdx: 0 // 0 = Cancel (default), 1 = Confirm clear
+  };
+  render();
+}
+
+function confirmClearQueue() {
+  const pendingUser = [...state.queue.steering, ...state.queue.followUp];
+  state.queue.steering = [];
+  state.queue.followUp = [];
+  const commentIds = rollbackCommentsForItems(pendingUser);
+  const ret = state.overlay?.returnPane || "shelf";
+  state.overlay = null;
+  state.focusedPane = ret;
+  state.shelfIdx = 0;
+  state.statusNotice = `已清空 ${pendingUser.length} 条活动排队项（不回填草稿，保留历史项与系统通道${commentIds.length ? `；已回滚评论 ${commentIds.join(", ")}` : ""}）`;
+  render();
+}
+
+/* ==================== COMPOSER CONTEXT REFS & THREAD CONTROLS ==================== */
+function fillDemoPrompt() {
+  const th = currentThread();
+  if (!th) return;
+  th.composerDraft = "统一错误返回格式并补充边界单元测试";
+  state.statusNotice = `已主动为「${th.title}」(${th.id}) 填入演示指令（可编辑后按 ^Enter 发送）`;
+  render();
+  setTimeout(() => {
+    const el = document.getElementById("chatTextarea");
+    if (el) {
+      el.focus();
+      el.selectionStart = el.selectionEnd = el.value.length;
+    }
+  }, 15);
+}
+
+function addComposerContextRef(kind) {
+  const th = currentThread();
+  if (!th) return;
+  const ws = currentWs();
+  const candidates = {
+    file: `file:${ws.file}`,
+    buf: `buf:${ws.file}${state.bufferModified ? " [+unsaved]" : ""}`,
+    diag: `diag:${ws.file} (1 warning: L12 nil check)`,
+    diff: `diff:HEAD~1..worktree (${ws.file})`
+  };
+  const ref = candidates[kind];
+  if (!ref) return;
+  if (!th.composerRefs.includes(ref)) {
+    th.composerRefs.push(ref);
+    state.statusNotice = `已添加上下文引用 ${ref}（发送时按预算冻结快照 · refs(${th.composerRefs.length})）`;
+  } else {
+    state.statusNotice = `上下文引用已存在：${ref}（refs(${th.composerRefs.length})）`;
+  }
+  state.composerMenuOpen = false;
+  render();
+}
+
+function openComposerRefsManager() {
+  state.composerMenuOpen = false;
+  state.overlay = {
+    type: "composer_refs",
+    returnPane: state.focusedPane,
+    idx: 0
+  };
+  render();
+}
+
+function removeComposerRef(idx) {
+  const th = currentThread();
+  if (!th || !th.composerRefs[idx]) return;
+  const [removed] = th.composerRefs.splice(idx, 1);
+  if (state.overlay?.type === "composer_refs") {
+    state.overlay.idx = Math.max(0, Math.min(state.overlay.idx, th.composerRefs.length - 1));
+  }
+  state.statusNotice = `已移除上下文引用：${removed}（refs(${th.composerRefs.length})）`;
+  render();
+}
+
 function submitComposer(mode) {
-  const el = document.getElementById("chatTextarea");
-  const text = (el ? el.value : state.composerDraft).trim() || "统一错误返回格式并运行测试";
-  state.composerDraft = "";
-  state.composerRefs = [];
+  flushLiveComposerDraft();
+  const targetThread = currentThread();
+  if (!targetThread) return;
+  const text = (targetThread.composerDraft || "").trim();
   state.composerMenuOpen = false;
 
-  if (state.threadStatus === "needs_input") {
-    state.pendingQuestion = false;
+  // NEVER auto-replace empty composer input with a demo command on submit.
+  if (!text) {
+    state.statusNotice = `输入为空，未向「${targetThread.title}」(${targetThread.id}) 发送消息（可点击「填入示例」填充演示指令）`;
+    render();
+    return;
+  }
+
+  const frozenRefs = [...(targetThread.composerRefs || [])];
+  const payloadSummary = frozenRefs.length ? `${text} [frozen refs(${frozenRefs.length}): ${frozenRefs.join(", ")}]` : text;
+  targetThread.composerDraft = "";
+  targetThread.composerRefs = [];
+
+  if (targetThread.status === "needs_input") {
+    targetThread.pendingQuestion = false;
     if (state.overlay?.type === "question") state.overlay = null;
     logEvent("warn", "新发送指令已自动取消挂起的待回答问题。");
   }
 
   if (mode === "interrupt") {
     const drained = drainAllUserQueuesToDraft();
-    state.threadStatus = "running";
-    state.chat.push({ role: "你", text: `[立即改做] ${text}` });
-    state.statusNotice = `已中止旧运行并立即执行新指令（原未消费 ${drained.count} 条排队项已统一回滚至草稿，系统回传隔离保留）`;
+    targetThread.status = "running";
+    targetThread.chat.push({ role: "你", text: `[立即改做] ${payloadSummary}` });
+    state.statusNotice = `已中止旧运行并立即发往「${targetThread.title}」(${targetThread.id})（原未消费 ${drained.count} 条排队项已回滚至草稿）`;
     render();
     return;
   }
 
-  if (state.threadStatus === "idle" || state.threadStatus === "unread") {
-    state.threadStatus = "running";
-    state.chat.push({ role: "你", text });
-    state.statusNotice = "已发送消息";
+  if (targetThread.status === "idle" || targetThread.status === "unread") {
+    targetThread.status = "running";
+    targetThread.chat.push({ role: "你", text: payloadSummary });
+    state.statusNotice = `已发送至「${targetThread.title}」(${targetThread.id})`;
   } else {
     const lane = mode === "steer" ? "steering" : "followUp";
-    state.queue[lane].push({ id: "q" + Date.now().toString().slice(-3), text, refs: [], commentIds: [] });
-    state.statusNotice = lane === "steering" ? "已显式加入下一步插话 (+1)" : "已安全排入后续队列 (+1)";
+    targetThread.queue[lane].push({
+      id: "q" + Date.now().toString().slice(-3),
+      text,
+      frozenSnapshot: payloadSummary,
+      refs: frozenRefs,
+      commentIds: []
+    });
+    state.statusNotice = lane === "steering"
+      ? `已排入「${targetThread.title}」(${targetThread.id}) Steer 插话 (+1)`
+      : `已排入「${targetThread.title}」(${targetThread.id}) Follow-up 队列 (+1)`;
   }
   render();
+}
+
+function submitComposerDefault() {
+  const isRunning = state.threadStatus === "running" || state.threadStatus === "needs_input";
+  submitComposer(!isRunning ? "send" : state.runningEnterPref);
+}
+
+function runThreadMenuAction(key) {
+  state.threadMenuOpen = false;
+  const entry = THREAD_MENU_ACTIONS.find(item => item.key === key);
+  if (entry) entry.run();
+  else render();
+}
+
+function runComposerCtrlXAction(key) {
+  const entry = COMPOSER_CTRL_X_ACTIONS.find(item => item.key === key);
+  if (!entry) return false;
+  entry.run();
+  return true;
 }
 
 function stopRunningThread() {
@@ -2002,11 +2517,158 @@ function runCompact() {
   render();
 }
 
+/* ==================== THREAD NAV FILTER / RENAME / DELETE ==================== */
+function filteredNavThreads() {
+  const needle = (state.navFilter || "").trim().toLowerCase();
+  const list = allThreads();
+  if (!needle) return list;
+  return list.filter(th => {
+    const wsName = (WORKSPACES[th.wsId]?.name || th.wsId || "").toLowerCase();
+    const statusText = threadStatusText(th.status).toLowerCase();
+    return (th.title || "").toLowerCase().includes(needle)
+      || wsName.includes(needle)
+      || (th.status || "").toLowerCase().includes(needle)
+      || statusText.includes(needle);
+  });
+}
+
+function openNavFilter() {
+  state.overlay = {
+    type: "nav_filter",
+    returnPane: "nav",
+    text: state.navFilter || ""
+  };
+  render();
+  setTimeout(() => {
+    const inp = document.getElementById("overlayInput");
+    if (inp) {
+      inp.focus();
+      inp.selectionStart = inp.selectionEnd = inp.value.length;
+    }
+  }, 15);
+}
+
+function applyNavFilter(value, closeAfter = false) {
+  state.navFilter = value || "";
+  if (state.overlay?.type === "nav_filter") state.overlay.text = state.navFilter;
+  const visible = filteredNavThreads();
+  state.leftNavIdx = Math.max(0, Math.min(state.leftNavIdx, Math.max(0, visible.length - 1)));
+  if (closeAfter) {
+    state.overlay = null;
+    state.focusedPane = "nav";
+    state.statusNotice = state.navFilter
+      ? `Thread Nav 已过滤 "${state.navFilter}"（匹配 ${visible.length}/${allThreads().length}；按 Esc 清除过滤）`
+      : "已清除 Thread Nav 过滤";
+    render();
+  } else {
+    renderMiddle();
+    renderStatusAndCmd();
+  }
+}
+
+function openThreadRename(th) {
+  if (!th) return;
+  state.overlay = {
+    type: "thread_rename",
+    returnPane: state.focusedPane,
+    threadId: th.id,
+    text: th.title
+  };
+  render();
+  setTimeout(() => {
+    const inp = document.getElementById("overlayInput");
+    if (inp) {
+      inp.focus();
+      inp.select();
+    }
+  }, 15);
+}
+
+function confirmThreadRename(rawTitle) {
+  const ov = state.overlay;
+  if (!ov || ov.type !== "thread_rename") return;
+  const th = state.threadRegistry[ov.threadId];
+  const nextTitle = (rawTitle || "").trim();
+  const ret = ov.returnPane || "nav";
+  state.overlay = null;
+  state.focusedPane = ret;
+  if (!th || !nextTitle) {
+    state.statusNotice = "标题为空，未修改 Thread 名称";
+    render();
+    return;
+  }
+  th.title = nextTitle;
+  state.statusNotice = `已重命名 Thread (${th.id}) →「${th.title}」（ID 与会话文件不变）`;
+  render();
+}
+
+function openThreadDeleteConfirm(th) {
+  if (!th) return;
+  const activeQueued = (th.queue?.steering?.length || 0) + (th.queue?.followUp?.length || 0);
+  if (th.status === "running" || th.status === "needs_input" || activeQueued > 0) {
+    state.statusNotice = `无法删除「${th.title}」(${th.id})：请先停止运行或清空未消费队列后再删除`;
+    render();
+    return;
+  }
+  if (allThreads().length <= 1) {
+    state.statusNotice = "至少保留一个 Thread 以便演示";
+    render();
+    return;
+  }
+  state.overlay = {
+    type: "thread_delete_confirm",
+    returnPane: state.focusedPane,
+    threadId: th.id,
+    threadTitle: th.title,
+    confirmIdx: 0 // 0 = Cancel (default), 1 = Delete
+  };
+  render();
+}
+
+function confirmThreadDelete() {
+  const ov = state.overlay;
+  if (!ov || ov.type !== "thread_delete_confirm") return;
+  const id = ov.threadId;
+  const ret = ov.returnPane || "nav";
+  delete state.threadRegistry[id];
+  Object.values(state.wsStore).forEach(ws => {
+    if (Array.isArray(ws.mergeSources)) {
+      ws.mergeSources = ws.mergeSources.filter(s => s.threadId !== id);
+    }
+  });
+  const tabIdx = state.tabs.findIndex(t => t.kind === "thread" && t.threadId === id);
+  if (tabIdx >= 0) {
+    state.tabs.splice(tabIdx, 1);
+    if (tabIdx < state.activeTabIdx) state.activeTabIdx--;
+    else if (state.activeTabIdx >= state.tabs.length) state.activeTabIdx = Math.max(0, state.tabs.length - 1);
+    if (tabIdx < state.lastFileTabIdx) state.lastFileTabIdx--;
+    else if (state.lastFileTabIdx >= state.tabs.length) state.lastFileTabIdx = Math.max(0, state.tabs.length - 1);
+  }
+  if (state.activeThreadId === id) {
+    state.activeThreadId = allThreads()[0]?.id || null;
+  }
+  const visible = filteredNavThreads();
+  state.leftNavIdx = Math.max(0, Math.min(state.leftNavIdx, Math.max(0, visible.length - 1)));
+  state.overlay = null;
+  state.focusedPane = ret;
+  state.statusNotice = `已从列表移除空闲 Thread「${ov.threadTitle}」(${id})（保留 JSONL 会话文件与 worktree）`;
+  render();
+}
+
 /* ==================== PANEL & FLOATING PICKERS ==================== */
 function toggleLeftNav() {
-  state.leftNavOpen = !state.leftNavOpen;
+  const opening = !state.leftNavOpen;
+  if (opening && state.centerMode === "diff") {
+    const plan = planReviewLayout({ navOpen: true });
+    if (plan.closeNav) {
+      state.statusNotice = `宽屏 Diff 严格最多三栏（有效列宽 ${plan.effectiveCols} >= ${REVIEW_NARROW_THRESHOLD}），左导航不会与双栏 Diff + 评论栏同时展开`;
+      render();
+      return;
+    }
+  }
+  state.leftNavOpen = opening;
   if (state.leftNavOpen) state.focusedPane = "nav";
-  else if (state.focusedPane === "nav") state.focusedPane = "code";
+  else if (state.focusedPane === "nav") state.focusedPane = state.centerMode === "thread" ? "thread" : "code";
   if (state.centerMode === "diff") syncReviewLayoutForWidth(false);
   render();
 }
@@ -2016,9 +2678,10 @@ function toggleDock() {
   state.dockTab = "review";
   if (state.dockOpen) state.focusedPane = "dock";
   else if (state.focusedPane === "dock") state.focusedPane = state.centerMode === "thread" ? "thread" : "code";
+  if (state.centerMode === "diff") syncReviewLayoutForWidth(false);
   state.statusNotice = state.dockOpen
     ? "已展开并聚焦评论侧栏（j/k 移动，Space 勾选，e 编辑/追问，s 发送，CR 定位，t 看Thread，r/R Resolved/Reopen）"
-    : "已隐藏评论侧栏（按 Space a r 或点击顶部「评论」重新展开）";
+    : "已隐藏评论侧栏（按 Space a R 或点击顶部「评论」重新展开）";
   render();
 }
 
@@ -2030,7 +2693,12 @@ function toggleShelf(tab) {
     state.focusedPane = "shelf";
   } else {
     state.shelfOpen = !state.shelfOpen;
-    if (!state.shelfOpen && state.focusedPane === "shelf") state.focusedPane = state.centerMode === "thread" ? "thread" : "code";
+    if (state.shelfOpen) {
+      state.focusedPane = "shelf";
+      state.shelfIdx = 0;
+    } else if (state.focusedPane === "shelf") {
+      state.focusedPane = state.centerMode === "thread" ? "thread" : "code";
+    }
   }
   render();
 }
@@ -2110,16 +2778,30 @@ function toggleRunningDefaultPref() {
 
 function jumpToCommentLocation(c) {
   if (!c) return;
+  if (c.sourceType === "plan") {
+    openPlanReview();
+    state.planCursorLine = Math.max(1, Math.min(state.planLines.length, c.line));
+    state.overlay = { type: "comment_view", commentId: c.id, line: c.line, side: "plan", returnPane: "code" };
+    state.focusedPane = "code";
+    state.statusNotice = `已定位 Plan L${c.line}`;
+    render();
+    return;
+  }
   const sourceWasVisible = state.centerMode === "code" || state.centerMode === "diff";
   if (c.side === "base" && state.centerMode !== "diff") {
     enterDiffReview();
   } else if (!sourceWasVisible) {
-    state.centerMode = c.side === "base" ? "diff" : "code";
+    if (c.side === "base") {
+      enterDiffReview();
+    } else {
+      returnToCodeTab();
+      state.centerMode = "code";
+    }
   }
   state.diffSide = c.side;
   if (c.side === "base") state.baseCursorLine = c.line;
   else state.cursorLine = c.line;
-  state.overlay = { type: "comment_view", commentId: c.id, line: c.line, side: c.side };
+  state.overlay = { type: "comment_view", commentId: c.id, line: c.line, side: c.side, returnPane: "code" };
   state.focusedPane = "code";
   state.statusNotice = `已定位 ${c.side === "base" ? "Base" : "Modified"} L${c.line}`;
   render();
@@ -2135,6 +2817,7 @@ function jumpToCode(file, line) {
     state.statusNotice = `当前编辑窗有未保存修改 [+]：已在安全位预览 ${file}:${line}，不顶替原窗口`;
     logEvent("guard", "保护未保存编辑 split 不被顶替。");
   } else {
+    returnToCodeTab();
     state.centerMode = "code";
     state.cursorLine = Math.min(state.codeLines.length, line + state.lineOffset);
     state.focusedPane = "code";
@@ -2148,13 +2831,30 @@ function esc(s) {
   return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 }
 
+function syncTuiDataAttributes(plan) {
+  const tui = document.getElementById("nvimTui");
+  if (!tui) return;
+  const p = plan || planReviewLayout();
+  tui.dataset.activeThread = state.activeThreadId || "";
+  tui.dataset.centerMode = state.centerMode || "";
+  tui.dataset.focusedPane = state.focusedPane || "";
+  tui.dataset.diffSide = state.diffSide || "";
+  tui.dataset.reviewLayout = p.mode;
+  tui.dataset.totalCols = String(p.totalCols);
+  tui.dataset.effectiveCols = String(p.effectiveCols);
+  tui.dataset.charWidth = String(p.charWidth);
+}
+
 function render() {
   for (let i = 1; i <= 3; i++) {
     document.getElementById("loopCard" + i)?.classList.toggle("active", state.activeLoop === i);
   }
+  if (state.centerMode === "thread") syncThreadTabForActive(false);
   renderTabline();
   renderMiddle();
   renderShelf();
+  const plan = planReviewLayout();
+  syncTuiDataAttributes(plan);
   renderStatusAndCmd();
   renderOverlay();
 }
@@ -2162,11 +2862,19 @@ function render() {
 function renderTabline() {
   const ws = currentWs();
   document.getElementById("tuiTabs").innerHTML = state.tabs.map((t, idx) => {
-    const label = t.kind === "thread" ? `pide://thread/${t.threadId}` : t.isUserNative ? t.label : `${idx + 1}: ${WORKSPACES[t.wsId].name} · ${WORKSPACES[t.wsId].file.split("/").pop()}`;
-    return `<div class="tui-tab ${state.activeTabIdx === idx ? "active" : ""}" onclick="activateTab(${idx})">${esc(label)}</div>`;
+    const label = t.kind === "thread"
+      ? `pide://thread/${t.threadId}`
+      : t.kind === "plan"
+        ? t.planPath
+        : t.isUserNative
+          ? t.label
+          : `${idx + 1}: ${WORKSPACES[t.wsId].name} · ${WORKSPACES[t.wsId].file.split("/").pop()}`;
+    const isActive = state.activeTabIdx === idx;
+    const threadAttr = t.kind === "thread" ? ` data-thread-id="${esc(t.threadId)}"` : "";
+    return `<div class="tui-tab ${isActive ? "active" : ""}" data-tab-idx="${idx}" data-tab-kind="${esc(t.kind || (t.isUserNative ? "native" : "file"))}"${threadAttr} onclick="activateTab(${idx})">${esc(label)}</div>`;
   }).join("");
 
-  document.getElementById("tuiTabRight").innerHTML = state.tabs[state.activeTabIdx].isUserNative
+  document.getElementById("tuiTabRight").innerHTML = state.tabs[state.activeTabIdx]?.isUserNative
     ? ""
     : `<span><b>${esc(ws.name)}</b></span>`;
 }
@@ -2175,14 +2883,14 @@ function renderMiddle() {
   const mid = document.getElementById("tuiMiddle");
   const curTab = state.tabs[state.activeTabIdx];
 
-  if (curTab.isUserNative && (state.centerMode === "code" || state.centerMode === "diff")) {
+  if (curTab?.isUserNative && (state.centerMode === "code" || state.centerMode === "diff")) {
     mid.innerHTML = `
       <div class="tui-win focused" style="flex:1;">
         <div class="tui-winbar"><span>~/notes/architecture-notes.md</span><span>用户独立 Tabpage</span></div>
         <div class="tui-win-body" style="padding:12px 16px;">
           <div style="color:var(--iris); font-weight:700;"># Architecture Notes</div>
           <div style="color:var(--subtle); margin-top:6px;">Workspace 与 Tabpage 解耦：默认原地切换工作区，仅显式按 t 时新建 Tabpage。</div>
-          <div style="color:var(--muted); margin-top:10px;"><span class="wb-seg accent" onclick="state.activeTabIdx=0; render();">gt 切回 Tab 1</span></div>
+          <div style="color:var(--muted); margin-top:10px;"><span class="wb-seg accent" onclick="activateTab(0)">gt 切回 Tab 1</span></div>
         </div>
       </div>
     `;
@@ -2194,6 +2902,7 @@ function renderMiddle() {
 
   if (state.centerMode === "code") html += renderCodePane();
   else if (state.centerMode === "diff") html += renderDiffPanes();
+  else if (state.centerMode === "plan") html += renderPlanPane();
   else if (state.centerMode === "thread") html += renderThreadPane();
   else if (state.centerMode === "tree") html += renderTreePane();
   else if (state.centerMode === "merge") html += renderMergePane();
@@ -2207,25 +2916,32 @@ function threadStatusText(status) {
 }
 
 function renderLeftNav() {
-  const navItems = allThreads().map(th => ({
+  const visibleThreads = filteredNavThreads();
+  const totalCount = allThreads().length;
+  const query = (state.navFilter || "").trim();
+  const navItems = visibleThreads.map(th => ({
     title: th.title,
     sub: `${WORKSPACES[th.wsId]?.name || th.wsId || "auth"} · ${threadStatusText(th.status)}`,
     threadId: th.id
   }));
+  const headerText = query
+    ? `Threads [/${query}] (${navItems.length}/${totalCount})`
+    : `Threads (${navItems.length}) · / R D`;
 
   return `
     <div class="tui-win win-nav ${state.focusedPane === "nav" ? "focused" : ""}" onclick="state.focusedPane='nav'; render();">
       <div class="tui-winbar">
-        <span>Threads (${navItems.length})</span>
+        <span>${esc(headerText)}</span>
+        <span class="wb-seg" onclick="event.stopPropagation(); openNavFilter()" title="/ 实时过滤">/</span>
       </div>
       <div class="tui-win-body">
-        ${navItems.map((it, i) => `
-          <div class="vlist-row ${state.leftNavIdx === i ? "selected" : ""}"
-               onclick="event.stopPropagation(); state.leftNavIdx=${i}; switchActiveThread('${it.threadId}'); openActiveThread();">
-            <span>${esc(it.title)}</span>
-            <span style="color:var(--muted);">${esc(it.sub)}</span>
+        ${navItems.length ? navItems.map((it, i) => `
+          <div class="vlist-row ${state.leftNavIdx === i ? "selected" : ""}" data-nav-thread-id="${esc(it.threadId)}"
+               onclick="event.stopPropagation(); state.leftNavIdx=${i}; switchActiveThread('${it.threadId}', { openTab: true, focusPane: 'thread' });">
+            <span style="overflow:hidden; text-overflow:clip; white-space:nowrap;">${esc(it.title)}</span>
+            <span style="color:var(--muted); flex-shrink:0;">${esc(it.sub)}</span>
           </div>
-        `).join("")}
+        `).join("") : `<div style="padding:8px 10px; color:var(--muted);">(no matching threads · Esc 清过滤)</div>`}
       </div>
     </div>
   `;
@@ -2239,7 +2955,11 @@ function renderBufferLines(linesArr, side, activeLine, isPaneFocused) {
     const lnum = i + 1;
     const isCur = lnum === activeLine;
     const isVis = showVis && lnum >= selS && lnum <= selE;
-    const lineComments = filteredComments().filter(c => c.side === side && c.line === lnum && c.persisted !== "dismissed");
+    const lineComments = filteredComments().filter(c => {
+      if (c.persisted === "dismissed") return false;
+      if (side === "plan") return c.sourceType === "plan" && c.line === lnum;
+      return c.sourceType !== "plan" && c.side === side && c.line === lnum;
+    });
     const hasOutdated = lineComments.some(c => c.anchor === "outdated");
 
     let signHtml = "";
@@ -2265,7 +2985,8 @@ function renderBufferLines(linesArr, side, activeLine, isPaneFocused) {
 
     return `
       <div class="cline ${lineComments.length > 0 ? "has-comment" : ""} ${hasOutdated ? "outdated-anchor" : ""} ${diffCls} ${isCur ? (isPaneFocused ? "focused-cursor" : "cursor") : ""} ${isVis ? "visual" : ""}"
-           onclick="event.stopPropagation(); state.focusedPane='code'; state.diffSide='${side}'; setActiveCursorLine(${lnum}); render();">
+           data-line="${lnum}" data-side="${esc(side)}"
+           onclick="event.stopPropagation(); state.focusedPane='code'; ${side !== "plan" ? `state.diffSide='${side}';` : ""} setActiveCursorLine(${lnum}); render();">
         <span class="csign">${signHtml}</span>
         <span class="clnum">${lnum}</span>
         <span class="ctext"><span class="code-text">${codeText}</span></span>
@@ -2278,19 +2999,37 @@ function renderCodePane() {
   const ws = currentWs();
   const commentCnt = filteredComments().length;
   const rightActions = !state.dockOpen
-    ? `<span class="wb-seg accent" onclick="event.stopPropagation(); toggleDock()" title="Space a r 打开右侧评论列表">展开评论列表 (${commentCnt})</span>`
+    ? `<span class="wb-seg accent" onclick="event.stopPropagation(); toggleDock()" title="Space a R 打开右侧评论列表">展开评论列表 (${commentCnt})</span>`
     : "";
 
   return `
-    <div class="tui-win ${state.focusedPane === "code" ? "focused" : ""}" style="flex:1;" onclick="state.focusedPane='code'; render();">
+    <div class="tui-win ${state.focusedPane === "code" ? "focused" : ""}" data-pane="code" style="flex:1;" onclick="state.focusedPane='code'; render();">
       <div class="tui-winbar"><span>${esc(ws.file)}${state.bufferModified ? " [+]" : ""}</span>${rightActions}</div>
       <div class="tui-win-body">${renderBufferLines(state.codeLines, "modified", state.cursorLine, state.focusedPane === "code")}</div>
     </div>
   `;
 }
 
+function renderPlanPane() {
+  const planPath = state.planPath || currentWs().planPath || ".pide/plans/t1.md";
+  return `
+    <div class="tui-win ${state.focusedPane === "code" ? "focused" : ""}" data-pane="plan" style="flex:1;" onclick="state.focusedPane='code'; render();">
+      <div class="tui-winbar">
+        <span>${esc(planPath)} · Plan Review</span>
+        <span>
+          <span class="wb-seg accent" onclick="event.stopPropagation(); openCommentCreator(true)">Space a c 评论</span>
+          <span class="wb-sep">·</span>
+          <span class="wb-seg" onclick="event.stopPropagation(); returnToCodeTab()">返回代码</span>
+        </span>
+      </div>
+      <div class="tui-win-body">${renderBufferLines(state.planLines, "plan", state.planCursorLine, state.focusedPane === "code")}</div>
+    </div>
+  `;
+}
+
 function renderDiffPanes() {
-  const narrow = isNarrowForReview();
+  const plan = planReviewLayout();
+  const narrow = plan.mode === "narrow";
   const ws = currentWs();
   const baseFocused = state.focusedPane === "code" && state.diffSide === "base";
   const modFocused = state.focusedPane === "code" && state.diffSide === "modified";
@@ -2300,14 +3039,14 @@ function renderDiffPanes() {
     const activeLines = showingBase ? state.baseLines : state.codeLines;
     const activeCur = showingBase ? state.baseCursorLine : state.cursorLine;
     return `
-      <div class="tui-win ${state.focusedPane === "code" ? "focused" : ""}" style="flex:1;"
+      <div class="tui-win ${state.focusedPane === "code" ? "focused" : ""}" data-diff-pane="single" data-diff-side="${esc(state.diffSide)}" style="flex:1;"
            onclick="state.focusedPane='code'; render();">
         <div class="tui-winbar">
-          <span>单栏 Diff · ${esc(ws.file)}</span>
+          <span>单栏 Diff (${plan.effectiveCols}c &lt; 78) · ${esc(ws.file)}</span>
           <span>
-            <span class="wb-seg ${showingBase ? "active" : ""}" onclick="event.stopPropagation(); state.diffSide='base'; render();">Base 旧侧</span>
+            <span class="wb-seg ${showingBase ? "active" : ""}" data-side-toggle="base" onclick="event.stopPropagation(); state.diffSide='base'; state.focusedPane='code'; render();">Base 旧侧</span>
             <span class="wb-sep">│</span>
-            <span class="wb-seg ${!showingBase ? "active" : ""}" onclick="event.stopPropagation(); state.diffSide='modified'; render();">Modified 新侧</span>
+            <span class="wb-seg ${!showingBase ? "active" : ""}" data-side-toggle="modified" onclick="event.stopPropagation(); state.diffSide='modified'; state.focusedPane='code'; render();">Modified 新侧</span>
           </span>
         </div>
         <div class="tui-win-body">${renderBufferLines(activeLines, state.diffSide, activeCur, state.focusedPane === "code")}</div>
@@ -2316,17 +3055,19 @@ function renderDiffPanes() {
   }
 
   return `
-    <div class="tui-win ${baseFocused ? "focused" : ""}" style="flex:1;"
+    <div class="tui-win ${baseFocused ? "focused" : ""}" data-diff-pane="base" style="flex:1;"
          onclick="state.focusedPane='code'; state.diffSide='base'; render();">
       <div class="tui-winbar">
         <span>Base (HEAD~1) · ${esc(ws.file)}</span>
+        <span class="wb-seg" onclick="event.stopPropagation(); openReviewerLauncher()">R Reviewer</span>
       </div>
       <div class="tui-win-body">${renderBufferLines(state.baseLines, "base", state.baseCursorLine, baseFocused)}</div>
     </div>
-    <div class="tui-win ${modFocused ? "focused" : ""}" style="flex:1;"
+    <div class="tui-win ${modFocused ? "focused" : ""}" data-diff-pane="modified" style="flex:1;"
          onclick="state.focusedPane='code'; state.diffSide='modified'; render();">
       <div class="tui-winbar">
         <span>Modified (Worktree) · ${esc(ws.file)}</span>
+        <span style="color:var(--muted);">${plan.effectiveCols}c ≥ 78</span>
       </div>
       <div class="tui-win-body">${renderBufferLines(state.codeLines, "modified", state.cursorLine, modFocused)}</div>
     </div>
@@ -2559,22 +3300,32 @@ function createManagedMergeWorkspace() {
   let n = Object.keys(WORKSPACES).length + 1;
   while (WORKSPACES[`merge${n}`]) n++;
   const id = `merge${n}`;
+  const planPath = `.pide/plans/${id}.md`;
+  const planLines = [
+    `# Merge Plan · merge/context-${n}`,
+    "",
+    "- 汇总各来源 Thread 的已确认结论，在隔离工作区继续实施。"
+  ];
   WORKSPACES[id] = {
     id,
     name: `merge/context-${n}`,
     kind: "Managed worktree",
     file: "README.md",
+    planPath,
+    planLines,
     baseLines: ["# Merge handoff"],
     lines: ["# Merge handoff", "", "合并 Thread 在此隔离工作区继续。"]
   };
   state.wsStore[id] = {
     baseLines: [...WORKSPACES[id].baseLines],
     codeLines: [...WORKSPACES[id].lines],
+    planPath,
+    planLines: [...planLines],
     lineOffset: 0,
     bufferModified: false,
     cursorLine: 1,
     baseCursorLine: 1,
-    threads: [],
+    planCursorLine: 1,
     comments: [],
     mergeSources: [],
     mergeSummary: "## 合并摘要"
@@ -2636,7 +3387,7 @@ function finishMerge() {
     pendingQuestion: false,
     composerDraft: "",
     composerRefs: [],
-    queue: { steering: [], followUp: [], system: [] },
+    queue: { steering: [], followUp: [], system: [], historical: [] },
     chat: [{ role: "系统", text: `${strategy}。只合并 Thread 上下文，不合并或移动来源代码。target Workspace：${WORKSPACES[targetWsId].name}。` }]
   };
   wsData.mergeSources.push({ id: `src_${newId}`, threadId: newId, checked: false, name: newTitle, note: "合并产生的 Thread" });
@@ -2658,14 +3409,15 @@ function renderDockPane() {
 
   const rowsHtml = visibleComments.map((c, idx) => {
     const v = deriveCommentView(c);
-    const sideTag = c.side === "base" ? "Base" : "Mod";
+    const sideTag = c.sourceType === "plan" ? "Plan" : (c.side === "base" ? "Base" : "Mod");
     const sendable = isCommentSendable(c);
     const checkStr = sendable ? `[${c.selected ? "x" : " "}]` : "   ";
     const userSummary = latestCommentUserText(c);
     const agentReply = latestCommentAgentText(c);
     const turnCount = (c.messages || []).length;
+    const isResolvedWithDraft = c.confirmation === "resolved" && Boolean(c.draftFollowUp);
     return `
-      <div class="vlist-row ${state.dockIdx === idx ? "selected" : ""}" style="align-items:flex-start;"
+      <div class="vlist-row ${state.dockIdx === idx ? "selected" : ""}" data-comment-id="${esc(c.id)}" data-comment-side="${esc(c.side)}" style="align-items:flex-start;"
            onclick="event.stopPropagation(); state.focusedPane='dock'; state.dockIdx=${idx}; render();"
            ondblclick="event.stopPropagation(); jumpToCommentById('${c.id}')">
         <div style="min-width:0; width:100%;">
@@ -2674,13 +3426,14 @@ function renderDockPane() {
               <span onclick="event.stopPropagation(); toggleCommentSelection('${c.id}')">${checkStr}</span>
               <span class="tag ${v.tagCls}">${v.label}</span>
               <span style="color:var(--subtle); margin-left:4px;">${sideTag}:L${c.line}</span>
+              ${c.source === "reviewer" ? `<span style="color:var(--iris); margin-left:4px;">[reviewer]</span>` : ""}
               ${turnCount > 1 ? `<span style="color:var(--muted); margin-left:4px;">(${turnCount}轮)</span>` : ""}
               ${c.anchor === "outdated" ? `<span style="color:var(--gold); margin-left:4px;">!原文已变</span>` : ""}
             </span>
             <span></span>
           </div>
           <div style="color:var(--muted); padding-left:28px; white-space:nowrap; overflow:hidden; text-overflow:clip;">原文：${esc(shortText(c.quote, 64))}</div>
-          <div style="color:${c.draftFollowUp ? "var(--gold)" : "var(--text)"}; padding-left:28px; white-space:nowrap; overflow:hidden; text-overflow:clip;">${c.draftFollowUp ? "追问草稿：" : ""}${esc(shortText(userSummary, 72))}</div>
+          <div style="color:${c.draftFollowUp ? "var(--gold)" : "var(--text)"}; padding-left:28px; white-space:nowrap; overflow:hidden; text-overflow:clip;">${isResolvedWithDraft ? "已保留追问(Reopen可发)：" : (c.draftFollowUp ? "追问草稿：" : "")}${esc(shortText(userSummary, 72))}</div>
           ${agentReply ? `<div style="color:var(--foam); padding-left:28px; white-space:nowrap; overflow:hidden; text-overflow:clip;">↳ 回复：${esc(shortText(agentReply, 64))}</div>` : ""}
         </div>
       </div>
@@ -2688,15 +3441,15 @@ function renderDockPane() {
   }).join("");
 
   return `
-    <div class="tui-win win-dock ${state.focusedPane === "dock" ? "focused" : ""}" onclick="state.focusedPane='dock'; render();">
+    <div class="tui-win win-dock ${state.focusedPane === "dock" ? "focused" : ""}" data-pane="dock" onclick="state.focusedPane='dock'; render();">
       <div class="tui-winbar">
         <span>评论列表 (${visibleComments.length})</span>
-        <span class="wb-seg" onclick="event.stopPropagation(); toggleDock()" title="按 q 收起侧栏（Space a r 重新打开）">q 收起</span>
+        <span class="wb-seg" onclick="event.stopPropagation(); toggleDock()" title="按 q 收起侧栏（Space a R 重新打开）">q 收起</span>
       </div>
       <div style="padding:0 10px; border-bottom:1px solid var(--hl-med); background:#1d1b2d;">
-        <div style="display:flex; justify-content:space-between; gap:6px;">
-          <span style="color:var(--muted);">发送到：</span>
-          <span class="wb-seg accent" onclick="event.stopPropagation(); openTargetPicker()">${esc(destName)} ▾ (按 T 切换)</span>
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; min-width:0;">
+          <span style="color:var(--muted); white-space:nowrap; flex-shrink:0;">发送到：</span>
+          <span class="wb-seg accent" style="min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" onclick="event.stopPropagation(); openTargetPicker()" title="${esc(destName)} (按 T 切换)">${esc(destName)} ▾ (T)</span>
         </div>
         <div style="display:flex; justify-content:space-between; align-items:center;">
           <span style="color:var(--muted);">已勾选 ${selectedSendableIds.length} 条待发</span>
@@ -2731,27 +3484,23 @@ function threadBufferLines(activeTh) {
 }
 
 function renderThreadPane() {
-  const wsData = currentWsData();
   const activeTh = currentThread();
-  const allQueued = [
-    ...state.queue.steering.map((it, idx) => ({ ...it, lane: "steering", idx, tag: "插话" })),
-    ...state.queue.followUp.map((it, idx) => ({ ...it, lane: "followUp", idx, tag: "后续" }))
-  ];
+  const wsThs = workspaceThreads(activeTh.wsId);
+  const allQueued = activeQueueItemsList(activeTh);
   const firstQ = allQueued[0];
-  const isRunning = state.threadStatus === "running" || state.threadStatus === "needs_input";
+  const isRunning = activeTh.status === "running" || activeTh.status === "needs_input";
   const effMode = state.runningEnterPref;
   const primaryLabel = !isRunning ? "Send" : (effMode === "steer" ? "Steer" : "Follow-up");
   const isComposerFocused = document.activeElement?.id === "chatTextarea";
+  const refCount = (activeTh.composerRefs || []).length;
 
   const menuHtml = state.threadMenuOpen ? `
-    <div class="menu-pop" style="top:24px; bottom:auto;" onclick="event.stopPropagation()">
-      <div class="menu-row" onclick="state.threadMenuOpen=false; newIndependentThread();">n 新建独立 Thread</div>
-      <div class="menu-row" onclick="state.threadMenuOpen=false; forkActiveThread();">f Fork 当前 Thread</div>
-      <div class="menu-row" onclick="state.threadMenuOpen=false; splitActiveThreadWithSkill();">s 拆分 skill 派生子 Thread</div>
-      <div class="menu-row" onclick="state.threadMenuOpen=false; openMergeView();">m 合并 Threads (Merge)</div>
+    <div class="menu-pop" data-menu="thread" style="top:24px; bottom:auto;" onclick="event.stopPropagation()">
+      ${THREAD_MENU_ACTIONS.map(a => `<div class="menu-row" onclick="runThreadMenuAction('${a.key}')">${esc(a.key)} ${esc(a.label)}</div>`).join("")}
     </div>
   ` : state.composerMenuOpen ? `
-    <div class="menu-pop" onclick="event.stopPropagation()">
+    <div class="menu-pop" data-menu="composer" onclick="event.stopPropagation()">
+      ${COMPOSER_CTRL_X_ACTIONS.map(a => `<div class="menu-row" onclick="runComposerCtrlXAction('${a.key}')">^x ${esc(a.key)} ${esc(a.label(refCount))}</div>`).join("")}
       ${isRunning ? `<div class="menu-row" onclick="submitComposer('steer')">↳ 下一步插话发送 (Steer)</div>` : ""}
       ${isRunning ? `<div class="menu-row" onclick="submitComposer('interrupt')">⚡ 立即打断并改做 (Interrupt)</div>` : ""}
       <div class="menu-row" onclick="runCompact()">🗜 压缩上下文 (Compact)</div>
@@ -2760,8 +3509,8 @@ function renderThreadPane() {
     </div>
   ` : "";
 
-  const threadTabsHtml = allThreads().map((th, ti) => `
-    <span class="wb-seg ${th.id === activeTh.id ? "active" : ""}" onclick="event.stopPropagation(); switchActiveThread('${th.id}')">#${ti + 1} ${esc(th.title)}</span>
+  const threadTabsHtml = wsThs.map((th, ti) => `
+    <span class="wb-seg ${th.id === activeTh.id ? "active" : ""}" data-winbar-thread="${esc(th.id)}" onclick="event.stopPropagation(); switchActiveThread('${th.id}', { openTab: true, focusPane: 'thread' })">#${ti + 1} ${esc(th.title)}</span>
   `).join(" ");
 
   const bufLines = threadBufferLines(activeTh);
@@ -2788,9 +3537,9 @@ function renderThreadPane() {
   }).join("");
 
   return `
-    <div class="thread-stack" style="position:relative;">
+    <div class="thread-stack" data-thread-id="${esc(activeTh.id)}" style="position:relative;">
       ${menuHtml}
-      <div class="tui-win thread-main ${state.focusedPane === "thread" && !isComposerFocused ? "focused" : ""}" style="flex:1;"
+      <div class="tui-win thread-main ${state.focusedPane === "thread" && !isComposerFocused ? "focused" : ""}" data-pane="thread" data-thread-id="${esc(activeTh.id)}" style="flex:1;"
            onclick="state.focusedPane='thread'; render();">
         <div class="tui-winbar">
           <span style="overflow:hidden; text-overflow:clip; white-space:nowrap;">
@@ -2799,36 +3548,39 @@ function renderThreadPane() {
             ${threadTabsHtml}
           </span>
           <span style="flex-shrink:0;">
-            <span class="wb-seg ${state.dockOpen ? "active" : "accent"}" onclick="event.stopPropagation(); toggleDock()" title="展开/收起右侧评论栏">评论(${filteredComments().length})</span>
+            <span class="wb-seg ${state.dockOpen ? "active" : "accent"}" onclick="event.stopPropagation(); toggleDock()" title="Space a R 展开/收起右侧评论栏">评论(${filteredComments().length})</span>
             <span class="wb-sep">·</span>
-            <span class="wb-seg" onclick="event.stopPropagation(); state.threadMenuOpen=!state.threadMenuOpen; render();">⋯</span>
+            <span class="wb-seg" onclick="event.stopPropagation(); state.threadMenuOpen=!state.threadMenuOpen; render();" title=". 打开 Thread 操作菜单">⋯</span>
           </span>
         </div>
         <div class="tui-win-body">${transcriptHtml}</div>
       </div>
 
-      <div class="tui-win win-composer ${isComposerFocused ? "focused" : ""}" onclick="event.stopPropagation(); focusChatInput();">
+      <div class="tui-win win-composer ${isComposerFocused ? "focused" : ""}" data-composer-thread="${esc(activeTh.id)}" onclick="event.stopPropagation(); focusChatInput();">
         <div class="tui-winbar">
           <span style="overflow:hidden; text-overflow:clip; white-space:nowrap;">
             <span>pide://composer/${esc(activeTh.id)} · ${esc(MODELS[threadModelIndex(activeTh)].id)} · thinking: ${esc(activeTh.thinking || "high")}</span>
-            ${state.composerRefs.length ? `<span style="color:var(--foam); margin-left:8px;">refs: ${esc(state.composerRefs.join(", "))}</span>` : ""}
-            ${firstQ ? `<span style="color:var(--foam); margin-left:8px;">[${firstQ.tag}${allQueued.length > 1 ? `+${allQueued.length - 1}` : ""}: ${esc(firstQ.text)}]</span>` : ""}
+            ${refCount ? `<span class="wb-seg accent" data-refs-badge="${refCount}" onclick="event.stopPropagation(); openComposerRefsManager()" title="管理上下文引用 (^x r)">refs(${refCount})</span>` : ""}
+            ${firstQ ? `<span style="color:var(--foam); margin-left:6px;">[${firstQ.label}${allQueued.length > 1 ? `+${allQueued.length - 1}` : ""}: ${esc(shortText(firstQ.text, 36))}]</span>` : ""}
           </span>
           <span style="flex-shrink:0;">
+            <span class="wb-seg" id="fillDemoBtn" onclick="event.stopPropagation(); fillDemoPrompt()" title="主动填入示例指令（空提交绝不自动替换）">填入示例</span>
+            <span class="wb-sep">·</span>
             ${firstQ ? `<span class="wb-seg accent" onclick="event.stopPropagation(); withdrawQueueItem('${firstQ.lane}', ${firstQ.idx})">r 撤回</span><span class="wb-sep">·</span><span class="wb-seg" onclick="event.stopPropagation(); toggleShelf('queue')">队列(${allQueued.length})</span><span class="wb-sep">·</span>` : ""}
             ${isRunning ? `<span class="wb-seg danger" onclick="event.stopPropagation(); stopRunningThread()">Stop</span><span class="wb-sep">·</span>` : ""}
-            <span class="wb-seg accent" onclick="event.stopPropagation(); submitComposer('${!isRunning ? "send" : effMode}')">^↵ ${primaryLabel}</span>
+            <span class="wb-seg accent" id="composerSubmitBtn" onclick="event.stopPropagation(); submitComposerDefault()">^↵ ${primaryLabel}</span>
             <span class="wb-sep">·</span>
             <span class="wb-seg" onclick="event.stopPropagation(); state.composerMenuOpen=!state.composerMenuOpen; render();">⋯</span>
           </span>
         </div>
         <div class="composer-grid">
           <span class="csign"></span>
-          <span class="clnum">${Array.from({ length: Math.max(1, (state.composerDraft || "").split("\n").length) }, (_, i) => `<div>${i + 1}</div>`).join("")}</span>
-          <textarea id="chatTextarea" class="composer-buf" placeholder="输入指令…"
+          <span class="clnum" id="composerLineNums">${Array.from({ length: Math.max(1, (activeTh.composerDraft || "").split("\n").length) }, (_, i) => `<div>${i + 1}</div>`).join("")}</span>
+          <textarea id="chatTextarea" class="composer-buf" data-thread-id="${esc(activeTh.id)}" placeholder="输入指令…（Ctrl+Enter / Ctrl+x Enter 发送，空输入不发送）"
             onfocus="state.focusedPane='thread';"
-            oninput="state.composerDraft=this.value"
-            onkeydown="onComposerKey(event)">${esc(state.composerDraft)}</textarea>
+            onblur="composerInsertCtrlX=false"
+            oninput="updateActiveComposerDraft(this.value)"
+            onkeydown="onComposerKey(event)">${esc(activeTh.composerDraft || "")}</textarea>
         </div>
       </div>
     </div>
@@ -2841,10 +3593,9 @@ function renderShelf() {
   if (!state.shelfOpen) return;
   if (state.shelfTab !== "queue" && state.shelfTab !== "background") state.shelfTab = "queue";
 
-  const queueItems = [
-    ...state.queue.steering.map((it, idx) => ({ ...it, lane: "steering", idx, label: "下一步插话" })),
-    ...state.queue.followUp.map((it, idx) => ({ ...it, lane: "followUp", idx, label: "后续排队" }))
-  ];
+  const activeTh = currentThread();
+  const activeItems = activeQueueItemsList(activeTh);
+  const allRows = allQueueShelfRows(activeTh);
   const bgTasks = state.backgroundTasks || [];
 
   let rowsHtml;
@@ -2859,23 +3610,37 @@ function renderShelf() {
       </div>
     `).join("") : `<div style="padding:8px 12px; color:var(--muted);">(no background tasks)</div>`;
   } else {
-    rowsHtml = queueItems.length ? queueItems.map((it, i) => `
-      <div class="vlist-row ${state.shelfIdx === i ? "selected" : ""}" onclick="state.focusedPane='shelf'; state.shelfIdx=${i}; render();">
-        <div><span class="tag tag-foam">${it.label}</span> <span style="margin-left:6px;">${esc(it.text)}</span></div>
-        <span class="wb-seg accent" onclick="event.stopPropagation(); withdrawQueueItem('${it.lane}', ${it.idx})">r 撤回</span>
+    rowsHtml = allRows.length ? allRows.map((it, i) => `
+      <div class="vlist-row ${state.shelfIdx === i ? "selected" : ""}" data-queue-historical="${it.historical ? "true" : "false"}" onclick="state.focusedPane='shelf'; state.shelfIdx=${i}; render();">
+        <div style="min-width:0; overflow:hidden; text-overflow:clip; white-space:nowrap;">
+          <span class="tag ${it.historical ? "tag-dim" : (it.lane === "steering" ? "tag-rose" : "tag-foam")}">${esc(it.label)}</span>
+          <span style="margin-left:6px;">${esc(it.text)}</span>
+        </div>
+        <span style="flex-shrink:0;">
+          ${it.historical
+            ? `<span class="wb-seg" onclick="event.stopPropagation(); copyQueueItem(allQueueShelfRows()[${i}])">y 复制</span>`
+            : `<span class="wb-seg accent" onclick="event.stopPropagation(); withdrawQueueItem('${it.lane}', ${it.idx})">r 撤回</span>
+               <span class="wb-seg" onclick="event.stopPropagation(); removeQueueItem('${it.lane}', ${it.idx})">d 删除</span>
+               <span class="wb-seg" onclick="event.stopPropagation(); rerouteQueueItem('${it.lane}', ${it.idx})">m 改道</span>
+               <span class="wb-seg" onclick="event.stopPropagation(); copyQueueItem(allQueueShelfRows()[${i}])">y 复制</span>`
+          }
+        </span>
       </div>
     `).join("") : `<div style="padding:8px 12px; color:var(--muted);">当前无待消费的排队消息（系统通道 queue.system 独立保留）</div>`;
   }
 
-  const uriLabel = state.shelfTab === "background" ? "pide://background/1" : "pide://queue/1";
+  const uriLabel = state.shelfTab === "background" ? "pide://background/1" : `pide://queue/1 (${activeTh.id})`;
   shelf.innerHTML = `
     <div class="shelf-header" onclick="state.focusedPane='shelf'; render();">
-      <div style="display:flex; gap:12px; align-items:center;">
-        <span class="wb-seg ${state.shelfTab === "queue" ? "active" : ""}" onclick="event.stopPropagation(); state.shelfTab='queue'; state.shelfIdx=0; render();">${state.shelfTab === "queue" ? "[Queue]" : "Queue"} (${queueItems.length})</span>
+      <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
+        <span class="wb-seg ${state.shelfTab === "queue" ? "active" : ""}" onclick="event.stopPropagation(); state.shelfTab='queue'; state.shelfIdx=0; render();">${state.shelfTab === "queue" ? "[Queue]" : "Queue"} (${activeItems.length})</span>
         <span class="wb-seg ${state.shelfTab === "background" ? "active" : ""}" onclick="event.stopPropagation(); state.shelfTab='background'; state.shelfIdx=0; render();">${state.shelfTab === "background" ? "[Background]" : "Background"} (${bgTasks.length})</span>
-        <span style="color:var(--muted); font-size:11px;">${uriLabel} · Tab 切页</span>
+        <span style="color:var(--muted); font-size:11px;">${esc(uriLabel)} · Tab 切页${state.shelfTab === "queue" ? " · r 撤回 · d 删除 · D 清空 · m 改道 · y 复制" : ""}</span>
       </div>
-      <span class="wb-seg" onclick="event.stopPropagation(); toggleShelf()">q 收起</span>
+      <span>
+        ${state.shelfTab === "queue" && activeItems.length ? `<span class="wb-seg warn" onclick="event.stopPropagation(); openClearQueueConfirm()">D 清空</span><span class="wb-sep">·</span>` : ""}
+        <span class="wb-seg" onclick="event.stopPropagation(); toggleShelf()">q 收起</span>
+      </span>
     </div>
     <div class="tui-win-body">${rowsHtml}</div>
   `;
@@ -2884,23 +3649,28 @@ function renderShelf() {
 function renderStatusAndCmd() {
   const ws = currentWs();
   const visual = state.visualAnchor !== null;
-  const modeStr = visual ? "VISUAL" : "NORMAL";
+  const isComposerFocused = document.activeElement?.id === "chatTextarea";
+  const modeStr = isComposerFocused ? "INSERT" : (visual ? "VISUAL" : "NORMAL");
   const sideBadge = state.centerMode === "diff" ? ` [${state.diffSide === "base" ? "Base" : "Modified"}]` : "";
   const bufferLabel = state.centerMode === "thread"
     ? `pide://thread/${currentThread().id}`
-    : `${ws.file}${sideBadge}${state.bufferModified ? " [+]" : ""} · L${activeCursorLine()}`;
+    : state.centerMode === "plan"
+      ? `${state.planPath || ws.planPath} · L${activeCursorLine()}`
+      : `${ws.file}${sideBadge}${state.bufferModified ? " [+]" : ""} · L${activeCursorLine()}`;
 
   document.getElementById("tuiStatusline").innerHTML = `
     <span class="status-left">
       <b class="status-mode">${modeStr}</b>
       <span class="status-file">${esc(bufferLabel)}</span>
     </span>
-    <span class="status-thread">${esc(currentThread().title)}</span>
+    <span class="status-thread" data-status-thread="${esc(currentThread().id)}">${esc(currentThread().title)} (${esc(currentThread().id)})</span>
   `;
 
   const [selS, selE] = getSelectionRange();
   const commandMessage = visual ? `-- VISUAL LINE --  L${selS}${selE > selS ? "–" + selE : ""}` : state.statusNotice;
-  const chordHint = leaderSeq === "space" ? "<Space>…" : leaderSeq === "space_a" ? "<Space>a…" : "";
+  const chordHint = ctrlXSeq
+    ? "<C-x>… (f/b/d/g/r/CR)"
+    : (leaderSeq === "space" ? "<Space>…" : leaderSeq === "space_a" ? "<Space>a…" : "");
   document.getElementById("tuiCmdline").innerHTML = `
     <span>${esc(commandMessage)}</span>
     <span style="color:var(--iris);">${esc(chordHint)}</span>
@@ -2908,6 +3678,7 @@ function renderStatusAndCmd() {
   renderLeaderGuide();
 }
 
+// Leader guide is rendered strictly from the single canonical LEADER_ACTIONS table.
 function renderLeaderGuide() {
   const guide = document.getElementById("tuiLeaderGuide");
   guide.classList.toggle("hidden", !leaderSeq);
@@ -2915,15 +3686,19 @@ function renderLeaderGuide() {
     guide.innerHTML = "";
     return;
   }
-  guide.innerHTML = leaderSeq === "space"
-    ? `<div class="leader-guide-title">Space</div><div class="leader-guide-grid"><span><b>a</b> pide</span></div>`
-    : `<div class="leader-guide-title">Space a</div>
-       <div class="leader-guide-grid">
-         <span><b>a</b> 打开Thread</span><span><b>c</b> 评论</span><span><b>s/S</b> 发送/Steer</span>
-         <span><b>d</b> Diff视图</span><span><b>r</b> AI审查</span><span><b>R</b> 评论栏</span>
-         <span><b>L</b> 左导航</span><span><b>q</b> Shelf</span><span><b>t</b> Thread Tree</span>
-         <span><b>m</b> Merge</span><span><b>M</b> 模型</span><span><b>p</b> Plan文档</span>
-       </div>`;
+  if (leaderSeq === "space") {
+    guide.innerHTML = `<div class="leader-guide-title">Space</div><div class="leader-guide-grid"><span><b>a</b> pide (&lt;leader&gt;a)</span></div><div class="leader-guide-footer">按 a 继续 · Esc 取消（无自动超时）</div>`;
+    return;
+  }
+  const itemsHtml = LEADER_ACTIONS.map(item => {
+    const note = item.prototypeNote ? ` <i style="color:var(--gold); font-style:normal;">[${esc(item.prototypeNote)}]</i>` : "";
+    return `<span data-leader-key="${esc(item.key)}"><b>${esc(item.key)}</b> ${esc(item.short)}${note}</span>`;
+  }).join("");
+  guide.innerHTML = `
+    <div class="leader-guide-title">&lt;Space&gt;a · Pide (${LEADER_ACTIONS.length})</div>
+    <div class="leader-guide-grid">${itemsHtml}</div>
+    <div class="leader-guide-footer">按键执行 · Esc 取消（无自动超时）</div>
+  `;
 }
 
 function renderOverlay() {
@@ -2936,18 +3711,109 @@ function renderOverlay() {
   ovWrap.classList.remove("hidden");
   const ov = state.overlay;
   const anchorLine = ov.line || activeCursorLine();
-  const anchorTop = Math.min(20 + anchorLine * 20, 420);
+  const anchorTop = Math.min(18 + anchorLine * 20, 320);
 
   if (ov.type === "selection_ask") {
     ovWrap.innerHTML = `
-      <div class="nvim-float" style="position:absolute; left:60px; top:${anchorTop}px; width:min(530px, 80%);">
+      <div class="nvim-float" data-overlay="selection_ask" style="position:absolute; left:min(40px, 4%); top:${anchorTop}px; width:min(530px, 92%);">
         <div style="display:flex; justify-content:space-between;">
           <b>向「${esc(currentThread().title)}」提问 · <code class="mono">${esc(ov.ref)}</code></b>
         </div>
         <input id="overlayInput" type="text" value="${esc(ov.text)}" placeholder="输入问题…"
                style="width:100%; background:var(--base); border:1px solid var(--hl-high); caret-color:var(--rose);"
+               oninput="if(state.overlay) state.overlay.text = this.value"
                onkeydown="if(event.key==='Enter'){event.preventDefault(); submitSelectionAsk(this.value);} if(event.key==='Escape'){event.preventDefault(); closeOverlay();}" />
         <div style="color:var(--muted);">Enter 发送 · Esc 取消</div>
+      </div>
+    `;
+  } else if (ov.type === "reviewer_launcher") {
+    const reqText = ov.hasRequirement ? `${ov.requirementSource}（已自动发现）` : "（无需求来源 → 自动降级为 Standards only）";
+    const effAxes = ov.hasRequirement ? ov.axes : "Standards only (degraded)";
+    const fields = [
+      { label: "Diff 范围", value: ov.scope },
+      { label: "执行 Worktree", value: `${ov.worktreeMode}（Space 切换）` },
+      { label: "宿主 / 返工 Thread", value: `${ov.threadTitle} (${ov.threadId})` },
+      { label: "审查维度 (Axes)", value: `${effAxes}（Space 切换）` },
+      { label: "需求来源 (Fallback)", value: `${reqText}（Space 切换模拟）` },
+      { label: "模型与思考等级", value: `${MODELS[ov.modelIdx].id} · thinking: ${ov.thinking}` },
+      { label: "[确认启动 Reviewer]", value: "Enter / Ctrl+Enter 确认执行 · Esc 取消" }
+    ];
+    ovWrap.innerHTML = `
+      <div class="nvim-float" data-overlay="reviewer_launcher" style="width:min(580px, 94%);">
+        <div style="display:flex; justify-content:space-between; gap:8px;">
+          <b>Reviewer 启动确认 (:PideReviewRun)</b>
+          <span class="tag tag-gold">原型模拟 · 不会自动启动模型</span>
+        </div>
+        <div style="margin-top:4px; border-top:1px solid var(--hl-med); padding-top:4px;">
+          ${fields.map((f, i) => `
+            <div class="vlist-row ${ov.idx === i ? "selected" : ""}" onclick="state.overlay.idx=${i}; ${i === fields.length - 1 ? "confirmReviewerLaunch()" : "render()"};">
+              <span style="color:var(--subtle);">${esc(f.label)}</span>
+              <span style="color:${i === fields.length - 1 ? "var(--foam)" : "var(--text)"};">${esc(f.value)}</span>
+            </div>
+          `).join("")}
+        </div>
+        <div style="color:var(--muted); margin-top:4px;">j/k 移动 · Space 切换 worktree/轴/需求 · Enter/^Enter 确认启动 · q/Esc 取消</div>
+      </div>
+    `;
+  } else if (ov.type === "queue_clear_confirm") {
+    ovWrap.innerHTML = `
+      <div class="nvim-float" data-overlay="queue_clear_confirm">
+        <div><b>确认清空活动排队项？</b></div>
+        <div style="color:var(--subtle); margin:4px 0;">将移除 ${ov.activeCount} 条活动排队消息并回滚关联评论（不回填 Composer 草稿，不删除历史只读项与系统队列）。</div>
+        <div class="vlist-row ${ov.confirmIdx === 0 ? "selected" : ""}" onclick="closeOverlay()"><span>[默认] Cancel（取消）</span></div>
+        <div class="vlist-row ${ov.confirmIdx === 1 ? "selected" : ""}" onclick="confirmClearQueue()"><span style="color:var(--love);">Confirm Clear（确认清空 ${ov.activeCount} 条）</span></div>
+        <div style="color:var(--muted); margin-top:4px;">j/k 选择 · Enter 确认 · Esc 取消</div>
+      </div>
+    `;
+  } else if (ov.type === "nav_filter") {
+    ovWrap.innerHTML = `
+      <div class="nvim-float" data-overlay="nav_filter">
+        <div><b>Thread Nav 实时过滤 (/)</b></div>
+        <input id="overlayInput" type="text" value="${esc(ov.text)}" placeholder="按标题、Workspace 名或状态过滤（如 running / 副 / retry）…"
+               style="width:100%; margin:4px 0; background:var(--base); border:1px solid var(--hl-high); caret-color:var(--rose);"
+               oninput="applyNavFilter(this.value, false)"
+               onkeydown="if(event.key==='Enter'){event.preventDefault(); applyNavFilter(this.value, true);} if(event.key==='Escape'){event.preventDefault(); applyNavFilter('', true);}" />
+        <div style="color:var(--muted);">输入实时过滤 · Enter 应用 · Esc 清除并关闭</div>
+      </div>
+    `;
+  } else if (ov.type === "thread_rename") {
+    ovWrap.innerHTML = `
+      <div class="nvim-float" data-overlay="thread_rename">
+        <div><b>重命名 Thread (${esc(ov.threadId)})</b></div>
+        <input id="overlayInput" type="text" value="${esc(ov.text)}" placeholder="输入新标题…"
+               style="width:100%; margin:4px 0; background:var(--base); border:1px solid var(--hl-high); caret-color:var(--rose);"
+               oninput="if(state.overlay) state.overlay.text = this.value"
+               onkeydown="if(event.key==='Enter'){event.preventDefault(); confirmThreadRename(this.value);} if(event.key==='Escape'){event.preventDefault(); closeOverlay();}" />
+        <div style="color:var(--muted);">Enter 保存（ID 不变）· Esc 取消</div>
+      </div>
+    `;
+  } else if (ov.type === "thread_delete_confirm") {
+    ovWrap.innerHTML = `
+      <div class="nvim-float" data-overlay="thread_delete_confirm">
+        <div><b>确认从列表移除空闲 Thread？</b></div>
+        <div style="color:var(--subtle); margin:4px 0;">目标：「${esc(ov.threadTitle)}」(${esc(ov.threadId)})。仅从工作区列表移除，保留 JSONL 会话文件与 worktree。</div>
+        <div class="vlist-row ${ov.confirmIdx === 0 ? "selected" : ""}" onclick="closeOverlay()"><span>[默认] Cancel（取消）</span></div>
+        <div class="vlist-row ${ov.confirmIdx === 1 ? "selected" : ""}" onclick="confirmThreadDelete()"><span style="color:var(--love);">Confirm Remove（确认移除）</span></div>
+        <div style="color:var(--muted); margin-top:4px;">j/k 选择 · Enter 确认 · Esc 取消</div>
+      </div>
+    `;
+  } else if (ov.type === "composer_refs") {
+    const refs = currentThread()?.composerRefs || [];
+    ovWrap.innerHTML = `
+      <div class="nvim-float" data-overlay="composer_refs">
+        <div style="display:flex; justify-content:space-between;">
+          <b>Composer 上下文引用 · refs(${refs.length})</b>
+          <span style="color:var(--muted);">发送时冻结快照（4KiB/条 · 12KiB 总预算）</span>
+        </div>
+        <div style="margin:4px 0;">
+          ${refs.length ? refs.map((r, i) => `
+            <div class="vlist-row ${ov.idx === i ? "selected" : ""}" onclick="state.overlay.idx=${i}; render();">
+              <span>${esc(r)}</span>
+              <span class="wb-seg danger" onclick="event.stopPropagation(); removeComposerRef(${i})">d 移除</span>
+            </div>
+          `).join("") : `<div style="color:var(--muted); padding:4px 8px;">(当前无引用 · Normal 模式按 ^x f/b/d/g 添加)</div>`}
+        </div>
+        <div style="color:var(--muted);">j/k 移动 · d 移除 · f/b/d/g 快捷添加在 Composer Normal ^x 下 · Esc 关闭</div>
       </div>
     `;
   } else if (ov.type === "comment_view") {
@@ -2972,9 +3838,9 @@ function renderOverlay() {
         : `e ${c.draftFollowUp ? "编辑追问草稿" : "追加追问"} · r Resolved · t 查看 Thread · Esc 关闭`;
 
     ovWrap.innerHTML = `
-      <div class="nvim-float" style="position:absolute; left:60px; top:${anchorTop}px; width:min(580px, 72%); max-height:50%; overflow-y:auto;">
+      <div class="nvim-float" data-overlay="comment_view" data-comment-id="${esc(c.id)}" style="position:absolute; left:min(40px, 4%); top:${anchorTop}px; width:min(560px, 92%); max-height:55%; overflow-y:auto;">
         <div style="display:flex; justify-content:space-between;">
-          <b>[${esc(c.id)}] · ${ov.side === "base" ? "Base" : "Modified"} L${c.line} · ${v.label}</b>
+          <b>[${esc(c.id)}] · ${ov.side === "plan" ? "Plan" : (ov.side === "base" ? "Base" : "Modified")} L${c.line} · ${v.label}</b>
         </div>
         <div style="color:var(--muted); white-space:pre-wrap;">原文引用：${esc(c.quote)}</div>
         <div style="margin-top:4px; border-top:1px solid var(--hl-med); padding-top:4px;">
@@ -2993,31 +3859,33 @@ function renderOverlay() {
         ${(existing.messages || []).map(m => `<div style="color:${m.role === "agent" ? "var(--foam)" : "var(--subtle)"}; white-space:pre-wrap;"><b>${m.role === "agent" ? "Agent：" : "用户："}</b>${esc(m.text)}</div>`).join("")}
       </div>
     ` : "";
+    const sideLabel = ov.sourceType === "plan" ? "Plan" : (ov.side === "base" ? "Base" : "Modified");
     const titleText = ov.purpose === "merge"
       ? "pide://scratch/merge-summary.md"
       : isFollowUp
-        ? `追加追问 [${existing.id}] (${ov.side === "base" ? "Base" : "Modified"} L${ov.line})`
-        : `pide://scratch/comment (${ov.side === "base" ? "Base" : "Modified"} L${ov.line})`;
+        ? `追加追问 [${existing.id}] (${sideLabel} L${ov.line})`
+        : `pide://scratch/comment (${sideLabel} L${ov.line})`;
     const footerHint = isFollowUp
       ? "^Enter 保存追问草稿（自动勾选，按 s 批量发送）· Esc 放弃"
       : "^Enter 保存 · Esc 放弃";
 
     ovWrap.innerHTML = `
-      <div class="nvim-scratch" style="position:absolute; left:60px; top:${anchorTop}px; width:min(640px, 85%);">
+      <div class="nvim-scratch" data-overlay="scratch" style="position:absolute; left:min(40px, 4%); top:${anchorTop}px; width:min(600px, 92%);">
         <div style="display:flex; justify-content:space-between;">
           <b>${esc(titleText)}</b>
         </div>
         ${historyHtml}
         <textarea id="overlayInput" placeholder="${isFollowUp ? "输入要追加的新 user message（历史已发送消息不可修改）…" : "输入评论内容…"}"
                   style="width:100%; min-height:110px; background:var(--canvas); border:1px solid var(--hl-high); caret-color:var(--rose);"
-                  onkeydown="if((event.ctrlKey||event.metaKey)&&(event.key.toLowerCase()==='s'||event.key==='Enter')){event.preventDefault(); commitScratch();} if(event.key==='Escape'){event.preventDefault(); closeOverlay();}">${esc(ov.text)}</textarea>
+                  oninput="if(state.overlay) state.overlay.text = this.value"
+                  onkeydown="if((event.ctrlKey||event.metaKey)&&event.key==='Enter'){event.preventDefault(); commitScratch();} if(event.key==='Escape'){event.preventDefault(); closeOverlay();}">${esc(ov.text)}</textarea>
         <div style="color:var(--muted);">${footerHint}</div>
       </div>
     `;
   } else if (ov.type === "target_picker") {
     const targets = availableSendTargets();
     ovWrap.innerHTML = `
-      <div class="nvim-float">
+      <div class="nvim-float" data-overlay="target_picker">
         <div style="display:flex; justify-content:space-between;">
           <b>选择评论发送目标与方式</b>
         </div>
@@ -3032,7 +3900,7 @@ function renderOverlay() {
     `;
   } else if (ov.type === "model") {
     ovWrap.innerHTML = `
-      <div class="nvim-float">
+      <div class="nvim-float" data-overlay="model">
         <div style="display:flex; justify-content:space-between;">
           <b>切换当前 Thread 模型</b>
         </div>
@@ -3061,29 +3929,64 @@ function commitScratch() {
 /* ==================== SCOPED NEOVIM KEYBOARD ENGINE ==================== */
 function resetLeaderSeq() {
   leaderSeq = "";
-  if (leaderTimer) { clearTimeout(leaderTimer); leaderTimer = null; }
 }
 
 function armLeaderSeq(next) {
   leaderSeq = next;
-  if (leaderTimer) { clearTimeout(leaderTimer); leaderTimer = null; }
+  ctrlXSeq = false;
   renderStatusAndCmd();
 }
+
+function dispatchLeaderAction(key) {
+  const entry = LEADER_ACTIONS.find(item => item.key === key);
+  resetLeaderSeq();
+  if (!entry) {
+    state.statusNotice = `未匹配键位 <Space>a${key}，已取消引导`;
+    renderStatusAndCmd();
+    return false;
+  }
+  renderStatusAndCmd();
+  entry.run();
+  return true;
+}
+
+function canArmLeaderInCurrentContext() {
+  // Never arm <Space> in panes where <Space> is a buffer-local toggle (Dock / Merge Step 1 / Tree).
+  if (state.focusedPane === "dock" && state.dockOpen) return false;
+  if (state.centerMode === "merge" && state.mergeStep === 1 && state.focusedPane === "code") return false;
+  if (state.centerMode === "tree" && state.focusedPane === "code") return false;
+  return true;
+}
+
+let composerInsertCtrlX = false;
 
 function onComposerKey(e) {
   if (e.key === "Escape") {
     e.preventDefault();
+    composerInsertCtrlX = false;
+    flushLiveComposerDraft();
     e.target.blur();
     state.focusedPane = state.centerMode === "thread" ? "thread" : "code";
-    state.statusNotice = "已退出输入框";
+    state.statusNotice = "已退出输入框（Normal 模式）";
     render();
+    return;
+  }
+  // Insert-mode fallback send key: <C-x><CR> (never hijacks <C-x>f/b/d/g/r native completion)
+  if (composerInsertCtrlX) {
+    composerInsertCtrlX = false;
+    if (e.key === "Enter") {
+      e.preventDefault();
+      submitComposerDefault();
+    }
+    return;
+  }
+  if (e.ctrlKey && e.key.toLowerCase() === "x") {
+    composerInsertCtrlX = true;
     return;
   }
   if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
     e.preventDefault();
-    const isRunning = state.threadStatus === "running" || state.threadStatus === "needs_input";
-    if (!isRunning) submitComposer("send");
-    else submitComposer(state.runningEnterPref);
+    submitComposerDefault();
   }
 }
 
@@ -3091,97 +3994,165 @@ document.addEventListener("keydown", (e) => {
   if (state.pageView !== "sim") return;
   if (e.key === "Shift" || e.key === "Control" || e.key === "Alt" || e.key === "Meta") return;
 
-  const tag = e.target?.tagName;
-  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
+  // Never hijack typing inside <input> / <textarea> / <select> (Composer Insert mode, scratch editors, filters)
+  const activeTag = document.activeElement?.tagName;
+  const targetTag = e.target?.tagName;
+  if (activeTag === "INPUT" || activeTag === "TEXTAREA" || activeTag === "SELECT" ||
+      targetTag === "INPUT" || targetTag === "TEXTAREA" || targetTag === "SELECT") {
     if (e.key === "Escape" && state.overlay) { e.preventDefault(); closeOverlay(); }
     return;
   }
 
-  // 1. Complete Keyboard Navigation for ALL Modal Floats (model, target_picker, comment_view, scratch, selection_ask)
+  // 1. Complete Keyboard Navigation for ALL Modal Floats
   if (state.overlay) {
-    if (e.key === "Escape" || e.key === "q") { e.preventDefault(); closeOverlay(); return; }
     const ov = state.overlay;
+    if (e.key === "Escape" || e.key === "q") { e.preventDefault(); closeOverlay(); return; }
     if (ov.type === "model") {
       if (e.key === "j") { ov.idx = Math.min(MODELS.length - 1, ov.idx + 1); render(); }
       else if (e.key === "k") { ov.idx = Math.max(0, ov.idx - 1); render(); }
-      else if (e.key === "Enter") confirmModelChoice(ov.idx);
+      else if (e.key === "Enter") { e.preventDefault(); confirmModelChoice(ov.idx); }
     } else if (ov.type === "target_picker") {
       const targets = availableSendTargets();
       if (e.key === "j") { ov.idx = Math.min(targets.length - 1, ov.idx + 1); render(); }
       else if (e.key === "k") { ov.idx = Math.max(0, ov.idx - 1); render(); }
-      else if (e.key === "Enter") selectSendTarget(targets[ov.idx].id);
+      else if (e.key === "Enter") { e.preventDefault(); selectSendTarget(targets[ov.idx].id); }
     } else if (ov.type === "comment_view") {
-      if (e.key === "e") openCommentCreator(true, ov.commentId);
-      else if (e.key === "r") handleCommentAction(ov.commentId, "resolve");
-      else if (e.key === "R") handleCommentAction(ov.commentId, "reopen");
-      else if (e.key === "t") { state.overlay = null; handleCommentAction(ov.commentId, "view_thread"); }
+      if (e.key === "e") { e.preventDefault(); openCommentCreator(true, ov.commentId); }
+      else if (e.key === "r") { e.preventDefault(); handleCommentAction(ov.commentId, "resolve"); }
+      else if (e.key === "R") { e.preventDefault(); handleCommentAction(ov.commentId, "reopen"); }
+      else if (e.key === "t") { e.preventDefault(); state.overlay = null; handleCommentAction(ov.commentId, "view_thread"); }
+    } else if (ov.type === "reviewer_launcher") {
+      const fieldCount = 7;
+      if (e.key === "j") { ov.idx = Math.min(fieldCount - 1, ov.idx + 1); render(); }
+      else if (e.key === "k") { ov.idx = Math.max(0, ov.idx - 1); render(); }
+      else if (e.key === " ") {
+        e.preventDefault();
+        if (ov.idx === 1) {
+          ov.worktreeMode = ov.worktreeMode.startsWith("worktree") ? `current (${currentWs().name})` : "worktree (isolated)";
+        } else if (ov.idx === 3) {
+          const seq = ["Standards + Spec", "Standards only", "Spec only"];
+          ov.axes = seq[(seq.indexOf(ov.axes) + 1) % seq.length];
+        } else if (ov.idx === 4) {
+          ov.hasRequirement = !ov.hasRequirement;
+        }
+        render();
+      } else if (e.key === "Enter" && (e.ctrlKey || e.metaKey || ov.idx === fieldCount - 1)) {
+        e.preventDefault();
+        confirmReviewerLaunch();
+      }
+    } else if (ov.type === "queue_clear_confirm") {
+      if (e.key === "j") { ov.confirmIdx = 1; render(); }
+      else if (e.key === "k") { ov.confirmIdx = 0; render(); }
+      else if (e.key === "Enter") {
+        e.preventDefault();
+        if (ov.confirmIdx === 1) confirmClearQueue();
+        else closeOverlay();
+      }
+    } else if (ov.type === "thread_delete_confirm") {
+      if (e.key === "j") { ov.confirmIdx = 1; render(); }
+      else if (e.key === "k") { ov.confirmIdx = 0; render(); }
+      else if (e.key === "Enter") {
+        e.preventDefault();
+        if (ov.confirmIdx === 1) confirmThreadDelete();
+        else closeOverlay();
+      }
+    } else if (ov.type === "composer_refs") {
+      const refs = currentThread()?.composerRefs || [];
+      if (e.key === "j") { ov.idx = Math.min(Math.max(0, refs.length - 1), ov.idx + 1); render(); }
+      else if (e.key === "k") { ov.idx = Math.max(0, ov.idx - 1); render(); }
+      else if (e.key === "d" && refs.length > 0) { e.preventDefault(); removeComposerRef(ov.idx); }
     }
     return;
   }
 
-  // 2. Browser-sandbox convenience only (not part of the spec): <C-w>h/j/k/l is native
-  //    Neovim and pide registers no window keys; the browser maps it to Ctrl+h/j/k/l.
+  // 2. Active <leader>a… (<Space>a…) prefix consumption (takes precedence over Ctrl+h/j/k/l and <C-x>)
+  if (leaderSeq === "space_a") {
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.ctrlKey || e.altKey || e.metaKey) {
+      resetLeaderSeq();
+      state.statusNotice = "未匹配组合键，已取消 <Space>a 引导";
+      renderStatusAndCmd();
+      return;
+    }
+    if (e.key === "Escape") {
+      resetLeaderSeq();
+      state.statusNotice = "已取消 <Space>a 引导";
+      renderStatusAndCmd();
+      return;
+    }
+    dispatchLeaderAction(e.key);
+    return;
+  }
+  if (leaderSeq === "space") {
+    e.preventDefault();
+    e.stopPropagation();
+    if (!e.ctrlKey && !e.altKey && !e.metaKey && e.key === "a") {
+      armLeaderSeq("space_a");
+      return;
+    }
+    resetLeaderSeq();
+    if (e.ctrlKey || e.altKey || e.metaKey) {
+      state.statusNotice = "未匹配组合键，已取消 <Space> 引导";
+    } else if (e.key !== "Escape") {
+      state.statusNotice = `未匹配前缀 <Space>${e.key}，已取消引导`;
+    }
+    renderStatusAndCmd();
+    return;
+  }
+
+  // 3. Browser-sandbox convenience only: Ctrl+h/j/k/l window movement
   if (e.ctrlKey && ["h", "j", "k", "l"].includes(e.key)) {
     e.preventDefault();
     resetLeaderSeq();
+    ctrlXSeq = false;
     if (e.key === "h") {
-      if (state.focusedPane === "dock") { state.focusedPane = "code"; }
+      if (state.focusedPane === "dock") { state.focusedPane = state.centerMode === "thread" ? "thread" : "code"; }
       else if (state.centerMode === "diff" && state.diffSide === "modified" && !isNarrowForReview()) { state.diffSide = "base"; }
       else if (state.leftNavOpen) { state.focusedPane = "nav"; }
     } else if (e.key === "l") {
-      if (state.focusedPane === "nav") { state.focusedPane = "code"; }
+      if (state.focusedPane === "nav") { state.focusedPane = state.centerMode === "thread" ? "thread" : "code"; }
       else if (state.focusedPane === "code" && state.centerMode === "diff" && state.diffSide === "base" && !isNarrowForReview()) { state.diffSide = "modified"; }
       else if (state.dockOpen) { state.focusedPane = "dock"; }
     } else if (e.key === "j" && state.shelfOpen) {
       state.focusedPane = "shelf";
     } else if (e.key === "k" && state.focusedPane === "shelf") {
-      state.focusedPane = "code";
+      state.focusedPane = state.centerMode === "thread" ? "thread" : "code";
     }
     render();
     return;
   }
 
-  if (leaderSeq && e.key === "Escape") {
+  // 4. Composer Normal-mode <C-x>f/b/d/g/r/<CR> prefix
+  if (ctrlXSeq) {
+    ctrlXSeq = false;
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.key === "Escape") { renderStatusAndCmd(); return; }
+    if (e.key === "Enter") { submitComposerDefault(); return; }
+    if (!runComposerCtrlXAction(e.key)) {
+      state.statusNotice = `未匹配 <C-x>${e.key}（支持 f/b/d/g/r 或 Enter）`;
+      renderStatusAndCmd();
+    }
+    return;
+  }
+
+  if (state.centerMode === "thread" && state.focusedPane === "thread" && e.ctrlKey && e.key.toLowerCase() === "x") {
     e.preventDefault();
     resetLeaderSeq();
+    ctrlXSeq = true;
     renderStatusAndCmd();
     return;
   }
 
-  // 3. <leader>a… (<Space>a…) Global Plugin Prefix Sequence
-  if (leaderSeq === "space_a") {
-    resetLeaderSeq();
-    renderStatusAndCmd();
+  if (!e.ctrlKey && !e.altKey && !e.metaKey && e.key === " " && canArmLeaderInCurrentContext()) {
     e.preventDefault();
-    if (e.key === "c") openCommentCreator(true);
-    else if (e.key === "s") sendFromCode(false);
-    else if (e.key === "S") sendFromCode(true);
-    else if (e.key === "q") toggleShelf();
-    else if (e.key === "t") openThreadTree();
-    else if (e.key === "m") openMergeView();
-    else if (e.key === "M") openModelFloat();
-    else if (e.key === "a") openActiveThread();
-    else if (e.key === "d") enterDiffReview();
-    else if (e.key === "R") toggleDock();
-    else if (e.key === "L") toggleLeftNav();
-    return;
-  }
-  if (leaderSeq === "space") {
-    if (e.key === "a") { e.preventDefault(); armLeaderSeq("space_a"); return; }
-    resetLeaderSeq();
-    renderStatusAndCmd();
-  }
-
-  const inEditableCode = state.focusedPane === "code" && (state.centerMode === "code" || state.centerMode === "diff");
-
-  // Start <leader> (<Space>) in editable code/diff buffers
-  if (inEditableCode && e.key === " ") {
-    e.preventDefault();
+    e.stopPropagation();
     armLeaderSeq("space");
     return;
   }
 
-  // 4. Plugin Read-Only Buffers ONLY: local short keys (j/k/Space/Enter/p/t/r/d/q)
+  // 5. Plugin Read-Only Buffers ONLY: local short keys
   if (state.focusedPane === "shelf" && state.shelfOpen) {
     if (e.key === "Tab") {
       e.preventDefault();
@@ -3193,12 +4164,24 @@ document.addEventListener("keydown", (e) => {
     if (e.key === "1") { state.shelfTab = "queue"; state.shelfIdx = 0; render(); return; }
     if (e.key === "2") { state.shelfTab = "background"; state.shelfIdx = 0; render(); return; }
     if (state.shelfTab === "queue") {
-      const total = state.queue.steering.length + state.queue.followUp.length;
+      const rows = allQueueShelfRows();
+      const total = rows.length;
+      const sel = rows[state.shelfIdx];
       if (e.key === "j") { state.shelfIdx = Math.min(Math.max(0, total - 1), state.shelfIdx + 1); render(); }
       else if (e.key === "k") { state.shelfIdx = Math.max(0, state.shelfIdx - 1); render(); }
-      else if (e.key === "r" && total > 0) {
-        if (state.shelfIdx < state.queue.steering.length) withdrawQueueItem("steering", state.shelfIdx);
-        else withdrawQueueItem("followUp", state.shelfIdx - state.queue.steering.length);
+      else if (e.key === "r" && sel) {
+        if (sel.historical) { state.statusNotice = "历史排队项只读，不可撤回（可按 y 复制）"; render(); }
+        else withdrawQueueItem(sel.lane, sel.idx);
+      } else if (e.key === "d" && sel) {
+        if (sel.historical) { state.statusNotice = "历史排队项只读，不可删除"; render(); }
+        else removeQueueItem(sel.lane, sel.idx);
+      } else if (e.key === "D") {
+        openClearQueueConfirm();
+      } else if (e.key === "m" && sel) {
+        if (sel.historical) { state.statusNotice = "历史排队项只读，不可改道"; render(); }
+        else rerouteQueueItem(sel.lane, sel.idx);
+      } else if (e.key === "y" && sel) {
+        copyQueueItem(sel);
       } else if (e.key === "q" || e.key === "Escape") { toggleShelf(); }
     } else {
       const total = (state.backgroundTasks || []).length;
@@ -3213,38 +4196,72 @@ document.addEventListener("keydown", (e) => {
   }
 
   if (state.focusedPane === "nav" && state.leftNavOpen) {
-    const ths = allThreads();
+    const ths = filteredNavThreads();
+    const sel = ths[state.leftNavIdx];
     if (e.key === "j") { state.leftNavIdx = Math.min(Math.max(0, ths.length - 1), state.leftNavIdx + 1); render(); }
     else if (e.key === "k") { state.leftNavIdx = Math.max(0, state.leftNavIdx - 1); render(); }
-    else if (e.key === "Enter" && ths[state.leftNavIdx]) { switchActiveThread(ths[state.leftNavIdx].id); openActiveThread(); }
+    else if (e.key === "/") { e.preventDefault(); openNavFilter(); }
+    else if (e.key === "Escape") {
+      e.preventDefault();
+      if (state.navFilter) {
+        state.navFilter = "";
+        state.leftNavIdx = 0;
+        state.statusNotice = "已清除 Thread Nav 过滤（再按 Esc 或 q 关闭）";
+        render();
+      } else {
+        toggleLeftNav();
+      }
+    }
+    else if (e.key === "R" && sel) { e.preventDefault(); openThreadRename(sel); }
+    else if (e.key === "D" && sel) { e.preventDefault(); openThreadDeleteConfirm(sel); }
+    else if (e.key === "Enter" && sel) { switchActiveThread(sel.id, { openTab: true, focusPane: "thread" }); }
     else if (e.key === "q") toggleLeftNav();
     return;
   }
 
   if (state.centerMode === "thread" && state.focusedPane === "thread") {
+    // When `.` (⋯) menu is open, dispatch its menu actions cleanly
+    if (state.threadMenuOpen) {
+      e.preventDefault();
+      runThreadMenuAction(e.key);
+      return;
+    }
+
     const total = threadBufferLines(currentThread()).length;
     const cur = Math.min(state.threadCursorLine || total, total) || 1;
     if (e.key === "j") { state.threadCursorLine = Math.min(total, cur + 1); render(); }
     else if (e.key === "k") { state.threadCursorLine = Math.max(1, cur - 1); render(); }
     else if (e.key === "v") { state.threadVisualAnchor = state.threadVisualAnchor == null ? cur : null; render(); }
     else if (e.key === "Escape") { state.threadVisualAnchor = null; state.threadMenuOpen = false; state.composerMenuOpen = false; render(); }
-    else if (e.key === "i") focusChatInput();
-    else if (e.key === "n") newIndependentThread();
-    else if (e.key === "f") forkActiveThread();
+    else if (e.key === "i") { e.preventDefault(); focusChatInput(); }
+    else if (e.key === ".") { e.preventDefault(); state.threadMenuOpen = true; render(); }
+    else if (e.key === "n" || e.key === "N") {
+      // n/N stay native Vim search; New Thread lives in `.` (⋯) menu
+      state.statusNotice = `原生 Vim 搜索 '${e.key}' 未被覆盖（新建 Thread 或切回代码页签请按 . 打开 ⋯ 菜单）`;
+      renderStatusAndCmd();
+    }
+    else if (e.key === "f") { forkActiveThread(); openActiveThread(); }
     else if (e.key === "s") splitActiveThreadWithSkill();
-    else if (e.key === "m") openMergeView();
+    else if (e.key === "P") openPlanReview();
+    else if (e.key === "a") {
+      state.statusNotice = "附件管理 [原型模拟]：实际插件打开图片附件选择器 (:PideAttachImage)";
+      renderStatusAndCmd();
+    }
     else if (e.key === "r") {
       if (state.queue.steering.length) withdrawQueueItem("steering", 0);
       else if (state.queue.followUp.length) withdrawQueueItem("followUp", 0);
+      else { state.statusNotice = "当前无待撤回的排队消息"; renderStatusAndCmd(); }
     }
-    else if (e.key === "a" || e.key === "2") { toggleDock(); }
-    else if (e.key === "1") { state.dockOpen = false; render(); }
     else if (e.key === "Tab") {
       e.preventDefault();
-      const ths = allThreads();
+      const ths = workspaceThreads(currentThread().wsId);
       const idx = ths.findIndex(t => t.id === state.activeThreadId);
       const direction = e.shiftKey ? -1 : 1;
-      switchActiveThread(ths[(idx + direction + ths.length) % ths.length].id);
+      switchActiveThread(ths[(idx + direction + ths.length) % ths.length].id, { openTab: true, focusPane: "thread" });
+    }
+    else if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+      e.preventDefault();
+      submitComposerDefault();
     }
     return;
   }
@@ -3267,7 +4284,7 @@ document.addEventListener("keydown", (e) => {
       else if (e.key === "t" && c && c.persisted !== "draft") handleCommentAction(c.id, "view_thread");
       else if (e.key === "d" && c) handleCommentAction(c.id, "dismiss");
       else if ((e.key === "Enter" || e.key === "o") && c) jumpToCommentLocation(c);
-      else if (e.key === "q") { state.dockOpen = false; state.focusedPane = state.centerMode === "thread" ? "thread" : "code"; render(); }
+      else if (e.key === "q" || e.key === "Escape") { state.dockOpen = false; state.focusedPane = state.centerMode === "thread" ? "thread" : "code"; if (state.centerMode === "diff") syncReviewLayoutForWidth(false); render(); }
     }
     return;
   }
@@ -3275,11 +4292,11 @@ document.addEventListener("keydown", (e) => {
   if (state.centerMode === "tree") {
     if (e.key === "j") { state.treeIdx = Math.min(state.treeNodes.length - 1, state.treeIdx + 1); render(); }
     else if (e.key === "k") { state.treeIdx = Math.max(0, state.treeIdx - 1); render(); }
-    else if (e.key === "p") { state.treePreviewOpen = !state.treePreviewOpen; render(); }
+    else if (e.key === "p" || e.key === " ") { e.preventDefault(); state.treePreviewOpen = !state.treePreviewOpen; render(); }
     else if (e.key === "s") spawnSubagentFromTree(true);
     else if (e.key === "f") spawnSubagentFromTree(false);
     else if (e.key === "m") openMergeView();
-    else if (e.key === "q") popCenterView();
+    else if (e.key === "q" || e.key === "Escape") popCenterView();
     return;
   }
 
@@ -3297,14 +4314,36 @@ document.addEventListener("keydown", (e) => {
       else if (state.mergeStep === 2) advanceMergeFromStep2();
       else finishMerge();
     }
-    else if (e.key === "q") popCenterView();
+    else if (e.key === "q" || e.key === "Escape") popCenterView();
     return;
   }
 
-  // 5. Editable Code / Diff Buffer: ONLY standard Vim cursor/visual keys; c/r/gd/gt/gq NOT hijacked!
+  // 6. Diff Review local read-only controls (<Tab> side toggle, R reviewer launcher, q exit)
+  if (state.centerMode === "diff" && state.focusedPane === "code") {
+    if (e.key === "Tab") {
+      e.preventDefault();
+      state.diffSide = state.diffSide === "base" ? "modified" : "base";
+      state.statusNotice = `已切换 Diff 侧为 ${state.diffSide === "base" ? "Base 旧侧" : "Modified 新侧"}`;
+      render();
+      return;
+    }
+    if (e.key === "R") {
+      e.preventDefault();
+      openReviewerLauncher();
+      return;
+    }
+    if (e.key === "q") {
+      e.preventDefault();
+      popCenterView();
+      return;
+    }
+  }
+
+  // 7. Editable Code / Diff / Plan Buffer: ONLY standard Vim cursor/visual keys; c/r/gd/gt/gq NOT hijacked!
   if (e.key === "Escape") {
     state.visualAnchor = null;
     state.composerMenuOpen = false;
+    state.threadMenuOpen = false;
     render();
   } else if (e.key === "j") {
     setActiveCursorLine(activeCursorLine() + 1);
@@ -3320,6 +4359,22 @@ document.addEventListener("keydown", (e) => {
     renderStatusAndCmd();
   }
 });
+
+window.addEventListener("resize", handleViewportResize);
+if (typeof ResizeObserver !== "undefined") {
+  const tuiEl = document.getElementById("nvimTui");
+  if (tuiEl) {
+    let lastObservedWidth = 0;
+    const resizeObserver = new ResizeObserver(entries => {
+      const w = Math.round(entries[0]?.contentRect?.width || 0);
+      if (w > 0 && w !== lastObservedWidth) {
+        lastObservedWidth = w;
+        handleViewportResize();
+      }
+    });
+    resizeObserver.observe(tuiEl);
+  }
+}
 
 resetAll();
 </script>
