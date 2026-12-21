@@ -87,23 +87,18 @@ COMMANDS                                                      *pide-commands*
     Uses a wide side-by-side `Base | Modified` layout (`indent-heuristic`,
     `inline:char`) when effective code width is >= 78 columns, and a narrow
     single-column `Base ⇄ Modified` layout below 78 columns. Reviewer runs
-    (`require("pide.review").start_reviewer_run(...)`) review a fixed diff
-    across Standards and Spec axes, reporting partial coverage when files are
-    omitted and landing verified findings as pending `[C-<id>]` comments. On
-    restart, running Reviewer runs reconcile against their executor without
-    auto-rerunning: live executors re-bind, completed runs finalize
-    idempotently, lost runs become `failed` with an interrupted reason
-    (preserving partial results and supporting manual restart via
-    `require("pide.review").restart_review_run(...)`), and read-only
-    Workspaces adjust display state without writing disk. Open findings can be
-    routed back as Follow-up messages or a new subagent Thread
-    (`require("pide.review").route_rework(...)`), re-verifying open status,
-    revision, and evidence before dispatch, recording dispatch history
-    (`require("pide.review").get_rework_dispatches(...)`), and rolling back
-    active rework state only on confirmed withdrawal or send failure. Fixes
-    can then be verified via incremental re-review
-    (`require("pide.review").start_incremental_rereview(...)`) over committed
-    or uncommitted fixes.
+    (`:PideReviewRun`) review a fixed diff across Standards and Spec axes,
+    reporting partial coverage when files are omitted and landing verified
+    findings as pending `[C-<id>]` comments. On restart, running Reviewer runs
+    reconcile against their executor without auto-rerunning: live executors
+    re-bind, completed runs finalize idempotently, lost runs become `failed`
+    with an interrupted reason (preserving partial results for manual restart),
+    and read-only Workspaces adjust display state without writing disk. Open
+    findings can be routed back as Follow-up messages or a new subagent Thread
+    (`:PideReviewRework`), re-verifying open status, revision, and evidence
+    before dispatch and rolling back active rework state only on confirmed
+    withdrawal or send failure. Fixes can then be verified via incremental
+    re-review (`:PideReviewRereview`) over committed or uncommitted fixes.
 
 :PideReviewScope                                           *:PideReviewScope*
     Open the floating review scope picker for the active Workspace (also

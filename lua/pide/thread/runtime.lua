@@ -174,7 +174,7 @@ function Runtime:refresh_workspace_files(rel_path)
     return
   end
   if type(rel_path) == "string" and rel_path ~= "" then
-    local target = util.is_abs_path(rel_path) and rel_path or (ws.root .. "/" .. rel_path)
+    local target = util.resolve_path(ws.root, rel_path)
     workspace.refresh_external_changes({ target })
   else
     workspace.refresh_external_changes(ws.root)

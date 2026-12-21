@@ -242,17 +242,27 @@ end
 ---@param project_id string|nil
 ---@return table|nil, string|nil
 function M.validate_existing_target(target_ws_id, project_id)
-  local target_ws = workspace.get(target_ws_id)
-  if not target_ws then
+  if type(target_ws_id) ~= "string" or vim.trim(target_ws_id) == "" then
     return nil, "unknown target workspace: " .. tostring(target_ws_id)
+  end
+  local target_ws, res_err = workspace.resolve(target_ws_id)
+  if not target_ws then
+    if res_err and res_err:find("not found", 1, true) then
+      return nil, "unknown target workspace: " .. tostring(target_ws_id)
+    end
+    return nil, res_err
   end
   if type(project_id) ~= "string" or project_id == "" or target_ws.project_id ~= project_id then
     return nil, M.CROSS_PROJECT_ERR
   end
-  if workspace.is_read_only(target_ws) then
-    return nil, M.READ_ONLY_ERR
+  local writable_ws, w_err = workspace.resolve(target_ws_id, { writable = true })
+  if not writable_ws then
+    if w_err == "read_only" then
+      return nil, M.READ_ONLY_ERR
+    end
+    return nil, w_err
   end
-  return target_ws, nil
+  return writable_ws, nil
 end
 
 --- Normalize, hydrate from Thread records, deduplicate, and enforce >=2 same-Project sources.

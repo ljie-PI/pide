@@ -3265,6 +3265,27 @@ test(
   end
 )
 
+test("merge.validate_target rejects archived target workspaces via workspace.resolve", function()
+  helpers.with_workspace({ prefix = "merge-archived-target" }, function(ctx)
+    local merge = require("pide.merge")
+    local thread = require("pide.thread")
+    local workspace = require("pide.workspace")
+
+    local th1 = assert(thread.create({ ws_id = ctx.ws.id, title = "Src1" }))
+    local th2 = assert(thread.create({ ws_id = ctx.ws.id, title = "Src2" }))
+    local wt = assert(workspace.create_managed({
+      source_root = ctx.repo,
+      branch = "feat/merge-archived-target",
+      name = "ArchivedTarget",
+      worktree_base = ctx.run_dir .. "/worktrees",
+    }))
+    assert(workspace.archive(wt.id))
+
+    local ok, err = merge.validate_target({ th1.id, th2.id }, { target_ws_id = wt.id })
+    assert(ok == false and tostring(err):find("archived", 1, true), tostring(err))
+  end)
+end)
+
 for _, item in ipairs(tests) do
   local ok, err = pcall(item.fn)
   if not ok then
