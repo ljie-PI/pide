@@ -64,17 +64,90 @@ M.UPDATE_FIELDS = {
   "body",
 }
 
+M.MARK_READY_FIELDS = {
+  "operation",
+  "project_id",
+  "ws_id",
+  "root",
+  "remote",
+  "push_url",
+  "target_repo",
+  "branch",
+  "pr_number",
+  "pr_url",
+  "head_sha",
+  "remote_head_sha",
+  "remote_state",
+  "remote_draft",
+}
+
+M.MERGE_FIELDS = {
+  "operation",
+  "merge_method",
+  "project_id",
+  "ws_id",
+  "root",
+  "remote",
+  "push_url",
+  "target_repo",
+  "branch",
+  "base_branch",
+  "pr_number",
+  "pr_url",
+  "head_sha",
+  "remote_head_sha",
+  "remote_base_ref",
+  "remote_state",
+  "remote_draft",
+}
+
+M.REOPEN_FIELDS = {
+  "operation",
+  "project_id",
+  "ws_id",
+  "root",
+  "remote",
+  "push_url",
+  "target_repo",
+  "branch",
+  "pr_number",
+  "pr_url",
+  "head_sha",
+  "remote_head_sha",
+  "remote_base_ref",
+  "remote_state",
+}
+
+M.DELETE_REMOTE_BRANCH_FIELDS = {
+  "operation",
+  "project_id",
+  "ws_id",
+  "root",
+  "remote",
+  "push_url",
+  "target_repo",
+  "source_repo",
+  "branch",
+  "target_ref",
+  "pr_number",
+  "pr_url",
+  "remote_head_sha",
+  "remote_ref_sha",
+}
+
 local invalidated_confirmations = {}
 
 ---@class PidePrConfirmation
----@field operation? "create"|"update"|"sync_base"
+---@field operation? string
 ---@field sync_mode? "merge"|"rebase"
+---@field merge_method? "squash"|"merge"|"rebase"
 ---@field project_id string|nil
 ---@field ws_id string|nil
 ---@field root string|nil
 ---@field remote string|nil
 ---@field push_url string|nil
 ---@field target_repo string|nil
+---@field source_repo string|nil
 ---@field branch string|nil
 ---@field target_ref string|nil
 ---@field base_ref string|nil
@@ -86,8 +159,10 @@ local invalidated_confirmations = {}
 ---@field remote_title string|nil
 ---@field remote_body string|nil
 ---@field remote_head_sha string|nil
+---@field remote_ref_sha string|nil
 ---@field remote_base_ref string|nil
 ---@field remote_state string|nil
+---@field remote_draft boolean|nil
 ---@field remote_updated_at string|nil
 ---@field title string|nil
 ---@field body string|nil
@@ -220,16 +295,22 @@ function M.build_snapshot(fields)
   if fields.draft ~= nil then
     draft = fields.draft == true
   end
+  local remote_draft = nil
+  if fields.remote_draft ~= nil then
+    remote_draft = fields.remote_draft == true
+  end
 
   return {
     operation = clean_str(fields.operation),
     sync_mode = clean_str(fields.sync_mode),
+    merge_method = clean_str(fields.merge_method),
     project_id = normalize_optional_path(fields.project_id),
     ws_id = clean_str(fields.ws_id),
     root = normalize_optional_path(fields.root),
     remote = clean_str(fields.remote),
     push_url = M.normalize_remote_url(fields.push_url),
     target_repo = clean_str(fields.target_repo),
+    source_repo = clean_str(fields.source_repo),
     branch = branch,
     target_ref = target_ref,
     base_ref = clean_str(fields.base_ref),
@@ -241,8 +322,10 @@ function M.build_snapshot(fields)
     remote_title = remote_title,
     remote_body = remote_body,
     remote_head_sha = clean_str(fields.remote_head_sha),
+    remote_ref_sha = clean_str(fields.remote_ref_sha),
     remote_base_ref = clean_str(fields.remote_base_ref),
     remote_state = clean_str(fields.remote_state),
+    remote_draft = remote_draft,
     remote_updated_at = clean_str(fields.remote_updated_at),
     title = title,
     body = body,
@@ -274,7 +357,14 @@ local function values_equal(field, a, b)
   if field == "push_url" then
     return M.remote_url_eq(a, b)
   end
-  if field == "head_sha" or field == "base_sha" or field == "remote_head_sha" then
+  if
+    field == "head_sha"
+    or field == "base_sha"
+    or field == "remote_head_sha"
+    or field == "remote_ref_sha"
+    or field == "target_repo"
+    or field == "source_repo"
+  then
     if type(a) ~= "string" or type(b) ~= "string" then
       return false
     end
