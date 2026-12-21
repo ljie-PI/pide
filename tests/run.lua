@@ -3,6 +3,7 @@ local repo_root = vim.fn.fnamemodify(source, ":p:h:h")
 local concurrency = 2
 -- Integration suites with real-time process deadlines must not compete with another suite.
 local exclusive_files = {
+  ["tests/test_plans.lua"] = true,
   ["tests/test_pr_status.lua"] = true,
   ["tests/test_thread.lua"] = true,
 }
