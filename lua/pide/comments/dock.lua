@@ -71,8 +71,8 @@ local function resolve_target_label(st, ws_id)
     if th and (not ws_id or th.ws_id == ws_id) then
       return th.title
     end
-    st.target_mode = "active"
-    st.target_thread_id = nil
+    -- Place `(removed)` first so narrow dock truncation keeps the removed status visible.
+    return string.format("(removed) %s", st.target_thread_id)
   end
   local active = resolve_active_thread_for_ws(ws_id)
   if active then
@@ -184,7 +184,15 @@ local function bind_hooks()
       refresh_open_docks()
     end),
     thread.on_event(function(ev)
-      if ev and (ev.type == "status_changed" or ev.type == "thread_created") then
+      if
+        ev
+        and (
+          ev.type == "status_changed"
+          or ev.type == "thread_created"
+          or ev.type == "thread_renamed"
+          or ev.type == "thread_deleted"
+        )
+      then
         vim.schedule(refresh_open_docks)
       end
     end),

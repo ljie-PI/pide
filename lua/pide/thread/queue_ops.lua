@@ -334,6 +334,10 @@ local function clear_or_fail(client, session, opts)
     end_op(session)
     return nil, clear_res
   end
+  if session then
+    session.last_clear_status = clear_res.status
+    session.last_clear_error = nil
+  end
   return clear_res, nil
 end
 
@@ -2364,6 +2368,19 @@ function M.get_state(th, rt)
       th.pending_reconcile
     ) or {},
   }
+end
+
+---@param thread_id string
+function M.drop_thread(thread_id)
+  if type(thread_id) ~= "string" then
+    return
+  end
+  active_client_by_thread[thread_id] = nil
+  for cid, s in pairs(sessions_by_client) do
+    if s.thread_id == thread_id then
+      sessions_by_client[cid] = nil
+    end
+  end
 end
 
 function M.reset()

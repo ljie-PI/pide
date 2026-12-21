@@ -392,7 +392,15 @@ local function ensure_live_refresh()
     return
   end
   listener_disposables.add(thread.on_event(function(ev)
-    if ev and (ev.type == "status_changed" or ev.type == "thread_created") then
+    if
+      ev
+      and (
+        ev.type == "status_changed"
+        or ev.type == "thread_created"
+        or ev.type == "thread_renamed"
+        or ev.type == "thread_deleted"
+      )
+    then
       vim.schedule(refresh_open_trees)
     end
   end))

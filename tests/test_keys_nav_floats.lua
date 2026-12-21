@@ -499,6 +499,9 @@ test(
       "new_thread",
       "fork",
       "merge",
+      "thread_search",
+      "thread_rename",
+      "thread_delete",
       "steer",
       "interrupt",
       "compact",
@@ -574,6 +577,9 @@ test(
       "fork",
       "custom_thread_item",
       "merge",
+      "thread_search",
+      "thread_rename",
+      "thread_delete",
       "steer",
       "interrupt",
       "compact",
@@ -608,7 +614,7 @@ test(
     )
 
     menus.reset()
-    assert(#menus.list_items() == 28, "reset must restore only the 28 default menu items")
+    assert(#menus.list_items() == 31, "reset must restore only the 31 default menu items")
   end
 )
 
@@ -1511,6 +1517,127 @@ test(
       assert(last.msg:find("remaining/unknown:", 1, true) and last.msg:find(q_unk.item.id, 1, true))
       assert(helpers.buf_text(shelf.buf):find("[unknown:", 1, true))
       assert(thread.abort(th.id))
+    end)
+  end
+)
+
+test("Nav filters by title, workspace, and status, clears on Esc, and closes float on q", function()
+  with_workspace("knf-nav-filter", function(ws, repo, run_dir)
+    local thread = require("pide.thread")
+    local ui = require("pide.ui")
+    local workspace = require("pide.workspace")
+
+    vim.cmd("edit " .. vim.fn.fnameescape(repo .. "/app.lua"))
+    local ws2 = assert(workspace.create_managed({
+      source_root = ws.root,
+      name = "ReleaseBranch",
+      branch = "feat/release-branch",
+      worktree_base = run_dir .. "/worktrees",
+      silent = true,
+    }))
+    assert(thread.create({ ws_id = ws.id, title = "AlphaTask" }))
+    local th2 = assert(thread.create({ ws_id = ws2.id, title = "BetaDeploy" }))
+    local th3 = assert(thread.create({ ws_id = ws.id, title = "GammaWatch" }))
+    assert(thread.send(th3.id, "HOLD:status-filter"))
+
+    local nav = assert(ui.open_nav())
+    vim.api.nvim_set_current_win(nav.win)
+
+    vim.api.nvim_feedkeys("/", "x", false)
+    local search_float = assert(ui.floats.active_floats()[1])
+    vim.api.nvim_buf_set_lines(search_float.buf, 0, -1, false, { "ReleaseBranch" })
+    vim.api.nvim_exec_autocmds("TextChangedI", { buffer = search_float.buf })
+    local ws_filtered = helpers.buf_text(nav.buf)
+    assert(
+      ws_filtered:find("BetaDeploy", 1, true) and not ws_filtered:find("AlphaTask", 1, true),
+      "Nav filter must match workspace name"
+    )
+    search_float.submit()
+    assert(ui.selected_nav_thread_id() == th2.id)
+
+    -- Search-float <Esc> clears the filter and restores the full list.
+    vim.api.nvim_set_current_win(nav.win)
+    vim.api.nvim_feedkeys("/", "x", false)
+    local esc_float = assert(ui.floats.active_floats()[1])
+    vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Esc>", true, false, true), "x", false)
+    assert(not esc_float.is_open(), "search float must close on Esc")
+    assert(helpers.buf_text(nav.buf):find("AlphaTask", 1, true))
+
+    -- `:PideThreadSearch` filters by status and Nav <Esc> clears filter before closing.
+    vim.cmd("PideThreadSearch running")
+    local status_text = helpers.buf_text(nav.buf)
+    assert(status_text:find("GammaWatch", 1, true) and not status_text:find("AlphaTask", 1, true))
+    vim.api.nvim_set_current_win(nav.win)
+    vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Esc>", true, false, true), "x", false)
+    assert(ui.is_nav_open() == true, "first Esc clears filter without closing Nav")
+    assert(helpers.buf_text(nav.buf):find("AlphaTask", 1, true))
+
+    -- Pressing `q` in Nav while `/` search float is open closes both without leaking the float.
+    vim.api.nvim_set_current_win(nav.win)
+    vim.api.nvim_feedkeys("/", "x", false)
+    local open_search = assert(ui.floats.active_floats()[1])
+    vim.cmd("stopinsert")
+    vim.api.nvim_set_current_win(nav.win)
+    vim.api.nvim_feedkeys("q", "x", false)
+    assert(not open_search.is_open(), "q in Nav must close active search float")
+    assert(ui.is_nav_open() == false)
+
+    assert(thread.stop(th3.id))
+  end)
+end)
+
+test(
+  "Thread Nav R/D and Thread commands operate on resolved IDs with Cancel-default delete confirm",
+  function()
+    with_workspace("knf-nav-manage", function(ws, repo)
+      local thread = require("pide.thread")
+      local ui = require("pide.ui")
+
+      vim.cmd("edit " .. vim.fn.fnameescape(repo .. "/app.lua"))
+      local th1 = assert(thread.create({ ws_id = ws.id, title = "AlphaTask" }))
+      local th2 = assert(thread.create({ ws_id = ws.id, title = "BetaDeploy" }))
+
+      local cmds = vim.api.nvim_get_commands({})
+      assert(cmds.PideThreadSearch ~= nil, ":PideThreadSearch must be registered")
+      assert(cmds.PideThreadRename ~= nil, ":PideThreadRename must be registered")
+      assert(cmds.PideThreadDelete ~= nil, ":PideThreadDelete must be registered")
+      assert(
+        cmds.PideThreadDelete.bang == false,
+        ":PideThreadDelete must have no force/bang variant"
+      )
+
+      local nav = assert(ui.open_nav())
+      vim.cmd("PideThreadSearch BetaDeploy")
+      assert(ui.selected_nav_thread_id() == th2.id)
+
+      vim.api.nvim_set_current_win(nav.win)
+      vim.api.nvim_feedkeys("R", "x", false)
+      local rename_float = assert(ui.floats.active_floats()[1])
+      vim.api.nvim_buf_set_lines(rename_float.buf, 0, -1, false, { "BetaRenamed" })
+      rename_float.submit()
+      assert(th2.title == "BetaRenamed" and th1.title == "AlphaTask")
+
+      vim.cmd("PideThreadSearch BetaRenamed")
+      vim.api.nvim_set_current_win(nav.win)
+      vim.api.nvim_feedkeys("D", "x", false)
+      local confirm_cancel = assert(ui.floats.active_floats()[1])
+      local confirm_body = helpers.buf_text(confirm_cancel.buf)
+      assert(confirm_body:find("BetaRenamed", 1, true))
+      assert(confirm_body:find("draft", 1, true))
+      assert(confirm_body:find("JSONL session files", 1, true))
+      assert(confirm_body:find("worktrees", 1, true))
+      confirm_cancel.confirm()
+      assert(thread.get(th2.id) ~= nil, "default selection must be Cancel")
+
+      vim.api.nvim_set_current_win(nav.win)
+      vim.api.nvim_feedkeys("D", "x", false)
+      local confirm_del = assert(ui.floats.active_floats()[1])
+      pick_line_matching(confirm_del, "Remove Thread from list")
+      assert(thread.get(th2.id) == nil and thread.get(th1.id) ~= nil)
+
+      vim.cmd("PideThreadSearch AlphaTask")
+      vim.cmd("PideThreadRename AlphaCmdTitle")
+      assert(th1.title == "AlphaCmdTitle")
     end)
   end
 )

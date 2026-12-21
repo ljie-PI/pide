@@ -121,7 +121,10 @@ local function ensure_live_refresh()
     return
   end
   listener_disposables.add(thread.on_event(function(ev)
-    if ev and ev.type == "plan_changed" then
+    if not ev then
+      return
+    end
+    if ev.type == "plan_changed" or ev.type == "thread_renamed" then
       local function refresh()
         refresh_for_thread(ev.thread_id)
       end
@@ -129,6 +132,30 @@ local function ensure_live_refresh()
         vim.schedule(refresh)
       else
         refresh()
+      end
+    elseif ev.type == "thread_deleted" then
+      local function close_deleted()
+        local doomed = {}
+        for tab, st in pairs(open_views) do
+          if st.thread_id == ev.thread_id then
+            open_views[tab] = nil
+            table.insert(doomed, { tab = tab, frame = st.frame })
+          end
+        end
+        for _, item in ipairs(doomed) do
+          if vim.api.nvim_tabpage_is_valid(item.tab) and item.frame then
+            if view_stack.top(item.tab) == item.frame then
+              view_stack.pop_view(item.tab)
+            else
+              view_stack.drop_frame(item.tab, item.frame)
+            end
+          end
+        end
+      end
+      if vim.in_fast_event() then
+        vim.schedule(close_deleted)
+      else
+        close_deleted()
       end
     end
   end))

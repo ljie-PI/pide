@@ -498,6 +498,31 @@ function M.get_stats(thread_id)
   }
 end
 
+---@param thread_id string
+function M.drop(thread_id)
+  local entry = registry[thread_id]
+  if not entry then
+    return
+  end
+  registry[thread_id] = nil
+  stop_stream_timer(entry)
+  pcall(vim.api.nvim_del_augroup_by_name, "PideBuffers_" .. thread_id)
+  for _, buf in ipairs({ entry.tbuf, entry.cbuf }) do
+    if buf and vim.api.nvim_buf_is_valid(buf) then
+      for _, win in ipairs(vim.fn.win_findbuf(buf)) do
+        if vim.api.nvim_win_is_valid(win) then
+          if vim.wo[win].winfixbuf then
+            vim.wo[win].winfixbuf = false
+          end
+          local fallback = vim.api.nvim_create_buf(true, false)
+          pcall(vim.api.nvim_win_set_buf, win, fallback)
+        end
+      end
+      util.safe_delete_buf(buf)
+    end
+  end
+end
+
 function M.reset()
   if unsubscribe_events then
     unsubscribe_events()

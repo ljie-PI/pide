@@ -118,6 +118,19 @@ local function ensure_hooks()
               end
             end
           end)
+        elseif ev.type == "thread_renamed" then
+          local function refresh_all()
+            for tab in pairs(state_by_tab) do
+              if vim.api.nvim_tabpage_is_valid(tab) then
+                M.refresh_winbars(tab)
+              end
+            end
+          end
+          if vim.in_fast_event() then
+            vim.schedule(refresh_all)
+          else
+            refresh_all()
+          end
         elseif
           ev.type == "queue_changed"
           or ev.type == "thread_created"
@@ -425,6 +438,24 @@ function M.capture_thread_view_state()
   return { tview = tview, cview = cview, focused = focused }
 end
 
+local function bind_dual_buffers(st, tab, entry)
+  set_win_buf_safely(st.twin, entry.tbuf)
+  vim.wo[st.twin].winfixbuf = true
+  vim.wo[st.twin].winfixheight = false
+  vim.wo[st.twin].number = true
+  vim.wo[st.twin].cursorline = true
+  vim.wo[st.twin].wrap = true
+  apply_fold_state(st, st.twin, entry.ts_degraded)
+
+  set_win_buf_safely(st.cwin, entry.cbuf)
+  vim.wo[st.cwin].winfixbuf = true
+  vim.wo[st.cwin].winfixheight = true
+  vim.wo[st.cwin].number = true
+  pcall(vim.api.nvim_win_set_height, st.cwin, COMPOSER_HEIGHT)
+
+  M.refresh_winbars(tab)
+end
+
 ---@param thread_id string
 ---@param saved_view? { tview?: table, cview?: table, focused?: "thread"|"composer" }
 ---@param opts? { focus?: "thread"|"composer" }
@@ -451,22 +482,7 @@ function M.show_thread(thread_id, saved_view, opts)
   thread.set_viewed(thread_id, true)
 
   local twin, cwin = ensure_dual_layout(st, tab)
-
-  set_win_buf_safely(twin, entry.tbuf)
-  vim.wo[twin].winfixbuf = true
-  vim.wo[twin].winfixheight = false
-  vim.wo[twin].number = true
-  vim.wo[twin].cursorline = true
-  vim.wo[twin].wrap = true
-  apply_fold_state(st, twin, entry.ts_degraded)
-
-  set_win_buf_safely(cwin, entry.cbuf)
-  vim.wo[cwin].winfixbuf = true
-  vim.wo[cwin].winfixheight = true
-  vim.wo[cwin].number = true
-  vim.api.nvim_win_set_height(cwin, COMPOSER_HEIGHT)
-
-  M.refresh_winbars(tab)
+  bind_dual_buffers(st, tab, entry)
 
   if saved_view and saved_view.tview then
     vim.api.nvim_win_call(twin, function()
@@ -630,6 +646,174 @@ function M.active_thread_id(tabpage)
   local tab = tabpage or vim.api.nvim_get_current_tabpage()
   local st = state_by_tab[tab]
   return st and st.active_thread_id or nil
+end
+
+---@param thread_id string
+---@return integer[]
+function M.tabs_for_thread(thread_id)
+  local out = {}
+  for _, tab in ipairs(vim.api.nvim_list_tabpages()) do
+    local st = state_by_tab[tab]
+    if st and st.active_thread_id == thread_id then
+      table.insert(out, tab)
+    end
+  end
+  return out
+end
+
+---@param thread_id string
+---@param tabpage? integer
+function M.clear_active_thread(thread_id, tabpage)
+  local tab = tabpage or vim.api.nvim_get_current_tabpage()
+  local st = state_by_tab[tab]
+  if st and st.active_thread_id == thread_id then
+    st.active_thread_id = nil
+  end
+end
+
+---@param thread_id string
+---@param tab integer
+---@param win integer
+---@return boolean
+function M.is_managed_win(thread_id, tab, win)
+  local st = state_by_tab[tab]
+  if not st or st.active_thread_id ~= thread_id then
+    return false
+  end
+  return win == st.twin or win == st.cwin
+end
+
+---@param tab integer
+---@param next_thread_id string
+---@return { twin: integer, cwin: integer }|nil, string|nil
+function M.switch_visible_thread_in_tab(tab, next_thread_id)
+  if not vim.api.nvim_tabpage_is_valid(tab) then
+    return nil, "invalid tabpage"
+  end
+  local th = thread.get(next_thread_id)
+  if not th then
+    return nil, "unknown thread: " .. tostring(next_thread_id)
+  end
+  ensure_hooks()
+  local entry, err = buffers.ensure(next_thread_id)
+  if not entry then
+    return nil, err
+  end
+  local st = tab_state(tab)
+  local has_twin = util.is_valid_win_in_tab(st.twin, tab)
+  local has_cwin = util.is_valid_win_in_tab(st.cwin, tab)
+  if not has_twin or not has_cwin then
+    if tab == vim.api.nvim_get_current_tabpage() then
+      return M.show_thread(next_thread_id)
+    end
+    return nil, "incomplete thread layout in background tab"
+  end
+
+  st.active_thread_id = next_thread_id
+  thread.set_viewed(next_thread_id, true)
+
+  bind_dual_buffers(st, tab, entry)
+  return { twin = st.twin, cwin = st.cwin }, nil
+end
+
+local function find_sibling_code_win(tab, st, preferred_buf)
+  local first_sibling = nil
+  for _, win in ipairs(vim.api.nvim_tabpage_list_wins(tab)) do
+    if
+      win ~= st.twin
+      and win ~= st.cwin
+      and not util.is_floating_win(win)
+      and not is_dock_panel(win)
+    then
+      local buf = vim.api.nvim_win_get_buf(win)
+      if preferred_buf and buf == preferred_buf then
+        return win, true
+      end
+      if not first_sibling and not vim.wo[win].winfixbuf then
+        first_sibling = win
+      end
+    end
+  end
+  return first_sibling, false
+end
+
+--- Clear `winfixbuf` and release managed Thread windows for a deleted Thread without
+--- disturbing sibling windows in the same Tabpage.
+---@param thread_id string
+---@param tab integer
+---@param opts? { fallback_buf?: integer, fallback_view?: table }
+---@return integer|nil fallback_win
+function M.release_deleted_thread(thread_id, tab, opts)
+  opts = opts or {}
+  if not vim.api.nvim_tabpage_is_valid(tab) then
+    return nil
+  end
+  local st = state_by_tab[tab]
+  if not st or st.active_thread_id ~= thread_id then
+    return nil
+  end
+
+  local has_twin = util.is_valid_win_in_tab(st.twin, tab)
+  local has_cwin = util.is_valid_win_in_tab(st.cwin, tab)
+  local saved_fold = st.saved_fold
+  local twin = st.twin
+  local cwin = st.cwin
+
+  if not has_twin and not has_cwin then
+    st.active_thread_id = nil
+    st.twin = nil
+    st.cwin = nil
+    st.saved_fold = nil
+    return nil
+  end
+
+  if has_cwin then
+    vim.wo[cwin].winfixbuf = false
+    if #vim.api.nvim_tabpage_list_wins(tab) > 1 then
+      pcall(vim.api.nvim_win_close, cwin, true)
+      has_cwin = false
+    end
+  end
+
+  local fallback_buf = opts.fallback_buf
+  local valid_fallback_buf = fallback_buf and vim.api.nvim_buf_is_valid(fallback_buf)
+  local sibling_win, sibling_matches_buf =
+    find_sibling_code_win(tab, st, valid_fallback_buf and fallback_buf or nil)
+
+  st.active_thread_id = nil
+  st.twin = nil
+  st.cwin = nil
+  st.saved_fold = nil
+
+  local keep_win = has_twin and twin or (has_cwin and cwin or nil)
+
+  -- Reuse an existing sibling window if it already displays the fallback file or if there is
+  -- no fallback file tab to place into `keep_win`, leaving sibling buffers untouched.
+  if
+    sibling_win
+    and (sibling_matches_buf or not valid_fallback_buf)
+    and keep_win
+    and util.is_valid_win_in_tab(keep_win, tab)
+    and #vim.api.nvim_tabpage_list_wins(tab) > 1
+  then
+    vim.wo[keep_win].winfixbuf = false
+    pcall(vim.api.nvim_win_close, keep_win, true)
+    return sibling_win
+  end
+
+  if keep_win and util.is_valid_win_in_tab(keep_win, tab) then
+    util.clear_panel_window_opts(keep_win, saved_fold)
+    local target_buf = valid_fallback_buf and fallback_buf or vim.api.nvim_create_buf(true, false)
+    set_win_buf_safely(keep_win, target_buf)
+    if valid_fallback_buf and type(opts.fallback_view) == "table" then
+      vim.api.nvim_win_call(keep_win, function()
+        pcall(vim.fn.winrestview, opts.fallback_view)
+      end)
+    end
+    return keep_win
+  end
+
+  return sibling_win
 end
 
 ---@param thread_id string|nil

@@ -9,6 +9,7 @@ local thread_attachments = require("pide.thread.attachments")
 local thread_delivery_status = require("pide.thread.delivery_status")
 local thread_fork = require("pide.thread.fork")
 local thread_lineage = require("pide.thread.lineage")
+local thread_manage = require("pide.thread.manage")
 local thread_pi_subagents = require("pide.thread.pi_subagents")
 local thread_plan = require("pide.thread.plan")
 local thread_plan_doc = require("pide.thread.plan_doc")
@@ -396,10 +397,14 @@ end
 local function stop_and_drain(th, rt)
   local was_active = th.status == "running" or th.status == "needs_input" or rt.pi_streaming
   local had_active_queue = thread_queue.has_active_user_items(th)
+  local qstate = thread_queue_ops.get_state(th, rt)
+  local had_unconfirmed_clear = rt.client ~= nil
+    and rt.client:is_alive()
+    and (qstate.last_clear_status == "unknown" or qstate.last_clear_status == "rejected")
   local rolled, clear_err
-  if was_active or had_active_queue then
+  if was_active or had_active_queue or had_unconfirmed_clear then
     rolled, clear_err = thread_queue_ops.drain(th, rt, {
-      require_client = requires_live_client(th, rt),
+      require_client = requires_live_client(th, rt) or had_unconfirmed_clear,
     }, queue_hooks())
     rt:abort(false, { cancel_pending_ui = true, cancel_reason = "stopped" })
   else
@@ -426,7 +431,7 @@ local function stop_and_drain(th, rt)
   return rolled
 end
 
-local function drop_thread_record(thread_id)
+local function drop_thread_record(thread_id, opts)
   clear_delivery_watchers(thread_id, nil)
   threads[thread_id] = nil
   for i = #thread_order, 1, -1 do
@@ -435,7 +440,27 @@ local function drop_thread_record(thread_id)
       break
     end
   end
-  thread_runtime.drop(thread_id)
+  thread_runtime.drop(thread_id, opts)
+  thread_queue_ops.drop_thread(thread_id)
+end
+
+local function manage_hooks()
+  return {
+    get_thread = function(id)
+      return threads[id]
+    end,
+    threads_in_workspace = threads_in_workspace,
+    persist_workspace = persist_workspace,
+    save_workspace_threads = function(ws_id, list)
+      local ok_save, save_err = thread_store.save_workspace(ws_id, list)
+      if ok_save then
+        touched_workspaces[ws_id] = true
+      end
+      return ok_save, save_err
+    end,
+    drop_thread = drop_thread_record,
+    emit_event = event_emitter.emit,
+  }
 end
 
 local function register_thread(ws, spec, before_emit)
@@ -523,6 +548,26 @@ function M.create(opts)
     session_file = opts.session_file,
     leaf_entry_id = opts.leaf_entry_id,
   })
+end
+
+---@param thread_id string
+---@param new_title string
+---@return table|nil, string|nil
+function M.rename(thread_id, new_title)
+  return thread_manage.rename(thread_id, new_title, manage_hooks())
+end
+
+---@param thread_id string
+---@return boolean, string|nil
+function M.can_delete(thread_id)
+  local ok, err = thread_manage.check_deletable(thread_id, manage_hooks())
+  return ok, err
+end
+
+---@param thread_id string
+---@return table|nil, string|nil
+function M.delete(thread_id)
+  return thread_manage.delete(thread_id, manage_hooks())
 end
 
 ---@param thread_id string

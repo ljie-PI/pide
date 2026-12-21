@@ -1281,6 +1281,274 @@ test(
   end
 )
 
+test("thread rename refreshes Nav, Tabline, and winbar live", function()
+  with_workspace("tv-rename-live", function(ws, repo)
+    local thread = require("pide.thread")
+    local ui = require("pide.ui")
+
+    vim.cmd("edit " .. vim.fn.fnameescape(repo .. "/app.lua"))
+    local th1 = assert(ui.open_thread(nil, { create_new = true }))
+    assert(thread.create({ ws_id = ws.id, title = "Second" }))
+    local nav = assert(ui.open_nav())
+    vim.api.nvim_set_current_win(assert(ui.current_thread_windows()).twin)
+
+    assert(thread.rename(th1.id, "Renamed Alpha"))
+    assert(
+      ui._render_tabline():find("Renamed Alpha", 1, true),
+      "tabline must reflect renamed title"
+    )
+    local layout = assert(ui.current_thread_windows())
+    assert(
+      vim.wo[layout.twin].winbar:find("Renamed Alpha", 1, true),
+      "winbar must reflect renamed title"
+    )
+    assert(
+      helpers.buf_text(nav.buf):find("Renamed Alpha", 1, true),
+      "nav must reflect renamed title"
+    )
+  end)
+end)
+
+test(
+  "thread delete rolls back on write failure and cleans winfixbuf panes without sibling impact",
+  function()
+    with_workspace("tv-delete-cleanup", function(ws, repo)
+      local thread = require("pide.thread")
+      local ui = require("pide.ui")
+
+      vim.cmd("edit " .. vim.fn.fnameescape(repo .. "/app.lua"))
+      local app_buf = vim.api.nvim_get_current_buf()
+      vim.cmd("vsplit " .. vim.fn.fnameescape(repo .. "/other.lua"))
+      local sibling_win = vim.api.nvim_get_current_win()
+      local sibling_buf = vim.api.nvim_get_current_buf()
+      vim.api.nvim_win_set_cursor(sibling_win, { 2, 0 })
+
+      local main_win = vim.fn.win_findbuf(app_buf)[1]
+      vim.api.nvim_set_current_win(main_win)
+
+      local th1 = assert(ui.open_thread(nil, { create_new = true }))
+      local th2 = assert(thread.create({ ws_id = ws.id, title = "Second" }))
+      local nav = assert(ui.open_nav())
+      local layout = assert(ui.current_thread_windows())
+      vim.api.nvim_set_current_win(layout.twin)
+
+      local bufs1 = assert(ui.buffers.get_buffers(th1.id))
+      local orig_write = ws.store.write_json
+      ws.store.write_json = function()
+        return false, "disk full"
+      end
+      local fail_del = thread.delete(th1.id)
+      ws.store.write_json = orig_write
+      assert(fail_del == nil)
+      assert(vim.api.nvim_win_is_valid(layout.twin) and vim.wo[layout.twin].winfixbuf == true)
+      assert(vim.api.nvim_buf_is_valid(bufs1.tbuf) and vim.api.nvim_buf_is_valid(bufs1.cbuf))
+
+      assert(thread.delete(th1.id))
+      assert(
+        not vim.api.nvim_buf_is_valid(bufs1.tbuf) and not vim.api.nvim_buf_is_valid(bufs1.cbuf)
+      )
+      assert(ui.buffers.get_buffers(th1.id) == nil)
+      assert(
+        vim.api.nvim_win_is_valid(sibling_win)
+          and vim.api.nvim_win_get_buf(sibling_win) == sibling_buf
+          and vim.api.nvim_win_get_cursor(sibling_win)[1] == 2,
+        "sibling window must remain untouched"
+      )
+
+      assert(ui.open_thread(th2.id))
+      local bufs2 = assert(ui.buffers.get_buffers(th2.id))
+      local layout2 = assert(ui.current_thread_windows())
+      assert(vim.wo[layout2.twin].winfixbuf == true and vim.wo[layout2.cwin].winfixbuf == true)
+
+      assert(thread.delete(th2.id))
+      assert(
+        not vim.api.nvim_buf_is_valid(bufs2.tbuf) and not vim.api.nvim_buf_is_valid(bufs2.cbuf)
+      )
+      assert(ui.current_thread_windows() == nil)
+      assert(
+        vim.api.nvim_win_is_valid(sibling_win)
+          and vim.api.nvim_win_get_buf(sibling_win) == sibling_buf,
+        "sibling window must stay intact after deleting last Thread"
+      )
+      assert(vim.wo[vim.api.nvim_get_current_win()].winfixbuf == false)
+      assert(not helpers.buf_text(nav.buf):find("Second", 1, true))
+    end)
+  end
+)
+
+test("thread delete falls back cleanly to open-only diff tab", function()
+  with_workspace("tv-delete-diff-fallback", function(ws, repo)
+    local thread = require("pide.thread")
+    local ui = require("pide.ui")
+
+    local diff_opened = 0
+    local diff_buf = vim.api.nvim_create_buf(true, true)
+    assert(ui.register_diff_tab({
+      id = "open-only-diff",
+      label = "OpenOnlyDiff",
+      ws_id = ws.id,
+      open = function()
+        diff_opened = diff_opened + 1
+        vim.api.nvim_win_set_buf(vim.api.nvim_get_current_win(), diff_buf)
+      end,
+    }))
+    local th1 = assert(ui.open_thread(nil, { create_new = true }))
+    local th_bg = assert(thread.create({ ws_id = ws.id, title = "BackgroundIdle" }))
+
+    -- Deleting a non-active thread keeps the active thread tab intact.
+    assert(thread.delete(th_bg.id))
+    assert(ui.active_thread_id() == th1.id and diff_opened == 0)
+
+    -- Deleting the visible thread falls back to the open-only diff tab via its open handler.
+    assert(thread.delete(th1.id))
+    assert(diff_opened == 1, "open-only diff tab fallback must invoke its open handler")
+    assert(vim.api.nvim_get_current_buf() == diff_buf)
+    local active_idx, active_tab = ui.active_tab(ws.id)
+    assert(active_idx == 1 and active_tab and active_tab.kind == "diff")
+    assert(vim.fn.filereadable(repo .. "/app.lua") == 1)
+  end)
+end)
+
+test(
+  "deleting a Thread while Plan View is open clears winfixbuf and deletes Plan buffer",
+  function()
+    with_workspace("tv-delete-plan-view", function(_, repo)
+      local thread = require("pide.thread")
+      local ui = require("pide.ui")
+
+      local th = assert(ui.open_thread(nil, { create_new = true }))
+      local plan_st = assert(ui.open_plan_view({ thread_id = th.id }))
+      local plan_win = plan_st.frame.win
+      local plan_buf = plan_st.frame.buf
+      assert(vim.wo[plan_win].winfixbuf == true)
+      assert(vim.api.nvim_buf_is_valid(plan_buf))
+      assert(vim.api.nvim_buf_get_name(plan_buf):find("pide://plan/" .. th.id, 1, true))
+
+      assert(thread.delete(th.id))
+
+      assert(ui.current_plan_view() == nil, "Plan View must close on thread_deleted")
+      assert(not vim.api.nvim_buf_is_valid(plan_buf), "Plan View buffer must be deleted")
+      local cur_win = vim.api.nvim_get_current_win()
+      assert(vim.api.nvim_win_is_valid(cur_win))
+      assert(vim.wo[cur_win].winfixbuf == false, "window must clear winfixbuf after Plan View pop")
+
+      vim.cmd("edit " .. vim.fn.fnameescape(repo .. "/app.lua"))
+      assert(vim.api.nvim_buf_get_name(vim.api.nvim_get_current_buf()):find("app.lua", 1, true))
+    end)
+  end
+)
+
+test("background shelf retains original thread_id and displays removed label", function()
+  with_workspace("tv-bg-removed-target", function(ws, repo)
+    local background = require("pide.background")
+    local thread = require("pide.thread")
+    local ui = require("pide.ui")
+
+    vim.cmd("edit " .. vim.fn.fnameescape(repo .. "/app.lua"))
+    local th1 = assert(thread.create({ ws_id = ws.id, title = "BuildWorker" }))
+
+    local task = assert(background.start({
+      ws_id = ws.id,
+      thread_id = th1.id,
+      command = { helpers.PYTHON, "-c", "print('done')" },
+      reason = "build check",
+    }))
+    helpers.wait_for(function()
+      local cur = background.get(task.task_id)
+      return cur and cur.status == "completed"
+    end, 3000, "background task should finish")
+
+    assert(thread.delete(th1.id))
+
+    local bg_rec = assert(background.get(task.task_id))
+    assert(bg_rec.thread_id == th1.id, "background history must keep original thread_id")
+    local shelf = assert(ui.open_background_shelf())
+    local shelf_text = helpers.buf_text(shelf.buf)
+    assert(
+      shelf_text:find(th1.id .. " (removed)", 1, true),
+      "background shelf must mark deleted target cleanly: " .. shelf_text
+    )
+  end)
+end)
+
+test(
+  "comments retain removed target_thread_id, show Dock removed label, and require reselection",
+  function()
+    with_workspace("tv-comments-removed-target", function(ws, repo)
+      local comments = require("pide.comments")
+      local thread = require("pide.thread")
+
+      vim.cmd("edit " .. vim.fn.fnameescape(repo .. "/app.lua"))
+      local th1 = assert(thread.create({ ws_id = ws.id, title = "TargetWorker" }))
+      local th2 = assert(thread.create({ ws_id = ws.id, title = "FallbackWorker" }))
+
+      local c = assert(comments.create_comment({
+        ws_id = ws.id,
+        file = "app.lua",
+        start_line = 1,
+        end_line = 1,
+        text = "Initial note",
+      }))
+      assert(comments.mark_sent(c.id, { target_thread_id = th1.id, target_label = th1.title }))
+      assert(comments.set_follow_up(c.id, "Follow-up after removal", ws.id))
+
+      local dock = assert(comments.open_dock())
+      dock.target_mode = "thread"
+      dock.target_thread_id = th1.id
+      comments.refresh_dock()
+
+      assert(thread.delete(th1.id))
+
+      helpers.wait_for(function()
+        return helpers.buf_text(dock.buf):find("(removed) " .. th1.id:sub(1, 8), 1, true) ~= nil
+      end, 2000, "Comment Dock must display removed-target label")
+      assert(dock.target_thread_id == th1.id, "Comment Dock must retain removed target_thread_id")
+
+      local stored_c = assert(comments.get(c.id, ws.id))
+      assert(stored_c.target_thread_id == th1.id, "comment must keep original target_thread_id")
+      local implicit_res, implicit_err = comments.send_comments({
+        ws_id = ws.id,
+        comment_ids = { c.id },
+        notify = false,
+      })
+      assert(implicit_res == nil and tostring(implicit_err):find("removed thread", 1, true))
+
+      local explicit_res = assert(comments.send_comments({
+        ws_id = ws.id,
+        comment_ids = { c.id },
+        target_thread_id = th2.id,
+        notify = false,
+      }))
+      assert(explicit_res.thread.id == th2.id)
+      assert(vim.wait(3000, function()
+        return th2.status == "idle" or th2.status == "unread"
+      end))
+    end)
+  end
+)
+
+test("ReviewRun retains thread_id and target_thread_id after Thread deletion", function()
+  with_workspace("tv-review-removed-target", function(ws)
+    local review = require("pide.review")
+    local thread = require("pide.thread")
+
+    local th = assert(thread.create({ ws_id = ws.id, title = "ReviewWorker" }))
+    local rev_run = assert(review.create_review_run({
+      ws_id = ws.id,
+      thread_id = th.id,
+      target_thread_id = th.id,
+      axes = { standards = true, spec = false },
+      status = "completed",
+    }))
+
+    assert(thread.delete(th.id))
+
+    local stored = assert(review.get_review_run(rev_run.review_run_id, ws.id))
+    assert(stored.thread_id == th.id, "ReviewRun must retain original thread_id")
+    assert(stored.target_thread_id == th.id, "ReviewRun must retain original target_thread_id")
+  end)
+end)
+
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)
   if not ok then

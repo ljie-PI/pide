@@ -3203,6 +3203,68 @@ test(
   end
 )
 
+test(
+  "deleting a Thread preserves shared JSONL sessions, forked siblings, and Merge lineage",
+  function()
+    helpers.with_workspace({ prefix = "merge-delete-preserve" }, function(ctx)
+      local merge = require("pide.merge")
+      local thread = require("pide.thread")
+      local workspace = require("pide.workspace")
+
+      local parent = assert(thread.create({ ws_id = ctx.ws.id, title = "SharedRoot" }))
+      assert(thread.send(parent.id, "root turn"))
+      wait_idle(parent, 2)
+      local shared_session = assert(parent.session_file)
+      assert(vim.fn.filereadable(shared_session) == 1)
+
+      local fork_a = assert(thread.fork(parent.id, { title = "BranchA" }))
+      assert(thread.send(fork_a.id, "branch a turn"))
+      wait_idle(fork_a, 4)
+
+      local fork_b = assert(thread.fork(parent.id, { title = "BranchB" }))
+      assert(thread.send(fork_b.id, "branch b turn"))
+      wait_idle(fork_b, 4)
+      local fork_b_session = assert(fork_b.session_file)
+
+      local merged = assert(merge.merge_threads({
+        source_ids = { fork_a.id, fork_b.id },
+        title = "MergedBranches",
+        open_tab = false,
+      }))
+      local merged_id = merged.id
+      local sessions_before = list_dir_sorted(ctx.ws.root .. "/.pide/sessions")
+
+      -- Delete parent and fork_a; JSONL files, fork_b, and merged lineage must survive.
+      assert(thread.delete(parent.id))
+      assert(thread.delete(fork_a.id))
+      assert(thread.get(parent.id) == nil and thread.get(fork_a.id) == nil)
+      assert(vim.fn.filereadable(shared_session) == 1, "shared ancestor JSONL must be preserved")
+      assert(
+        vim.deep_equal(list_dir_sorted(ctx.ws.root .. "/.pide/sessions"), sessions_before),
+        "no session JSONL file may be deleted"
+      )
+      assert(thread.get(fork_b.id) ~= nil and thread.get(merged_id) ~= nil)
+      assert(
+        vim.tbl_contains(thread.get(merged_id).parent_ids or {}, fork_a.id),
+        "merged Thread must preserve original parent_ids lineage"
+      )
+
+      -- Restart and verify surviving Threads and shared lineage remain intact.
+      helpers.reset_all_modules()
+      local ws2 = assert(workspace.open_default(ctx.repo, { silent = true }))
+      assert(thread.restore_workspace(ws2))
+      assert(thread.get(parent.id) == nil and thread.get(fork_a.id) == nil)
+      local restored_b = assert(thread.get(fork_b.id))
+      local restored_m = assert(thread.get(merged_id))
+      assert(restored_b.parent_id == parent.id)
+      assert(restored_b.session_file == fork_b_session)
+      assert(vim.fn.filereadable(shared_session) == 1)
+      assert(vim.fn.filereadable(fork_b_session) == 1)
+      assert(vim.tbl_contains(restored_m.parent_ids or {}, fork_a.id))
+    end)
+  end
+)
+
 for _, item in ipairs(tests) do
   local ok, err = pcall(item.fn)
   if not ok then

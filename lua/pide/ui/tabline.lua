@@ -1,4 +1,5 @@
 --- Per-Workspace flat buffer tabs, single two-layer tabline, and `active_ws_id` context.
+local buffers = require("pide.ui.buffers")
 local tab_session = require("pide.ui.tab_session")
 local thread = require("pide.thread")
 local thread_actions = require("pide.ui.thread_actions")
@@ -238,6 +239,174 @@ local function capture_current_file_tab(ws_id)
   end
 end
 
+local function is_valid_fallback_tab(entry)
+  if type(entry) ~= "table" then
+    return false
+  end
+  if entry.kind == "thread" then
+    return entry.thread_id ~= nil and thread.get(entry.thread_id) ~= nil
+  end
+  if entry.kind == "file" then
+    return entry.bufnr ~= nil and vim.api.nvim_buf_is_valid(entry.bufnr)
+  end
+  if entry.kind == "diff" then
+    return type(entry.open) == "function"
+      or (entry.bufnr ~= nil and vim.api.nvim_buf_is_valid(entry.bufnr))
+  end
+  return false
+end
+
+local function select_fallback_tab(ws_id, preferred_idx)
+  if not ws_id then
+    return nil, nil
+  end
+  local list = tabs_by_ws[ws_id]
+  if list and #list > 0 then
+    local start_idx = preferred_idx and math.max(1, math.min(preferred_idx, #list)) or 1
+    if is_valid_fallback_tab(list[start_idx]) then
+      return start_idx, list[start_idx]
+    end
+    for i = start_idx - 1, 1, -1 do
+      if is_valid_fallback_tab(list[i]) then
+        return i, list[i]
+      end
+    end
+    for i = start_idx + 1, #list do
+      if is_valid_fallback_tab(list[i]) then
+        return i, list[i]
+      end
+    end
+  end
+  local remaining_threads = thread.list(ws_id)
+  if remaining_threads[1] then
+    local idx = upsert_thread_tab(ws_id, remaining_threads[1].id)
+    return idx, tabs_by_ws[ws_id][idx]
+  end
+  return nil, nil
+end
+
+local function prune_thread_tabs(tid)
+  local ws_id = nil
+  local preferred_idx = nil
+  for w_id, list in pairs(tabs_by_ws) do
+    for i = #list, 1, -1 do
+      local item = list[i]
+      if item.kind == "thread" and item.thread_id == tid then
+        ws_id = ws_id or w_id
+        local cur = active_idx_by_ws[w_id]
+        table.remove(list, i)
+        if cur then
+          if #list == 0 then
+            active_idx_by_ws[w_id] = nil
+          elseif cur == i then
+            preferred_idx = math.min(i, #list)
+            active_idx_by_ws[w_id] = preferred_idx
+          elseif cur > i then
+            active_idx_by_ws[w_id] = cur - 1
+          elseif cur > #list then
+            active_idx_by_ws[w_id] = #list
+          end
+        end
+      end
+    end
+  end
+  return ws_id, preferred_idx
+end
+
+local function handle_thread_deleted(ev)
+  local tid = ev and ev.thread_id
+  if type(tid) ~= "string" or tid == "" then
+    return
+  end
+  local pruned_ws_id, preferred_idx = prune_thread_tabs(tid)
+  local ws_id = ev.ws_id or pruned_ws_id
+  local affected_tabs = views.tabs_for_thread(tid)
+
+  if #affected_tabs > 0 then
+    local fallback_resolved = false
+    local fallback_idx, fallback_tab = nil, nil
+    local orig_tab = vim.api.nvim_get_current_tabpage()
+    local orig_win = vim.api.nvim_get_current_win()
+
+    in_switch = true
+    pcall(function()
+      for _, tab in ipairs(affected_tabs) do
+        local visible = views.is_thread_visible(tid, tab)
+        if not visible then
+          views.clear_active_thread(tid, tab)
+        else
+          if not fallback_resolved then
+            fallback_idx, fallback_tab = select_fallback_tab(
+              ws_id,
+              preferred_idx or (ws_id and active_idx_by_ws[ws_id] or nil)
+            )
+            fallback_resolved = true
+          end
+          local was_in_deleted_win = (tab == orig_tab) and views.is_managed_win(tid, tab, orig_win)
+          local next_win
+          if fallback_tab and fallback_tab.kind == "thread" then
+            local switched = views.switch_visible_thread_in_tab(tab, fallback_tab.thread_id)
+            if switched then
+              thread_actions.attach(fallback_tab.thread_id, make_thread_navigator(ws_id))
+              active_idx_by_ws[ws_id] = fallback_idx
+              next_win = switched.twin
+            else
+              next_win = views.release_deleted_thread(tid, tab, {})
+            end
+          elseif fallback_tab and fallback_tab.kind == "file" then
+            next_win = views.release_deleted_thread(tid, tab, {
+              fallback_buf = fallback_tab.bufnr,
+              fallback_view = fallback_tab.view,
+            })
+            active_idx_by_ws[ws_id] = fallback_idx
+            last_file_ws_by_tab[tab] = fallback_tab.ws_id or ws_id
+          elseif fallback_tab and fallback_tab.kind == "diff" then
+            if fallback_tab.bufnr and vim.api.nvim_buf_is_valid(fallback_tab.bufnr) then
+              next_win = views.release_deleted_thread(tid, tab, {
+                fallback_buf = fallback_tab.bufnr,
+                fallback_view = fallback_tab.view,
+              })
+              active_idx_by_ws[ws_id] = fallback_idx
+              last_file_ws_by_tab[tab] = fallback_tab.ws_id or ws_id
+            elseif tab == orig_tab and type(fallback_tab.open) == "function" then
+              next_win = views.release_deleted_thread(tid, tab, {})
+              if next_win and util.is_valid_win_in_tab(next_win, tab) then
+                pcall(vim.api.nvim_set_current_win, next_win)
+              end
+              if pcall(fallback_tab.open, fallback_tab) then
+                active_idx_by_ws[ws_id] = fallback_idx
+                last_file_ws_by_tab[tab] = fallback_tab.ws_id or ws_id
+                next_win = vim.api.nvim_get_current_win()
+              end
+            else
+              next_win = views.release_deleted_thread(tid, tab, {})
+            end
+          else
+            next_win = views.release_deleted_thread(tid, tab, {})
+          end
+
+          if tab == orig_tab then
+            if was_in_deleted_win or not util.is_valid_win_in_tab(orig_win, tab) then
+              if next_win and util.is_valid_win_in_tab(next_win, tab) then
+                pcall(vim.api.nvim_set_current_win, next_win)
+              end
+            elseif util.is_valid_win_in_tab(orig_win, tab) then
+              pcall(vim.api.nvim_set_current_win, orig_win)
+            end
+          end
+        end
+      end
+    end)
+    in_switch = false
+  end
+
+  buffers.drop(tid)
+  for _, tab in ipairs(vim.api.nvim_list_tabpages()) do
+    views.refresh_winbars(tab)
+  end
+  pcall(vim.cmd, "redrawtabline")
+end
+
 local function ensure_enabled()
   if tabline_augroup then
     return
@@ -325,10 +494,29 @@ local function ensure_enabled()
       end)
     end),
     thread.on_event(function(ev)
-      if ev and ev.type == "status_changed" then
+      if not ev then
+        return
+      end
+      if ev.type == "status_changed" then
         vim.schedule(function()
           pcall(vim.cmd, "redrawtabline")
         end)
+      elseif ev.type == "thread_renamed" then
+        if vim.in_fast_event() then
+          vim.schedule(function()
+            pcall(vim.cmd, "redrawtabline")
+          end)
+        else
+          pcall(vim.cmd, "redrawtabline")
+        end
+      elseif ev.type == "thread_deleted" then
+        if vim.in_fast_event() then
+          vim.schedule(function()
+            handle_thread_deleted(ev)
+          end)
+        else
+          handle_thread_deleted(ev)
+        end
       end
     end),
   })

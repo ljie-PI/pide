@@ -15,6 +15,7 @@ local subagent_create = require("pide.ui.subagent_create")
 local tab_session = require("pide.ui.tab_session")
 local tabline = require("pide.ui.tabline")
 local thread_actions = require("pide.ui.thread_actions")
+local thread_manage = require("pide.ui.thread_manage")
 local thread_tree = require("pide.ui.thread_tree")
 local ui_actions = require("pide.ui.actions")
 local ui_attachments = require("pide.ui.attachments")
@@ -28,6 +29,7 @@ thread_actions.set_open_subagent(function(opts)
   return M.open_subagent_create(opts)
 end)
 thread_actions.set_save_extension_editor(extension_ui.save_active_editor)
+thread_manage.set_nav_resolver(nav.focused_selected_thread_id)
 thread_tree.set_open_subagent(function(opts)
   return M.open_subagent_create(opts)
 end)
@@ -261,6 +263,10 @@ end
 M.open_nav = nav.open_nav
 M.toggle_nav = nav.toggle_nav
 M.close_nav = nav.close_nav
+M.open_thread_search = nav.open_search
+M.selected_nav_thread_id = nav.selected_thread_id
+M.rename_thread = thread_manage.rename_thread
+M.delete_thread = thread_manage.delete_thread
 
 ---@param tab? integer
 ---@return table|nil

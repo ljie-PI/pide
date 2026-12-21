@@ -807,6 +807,33 @@ local function register_default_items()
       end,
     },
     {
+      id = "thread_search",
+      label = "Search Threads",
+      group = "thread",
+      order = 40,
+      handler = function()
+        ui.open_thread_search()
+      end,
+    },
+    {
+      id = "thread_rename",
+      label = "Rename Thread",
+      group = "thread",
+      order = 50,
+      handler = function(ctx)
+        ui.rename_thread({ thread_id = ctx.thread_id })
+      end,
+    },
+    {
+      id = "thread_delete",
+      label = "Delete Thread",
+      group = "thread",
+      order = 60,
+      handler = function(ctx)
+        ui.delete_thread({ thread_id = ctx.thread_id })
+      end,
+    },
+    {
       id = "respond_ui",
       label = "Respond to pending Extension UI",
       group = "run",

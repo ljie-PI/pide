@@ -189,6 +189,20 @@ COMMANDS                                                      *pide-commands*
     the interactive Workspace binding picker (`Default`, `Managed`,
     `External`, or `Cancel`).
 
+:PideThreadSearch [query]                                *:PideThreadSearch*
+    Open left Thread Nav and filter listed Threads by title, Workspace name,
+    or status. Opens the live filter prompt when `[query]` is omitted.
+
+:PideThreadRename [title]                                *:PideThreadRename*
+    Rename the active or Nav-selected Thread display title without changing
+    its ID or session file. Prompts for `[title]` when omitted.
+
+:PideThreadDelete                                        *:PideThreadDelete*
+    Remove the active or Nav-selected idle Thread from the Workspace list
+    after confirmation (defaults to Cancel). Active runs or pending queued
+    deliveries must be stopped first. Preserves JSONL session files, other
+    Threads, code files, and worktrees.
+
 :PideTabNext                                                   *:PideTabNext*
     Switch to the next peer tab (code, Diff, or Thread) in the current
     Workspace.
@@ -290,10 +304,14 @@ native Vim search; use `:PideTabPrev`, `:PideTabNext`, `:PideTab 1`, or the
     <CR> / gf       Jump to `file:line` citation under cursor
 
 Left Thread Nav (`pide://nav/<tab>`):
-    j / k           Move across Threads
+    j / k           Move across listed Threads
+    /               Live-filter Threads by title, Workspace name, or status
     <CR>            Open selected Thread
+    R               Rename selected Thread
+    D               Remove selected idle Thread from list (with confirmation)
     X               Stop bound subagent run for selected Thread
-    q / <Esc>       Close panel and restore focus
+    <Esc>           Clear active filter, or close panel when unfiltered
+    q               Close panel and restore focus
 
 Bottom Shelf (`pide://queue/<tab>` ⇄ `pide://background/<tab>`):
     j / k           Move across queued prompts (Queue) or background tasks
