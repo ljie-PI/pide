@@ -2139,6 +2139,30 @@ test("assistant turn side-workspace request warns when approved handoff fails", 
   end)
 end)
 
+test("test helpers initialize persistent git config with three git processes", function()
+  with_temp_dir("ws-helpers-config", function(dir)
+    local original_git = helpers.git
+    local calls = 0
+    helpers.git = function(...)
+      calls = calls + 1
+      return original_git(...)
+    end
+    local ok, repo_or_err = pcall(helpers.make_git_repo, dir, "configured")
+    helpers.git = original_git
+    assert(ok, tostring(repo_or_err))
+    local repo = repo_or_err
+
+    assert(calls == 3, "repo initialization must only init, add, and commit")
+    assert(original_git(repo, "config", "--local", "--get", "user.email") == "test@pide.local")
+    assert(original_git(repo, "config", "--local", "--get", "user.name") == "Pide Test")
+    assert(original_git(repo, "config", "--local", "--get", "core.autocrlf") == "false")
+
+    vim.fn.writefile({ "return true" }, repo .. "/later.lua")
+    original_git(repo, "add", "later.lua")
+    original_git(repo, "commit", "-m", "later commit uses fixture identity")
+  end)
+end)
+
 test("test helpers provision twin repos and run concurrent child nvim processes", function()
   with_temp_dir("ws-helpers-twins", function(dir)
     local repo_a, repo_b = helpers.make_twin_repos(dir, "same-name")
