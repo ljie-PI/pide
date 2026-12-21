@@ -7,7 +7,9 @@ local pr_panel = require("pide.pr.panel")
 local pr_preflight = require("pide.pr.preflight")
 local pr_preview = require("pide.pr.preview")
 local pr_status = require("pide.pr.status")
+local pr_sync_base = require("pide.pr.sync_base")
 local pr_target = require("pide.pr.target")
+local pr_update = require("pide.pr.update")
 local util = require("pide.util")
 local workspace = require("pide.workspace")
 
@@ -27,10 +29,12 @@ end
 function M.reset()
   settings = nil
   pr_panel.reset()
+  pr_sync_base.reset()
   pr_investigate.reset()
   pr_comments.reset()
   pr_status.reset()
   pr_preview.reset()
+  pr_target.reset()
   pr_gh.reset()
 end
 
@@ -157,9 +161,76 @@ function M.set_remote_head_runner(fn)
   pr_gh.set_remote_head_runner(fn)
 end
 
+---@param fn (fun(args: string[], opts: PideGitFetchOpts): table)|nil
+function M.set_fetch_runner(fn)
+  pr_gh.set_fetch_runner(fn)
+end
+
+---@param fn (fun(args: string[], opts: table): table)|nil
+function M.set_sync_runner(fn)
+  pr_sync_base.set_sync_runner(fn)
+end
+
+---@param kind? "create"|"update"
 ---@return table|nil
-function M.current_preview()
-  return pr_preview.current()
+function M.current_preview(kind)
+  return pr_preview.current(kind)
+end
+
+---@param ws_id? string
+---@param opts? { base_ref?: string, remote?: string }
+---@return table
+function M.inspect_sync_base(ws_id, opts)
+  return pr_sync_base.inspect_sync_base(ws_id, opts)
+end
+
+---@param info table
+---@param mode "merge"|"rebase"
+---@return PidePrConfirmation
+function M.build_sync_base_confirmation(info, mode)
+  return pr_sync_base.build_sync_base_confirmation(info, mode)
+end
+
+---@param ws_id_or_opts? string|PidePrSyncBaseOpts
+---@param maybe_opts? PidePrSyncBaseOpts
+---@return table|nil, string|nil
+function M.sync_base(ws_id_or_opts, maybe_opts)
+  return pr_sync_base.sync_base(ws_id_or_opts, maybe_opts)
+end
+
+---@param ws_id? string
+---@param opts? PidePrSyncBaseOpts
+---@return table, string|nil
+function M.execute_sync_base(ws_id, opts)
+  return pr_sync_base.execute_sync_base(ws_id, opts)
+end
+
+---@param ws_id? string
+---@param opts? table
+---@return table|nil, string|nil
+function M.load_remote_pr(ws_id, opts)
+  return pr_update.load_remote_pr(ws_id, opts)
+end
+
+---@param loaded table
+---@param content_opts? table
+---@return PidePrConfirmation
+function M.build_update_confirmation(loaded, content_opts)
+  return pr_update.build_update_confirmation(loaded, content_opts)
+end
+
+---@param ws_id_or_opts? string|PidePrUpdateOpts
+---@param maybe_opts? PidePrUpdateOpts
+---@return table|nil, string|nil
+function M.update(ws_id_or_opts, maybe_opts)
+  return pr_update.update(ws_id_or_opts, maybe_opts)
+end
+
+---@param ws_id? string
+---@param opts? PidePrUpdateOpts
+---@return table, string|nil
+function M.execute_update(ws_id, opts)
+  return pr_update.execute_update(ws_id, opts)
 end
 
 ---@return boolean
@@ -493,11 +564,7 @@ function M.submit(ws_id, opts)
     }, "missing_confirmation")
   end
 
-  local inv_reason = pr_preview.confirmation_invalidated_reason(opts.confirmation.confirmation_id)
-    or (opts.confirmation.invalidated == true and (util.non_empty(
-      opts.confirmation.invalidated_reason
-    ) or "invalidated"))
-    or nil
+  local inv_reason = pr_target.check_invalidated(opts.confirmation)
   if inv_reason then
     local err = "confirmation_invalidated: " .. inv_reason
     return preserve_and_return({
@@ -515,6 +582,7 @@ function M.submit(ws_id, opts)
     remote = util.non_empty(opts.remote),
   })
   local current_snapshot = pr_preflight.build_confirmation(pf, {
+    operation = "create",
     title = title,
     body = body,
     draft = draft,
@@ -527,7 +595,8 @@ function M.submit(ws_id, opts)
     pf.repo
   )
 
-  local cmp = pr_target.compare(opts.confirmation, current_snapshot, { include_content = true })
+  local cmp =
+    pr_target.compare(opts.confirmation, current_snapshot, { fields = pr_target.CREATE_FIELDS })
   local mismatches = {}
   local diff = {}
   if not cmp.ok then
@@ -791,6 +860,7 @@ function M.create(ws_id_or_opts, maybe_opts)
   end
 
   local preview = pr_preview.open({
+    operation = "create",
     target = pf.target,
     title = draft.title,
     body = draft.body,

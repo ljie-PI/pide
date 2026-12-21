@@ -57,6 +57,86 @@ local function discover_pr_template(root)
   return nil
 end
 
+---@param raw any
+---@return boolean
+function M.is_external_media_url(raw)
+  if type(raw) ~= "string" then
+    return false
+  end
+  local trimmed = vim.trim(raw)
+  if trimmed == "" or trimmed:find("%s") then
+    return false
+  end
+  return trimmed:match("^https?://%S+$") ~= nil or trimmed:match("^//%S+$") ~= nil
+end
+
+---@param raw_target string|nil
+---@return string|nil
+local function clean_markdown_target(raw_target)
+  if type(raw_target) ~= "string" then
+    return nil
+  end
+  local trimmed = vim.trim(raw_target)
+  if trimmed == "" then
+    return nil
+  end
+  if vim.startswith(trimmed, "<") then
+    local inside = trimmed:match("^<([^>]+)>")
+    if inside then
+      return vim.trim(inside)
+    end
+  end
+  local target = trimmed:match("^(%S+)")
+  return target and vim.trim(target) or nil
+end
+
+---@param text string|nil
+---@return { alt: string, target: string, external: boolean }[]
+function M.extract_markdown_images(text)
+  local out = {}
+  if type(text) ~= "string" or text == "" then
+    return out
+  end
+  local pos = 1
+  while true do
+    local s, e, alt, raw_target = text:find("!%[([^%]]*)%]%(([^)]+)%)", pos)
+    if not s then
+      break
+    end
+    local target = clean_markdown_target(raw_target)
+    if target and target ~= "" then
+      table.insert(out, {
+        alt = alt or "",
+        target = target,
+        external = M.is_external_media_url(target),
+      })
+    end
+    pos = e + 1
+  end
+  return out
+end
+
+---@param root string
+---@param raw string|nil
+---@return string|nil normalized, boolean is_external
+local function normalize_media_entry(root, raw)
+  if type(raw) ~= "string" then
+    return nil, false
+  end
+  local trimmed = vim.trim(raw)
+  if trimmed == "" then
+    return nil, false
+  end
+  if M.is_external_media_url(trimmed) then
+    return trimmed, true
+  end
+  local rel = workspace.relative_path(root, trimmed)
+  if rel then
+    return rel, false
+  end
+  return nil, false
+end
+
 ---@param root string
 ---@param raw_media? string[]
 ---@return string[]
@@ -67,12 +147,10 @@ local function normalize_media(root, raw_media)
   local out = {}
   local seen = {}
   for _, item in ipairs(raw_media) do
-    if type(item) == "string" and vim.trim(item) ~= "" then
-      local rel = workspace.relative_path(root, vim.trim(item))
-      if rel and not seen[rel] then
-        seen[rel] = true
-        table.insert(out, rel)
-      end
+    local norm = normalize_media_entry(root, item)
+    if norm and not seen[norm] then
+      seen[norm] = true
+      table.insert(out, norm)
     end
   end
   return out
@@ -179,55 +257,200 @@ local function derive_fallback_title(commits, branch, changed_files)
   return "Pull request draft"
 end
 
+---@param ref string
+---@return string
+local function format_media_bullet(ref)
+  local label
+  if M.is_external_media_url(ref) then
+    local no_query = ref:gsub("[?#].*$", "")
+    label = util.non_empty(no_query:match("([^/]+)$")) or "image"
+  else
+    label = vim.fn.fnamemodify(ref, ":t")
+  end
+  return string.format("- ![%s](%s)", label, ref)
+end
+
 ---@param media string[]
 ---@return string
 local function format_media_section(media)
   local lines = { "## UI Media" }
-  for _, rel in ipairs(media) do
-    local name = vim.fn.fnamemodify(rel, ":t")
-    table.insert(lines, string.format("- ![%s](%s)", name, rel))
+  for _, ref in ipairs(media) do
+    table.insert(lines, format_media_bullet(ref))
   end
   return table.concat(lines, "\n")
 end
 
 ---@param body string
----@return string
-local function strip_media_section(body)
+---@return string[] before, string|nil heading, string[] section_lines, string[] after
+local function split_media_section(body)
   local lines = vim.split(body or "", "\n", { plain = true })
-  local kept = {}
-  local skipping = false
+  local before = {}
+  local heading = nil
+  local section_lines = {}
+  local after = {}
+  local state = "before"
+
   for _, line in ipairs(lines) do
-    if skipping then
-      if line:match("^##%s+") then
-        skipping = false
-        table.insert(kept, line)
+    if state == "before" then
+      if line:lower():match("^##%s+ui%s+media%s*$") then
+        heading = line
+        state = "section"
+      else
+        table.insert(before, line)
       end
-    elseif line:lower():match("^##%s+ui%s+media%s*$") then
-      skipping = true
-      while #kept > 0 and vim.trim(kept[#kept]) == "" do
-        table.remove(kept)
+    elseif state == "section" then
+      if line:match("^##%s+") then
+        state = "after"
+        table.insert(after, line)
+      else
+        table.insert(section_lines, line)
       end
     else
-      table.insert(kept, line)
+      table.insert(after, line)
     end
   end
-  return vim.trim(table.concat(kept, "\n"))
+
+  return before, heading, section_lines, after
+end
+
+---@param lines string[]
+local function trim_trailing_blank_lines(lines)
+  while #lines > 0 and vim.trim(lines[#lines]) == "" do
+    table.remove(lines)
+  end
+end
+
+---@param lines string[]
+---@return boolean
+local function has_non_blank_line(lines)
+  for _, line in ipairs(lines) do
+    if vim.trim(line) ~= "" then
+      return true
+    end
+  end
+  return false
+end
+
+---@param line string
+---@param root string
+---@return string|nil
+local function match_single_image_bullet_target(line, root)
+  local raw_target = line:match("^%s*[-*]?%s*!%[[^%]]*%]%(([^)]+)%)%s*$")
+  if not raw_target then
+    return nil
+  end
+  local target = clean_markdown_target(raw_target)
+  if not target then
+    return nil
+  end
+  local norm = normalize_media_entry(root, target)
+  return norm
 end
 
 ---@param body string
 ---@param root string
 ---@param raw_media? string[]
----@return string updated_body, string[] normalized_media
-function M.sync_media_section(body, root, raw_media)
-  local media = normalize_media(root, raw_media)
-  local base_body = strip_media_section(body)
-  if #media == 0 then
-    return base_body, media
+---@param opts? { removed?: string[] }
+---@return string updated_body, string[] local_media
+function M.sync_media_section(body, root, raw_media, opts)
+  opts = type(opts) == "table" and opts or {}
+  local raw_body = type(body) == "string" and body or ""
+  local requested = normalize_media(root, raw_media)
+  local removed_set = {}
+  local has_removed = false
+  for _, item in ipairs(opts.removed or {}) do
+    local norm = normalize_media_entry(root, item)
+    if norm then
+      removed_set[norm] = true
+      has_removed = true
+    end
   end
-  if base_body == "" then
-    return format_media_section(media), media
+
+  local before, heading, section_lines, after = split_media_section(raw_body)
+
+  local kept_section = {}
+  local modified = false
+  for _, line in ipairs(section_lines) do
+    local matched = has_removed and match_single_image_bullet_target(line, root) or nil
+    if matched and removed_set[matched] then
+      modified = true
+    else
+      table.insert(kept_section, line)
+    end
   end
-  return base_body .. "\n\n" .. format_media_section(media), media
+
+  -- Track all normalized image references already present in the body so we never duplicate.
+  local existing_refs = {}
+  local local_media = {}
+  local local_seen = {}
+  local function record_local(ref)
+    if not M.is_external_media_url(ref) and not local_seen[ref] then
+      local_seen[ref] = true
+      table.insert(local_media, ref)
+    end
+  end
+
+  local scan_chunks = {
+    table.concat(before, "\n"),
+    table.concat(kept_section, "\n"),
+    table.concat(after, "\n"),
+  }
+  for idx, chunk in ipairs(scan_chunks) do
+    for _, img in ipairs(M.extract_markdown_images(chunk)) do
+      local norm, is_ext = normalize_media_entry(root, img.target)
+      if norm then
+        existing_refs[norm] = true
+        if idx == 2 and not is_ext then
+          record_local(norm)
+        end
+      end
+    end
+  end
+
+  local to_append = {}
+  for _, ref in ipairs(requested) do
+    if not removed_set[ref] then
+      record_local(ref)
+      if not existing_refs[ref] then
+        existing_refs[ref] = true
+        table.insert(to_append, format_media_bullet(ref))
+      end
+    end
+  end
+
+  if #to_append == 0 and not modified then
+    return raw_body, local_media
+  end
+
+  if #to_append > 0 then
+    if not heading then
+      heading = "## UI Media"
+    end
+    trim_trailing_blank_lines(kept_section)
+    for _, bullet in ipairs(to_append) do
+      table.insert(kept_section, bullet)
+    end
+  end
+
+  trim_trailing_blank_lines(before)
+  trim_trailing_blank_lines(kept_section)
+
+  local out_parts = {}
+  if has_non_blank_line(before) then
+    table.insert(out_parts, table.concat(before, "\n"))
+  end
+  if heading and has_non_blank_line(kept_section) then
+    local sec = { heading }
+    for _, line in ipairs(kept_section) do
+      table.insert(sec, line)
+    end
+    table.insert(out_parts, table.concat(sec, "\n"))
+  end
+  if has_non_blank_line(after) then
+    table.insert(out_parts, table.concat(after, "\n"))
+  end
+
+  return table.concat(out_parts, "\n\n"), local_media
 end
 
 ---@param ctx table
@@ -413,22 +636,15 @@ local function parse_ephemeral_output(text, fallback_title)
 end
 
 ---@param body string
+---@param root string
 ---@param media string[]
 ---@return string
-local function ensure_media_included(body, media)
+local function ensure_media_included(body, root, media)
   if #media == 0 then
     return body
   end
-  local missing = {}
-  for _, rel in ipairs(media) do
-    if not body:find(rel, 1, true) then
-      table.insert(missing, rel)
-    end
-  end
-  if #missing == 0 then
-    return body
-  end
-  return vim.trim(body) .. "\n\n" .. format_media_section(missing)
+  local updated = M.sync_media_section(body, root, media)
+  return updated
 end
 
 ---@param res any
@@ -550,7 +766,7 @@ function M.compose(ws_id, opts)
     and util.non_empty(vim.trim(res.text or ""))
   then
     local title, body = parse_ephemeral_output(res.text, fallback_title)
-    body = ensure_media_included(body, media)
+    body = ensure_media_included(body, ws.root, media)
     return {
       title = title,
       body = body,

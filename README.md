@@ -92,8 +92,10 @@ workspace.switch(ws.id)
 | `:PideReviewClose` | Close `:PideReview` and restore the previous view. |
 | `:PidePlan` | Open editable Plan view (`pide://plan/<id>`) for the active Thread. |
 | `:PidePlanReview [thread_id]` | Load a generated Plan doc (`.pide/plans/<thread_id>.md`) into the main workspace for review and Plan comments. |
-| `:PidePrCreate [base_ref]` | Run PR preflight, compose a draft, open the PR preview editor (with workspace image media selection and draft/ready toggle), and push/create via `gh` after explicit confirmation (defaults to Cancel; keeps the draft open and falls back to a GitHub compare URL on failure). |
+| `:PidePrCreate [base_ref]` | Run PR preflight, compose a draft, open the PR preview editor (with repo-relative image selection, preserved Markdown image URLs, and draft/ready toggle), and push/create via `gh` after explicit confirmation (defaults to Cancel; keeps the draft open and falls back to a GitHub compare URL on failure). |
 | `:PidePrStatus` | Open the PR Status panel (`pide://pr/<tab>`) showing repo, PR URL, state, review decision, mergeability, checks, review threads summary, and action availability. |
+| `:PidePrSyncBase [merge\|rebase] [base_ref]` | Preview worktree, branch, base ref, and sync mode (`merge` or `rebase`), confirm explicitly (defaults to Cancel), fetch the latest base, re-confirm if the base changed, and run the authorized merge or rebase without pushing (stops on conflicts and lists conflicted files without aborting or overwriting). |
+| `:PidePrUpdate [pr_number\|ref]` | Load the current remote PR title and body into a separate PR edit float, preserve repo-relative images and hand-pasted Markdown image URLs, confirm explicitly before running `gh pr edit` (preserving your draft for comparison if the remote PR changed while editing), and re-verify the updated PR. |
 | `:PidePrComments` | Preview GitHub PR review threads and import a single comment or all comments locally (local-only; requires adding a local follow-up before dispatching to a Thread or subagent). |
 | `:PidePrWatch` | Start explicit asynchronous PR and CI status polling for the active Workspace (stops automatically on terminal checks, closed/merged PR, consecutive failures, target switch, or exit). |
 | `:PidePrWatchStop` | Stop the active PR and CI status Watch for the current Workspace. |
@@ -159,8 +161,8 @@ Insert-mode `<CR>` stays a normal newline by default.
 | **Reviewer launcher (`:PideReviewRun`)** | `j`/`k` move · `<CR>`/`e` edit scope/worktree/Thread/requirement/model/thinking or launch · `<Space>` toggle worktree/axes · `<C-CR>`/`<C-x><CR>`/`:PideSend` launch · `q`/`<Esc>` cancel |
 | **Thread Tree** | `j`/`k` move · `<CR>`/`<Space>` expand history · `p` preview · `f` fork · `s` spawn subagent from node · `m` merge · `X` stop subagent run · `q`/`<Esc>` back |
 | **Merge Wizard** | `j`/`k` move · `<Space>` toggle source/attachment · `o`/`<Tab>`/`l`/`h` expand/collapse branches · `c`/`C` set/add cutoff · `a` attachments · `v` toggle comparison · `w` target workspace · `M`/`T` model/thinking (Steps 2–3) · `e` edit summary · `b`/`<BS>` back · `<CR>` next/confirm · `q`/`<Esc>` cancel |
-| **PR Status panel (`pide://pr/<tab>`)** | `j`/`k` move · `r` refresh · `w` toggle Watch · `c` preview/import review comments · `i` inspect failed CI check & choose Follow-up/Subagent/Cancel · `<CR>` run focused item · `q`/`<Esc>` close |
-| **PR Preview float** | `<C-x>d` toggle draft/ready · `<C-x>m` pick workspace image media · `<C-CR>`/`<C-x><CR>`/`:PideSend` authorize & submit · `<Esc>` cancel |
+| **PR Status panel (`pide://pr/<tab>`)** | `j`/`k` move · `r` refresh · `w` toggle Watch · `c` preview/import review comments · `i` inspect failed CI check & choose Follow-up/Subagent/Cancel · `s` confirm & sync base (`merge`/`rebase`) · `e` edit existing PR title & body · `<CR>` run focused item · `q`/`<Esc>` close |
+| **PR Preview / Edit float** | `<C-x>d` toggle draft/ready (Create only) · `<C-x>m` pick local repo-relative image media (no external upload; preserves hand-pasted Markdown image URLs) · `<C-CR>`/`<C-x><CR>`/`:PideSend` authorize & submit/update · `<Esc>` cancel |
 | **Subagent creation float** | `j`/`k` move · `<CR>`/`e` edit or pick (including source Thread, branch/cutoff, workspace) · `<Space>` toggle/cycle · `<C-CR>`/`<C-x><CR>`/`<C-s>` spawn · `q`/`<Esc>` cancel |
 
 ## Configuration

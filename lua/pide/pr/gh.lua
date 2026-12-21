@@ -38,6 +38,9 @@ local custom_push_runner = nil
 ---@type (fun(args: string[], opts: PideGitRemoteHeadOpts): table)|nil
 local custom_remote_head_runner = nil
 
+---@type (fun(args: string[], opts: PideGitFetchOpts): table)|nil
+local custom_fetch_runner = nil
+
 local active_cancels = {}
 local cancel_seq = 0
 
@@ -106,6 +109,7 @@ local PR_STATUS_VIEW_FIELDS = table.concat({
   "baseRefOid",
   "mergedAt",
   "closedAt",
+  "updatedAt",
   "additions",
   "deletions",
   "changedFiles",
@@ -281,6 +285,13 @@ end
 ---@field remote_head_runner? fun(args: string[], opts: PideGitRemoteHeadOpts): table
 ---@field timeout_ms? integer
 
+---@class PideGitFetchOpts
+---@field cwd? string
+---@field remote? string
+---@field base_branch? string
+---@field fetch_runner? fun(args: string[], opts: PideGitFetchOpts): table
+---@field timeout_ms? integer
+
 ---@param fn (fun(args: string[], opts: PideGitPushOpts): table)|nil
 function M.set_push_runner(fn)
   assert(fn == nil or type(fn) == "function", "git push runner must be a function or nil")
@@ -291,6 +302,12 @@ end
 function M.set_remote_head_runner(fn)
   assert(fn == nil or type(fn) == "function", "remote head runner must be a function or nil")
   custom_remote_head_runner = fn
+end
+
+---@param fn (fun(args: string[], opts: PideGitFetchOpts): table)|nil
+function M.set_fetch_runner(fn)
+  assert(fn == nil or type(fn) == "function", "git fetch runner must be a function or nil")
+  custom_fetch_runner = fn
 end
 
 ---@return boolean
@@ -320,6 +337,7 @@ function M.reset()
   custom_async_runner = nil
   custom_push_runner = nil
   custom_remote_head_runner = nil
+  custom_fetch_runner = nil
 end
 
 ---@param args string[]
@@ -772,6 +790,61 @@ function M.pr_create(cwd, opts)
   }
 end
 
+---@class PideGhPrEditOpts
+---@field repo? string
+---@field title? string
+---@field body? string
+---@field timeout_ms? integer
+
+---@class PideGhPrEditResult
+---@field ok boolean
+---@field url string|nil
+---@field code integer
+---@field stdout string
+---@field stderr string
+---@field error string|nil
+---@field not_found boolean
+---@field timed_out boolean
+---@field unknown_outcome boolean
+
+---@param cwd string
+---@param ref_or_url string|integer
+---@param opts PideGhPrEditOpts
+---@return PideGhPrEditResult
+function M.pr_edit(cwd, ref_or_url, opts)
+  assert(type(opts) == "table", "pr_edit opts must be a table")
+  local target = tostring(ref_or_url or "")
+  local args = { "pr", "edit", target }
+  if util.non_empty(opts.repo) and not target:match("^https?://") then
+    table.insert(args, "--repo")
+    table.insert(args, tostring(opts.repo))
+  end
+  if opts.title ~= nil then
+    table.insert(args, "--title")
+    table.insert(args, tostring(opts.title))
+  end
+  if opts.body ~= nil then
+    table.insert(args, "--body")
+    table.insert(args, tostring(opts.body))
+  end
+  local res = M.run(args, { cwd = cwd, timeout_ms = opts.timeout_ms })
+  local url = res.ok and extract_url(res.stdout) or nil
+  if res.ok and not url then
+    url = util.non_empty(vim.trim(res.stdout or ""))
+  end
+  return {
+    ok = res.ok,
+    url = url,
+    code = res.code,
+    stdout = res.stdout,
+    stderr = res.stderr,
+    error = res.error,
+    not_found = res.not_found,
+    timed_out = res.timed_out,
+    unknown_outcome = res.unknown_outcome,
+  }
+end
+
 ---@param url string|nil
 ---@return { repo: string, number: integer, host: string }|nil
 function M.parse_pr_url(url)
@@ -1017,6 +1090,7 @@ local function normalize_pr_record(item)
     repo = base_repo,
     merged_at = util.non_empty(item.mergedAt),
     closed_at = util.non_empty(item.closedAt),
+    updated_at = util.non_empty(item.updatedAt),
     additions = tonumber(item.additions),
     deletions = tonumber(item.deletions),
     changed_files = tonumber(item.changedFiles),
@@ -1094,7 +1168,20 @@ function M.pr_view(cwd, ref_or_url, opts)
   table.insert(args, "--json")
   table.insert(
     args,
-    "number,url,state,headRefName,headRefOid,baseRefName,isDraft,title,baseRepository"
+    table.concat({
+      "number",
+      "url",
+      "state",
+      "headRefName",
+      "headRefOid",
+      "baseRefName",
+      "baseRefOid",
+      "isDraft",
+      "title",
+      "body",
+      "updatedAt",
+      "baseRepository",
+    }, ",")
   )
 
   local res = M.run(args, { cwd = cwd, timeout_ms = opts.timeout_ms })
@@ -1371,6 +1458,82 @@ function M.git_push(cwd, opts)
     stdout = res.stdout or "",
     stderr = res.stderr or "",
   })
+end
+
+--- Fetch the latest base branch from a remote without mutating local branches or tags.
+---@param cwd string
+---@param opts? PideGitFetchOpts
+---@return table
+function M.git_fetch(cwd, opts)
+  opts = type(opts) == "table" and opts or {}
+  local remote = util.non_empty(opts.remote and vim.trim(opts.remote) or nil) or "origin"
+  local base_branch = util.non_empty(opts.base_branch and vim.trim(opts.base_branch) or nil)
+  local args = { "fetch", "--no-tags", remote }
+  if base_branch then
+    table.insert(args, base_branch)
+  end
+  local run_opts = {
+    cwd = util.non_empty(cwd) or vim.fn.getcwd(),
+    remote = remote,
+    base_branch = base_branch,
+    timeout_ms = tonumber(opts.timeout_ms) or DEFAULT_TIMEOUT_MS,
+  }
+
+  local runner = type(opts.fetch_runner) == "function" and opts.fetch_runner or custom_fetch_runner
+  if runner then
+    local ok_call, res = pcall(runner, vim.list_slice(args), run_opts)
+    if not ok_call then
+      return normalize_result({ ok = false, code = -1, error = tostring(res) })
+    end
+    local norm = normalize_result(res)
+    norm.skipped = type(res) == "table" and res.skipped == true or false
+    return norm
+  end
+
+  local remote_url = util.run_git(run_opts.cwd, { "remote", "get-url", remote })
+  local clean_url = util.non_empty(remote_url and vim.trim(remote_url) or nil)
+  if not clean_url then
+    return {
+      ok = true,
+      code = 0,
+      stdout = "",
+      stderr = "",
+      error = nil,
+      skipped = true,
+      reason = "no_remote_configured",
+    }
+  end
+
+  local is_local_dir = vim.fn.isdirectory(clean_url) == 1
+  local in_mock_mode = custom_runner ~= nil
+    or custom_async_runner ~= nil
+    or custom_push_runner ~= nil
+  -- Never issue real network git fetch calls while test doubles are active.
+  if in_mock_mode and not is_local_dir then
+    return {
+      ok = true,
+      code = 0,
+      stdout = "",
+      stderr = "",
+      error = nil,
+      skipped = true,
+      reason = "mock_mode_without_fetch_runner",
+    }
+  end
+
+  local cmd = { "git", "-C", run_opts.cwd }
+  for _, arg in ipairs(args) do
+    table.insert(cmd, arg)
+  end
+  local res = vim.system(cmd, { text = true }):wait(run_opts.timeout_ms)
+  local norm = normalize_result({
+    ok = res.code == 0,
+    code = res.code or -1,
+    stdout = res.stdout or "",
+    stderr = res.stderr or "",
+  })
+  norm.skipped = false
+  return norm
 end
 
 ---@class PideGitRemoteHeadResult

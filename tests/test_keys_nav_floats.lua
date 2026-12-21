@@ -527,6 +527,8 @@ test(
       "pr_status",
       "pr_comments",
       "pr_investigate_ci",
+      "pr_sync_base",
+      "pr_update",
     }, ",")
     assert(
       table.concat(initial_ids, ",") == expected_defaults,
@@ -605,6 +607,8 @@ test(
       "pr_status",
       "pr_comments",
       "pr_investigate_ci",
+      "pr_sync_base",
+      "pr_update",
       "alpha_action",
       "zeta_action",
     }, ",")
@@ -614,7 +618,7 @@ test(
     )
 
     menus.reset()
-    assert(#menus.list_items() == 31, "reset must restore only the 31 default menu items")
+    assert(#menus.list_items() == 33, "reset must restore only the 33 default menu items")
   end
 )
 
