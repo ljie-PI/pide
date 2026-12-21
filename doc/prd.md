@@ -509,7 +509,7 @@ Merge 后仍可对任意来源再次 fork，形成可追踪的工作图。
 #### 左侧导航栏与底部 Shelf
 
 - **左导航（`<Space>aL`）**：仅展示 Threads，每项包含 Thread 标题、所属 Workspace 和状态（Running / Idle / Unread 等），不显示“当前目标”；点击或 `Enter` 打开对应 Thread Buffer。
-- **底部 Shelf（`<Space>aq`，`:PideBackground` 直达 Background 页）**：承载 Queue（`pide://queue/<tab>`）⇄ Background（`pide://background/<tab>`）双页，按 `<Tab>`（或 `1`/`2`）切页，buffer URI 与 winbar 随之变化。Queue 页展示当前 Thread 的 Steer / Follow-up 待消费项并支持 `r` 撤回回填草稿；Background 页展示当前 Workspace 后台命令的运行状态、退出码、启动原因、命令与日志路径，支持 `<CR>` 查看有界日志、`X` 精确停止；评论始终通过右侧评论侧边栏查看。
+- **底部 Shelf（`<Space>aq`，`:PideBackground` 直达 Background 页）**：承载 Queue（`pide://queue/<tab>`）⇄ Background（`pide://background/<tab>`）双页，按 `<Tab>`（或 `1`/`2`）切页，buffer URI 与 winbar 随之变化。Queue 页区分当前连接用户项与只读历史项，支持 `r` 撤回回填草稿、`d` 删除并回滚关联业务状态（不回填草稿）、`D` 确认后批量清空活动用户项（默认取消、不回填草稿）、`m` 在 `steering` ⇄ `follow_up` 间改道至另一通道末尾（保留投递关联并重算系统折叠）以及 `y` 复制；历史项仅可查看与复制，系统队列 `queue.system` 保持独立。Background 页展示当前 Workspace 后台命令的运行状态、退出码、启动原因、命令与日志路径，支持 `<CR>` 查看有界日志、`X` 精确停止；评论始终通过右侧评论侧边栏查看。
 
 ### 12.4 Review 布局
 

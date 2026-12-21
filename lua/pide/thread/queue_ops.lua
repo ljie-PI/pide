@@ -79,6 +79,10 @@ local function sync_record(session, item, phase, reason)
     rec = build_record(item, session.client_id, item.order or 0)
     session.records[item.id] = rec
   end
+  rec.lane = item.lane
+  if item.order ~= nil then
+    rec.order = item.order
+  end
   rec.wire_text = item.wire_text
   if phase ~= nil then
     item.phase = phase
@@ -1223,79 +1227,106 @@ function M.send_queued(th, rt, lane, payload, opts, hooks)
     nil
 end
 
----@param th table
----@param rt table
----@param lane "steering"|"follow_up"
----@param index_or_id integer|string
----@param opts? table
----@param hooks table
----@return table|nil, string|nil
-function M.withdraw(th, rt, lane, index_or_id, opts, hooks)
-  opts = opts or {}
-  local client = rt and rt.client or nil
-  local client_id = client and client.id or nil
-  local session = get_session(th, rt)
-
-  -- Resolve numeric row indices to stable IDs before any yielding RPC.
-  local target, _, find_err = thread_queue.find_item(th, lane, index_or_id, {
-    active_only = true,
-    client_id = client_id,
-  })
-  if not target then
-    return nil, find_err
-  end
-  local target_id = target.id
-
-  local active_stream = (th.status == "running" or th.status == "needs_input") and rt.pi_streaming
-  local needs_remote_clear = active_stream or (client ~= nil and client:is_alive())
-
-  local snapshot_by_lane = collect_active_by_lane(th, client_id)
-  if needs_remote_clear then
-    local ok_disambig, ambig_err =
-      queue_reconcile.check_preflight_ambiguity(snapshot_by_lane, lane, target_id)
-    if not ok_disambig then
-      return nil, ambig_err
+local function settle_dropped_not_removed(
+  snapshot_by_lane,
+  consumed_ids,
+  clear_res,
+  op_updates,
+  pre_op_snapshot,
+  rec_lanes,
+  only_lane,
+  only_id
+)
+  local waiting_ids = {}
+  local lanes = only_lane and { only_lane } or { "steering", "follow_up" }
+  for _, l in ipairs(lanes) do
+    for _, entry in ipairs(rec_lanes[l].not_removed or {}) do
+      local item = entry.item
+      if
+        item
+        and (only_id == nil or item.id == only_id)
+        and queue_reconcile.was_dropped_before_clear(
+          op_updates,
+          l,
+          item.wire_text or item.text,
+          pre_op_snapshot
+        )
+      then
+        table.insert(waiting_ids, item.id)
+      end
     end
   end
-
-  local ok_lock, lock_err = begin_op(session, "withdraw")
-  if not ok_lock then
-    return nil, lock_err
+  if #waiting_ids == 0 then
+    return rec_lanes
   end
+  vim.wait(CONSUMPTION_SETTLE_WAIT_MS, function()
+    for _, id in ipairs(waiting_ids) do
+      if consumed_ids[id] == nil then
+        return false
+      end
+    end
+    return true
+  end, 5)
+  local any_consumed = false
+  for _, id in ipairs(waiting_ids) do
+    if consumed_ids[id] ~= nil then
+      any_consumed = true
+      break
+    end
+  end
+  if any_consumed then
+    return queue_reconcile.reconcile_both_lanes(snapshot_by_lane, consumed_ids, clear_res)
+  end
+  return rec_lanes
+end
 
+local function collect_remaining_active(th, client_id)
+  local ids = {}
+  local items = {}
+  for _, lane in ipairs({ "steering", "follow_up" }) do
+    for _, item in ipairs(th.queue[lane] or {}) do
+      if thread_queue.is_active_for_client(item, client_id) then
+        table.insert(ids, item.id)
+        table.insert(items, {
+          id = item.id,
+          delivery_id = item.delivery_id,
+          lane = lane,
+          phase = item.phase,
+          reason = item.unknown_reason or item.error,
+        })
+      end
+    end
+  end
+  return ids, items
+end
+
+local function find_report_entry(list, item_id)
+  for _, entry in ipairs(list or {}) do
+    if entry.id == item_id then
+      return entry
+    end
+  end
+  return nil
+end
+
+local function reconcile_single_target_clear(
+  th,
+  rt,
+  session,
+  lane,
+  target,
+  snapshot_by_lane,
+  opts,
+  hooks,
+  op_name
+)
+  local client = rt and rt.client or nil
+  local target_id = target.id
+  local active_stream = (th.status == "running" or th.status == "needs_input") and rt.pi_streaming
   local active_op = session and session.active_op or nil
   local consumed_ids = active_op and active_op.consumed_ids or {}
   local op_updates = active_op and active_op.queue_updates or {}
   local pre_op_snapshot = active_op and active_op.pre_op_snapshot or nil
-
-  if not needs_remote_clear then
-    local removed, rem_err = thread_queue.remove_item(th, lane, target_id, {
-      active_only = true,
-      client_id = client_id,
-    })
-    end_op(session)
-    if not removed then
-      return nil, rem_err
-    end
-    sync_record(session, removed, "withdrawn", nil)
-    local rolled = thread_queue.rollback_items(th, { removed }, {
-      refill_draft = opts.refill_draft,
-      rollback_business = opts.rollback_business,
-      emit_rollback = hooks and hooks.on_comment_rollback,
-    })
-    local listener_errs = {}
-    if rolled.listener_error then
-      table.insert(listener_errs, rolled.listener_error)
-    end
-    append_errors(listener_errs, M.emit_delivery_outcome(th, removed, lane, "withdrawn", {}, hooks))
-    local pending_rec, persist_err, l_errs =
-      M.persist_and_track(th, "withdraw", { target_id }, listener_errs, hooks)
-    rolled.pending_reconcile = pending_rec or nil
-    rolled.persist_error = persist_err
-    rolled.listener_errors = l_errs
-    emit_event(hooks, { type = "queue_changed", thread_id = th.id })
-    return rolled, nil
-  end
 
   local clear_res, clear_err = clear_or_fail(client, session, {
     require_client = active_stream,
@@ -1306,27 +1337,17 @@ function M.withdraw(th, rt, lane, index_or_id, opts, hooks)
   end
 
   local rec_lanes = queue_reconcile.reconcile_both_lanes(snapshot_by_lane, consumed_ids, clear_res)
+  rec_lanes = settle_dropped_not_removed(
+    snapshot_by_lane,
+    consumed_ids,
+    clear_res,
+    op_updates,
+    pre_op_snapshot,
+    rec_lanes,
+    lane,
+    target_id
+  )
   local target_entry = rec_lanes[lane].by_id[target_id]
-
-  -- If queue_update dropped target before clear_queue, give in-transit message_end a brief tick.
-  if
-    target_entry
-    and target_entry.status == "not_removed"
-    and queue_reconcile.was_dropped_before_clear(
-      op_updates,
-      lane,
-      target.wire_text or target.text,
-      pre_op_snapshot
-    )
-  then
-    vim.wait(CONSUMPTION_SETTLE_WAIT_MS, function()
-      return consumed_ids[target_id] ~= nil
-    end, 5)
-    if consumed_ids[target_id] ~= nil then
-      rec_lanes = queue_reconcile.reconcile_both_lanes(snapshot_by_lane, consumed_ids, clear_res)
-      target_entry = rec_lanes[lane].by_id[target_id]
-    end
-  end
 
   local replay_by_lane = { steering = {}, follow_up = {} }
   for _, l in ipairs({ "steering", "follow_up" }) do
@@ -1347,9 +1368,9 @@ function M.withdraw(th, rt, lane, index_or_id, opts, hooks)
       mark_unconfirmed_entries_unknown(th, session, rec_lanes, target_id, report, hooks)
     )
     end_op(session)
-    M.persist_and_track(th, "withdraw_consumed", { target_id }, listener_errs, hooks)
+    M.persist_and_track(th, op_name .. "_consumed", { target_id }, listener_errs, hooks)
     emit_event(hooks, { type = "queue_changed", thread_id = th.id })
-    return nil, "queue item already consumed: " .. tostring(target_id)
+    return nil, "queue item already consumed: " .. tostring(target_id), { reconciliation = report }
   end
 
   if target_entry.status ~= "confirmed_removed" then
@@ -1373,28 +1394,269 @@ function M.withdraw(th, rt, lane, index_or_id, opts, hooks)
       mark_unconfirmed_entries_unknown(th, session, rec_lanes, target_id, report, hooks)
     )
     end_op(session)
-    M.persist_and_track(th, "withdraw_unknown", { target_id }, listener_errs, hooks)
+    M.persist_and_track(th, op_name .. "_unknown", { target_id }, listener_errs, hooks)
     emit_event(hooks, { type = "queue_changed", thread_id = th.id })
-    return nil, "withdraw outcome unknown: " .. reason
+    return nil, op_name .. " outcome unknown: " .. reason, { reconciliation = report }
   end
+
+  return {
+    rec_lanes = rec_lanes,
+    replay_by_lane = replay_by_lane,
+    consumed_list = consumed_list,
+  },
+    nil
+end
+
+local function reconcile_and_drain_active(th, rt, session, snapshot_by_lane, opts, hooks)
+  local client = rt and rt.client or nil
+  local client_id = client and client.id or nil
+  local active_op = session and session.active_op or nil
+  local consumed_ids = active_op and active_op.consumed_ids or {}
+  local op_updates = active_op and active_op.queue_updates or {}
+  local pre_op_snapshot = active_op and active_op.pre_op_snapshot or nil
+  local needs_remote_clear = opts.require_client == true or (client ~= nil and client:is_alive())
+
+  local confirmed_ids = {}
+  local report = {
+    confirmed = {},
+    handled = {},
+    failed = {},
+    unknown = {},
+    consumed = {},
+  }
+  local listener_errs = {}
+
+  if needs_remote_clear then
+    local clear_res, clear_err = clear_or_fail(client, session, {
+      require_client = opts.require_client == true,
+      timeout_ms = opts.timeout_ms,
+    })
+    if not clear_res then
+      return nil, clear_err
+    end
+
+    local rec_lanes =
+      queue_reconcile.reconcile_both_lanes(snapshot_by_lane, consumed_ids, clear_res)
+    rec_lanes = settle_dropped_not_removed(
+      snapshot_by_lane,
+      consumed_ids,
+      clear_res,
+      op_updates,
+      pre_op_snapshot,
+      rec_lanes,
+      nil,
+      nil
+    )
+    for _, lane in ipairs({ "steering", "follow_up" }) do
+      for _, item in ipairs(rec_lanes[lane].confirmed_removed) do
+        confirmed_ids[item.id] = true
+        table.insert(report.confirmed, {
+          id = item.id,
+          delivery_id = item.delivery_id,
+          lane = lane,
+        })
+      end
+    end
+    report.consumed = summarize_consumed(rec_lanes)
+    append_errors(
+      listener_errs,
+      mark_unconfirmed_entries_unknown(th, session, rec_lanes, nil, report, hooks)
+    )
+  else
+    for _, lane in ipairs({ "steering", "follow_up" }) do
+      for _, item in ipairs(snapshot_by_lane[lane]) do
+        if item.phase == "unknown" then
+          local reason = util.non_empty(item.unknown_reason) or "item delivery state is unknown"
+          table.insert(report.unknown, {
+            id = item.id,
+            delivery_id = item.delivery_id,
+            lane = lane,
+            reason = reason,
+          })
+        else
+          confirmed_ids[item.id] = true
+          table.insert(report.confirmed, {
+            id = item.id,
+            delivery_id = item.delivery_id,
+            lane = lane,
+          })
+        end
+      end
+    end
+  end
+
+  local drained = thread_queue.drain_user_queues(th, {
+    item_ids = confirmed_ids,
+    client_id = client_id,
+  })
+  if session and #drained > 0 then
+    session.mutation_epoch = session.mutation_epoch + 1
+  end
+  for _, item in ipairs(drained) do
+    sync_record(session, item, "drained", nil)
+  end
+  end_op(session)
+
+  local rolled = thread_queue.rollback_items(th, drained, {
+    refill_draft = opts.refill_draft,
+    rollback_business = opts.rollback_business,
+    emit_rollback = hooks and hooks.on_comment_rollback,
+  })
+  if rolled.listener_error then
+    table.insert(listener_errs, rolled.listener_error)
+  end
+  local drained_ids = {}
+  for _, item in ipairs(drained) do
+    table.insert(drained_ids, item.id)
+    append_errors(listener_errs, M.emit_delivery_outcome(th, item, item.lane, "drained", {}, hooks))
+  end
+
+  local pending_rec, persist_err, l_errs = false, nil, nil
+  if #drained > 0 or #report.unknown > 0 or #listener_errs > 0 then
+    pending_rec, persist_err, l_errs =
+      M.persist_and_track(th, opts.op_name or "drain", drained_ids, listener_errs, hooks)
+  end
+  if #drained > 0 or #report.unknown > 0 then
+    emit_event(hooks, { type = "queue_changed", thread_id = th.id })
+  end
+
+  return {
+    drained = drained,
+    drained_ids = drained_ids,
+    rolled = rolled,
+    report = report,
+    pending_reconcile = pending_rec or nil,
+    persist_error = persist_err,
+    listener_errors = l_errs,
+  },
+    nil
+end
+
+local function withdraw_or_remove(th, rt, lane, index_or_id, opts, hooks, mode)
+  opts = opts or {}
+  local is_remove = mode == "remove"
+  local op_name = is_remove and "remove" or "withdraw"
+  local refill_draft
+  local rollback_business
+  if is_remove then
+    refill_draft = false
+    rollback_business = true
+  else
+    refill_draft = opts.refill_draft
+    rollback_business = opts.rollback_business
+  end
+  local outcome_opts = is_remove and { reason = "removed" } or {}
+  local ok_status = is_remove and "removed" or "withdrawn"
+
+  local client = rt and rt.client or nil
+  local client_id = client and client.id or nil
+  local session = get_session(th, rt)
+
+  -- Resolve numeric row indices to stable IDs before any yielding RPC.
+  local target, _, find_err = thread_queue.find_item(th, lane, index_or_id, {
+    active_only = true,
+    client_id = client_id,
+    action = op_name,
+  })
+  if not target then
+    return nil, find_err
+  end
+  local target_id = target.id
+
+  local active_stream = (th.status == "running" or th.status == "needs_input") and rt.pi_streaming
+  local needs_remote_clear = active_stream or (client ~= nil and client:is_alive())
+
+  local snapshot_by_lane = collect_active_by_lane(th, client_id)
+  if needs_remote_clear then
+    local ok_disambig, ambig_err =
+      queue_reconcile.check_preflight_ambiguity(snapshot_by_lane, lane, target_id)
+    if not ok_disambig then
+      return nil, ambig_err
+    end
+  elseif target.phase == "unknown" then
+    local reason = util.non_empty(target.unknown_reason) or "item delivery state is unknown"
+    return nil, op_name .. " outcome unknown: " .. reason
+  end
+
+  local ok_lock, lock_err = begin_op(session, op_name)
+  if not ok_lock then
+    return nil, lock_err
+  end
+
+  if not needs_remote_clear then
+    local removed, rem_err = thread_queue.remove_item(th, lane, target_id, {
+      active_only = true,
+      client_id = client_id,
+      action = op_name,
+    })
+    end_op(session)
+    if not removed then
+      return nil, rem_err
+    end
+    sync_record(session, removed, "withdrawn", outcome_opts.reason)
+    local rolled = thread_queue.rollback_items(th, { removed }, {
+      refill_draft = refill_draft,
+      rollback_business = rollback_business,
+      emit_rollback = hooks and hooks.on_comment_rollback,
+    })
+    local listener_errs = {}
+    if rolled.listener_error then
+      table.insert(listener_errs, rolled.listener_error)
+    end
+    append_errors(
+      listener_errs,
+      M.emit_delivery_outcome(th, removed, lane, "withdrawn", outcome_opts, hooks)
+    )
+    local pending_rec, persist_err, l_errs =
+      M.persist_and_track(th, op_name, { target_id }, listener_errs, hooks)
+    rolled.item = removed
+    rolled.id = removed.id
+    rolled.delivery_id = removed.delivery_id
+    rolled.lane = lane
+    rolled.status = ok_status
+    rolled.pending_reconcile = pending_rec or nil
+    rolled.persist_error = persist_err
+    rolled.listener_errors = l_errs
+    emit_event(hooks, { type = "queue_changed", thread_id = th.id })
+    return rolled, nil
+  end
+
+  local cleared, clear_err, clear_detail = reconcile_single_target_clear(
+    th,
+    rt,
+    session,
+    lane,
+    target,
+    snapshot_by_lane,
+    opts,
+    hooks,
+    op_name
+  )
+  if not cleared then
+    return nil, clear_err, clear_detail
+  end
+  local rec_lanes = cleared.rec_lanes
+  local replay_by_lane = cleared.replay_by_lane
+  local consumed_list = cleared.consumed_list
 
   local removed, rem_err = thread_queue.remove_item(th, lane, target_id, {
     active_only = true,
     client_id = client_id,
+    action = op_name,
   })
   if not removed then
     local report, listener_errs = replay_confirmed_items(th, rt, replay_by_lane, hooks, opts)
     report.consumed = consumed_list
     end_op(session)
-    M.persist_and_track(th, "withdraw_missing", { target_id }, listener_errs, hooks)
+    M.persist_and_track(th, op_name .. "_missing", { target_id }, listener_errs, hooks)
     emit_event(hooks, { type = "queue_changed", thread_id = th.id })
-    return nil, rem_err
+    return nil, rem_err, { reconciliation = report }
   end
 
   if session then
     session.mutation_epoch = session.mutation_epoch + 1
   end
-  sync_record(session, removed, "withdrawn", nil)
+  sync_record(session, removed, "withdrawn", outcome_opts.reason)
 
   local report, listener_errs = replay_confirmed_items(th, rt, replay_by_lane, hooks, opts)
   report.consumed = consumed_list
@@ -1405,23 +1667,30 @@ function M.withdraw(th, rt, lane, index_or_id, opts, hooks)
   end_op(session)
 
   local rolled = thread_queue.rollback_items(th, { removed }, {
-    refill_draft = opts.refill_draft,
-    rollback_business = opts.rollback_business,
+    refill_draft = refill_draft,
+    rollback_business = rollback_business,
     emit_rollback = hooks and hooks.on_comment_rollback,
   })
   if rolled.listener_error then
     table.insert(listener_errs, rolled.listener_error)
   end
-  append_errors(listener_errs, M.emit_delivery_outcome(th, removed, lane, "withdrawn", {}, hooks))
+  append_errors(
+    listener_errs,
+    M.emit_delivery_outcome(th, removed, lane, "withdrawn", outcome_opts, hooks)
+  )
 
   local touched_ids = { target_id }
   for _, entry in ipairs(report.failed) do
     table.insert(touched_ids, entry.id)
   end
   local pending_rec, persist_err, l_errs =
-    M.persist_and_track(th, "withdraw", touched_ids, listener_errs, hooks)
+    M.persist_and_track(th, op_name, touched_ids, listener_errs, hooks)
 
-  rolled.status = (#report.failed > 0 or #report.unknown > 0) and "partial" or "withdrawn"
+  rolled.item = removed
+  rolled.id = removed.id
+  rolled.delivery_id = removed.delivery_id
+  rolled.lane = lane
+  rolled.status = (#report.failed > 0 or #report.unknown > 0) and "partial" or ok_status
   rolled.reconciliation = {
     confirmed = report.confirmed,
     handled = report.handled,
@@ -1435,6 +1704,28 @@ function M.withdraw(th, rt, lane, index_or_id, opts, hooks)
 
   emit_event(hooks, { type = "queue_changed", thread_id = th.id })
   return rolled, nil
+end
+
+---@param th table
+---@param rt table
+---@param lane "steering"|"follow_up"
+---@param index_or_id integer|string
+---@param opts? table
+---@param hooks table
+---@return table|nil, string|nil, table|nil
+function M.withdraw(th, rt, lane, index_or_id, opts, hooks)
+  return withdraw_or_remove(th, rt, lane, index_or_id, opts, hooks, "withdraw")
+end
+
+---@param th table
+---@param rt table
+---@param lane "steering"|"follow_up"
+---@param index_or_id integer|string
+---@param opts? table
+---@param hooks table
+---@return table|nil, string|nil, table|nil
+function M.remove(th, rt, lane, index_or_id, opts, hooks)
+  return withdraw_or_remove(th, rt, lane, index_or_id, opts, hooks, "remove")
 end
 
 --- Clear remote queue and drain confirmed-removed user items without touching `queue.system`.
@@ -1455,95 +1746,401 @@ function M.drain(th, rt, opts, hooks)
   end
 
   local snapshot_by_lane = collect_active_by_lane(th, client_id)
-  local consumed_ids = session and session.active_op and session.active_op.consumed_ids or {}
-
-  local clear_res, clear_err = clear_or_fail(client, session, {
+  local res, clear_err = reconcile_and_drain_active(th, rt, session, snapshot_by_lane, {
+    op_name = "drain",
     require_client = opts.require_client == true,
     timeout_ms = opts.timeout_ms,
-  })
-  if not clear_res then
+    refill_draft = opts.refill_draft,
+    rollback_business = opts.rollback_business,
+  }, hooks)
+  if not res then
     return nil, clear_err
   end
 
-  local confirmed_ids = {}
-  local report = {
-    confirmed = {},
-    handled = {},
-    failed = {},
-    unknown = {},
-    consumed = {},
-  }
-  local listener_errs = {}
+  local rolled = res.rolled
+  rolled.reconciliation = res.report
+  rolled.pending_reconcile = res.pending_reconcile
+  rolled.persist_error = res.persist_error
+  rolled.listener_errors = res.listener_errors
+  return rolled, nil
+end
 
-  if client and client:is_alive() then
-    local rec_lanes =
-      queue_reconcile.reconcile_both_lanes(snapshot_by_lane, consumed_ids, clear_res)
-    for _, lane in ipairs({ "steering", "follow_up" }) do
-      for _, item in ipairs(rec_lanes[lane].confirmed_removed) do
-        confirmed_ids[item.id] = true
-        table.insert(report.confirmed, {
-          id = item.id,
-          delivery_id = item.delivery_id,
-          lane = lane,
-        })
-      end
-    end
-    report.consumed = summarize_consumed(rec_lanes)
-    append_errors(
-      listener_errs,
-      mark_unconfirmed_entries_unknown(th, session, rec_lanes, nil, report, hooks)
-    )
-  else
-    for _, lane in ipairs({ "steering", "follow_up" }) do
-      for _, item in ipairs(snapshot_by_lane[lane]) do
-        confirmed_ids[item.id] = true
-        table.insert(report.confirmed, {
-          id = item.id,
-          delivery_id = item.delivery_id,
-          lane = lane,
-        })
-      end
-    end
+--- Clear all confirmed-withdrawn live user items across both user lanes without refilling draft.
+---@param th table
+---@param rt table
+---@param opts? table
+---@param hooks table
+---@return table|nil result, string|nil err, table|nil detail
+function M.clear_user_queue(th, rt, opts, hooks)
+  opts = opts or {}
+  local refill_draft = opts.refill_draft == true
+  local rollback_business = opts.rollback_business ~= false
+  local client = rt and rt.client or nil
+  local client_id = client and client.id or nil
+  local session = get_session(th, rt)
+
+  local snapshot_by_lane = collect_active_by_lane(th, client_id)
+  local total_active = #snapshot_by_lane.steering + #snapshot_by_lane.follow_up
+  if total_active == 0 then
+    return {
+      ok = true,
+      partial = false,
+      status = "cleared",
+      count = 0,
+      removed_count = 0,
+      removed_ids = {},
+      removed_items = {},
+      delivery_ids = {},
+      comment_ids = {},
+      comment_dispatches = {},
+      rework_ids = {},
+      attachments = {},
+      remaining_ids = {},
+      remaining_items = {},
+      unknown_ids = {},
+      unknown_items = {},
+      consumed_ids = {},
+      consumed_items = {},
+      refilled_draft = false,
+      rolled_back_business = false,
+      reconciliation = {
+        confirmed = {},
+        handled = {},
+        failed = {},
+        unknown = {},
+        consumed = {},
+      },
+    },
+      nil
   end
 
-  local drained = thread_queue.drain_user_queues(th, {
-    item_ids = confirmed_ids,
-    client_id = client_id,
-  })
-  if session and #drained > 0 then
-    session.mutation_epoch = session.mutation_epoch + 1
+  local active_stream = (th.status == "running" or th.status == "needs_input") and rt.pi_streaming
+
+  local ok_lock, lock_err = begin_op(session, "clear_user_queue")
+  if not ok_lock then
+    return nil, lock_err
   end
+
+  local res, clear_err = reconcile_and_drain_active(th, rt, session, snapshot_by_lane, {
+    op_name = "clear_user_queue",
+    require_client = active_stream,
+    timeout_ms = opts.timeout_ms,
+    refill_draft = refill_draft,
+    rollback_business = rollback_business,
+  }, hooks)
+  if not res then
+    local rem_ids, rem_items = collect_remaining_active(th, client_id)
+    return nil,
+      clear_err.message,
+      {
+        ok = false,
+        partial = false,
+        status = clear_err.status,
+        count = 0,
+        removed_count = 0,
+        removed_ids = {},
+        removed_items = {},
+        delivery_ids = {},
+        comment_ids = {},
+        comment_dispatches = {},
+        rework_ids = {},
+        remaining_ids = rem_ids,
+        remaining_items = rem_items,
+        unknown_ids = {},
+        unknown_items = {},
+        consumed_ids = {},
+        consumed_items = {},
+        error = clear_err.message,
+      }
+  end
+
+  local drained = res.drained
+  local rolled = res.rolled
+  local report = res.report
+  local removed_ids = res.drained_ids
+  local delivery_ids = {}
+  local rework_ids = {}
+  local seen_rework = {}
   for _, item in ipairs(drained) do
-    sync_record(session, item, "drained", nil)
+    if util.non_empty(item.delivery_id) then
+      table.insert(delivery_ids, item.delivery_id)
+    end
+    local rid = type(item.rework) == "table" and util.non_empty(item.rework.review_run_id) or nil
+    if rid and not seen_rework[rid] then
+      seen_rework[rid] = true
+      table.insert(rework_ids, rid)
+    end
   end
+
+  local remaining_ids, remaining_items = collect_remaining_active(th, client_id)
+  local unknown_ids = {}
+  for _, entry in ipairs(report.unknown) do
+    table.insert(unknown_ids, entry.id)
+  end
+  local consumed_id_list = {}
+  for _, entry in ipairs(report.consumed) do
+    table.insert(consumed_id_list, entry.id)
+  end
+
+  local has_remaining = #remaining_ids > 0 or #unknown_ids > 0
+  local status
+  if #drained == 0 and has_remaining then
+    status = "unknown"
+  elseif has_remaining then
+    status = "partial"
+  elseif #drained == 0 and #consumed_id_list > 0 then
+    status = "consumed"
+  else
+    status = "cleared"
+  end
+
+  local result = {
+    ok = not has_remaining,
+    partial = status == "partial",
+    status = status,
+    count = #drained,
+    removed_count = #drained,
+    removed_ids = removed_ids,
+    removed_items = drained,
+    delivery_ids = delivery_ids,
+    comment_ids = rolled.comment_ids or {},
+    comment_dispatches = rolled.comment_dispatches or {},
+    rework_ids = rework_ids,
+    attachments = rolled.attachments or {},
+    remaining_ids = remaining_ids,
+    remaining_items = remaining_items,
+    unknown_ids = unknown_ids,
+    unknown_items = report.unknown,
+    consumed_ids = consumed_id_list,
+    consumed_items = report.consumed,
+    refilled_draft = rolled.refilled_draft == true,
+    rolled_back_business = rolled.rolled_back_business == true,
+    reconciliation = report,
+    pending_reconcile = res.pending_reconcile,
+    persist_error = res.persist_error,
+    listener_errors = res.listener_errors,
+  }
+
+  if status == "unknown" then
+    local reason = report.unknown[1] and report.unknown[1].reason
+      or "items not confirmed removed by clear_queue"
+    return nil,
+      string.format(
+        "clear_user_queue outcome unknown (%s): %s",
+        table.concat(remaining_ids, ", "),
+        reason
+      ),
+      result
+  end
+
+  return result, nil
+end
+
+--- Move a live user item to the end of the opposite user lane, recomputing system folds.
+---@param th table
+---@param rt table
+---@param from_lane "steering"|"follow_up"
+---@param index_or_id integer|string
+---@param opts? table
+---@param hooks table
+---@return table|nil result, string|nil err, table|nil detail
+function M.reroute(th, rt, from_lane, index_or_id, opts, hooks)
+  opts = opts or {}
+  if from_lane ~= "steering" and from_lane ~= "follow_up" then
+    return nil, "cannot reroute from lane: " .. tostring(from_lane)
+  end
+  local to_lane = from_lane == "steering" and "follow_up" or "steering"
+
+  local client = rt and rt.client or nil
+  local client_id = client and client.id or nil
+  local session = get_session(th, rt)
+
+  local target, _, find_err = thread_queue.find_item(th, from_lane, index_or_id, {
+    active_only = true,
+    client_id = client_id,
+    action = "reroute",
+  })
+  if not target then
+    return nil, find_err
+  end
+  local target_id = target.id
+
+  local active_stream = (th.status == "running" or th.status == "needs_input") and rt.pi_streaming
+  local needs_remote_clear = active_stream or (client ~= nil and client:is_alive())
+
+  local snapshot_by_lane = collect_active_by_lane(th, client_id)
+  if needs_remote_clear then
+    if not (active_stream and client ~= nil and client:is_alive()) then
+      return nil, "cannot reroute queued item while client is not streaming"
+    end
+    local ok_disambig, ambig_err =
+      queue_reconcile.check_preflight_ambiguity(snapshot_by_lane, from_lane, target_id)
+    if not ok_disambig then
+      return nil, ambig_err
+    end
+  elseif target.phase == "unknown" then
+    local reason = util.non_empty(target.unknown_reason) or "item delivery state is unknown"
+    return nil, "reroute outcome unknown: " .. reason
+  end
+
+  local ok_lock, lock_err = begin_op(session, "reroute")
+  if not ok_lock then
+    return nil, lock_err
+  end
+
+  if not needs_remote_clear then
+    local moved, move_err = thread_queue.move_item(th, from_lane, to_lane, target_id, {
+      active_only = true,
+      client_id = client_id,
+      action = "reroute",
+    })
+    if not moved then
+      end_op(session)
+      return nil, move_err
+    end
+    thread_queue.recompute_local_system_folds(th, rt and rt.in_flight_system_ids)
+    if session then
+      session.order_seq = session.order_seq + 1
+      moved.order = session.order_seq
+      session.mutation_epoch = session.mutation_epoch + 1
+      sync_record(session, moved, moved.phase or "queued", nil)
+    end
+    end_op(session)
+    local pending_rec, persist_err, l_errs = M.persist_and_track(
+      th,
+      "reroute",
+      { target_id },
+      {},
+      hooks
+    )
+    emit_event(hooks, {
+      type = "queue_changed",
+      thread_id = th.id,
+      item_id = moved.id,
+      from_lane = from_lane,
+      to_lane = to_lane,
+    })
+    return {
+      ok = true,
+      status = "rerouted",
+      item = moved,
+      id = moved.id,
+      delivery_id = moved.delivery_id,
+      from_lane = from_lane,
+      to_lane = to_lane,
+      pending_reconcile = pending_rec or nil,
+      persist_error = persist_err,
+      listener_errors = l_errs,
+    },
+      nil
+  end
+
+  local cleared, clear_err, clear_detail = reconcile_single_target_clear(
+    th,
+    rt,
+    session,
+    from_lane,
+    target,
+    snapshot_by_lane,
+    opts,
+    hooks,
+    "reroute"
+  )
+  if not cleared then
+    return nil, clear_err, clear_detail
+  end
+  local rec_lanes = cleared.rec_lanes
+  local other_replay_by_lane = cleared.replay_by_lane
+  local consumed_list = cleared.consumed_list
+
+  local moved, move_err = thread_queue.move_item(th, from_lane, to_lane, target_id, {
+    active_only = true,
+    client_id = client_id,
+    action = "reroute",
+  })
+  if not moved then
+    local report, listener_errs = replay_confirmed_items(th, rt, other_replay_by_lane, hooks, opts)
+    report.consumed = consumed_list
+    end_op(session)
+    M.persist_and_track(th, "reroute_missing", { target_id }, listener_errs, hooks)
+    emit_event(hooks, { type = "queue_changed", thread_id = th.id })
+    return nil, move_err, { reconciliation = report }
+  end
+
+  if session then
+    session.order_seq = session.order_seq + 1
+    moved.order = session.order_seq
+    session.mutation_epoch = session.mutation_epoch + 1
+    sync_record(session, moved, "queued", nil)
+  end
+
+  table.insert(other_replay_by_lane[to_lane], moved)
+  local report, listener_errs = replay_confirmed_items(th, rt, other_replay_by_lane, hooks, opts)
+  report.consumed = consumed_list
+  append_errors(
+    listener_errs,
+    mark_unconfirmed_entries_unknown(th, session, rec_lanes, target_id, report, hooks)
+  )
   end_op(session)
 
-  local rolled = thread_queue.rollback_items(th, drained, {
-    emit_rollback = hooks and hooks.on_comment_rollback,
+  local touched_ids = { target_id }
+  for _, entry in ipairs(report.failed) do
+    if entry.id ~= target_id then
+      table.insert(touched_ids, entry.id)
+    end
+  end
+  local pending_rec, persist_err, l_errs =
+    M.persist_and_track(th, "reroute", touched_ids, listener_errs, hooks)
+
+  local reconciliation = {
+    confirmed = report.confirmed,
+    handled = report.handled,
+    failed = report.failed,
+    unknown = report.unknown,
+    consumed = report.consumed,
+  }
+  local target_unknown = find_report_entry(report.unknown, target_id)
+  local target_failed = find_report_entry(report.failed, target_id)
+  local target_handled = find_report_entry(report.handled, target_id)
+  local has_issues = #report.failed > 0 or #report.unknown > 0
+
+  local result = {
+    ok = not has_issues,
+    status = target_unknown and "unknown"
+      or target_failed and "failed"
+      or target_handled and "handled"
+      or (has_issues and "partial" or "rerouted"),
+    item = moved,
+    id = moved.id,
+    delivery_id = moved.delivery_id,
+    from_lane = from_lane,
+    to_lane = to_lane,
+    disposition = target_handled and "handled" or moved.disposition,
+    reconciliation = reconciliation,
+    pending_reconcile = pending_rec or nil,
+    persist_error = persist_err,
+    listener_errors = l_errs,
+  }
+
+  emit_event(hooks, {
+    type = "queue_changed",
+    thread_id = th.id,
+    item_id = moved.id,
+    from_lane = from_lane,
+    to_lane = to_lane,
   })
-  if rolled.listener_error then
-    table.insert(listener_errs, rolled.listener_error)
-  end
-  local drained_ids = {}
-  for _, item in ipairs(drained) do
-    table.insert(drained_ids, item.id)
-    append_errors(listener_errs, M.emit_delivery_outcome(th, item, item.lane, "drained", {}, hooks))
-  end
 
-  local pending_rec, persist_err, l_errs = false, nil, nil
-  if #drained > 0 or #report.unknown > 0 or #listener_errs > 0 then
-    pending_rec, persist_err, l_errs =
-      M.persist_and_track(th, "drain", drained_ids, listener_errs, hooks)
+  if target_unknown then
+    return nil,
+      string.format("reroute outcome unknown (%s): %s", target_id, tostring(target_unknown.reason)),
+      result
   end
-  if #drained > 0 or #report.unknown > 0 then
-    emit_event(hooks, { type = "queue_changed", thread_id = th.id })
+  if target_failed then
+    return nil,
+      string.format("reroute failed (%s): %s", target_id, tostring(target_failed.reason)),
+      result
   end
-
-  rolled.reconciliation = report
-  rolled.pending_reconcile = pending_rec or nil
-  rolled.persist_error = persist_err
-  rolled.listener_errors = l_errs
-  return rolled, nil
+  return result, nil
 end
 
 --- Clear and selectively replay active user items to refresh Plan snapshot / system folds.

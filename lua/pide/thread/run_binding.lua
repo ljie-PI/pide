@@ -6,7 +6,10 @@ local M = {}
 ---@field steer? fun(payload: table, opts?: table): any, any
 ---@field follow_up? fun(payload: table, opts?: table): any, any
 ---@field extension_ui_response? fun(reply: table, opts?: table): any, any
----@field withdraw_queue_item? fun(payload: { lane: string, index_or_id: integer|string }): any, any
+---@field withdraw_queue_item? fun(payload: table): any, any
+---@field remove_queue_item? fun(payload: table, opts?: table): any, any
+---@field clear_user_queue? fun(opts?: table): any, any
+---@field reroute_queue_item? fun(payload: table, opts?: table): any, any
 ---@field abort? fun(): any, any
 ---@field stop? fun(): any, any
 ---@field interrupt? fun(payload: table): any, any

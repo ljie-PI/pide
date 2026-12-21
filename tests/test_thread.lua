@@ -5083,6 +5083,735 @@ test("steer resync acceptance emits prompt_accepted and accepted delivery outcom
   end)
 end)
 
+test(
+  "remove_queue_item deletes live item and rolls back comment, rework, and plan without draft",
+  function()
+    helpers.with_workspace({
+      prefix = "th-remove-queue-item",
+      trace_log = true,
+      reply_rules = {
+        rules = {
+          { contains = "first-comment-turn", reply = "[C-2] first reply" },
+          { contains = "active-hold", delay_ms = 2000, reply = "hold-done" },
+          { contains = "keep-follow", reply = "keep-done" },
+        },
+      },
+    }, function(ctx)
+      local comments = require("pide.comments")
+      local review = require("pide.review")
+      local thread = require("pide.thread")
+
+      local img_draft = ctx.repo .. "/draft.png"
+      local img_rm = ctx.repo .. "/rm.png"
+      write_binary(img_draft, SAMPLE_PNG)
+      write_binary(img_rm, SAMPLE_PNG)
+
+      local th = assert(thread.create({ ws_id = ctx.ws.id, title = "RemoveQueueItem" }))
+
+      -- Seed an initial comment and a second comment that already has an archived reply.
+      local c_init = assert(comments.create_comment({
+        ws_id = ctx.ws.id,
+        file = "app.lua",
+        side = "modified",
+        start_line = 1,
+        end_line = 1,
+        text = "Initial comment to remove",
+      }))
+      local c_fu = assert(comments.create_comment({
+        ws_id = ctx.ws.id,
+        file = "app.lua",
+        side = "modified",
+        start_line = 2,
+        end_line = 2,
+        text = "first-comment-turn",
+      }))
+      assert(comments.send_comments({
+        ws_id = ctx.ws.id,
+        target_thread_id = th.id,
+        comment_ids = { c_fu.id },
+        notify = false,
+      }))
+      helpers.wait_for(function()
+        local cur = comments.get(c_fu.id, ctx.ws.id)
+        return (th.status == "idle" or th.status == "unread") and cur and #cur.messages == 2
+      end, 4000, "initial comment turn should archive agent reply")
+      assert(comments.set_follow_up(c_fu.id, "Follow-up to remove", ctx.ws.id))
+
+      -- Seed a ReviewRun with an open finding and a Plan with an actionable item.
+      local rev_run = assert(review.create_review_run({
+        ws_id = ctx.ws.id,
+        thread_id = th.id,
+        axes = { standards = true, spec = false },
+      }))
+      local landed = assert(review.land_findings(rev_run.review_run_id, {
+        {
+          axis = "standards",
+          severity = "must_fix",
+          file = "app.lua",
+          range = { start_line = 1, end_line = 1 },
+          summary = "Rework to remove",
+          evidence = { kind = "file_line", ref = "app.lua:1", text = "local a = 1" },
+        },
+      }, { ws_id = ctx.ws.id }))
+      local finding = assert(landed.findings[1])
+
+      local plan = thread.new_plan({
+        goal = "Ship queue ops",
+        items = { { id = "p1", title = "Step 1", status = "in_progress" } },
+      })
+      assert(thread.set_plan(th.id, plan))
+
+      th.composer_draft = "existing-draft"
+      th.composer_refs = { "ref:existing" }
+      assert(thread.attach_image(th.id, img_draft))
+
+      assert(thread.send(th.id, "active-hold"))
+      local sys_item = assert(thread.enqueue_system(th.id, {
+        kind = "notice",
+        text = "sys-once-remove",
+        source = { domain = "thread", thread_id = th.id },
+        dedupe_key = "sys-remove-once",
+      }))
+
+      -- Queue initial comment, follow-up comment, rework, plan nudge, and survivor.
+      assert(comments.send_comments({
+        ws_id = ctx.ws.id,
+        target_thread_id = th.id,
+        comment_ids = { c_init.id },
+        steer = true,
+        notify = false,
+      }))
+      local steer_item_id = th.queue.steering[1].id
+
+      assert(comments.send_comments({
+        ws_id = ctx.ws.id,
+        target_thread_id = th.id,
+        comment_ids = { c_fu.id },
+        notify = false,
+      }))
+      local fu_comment_id = th.queue.follow_up[1].id
+
+      local rw = assert(review.route_rework(ctx.ws.id, rev_run.review_run_id, {
+        thread_id = th.id,
+        finding_ids = { finding.finding_id },
+      }))
+      local nudge = assert(thread.nudge_plan(th.id, { item_id = "p1" }))
+      local q_att = assert(thread.send(th.id, {
+        text = "remove-with-att",
+        refs = { "ref:drop" },
+        attachments = { img_rm },
+      }))
+      assert(thread.send(th.id, { text = "keep-follow" }))
+
+      -- Remove each queued business item across both lanes without modifying Composer draft.
+      local rm_steer = assert(thread.remove_queue_item(th.id, "steering", steer_item_id))
+      assert(rm_steer.status == "removed" and rm_steer.id == steer_item_id)
+      assert(rm_steer.item.id == steer_item_id and rm_steer.refilled_draft == false)
+      local c_init_after = assert(comments.get(c_init.id, ctx.ws.id))
+      assert(c_init_after.persisted == "draft" and c_init_after.queued == false)
+
+      local rm_fu = assert(thread.remove_queue_item(th.id, "follow_up", fu_comment_id))
+      assert(rm_fu.status == "removed" and rm_fu.refilled_draft == false)
+      local c_fu_after = assert(comments.get(c_fu.id, ctx.ws.id))
+      assert(
+        c_fu_after.persisted == "sent"
+          and c_fu_after.draft_follow_up == "Follow-up to remove"
+          and #c_fu_after.messages == 2
+          and c_fu_after.messages[2].role == "agent"
+      )
+
+      local rm_rw = assert(thread.remove_queue_item(th.id, "follow_up", rw.send_result.item.id))
+      assert(rm_rw.delivery_id == rw.delivery_id and rm_rw.refilled_draft == false)
+      local run_after = assert(review.get_review_run(rev_run.review_run_id, ctx.ws.id))
+      assert(run_after.rework_delivery_id == nil and run_after.rework_status == nil)
+      local rw_hist = review.get_rework_dispatches(ctx.ws.id, rev_run.review_run_id)
+      assert(#rw_hist == 1 and rw_hist[1].status == "withdrawn")
+
+      local rm_nudge =
+        assert(thread.remove_queue_item(th.id, "follow_up", nudge.send_result.item.id))
+      assert(rm_nudge.delivery_id == nudge.delivery_id and rm_nudge.refilled_draft == false)
+      assert(thread.get_plan_dispatch(th.id) == nil)
+      local p_hist = assert(thread.get_plan_dispatches(th.id))
+      assert(#p_hist == 1 and p_hist[1].status == "withdrawn")
+
+      local rm_att = assert(thread.remove_queue_item(th.id, "follow_up", q_att.item.id))
+      assert(rm_att.item.attachments[1].name == "rm.png")
+
+      -- Composer draft, refs, and attachments must remain completely untouched.
+      assert(th.composer_draft == "existing-draft")
+      assert(vim.deep_equal(th.composer_refs, { "ref:existing" }))
+      assert(#th.draft_attachments == 1 and th.draft_attachments[1].name == "draft.png")
+
+      -- Surviving follow-up executes and delivers system queue exactly once.
+      helpers.wait_for(function()
+        return (th.status == "idle" or th.status == "unread")
+          and sys_item.delivered == true
+          and #th.queue.follow_up == 0
+      end, 5000, "surviving follow-up should finish and deliver system item once")
+
+      local trace = helpers.read_jsonl(ctx.trace_log)
+      local sys_turns = 0
+      for _, rec in ipairs(trace) do
+        if rec.kind == "turn" and tostring(rec.message):find("sys-remove-once", 1, true) then
+          sys_turns = sys_turns + 1
+        end
+      end
+      assert(sys_turns == 1, "system item must be delivered exactly once")
+    end)
+  end
+)
+
+test(
+  "clear_user_queue clears confirmed items without draft refill and reports partial/unknown",
+  function()
+    helpers.with_workspace({
+      prefix = "th-clear-user-queue",
+      trace_log = true,
+      reply_rules = {
+        command_faults = {
+          clear_queue = {
+            { action = "accept" },
+            {
+              action = "accept",
+              rewrite_removed = {
+                steering = {},
+                followUp = { "rewritten-mismatch", "partial-ok" },
+              },
+            },
+            {
+              action = "accept",
+              rewrite_removed = {
+                steering = {},
+                followUp = { "completely-unknown" },
+              },
+            },
+          },
+        },
+      },
+    }, function(ctx)
+      local comments = require("pide.comments")
+      local review = require("pide.review")
+      local thread = require("pide.thread")
+
+      local th = assert(thread.create({ ws_id = ctx.ws.id, title = "ClearUserQueue" }))
+      local c1 = assert(comments.create_comment({
+        ws_id = ctx.ws.id,
+        file = "app.lua",
+        side = "modified",
+        start_line = 1,
+        end_line = 1,
+        text = "Comment cleared by D",
+      }))
+      local rev_run = assert(review.create_review_run({
+        ws_id = ctx.ws.id,
+        thread_id = th.id,
+        axes = { standards = true, spec = false },
+      }))
+      local landed = assert(review.land_findings(rev_run.review_run_id, {
+        {
+          axis = "standards",
+          severity = "must_fix",
+          file = "app.lua",
+          range = { start_line = 1, end_line = 1 },
+          summary = "Rework cleared by D",
+          evidence = { kind = "file_line", ref = "app.lua:1", text = "local a = 1" },
+        },
+      }, { ws_id = ctx.ws.id }))
+      local finding = assert(landed.findings[1])
+
+      th.composer_draft = "keep-composer"
+      assert(thread.send(th.id, "HOLD:clear-all"))
+      local sys_item = assert(thread.enqueue_system(th.id, {
+        kind = "notice",
+        text = "sys-survives-clear",
+        source = { domain = "thread", thread_id = th.id },
+        dedupe_key = "sys-clear-keep",
+      }))
+
+      assert(comments.send_comments({
+        ws_id = ctx.ws.id,
+        target_thread_id = th.id,
+        comment_ids = { c1.id },
+        steer = true,
+        notify = false,
+      }))
+      local rw = assert(review.route_rework(ctx.ws.id, rev_run.review_run_id, {
+        thread_id = th.id,
+        finding_ids = { finding.finding_id },
+      }))
+      local q_extra = assert(thread.send(th.id, { text = "extra-follow" }))
+
+      -- 1) Full clear across both lanes without refilling Composer draft.
+      local res = assert(thread.clear_user_queue(th.id))
+      assert(
+        res.ok == true and res.status == "cleared" and res.count == 3 and res.removed_count == 3
+      )
+      assert(res.refilled_draft == false and #res.remaining_ids == 0 and #res.unknown_ids == 0)
+      assert(#res.removed_ids == 3 and #res.delivery_ids == 3)
+      assert(vim.deep_equal(res.comment_ids, { c1.id }))
+      assert(vim.deep_equal(res.rework_ids, { rev_run.review_run_id }))
+      assert(q_extra.item.phase == "drained")
+      assert(#th.queue.steering == 0 and #th.queue.follow_up == 0)
+      assert(#th.queue.system == 1 and sys_item.delivered == false)
+      assert(th.composer_draft == "keep-composer")
+      assert(assert(comments.get(c1.id, ctx.ws.id)).persisted == "draft")
+      assert(
+        assert(review.get_review_run(rev_run.review_run_id, ctx.ws.id)).rework_delivery_id == nil
+      )
+      assert(rw.delivery_id ~= nil)
+
+      -- 2) Partial success: clear confirmed item only, list remaining unknown item without replay.
+      local q_unk = assert(thread.send(th.id, { text = "partial-unk" }))
+      local q_ok = assert(thread.send(th.id, { text = "partial-ok" }))
+      local pres = assert(thread.clear_user_queue(th.id))
+      assert(pres.ok == false and pres.partial == true and pres.status == "partial")
+      assert(pres.count == 1 and vim.deep_equal(pres.removed_ids, { q_ok.item.id }))
+      assert(vim.deep_equal(pres.remaining_ids, { q_unk.item.id }))
+      assert(vim.deep_equal(pres.unknown_ids, { q_unk.item.id }))
+      assert(#th.queue.follow_up == 1 and th.queue.follow_up[1].id == q_unk.item.id)
+      assert(th.queue.follow_up[1].phase == "unknown")
+      assert(th.composer_draft == "keep-composer")
+
+      -- 3) All-unknown outcome: returns nil + error + detail without false success or replay.
+      local ures, uerr, udetail = thread.clear_user_queue(th.id)
+      assert(ures == nil and type(uerr) == "string" and uerr:find("unknown", 1, true))
+      assert(udetail and udetail.ok == false and udetail.status == "unknown")
+      assert(vim.deep_equal(udetail.remaining_ids, { q_unk.item.id }))
+      assert(#th.queue.follow_up == 1 and th.queue.follow_up[1].id == q_unk.item.id)
+
+      local trace = helpers.read_jsonl(ctx.trace_log)
+      local sent_unk = 0
+      for _, rec in ipairs(trace) do
+        if
+          rec.kind == "command"
+          and rec.type == "follow_up"
+          and tostring(rec.message):find("partial-unk", 1, true)
+        then
+          sent_unk = sent_unk + 1
+        end
+      end
+      assert(sent_unk == 1, "uncertain item must never be blindly replayed")
+      assert(thread.abort(th.id))
+    end)
+  end
+)
+
+test(
+  "reroute_queue_item moves across lanes keeping delivery_id, attachments, refs, and single system",
+  function()
+    helpers.with_workspace({
+      prefix = "th-reroute-both-lanes",
+      trace_log = true,
+      reply_rules = {
+        steering_mode = "one-at-a-time",
+        follow_up_mode = "one-at-a-time",
+        rules = {
+          { contains = "active-hold", delay_ms = 1800, reply = "hold-done" },
+          { contains = "Comment reroute text", reply = "[C-1] comment reply after reroute" },
+          { contains = "Rework requested", reply = "rework applied after reroute" },
+          { contains = "demoted-steer", reply = "demoted-done" },
+        },
+      },
+    }, function(ctx)
+      local comments = require("pide.comments")
+      local review = require("pide.review")
+      local thread = require("pide.thread")
+
+      local img_s = ctx.repo .. "/steer.png"
+      write_binary(img_s, SAMPLE_PNG)
+
+      local th = assert(thread.create({ ws_id = ctx.ws.id, title = "RerouteBothLanes" }))
+      local c1 = assert(comments.create_comment({
+        ws_id = ctx.ws.id,
+        file = "app.lua",
+        side = "modified",
+        start_line = 1,
+        end_line = 1,
+        text = "Comment reroute text",
+      }))
+      local rev_run = assert(review.create_review_run({
+        ws_id = ctx.ws.id,
+        thread_id = th.id,
+        axes = { standards = true, spec = false },
+      }))
+      local landed = assert(review.land_findings(rev_run.review_run_id, {
+        {
+          axis = "standards",
+          severity = "must_fix",
+          file = "app.lua",
+          range = { start_line = 1, end_line = 1 },
+          summary = "Reroute rework finding",
+          evidence = { kind = "file_line", ref = "app.lua:1", text = "local a = 1" },
+        },
+      }, { ws_id = ctx.ws.id }))
+      local finding = assert(landed.findings[1])
+
+      th.composer_draft = "keep-draft"
+      assert(thread.send(th.id, "active-hold"))
+      local sys_item = assert(thread.enqueue_system(th.id, {
+        kind = "background_result",
+        text = "bg-reroute-ok",
+        source = { domain = "background", task_id = "bg-rr" },
+        dedupe_key = "sys-reroute-once",
+      }))
+
+      -- Queue: steer=[demoted-steer], follow_up=[comment, rework]
+      local q_s = assert(thread.send(th.id, {
+        text = "demoted-steer",
+        refs = { "app.lua:1" },
+        attachments = { img_s },
+        dedupe_key = "dk-demote",
+      }, { steer = true }))
+      assert(comments.send_comments({
+        ws_id = ctx.ws.id,
+        target_thread_id = th.id,
+        comment_ids = { c1.id },
+        notify = false,
+      }))
+      local comment_item = th.queue.follow_up[1]
+      local comment_delivery_id = comment_item.delivery_id
+      local rw = assert(review.route_rework(ctx.ws.id, rev_run.review_run_id, {
+        thread_id = th.id,
+        finding_ids = { finding.finding_id },
+      }))
+      local rework_item = rw.send_result.item
+
+      -- 1) Move steer -> end of follow_up.
+      local m1 = assert(thread.reroute_queue_item(th.id, "steering", q_s.item.id))
+      assert(m1.ok == true and m1.status == "rerouted")
+      assert(m1.from_lane == "steering" and m1.to_lane == "follow_up")
+      assert(m1.id == q_s.item.id and m1.delivery_id == q_s.delivery_id)
+      assert(#th.queue.steering == 0 and #th.queue.follow_up == 3)
+      assert(th.queue.follow_up[3].id == q_s.item.id)
+      assert(th.queue.follow_up[3].dedupe_key == "dk-demote")
+      assert(vim.deep_equal(th.queue.follow_up[3].refs, { "app.lua:1" }))
+      assert(th.queue.follow_up[3].attachments[1].name == "steer.png")
+
+      -- 2) Move rework from follow_up -> steering (must execute first, preserving delivery_id).
+      local m2 = assert(thread.reroute_queue_item(th.id, "follow_up", rework_item.id))
+      assert(m2.ok == true and m2.from_lane == "follow_up" and m2.to_lane == "steering")
+      assert(m2.id == rework_item.id and m2.delivery_id == rw.delivery_id)
+      assert(#th.queue.steering == 1 and th.queue.steering[1].id == rework_item.id)
+      assert(#th.queue.follow_up == 2 and th.queue.follow_up[1].id == comment_item.id)
+      assert(th.queue.follow_up[2].id == q_s.item.id)
+
+      -- Business state must NOT roll back on reroute.
+      assert(th.composer_draft == "keep-draft")
+      local c_mid = assert(comments.get(c1.id, ctx.ws.id))
+      assert(c_mid.persisted == "sent" and c_mid.queued == true)
+      local r_mid = assert(review.get_review_run(rev_run.review_run_id, ctx.ws.id))
+      assert(r_mid.rework_delivery_id == rw.delivery_id and r_mid.rework_status == "queued")
+      assert(comment_item.delivery_id == comment_delivery_id)
+
+      -- Wait for all turns and verify remote execution order and single system delivery.
+      helpers.wait_for(function()
+        return (th.status == "idle" or th.status == "unread")
+          and #th.queue.steering == 0
+          and #th.queue.follow_up == 0
+      end, 8000, "all rerouted items should execute in updated lane order")
+
+      assert(sys_item.delivered == true)
+      local c_done = assert(comments.get(c1.id, ctx.ws.id))
+      assert(
+        #c_done.messages == 2
+          and c_done.messages[2].text:find("comment reply after reroute", 1, true)
+      )
+      local r_done = assert(review.get_review_run(rev_run.review_run_id, ctx.ws.id))
+      assert(r_done.rework_status == "consumed")
+
+      local trace = helpers.read_jsonl(ctx.trace_log)
+      local turns = {}
+      local sys_turns = 0
+      for _, rec in ipairs(trace) do
+        if rec.kind == "turn" then
+          table.insert(turns, rec)
+          if tostring(rec.message):find("sys-reroute-once", 1, true) then
+            sys_turns = sys_turns + 1
+          end
+        end
+      end
+      assert(#turns == 4, "expected 4 executed turns, got " .. #turns)
+      assert(
+        turns[2].message:find("Rework requested", 1, true),
+        "rerouted steer rework must run 2nd"
+      )
+      assert(
+        turns[3].message:find("Comment reroute text", 1, true),
+        "remaining follow-up comment must run 3rd"
+      )
+      assert(
+        turns[4].message:find("demoted-steer", 1, true),
+        "demoted steer moved to end of follow-up must run 4th"
+      )
+      local demoted_msg = nil
+      for _, msg in ipairs(th.messages) do
+        if msg.role == "user" and tostring(msg.text):find("demoted-steer", 1, true) then
+          demoted_msg = msg
+        end
+      end
+      assert(
+        demoted_msg ~= nil
+          and demoted_msg.images
+          and #demoted_msg.images == 1
+          and demoted_msg.images[1].mime_type == "image/png",
+        "rerouted item must execute with its image attachment intact"
+      )
+      assert(sys_turns == 1, "system item must be delivered exactly once after reroutes")
+    end)
+  end
+)
+
+test(
+  "queue remove, clear, and reroute refuse ambiguous duplicate text with distinct attachments",
+  function()
+    helpers.with_workspace({
+      prefix = "th-queue-ops-ambig",
+      reply_rules = {
+        command_faults = {
+          clear_queue = {
+            {
+              action = "accept",
+              rewrite_removed = {
+                steering = {},
+                followUp = { "same text" },
+              },
+            },
+          },
+        },
+      },
+    }, function(ctx)
+      local thread = require("pide.thread")
+
+      local img1 = ctx.repo .. "/i1.png"
+      local img2 = ctx.repo .. "/i2.png"
+      write_binary(img1, SAMPLE_PNG)
+      write_binary(img2, SAMPLE_PNG)
+
+      local th = assert(thread.create({ ws_id = ctx.ws.id, title = "QueueAmbig" }))
+      assert(thread.send(th.id, "HOLD:ambig-ops"))
+      local q1 = assert(thread.send(th.id, { text = "same text", attachments = { img1 } }))
+      local q2 = assert(thread.send(th.id, { text = "same text", attachments = { img2 } }))
+
+      -- Same-lane identical text with distinct attachments: remove & reroute refuse pre-flight.
+      local rm_amb, rm_err = thread.remove_queue_item(th.id, "follow_up", q1.item.id)
+      assert(rm_amb == nil and tostring(rm_err):find("ambiguous", 1, true))
+      local rr_amb, rr_err = thread.reroute_queue_item(th.id, "follow_up", q2.item.id)
+      assert(rr_amb == nil and tostring(rr_err):find("ambiguous", 1, true))
+
+      -- Partial removal of identical text + distinct attachments marks both unknown, no rollback.
+      local cl_res, cl_err, cl_detail = thread.clear_user_queue(th.id)
+      assert(cl_res == nil and tostring(cl_err):find("unknown", 1, true))
+      assert(cl_detail and #cl_detail.unknown_ids == 2 and #th.queue.follow_up == 2)
+      assert(thread.abort(th.id))
+    end)
+  end
+)
+
+test(
+  "queue remove, clear, and reroute isolate historical items and handle offline live items",
+  function()
+    helpers.with_workspace({
+      prefix = "th-queue-ops-offline-hist",
+    }, function(ctx)
+      local pide = require("pide")
+      local thread = require("pide.thread")
+      local workspace = require("pide.workspace")
+
+      local th = assert(thread.create({ ws_id = ctx.ws.id, title = "QueueOfflineHist" }))
+      assert(thread.send(th.id, "HOLD:hist-seed"))
+      assert(thread.send(th.id, { text = "hist-one" }))
+      assert(thread.send(th.id, { text = "hist-two" }))
+
+      local cur_ws = workspace.current()
+      if cur_ws and cur_ws.store then
+        cur_ws.store:close()
+      end
+      helpers.reset_all_modules()
+      pide.setup({ agent = { command = ctx.cmd } })
+      local ws2 = assert(workspace.open_default(ctx.repo, { silent = true }))
+      local restored = assert(thread.restore_workspace(ws2))
+      local th2 = assert(restored[1])
+      assert(#th2.historical_queue == 2)
+      local hist_id = th2.historical_queue[1].id
+
+      -- Offline operations on historical items must be rejected without mutating historical_queue.
+      local h_rm, h_rm_err = thread.remove_queue_item(th2.id, "follow_up", hist_id)
+      assert(h_rm == nil and tostring(h_rm_err):find("historical", 1, true))
+      local h_rr, h_rr_err = thread.reroute_queue_item(th2.id, "follow_up", hist_id)
+      assert(h_rr == nil and tostring(h_rr_err):find("historical", 1, true))
+      local h_cl = assert(thread.clear_user_queue(th2.id))
+      assert(h_cl.count == 0 and #th2.historical_queue == 2)
+
+      -- Offline local live items coexist safely with historical_queue.
+      table.insert(th2.queue.follow_up, {
+        id = "q90",
+        lane = "follow_up",
+        text = "offline-move",
+        phase = "queued",
+      })
+      table.insert(th2.queue.follow_up, {
+        id = "q91",
+        lane = "follow_up",
+        text = "offline-rm",
+        phase = "queued",
+      })
+      local off_rr = assert(thread.reroute_queue_item(th2.id, "follow_up", "q90"))
+      assert(off_rr.to_lane == "steering" and #th2.queue.steering == 1)
+      local off_rm = assert(thread.remove_queue_item(th2.id, "follow_up", "q91"))
+      assert(off_rm.id == "q91" and #th2.queue.follow_up == 0)
+      local off_cl = assert(thread.clear_user_queue(th2.id))
+      assert(off_cl.count == 1 and #th2.queue.steering == 0 and #th2.historical_queue == 2)
+    end)
+  end
+)
+
+test("queue reroute and remove update remote queue during needs_input before resume", function()
+  helpers.with_workspace({
+    prefix = "th-queue-ops-needs-input",
+    reply_rules = {
+      rules = {
+        { contains = "prep-ni", delay_ms = 300, reply = "prep-done" },
+        { contains = "ni-first", reply = "ni-first-done" },
+        { contains = "ni-second", reply = "ni-second-done" },
+      },
+    },
+  }, function(ctx)
+    local thread = require("pide.thread")
+
+    local th = assert(thread.create({ ws_id = ctx.ws.id, title = "QueueNeedsInput" }))
+    assert(thread.send(th.id, "prep-ni"))
+    assert(thread.send(th.id, "NEEDS_INPUT:confirm"))
+    local q_ni1 = assert(thread.send(th.id, "ni-first"))
+    local q_ni2 = assert(thread.send(th.id, "ni-second"))
+    helpers.wait_for(function()
+      return th.status == "needs_input" and #th.queue.follow_up == 2
+    end, 4000, "thread should pause at needs_input with 2 queued follow-ups")
+
+    local ni_rr = assert(thread.reroute_queue_item(th.id, "follow_up", q_ni2.item.id))
+    assert(ni_rr.to_lane == "steering" and #th.queue.steering == 1 and #th.queue.follow_up == 1)
+    local ni_rm = assert(thread.remove_queue_item(th.id, "follow_up", q_ni1.item.id))
+    assert(ni_rm.id == q_ni1.item.id and #th.queue.follow_up == 0)
+
+    assert(thread.extension_ui_response(th.id, { confirmed = true }))
+    helpers.wait_for(function()
+      return th.status == "idle" and #th.queue.steering == 0
+    end, 5000, "needs_input resume should execute rerouted steer item")
+
+    local saw_second, saw_first = false, false
+    for _, msg in ipairs(th.messages) do
+      if msg.role == "assistant" and msg.text == "ni-second-done" then
+        saw_second = true
+      elseif msg.role == "assistant" and msg.text == "ni-first-done" then
+        saw_first = true
+      end
+    end
+    assert(
+      saw_second and not saw_first,
+      "only rerouted ni-second should run after removing ni-first"
+    )
+  end)
+end)
+
+test("stop refills Composer draft only with confirmed-unconsumed live user items", function()
+  helpers.with_workspace({
+    prefix = "th-stop-confirmed-only",
+    reply_rules = {
+      command_faults = {
+        clear_queue = {
+          {
+            action = "accept",
+            rewrite_removed = {
+              steering = {},
+              followUp = { "stop-confirmed", "mismatch-stop" },
+            },
+          },
+        },
+      },
+    },
+  }, function(ctx)
+    local pide = require("pide")
+    local thread = require("pide.thread")
+    local workspace = require("pide.workspace")
+
+    local th1 = assert(thread.create({ ws_id = ctx.ws.id, title = "StopConfirmed" }))
+    assert(thread.send(th1.id, "HOLD:seed-hist"))
+    assert(thread.send(th1.id, "hist-never-refill"))
+
+    local cur_ws = workspace.current()
+    if cur_ws and cur_ws.store then
+      cur_ws.store:close()
+    end
+    helpers.reset_all_modules()
+    pide.setup({ agent = { command = ctx.cmd } })
+    local ws2 = assert(workspace.open_default(ctx.repo, { silent = true }))
+    local restored = assert(thread.restore_workspace(ws2))
+    local th = assert(restored[1])
+    assert(#th.historical_queue == 1)
+
+    assert(thread.send(th.id, "HOLD:stop-phase"))
+    assert(thread.send(th.id, "stop-confirmed"))
+    local q_stop_unk = assert(thread.send(th.id, "stop-unknown"))
+    local s_res = assert(thread.stop(th.id))
+    assert(s_res.count == 1)
+    assert(th.composer_draft == "stop-confirmed")
+    assert(not th.composer_draft:find("stop-unknown", 1, true))
+    assert(not th.composer_draft:find("hist-never-refill", 1, true))
+    assert(#th.queue.follow_up == 1 and th.queue.follow_up[1].id == q_stop_unk.item.id)
+    assert(th.queue.follow_up[1].phase == "unknown")
+    assert(#th.historical_queue == 1)
+  end)
+end)
+
+test("compact refills Composer draft only with confirmed-unconsumed live user items", function()
+  helpers.with_workspace({
+    prefix = "th-compact-confirmed-only",
+    reply_rules = {
+      command_faults = {
+        clear_queue = {
+          {
+            action = "accept",
+            rewrite_removed = {
+              steering = {},
+              followUp = { "compact-confirmed", "mismatch-compact" },
+            },
+          },
+        },
+      },
+    },
+  }, function(ctx)
+    local pide = require("pide")
+    local thread = require("pide.thread")
+    local workspace = require("pide.workspace")
+
+    local th1 = assert(thread.create({ ws_id = ctx.ws.id, title = "CompactConfirmed" }))
+    assert(thread.send(th1.id, "HOLD:seed-hist"))
+    assert(thread.send(th1.id, "hist-never-refill"))
+
+    local cur_ws = workspace.current()
+    if cur_ws and cur_ws.store then
+      cur_ws.store:close()
+    end
+    helpers.reset_all_modules()
+    pide.setup({ agent = { command = ctx.cmd } })
+    local ws2 = assert(workspace.open_default(ctx.repo, { silent = true }))
+    local restored = assert(thread.restore_workspace(ws2))
+    local th = assert(restored[1])
+    assert(#th.historical_queue == 1)
+
+    assert(thread.send(th.id, "HOLD:compact-phase"))
+    assert(thread.send(th.id, "compact-confirmed"))
+    local q_cmp_unk = assert(thread.send(th.id, "compact-unknown"))
+    local c_res = assert(thread.compact(th.id))
+    assert(c_res.compacted == true and c_res.rolled.count == 1)
+    assert(th.composer_draft == "compact-confirmed")
+    assert(not th.composer_draft:find("compact-unknown", 1, true))
+    assert(not th.composer_draft:find("hist-never-refill", 1, true))
+    assert(#th.queue.follow_up == 1 and th.queue.follow_up[1].id == q_cmp_unk.item.id)
+    assert(th.queue.follow_up[1].phase == "unknown")
+    assert(#th.historical_queue == 1)
+  end)
+end)
+
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)
   if not ok then

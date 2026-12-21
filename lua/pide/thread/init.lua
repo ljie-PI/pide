@@ -900,7 +900,7 @@ end
 ---@param lane "steering"|"follow_up"
 ---@param index_or_id integer|string
 ---@param opts? table
----@return table|nil, PideRunGateError|string|nil
+---@return table|nil, PideRunGateError|string|nil, table|nil
 function M.withdraw_queue_item(thread_id, lane, index_or_id, opts)
   local th, rt, gate_res, err = gate_writable_thread(thread_id, "withdraw_queue_item", {
     lane = lane,
@@ -910,6 +910,49 @@ function M.withdraw_queue_item(thread_id, lane, index_or_id, opts)
     return gate_res, err
   end
   return thread_queue_ops.withdraw(th, rt, lane, index_or_id, opts, queue_hooks())
+end
+
+---@param thread_id string
+---@param lane "steering"|"follow_up"
+---@param index_or_id integer|string
+---@param opts? table
+---@return table|nil, PideRunGateError|string|nil, table|nil
+function M.remove_queue_item(thread_id, lane, index_or_id, opts)
+  local th, rt, gate_res, err = gate_writable_thread(thread_id, "remove_queue_item", {
+    lane = lane,
+    index_or_id = index_or_id,
+  }, opts)
+  if not th then
+    return gate_res, err
+  end
+  return thread_queue_ops.remove(th, rt, lane, index_or_id, opts, queue_hooks())
+end
+
+---@param thread_id string
+---@param opts? table
+---@return table|nil, PideRunGateError|string|nil, table|nil
+function M.clear_user_queue(thread_id, opts)
+  local th, rt, gate_res, err = gate_writable_thread(thread_id, "clear_user_queue", opts)
+  if not th then
+    return gate_res, err
+  end
+  return thread_queue_ops.clear_user_queue(th, rt, opts, queue_hooks())
+end
+
+---@param thread_id string
+---@param from_lane "steering"|"follow_up"
+---@param index_or_id integer|string
+---@param opts? table
+---@return table|nil, PideRunGateError|string|nil, table|nil
+function M.reroute_queue_item(thread_id, from_lane, index_or_id, opts)
+  local th, rt, gate_res, err = gate_writable_thread(thread_id, "reroute_queue_item", {
+    from_lane = from_lane,
+    index_or_id = index_or_id,
+  }, opts)
+  if not th then
+    return gate_res, err
+  end
+  return thread_queue_ops.reroute(th, rt, from_lane, index_or_id, opts, queue_hooks())
 end
 
 ---@param thread_id string
