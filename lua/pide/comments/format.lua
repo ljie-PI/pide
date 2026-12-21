@@ -76,6 +76,49 @@ local function append_messages(out, messages)
   end
 end
 
+local function format_remote_thread_status(remote)
+  if type(remote) ~= "table" then
+    return "unknown"
+  end
+  if remote.thread_resolved == true then
+    return "resolved"
+  end
+  if remote.thread_resolved == false then
+    return "unresolved"
+  end
+  return "resolution unknown"
+end
+
+local function append_remote_source(out, c)
+  if c.origin ~= "pr_review" or type(c.remote) ~= "table" then
+    return
+  end
+  local r = c.remote
+  local author = r.author and ("@" .. r.author) or "unknown author"
+  table.insert(
+    out,
+    string.format(
+      "PR Review: %s#%d · %s · thread %s (local-only)",
+      tostring(r.repo or ""),
+      tonumber(r.pr_number) or 0,
+      author,
+      format_remote_thread_status(r)
+    )
+  )
+  local link = r.url or r.pr_url
+  if type(link) == "string" and link ~= "" then
+    table.insert(out, "PR URL: " .. link)
+  end
+  if r.in_reply_to_id and r.in_reply_to_id ~= "" then
+    table.insert(out, "In reply to: " .. tostring(r.in_reply_to_id))
+  end
+  table.insert(out, string.format("Remote comment (%s, read-only):", author))
+  append_indented_lines(out, r.body or "", "  ")
+  if #(c.messages or {}) > 0 then
+    table.insert(out, "")
+  end
+end
+
 ---@param c PideComment
 ---@return string[]
 function M.format_view_lines(c)
@@ -119,6 +162,7 @@ function M.format_view_lines(c)
   append_indented_lines(lines, snap.quote or "", "> ")
   table.insert(lines, "")
 
+  append_remote_source(lines, c)
   append_messages(lines, c.messages)
 
   if type(c.draft_follow_up) == "string" and vim.trim(c.draft_follow_up) ~= "" then
@@ -143,6 +187,7 @@ function M.format_history_lines(c)
   table.insert(lines, string.format("Snapshot (L%s):", M.format_range(snap.range or c.range)))
   append_indented_lines(lines, snap.quote or "", "> ")
   table.insert(lines, "")
+  append_remote_source(lines, c)
   append_messages(lines, c.messages)
   return lines
 end

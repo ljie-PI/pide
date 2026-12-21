@@ -1,6 +1,9 @@
 --- Public PR orchestration facade (rank 50 closed domain; L4 entry points call only this module).
 local pr_body = require("pide.pr.body")
+local pr_comments = require("pide.pr.comments")
 local pr_gh = require("pide.pr.gh")
+local pr_investigate = require("pide.pr.investigate")
+local pr_panel = require("pide.pr.panel")
 local pr_preflight = require("pide.pr.preflight")
 local pr_preview = require("pide.pr.preview")
 local pr_status = require("pide.pr.status")
@@ -23,6 +26,9 @@ end
 
 function M.reset()
   settings = nil
+  pr_panel.reset()
+  pr_investigate.reset()
+  pr_comments.reset()
   pr_status.reset()
   pr_preview.reset()
   pr_gh.reset()
@@ -80,6 +86,65 @@ end
 ---@return boolean
 function M.is_watching(ws_id)
   return pr_status.is_watching(ws_id)
+end
+
+---@param ws_id? string
+---@param opts? { refresh?: boolean }
+---@return table|nil, string|nil
+function M.open_status_panel(ws_id, opts)
+  return pr_panel.open(ws_id, opts)
+end
+
+---@param tabpage? integer
+---@param opts? { restore_focus?: boolean }
+---@return boolean
+function M.close_status_panel(tabpage, opts)
+  return pr_panel.close(tabpage, opts)
+end
+
+---@param ws_id? string
+---@param opts? { refresh?: boolean }
+---@return table|nil
+function M.toggle_status_panel(ws_id, opts)
+  return pr_panel.toggle(ws_id, opts)
+end
+
+---@param tabpage? integer
+---@return table|nil
+function M.current_status_panel(tabpage)
+  return pr_panel.current(tabpage)
+end
+
+---@param spec table
+function M.register_panel_action(spec)
+  pr_panel.register_action(spec)
+end
+
+---@param ws_id? string
+---@param opts? table
+---@return table|nil, string|nil
+function M.fetch_review_comments(ws_id, opts)
+  return pr_comments.fetch_review_comments(ws_id, opts)
+end
+
+---@param ws_id? string
+---@param opts? table
+---@return table|nil, string|nil
+function M.import_review_comments(ws_id, opts)
+  return pr_comments.import_review_comments(ws_id, opts)
+end
+
+---@param ws_id? string
+---@return table|nil
+function M.get_cached_review_comments(ws_id)
+  return pr_comments.get_cached_review_comments(ws_id)
+end
+
+---@param ws_id? string
+---@param opts? table
+---@return table|nil, string|nil
+function M.investigate_ci(ws_id, opts)
+  return pr_investigate.investigate_ci(ws_id, opts)
 end
 
 ---@param fn (fun(args: string[], opts: PideGitPushOpts): table)|nil

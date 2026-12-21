@@ -513,6 +513,9 @@ test(
       "workspace_restore",
       "workspace_handoff",
       "create_pr",
+      "pr_status",
+      "pr_comments",
+      "pr_investigate_ci",
     }, ",")
     assert(
       table.concat(initial_ids, ",") == expected_defaults,
@@ -582,6 +585,9 @@ test(
       "workspace_restore",
       "workspace_handoff",
       "create_pr",
+      "pr_status",
+      "pr_comments",
+      "pr_investigate_ci",
       "alpha_action",
       "zeta_action",
     }, ",")
@@ -591,7 +597,7 @@ test(
     )
 
     menus.reset()
-    assert(#menus.list_items() == 22, "reset must restore only the 22 default menu items")
+    assert(#menus.list_items() == 25, "reset must restore only the 25 default menu items")
   end
 )
 

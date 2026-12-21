@@ -130,6 +130,21 @@ function M.render(opts)
     local quote_excerpt = util.truncate_display_width(raw_quote, math.max(8, width - 8))
     table.insert(lines, string.format('     "%s"', quote_excerpt))
 
+    local is_pr_review = c.origin == "pr_review" and type(c.remote) == "table"
+    if is_pr_review then
+      local author = c.remote.author and ("@" .. c.remote.author) or "reviewer"
+      local pr_tag = c.remote.pr_number and ("PR #" .. tostring(c.remote.pr_number)) or "PR"
+      local pr_prefix = string.format("     %s %s: ", pr_tag, author)
+      table.insert(
+        lines,
+        pr_prefix
+          .. util.truncate_display_width(
+            c.remote.body or "",
+            math.max(8, width - vim.fn.strdisplaywidth(pr_prefix))
+          )
+      )
+    end
+
     local agent_text = latest_role_text(c.messages, "agent")
     if type(c.draft_follow_up) == "string" and vim.trim(c.draft_follow_up) ~= "" then
       table.insert(
@@ -139,7 +154,7 @@ function M.render(opts)
       )
     else
       local user_text = latest_role_text(c.messages, "user")
-      if user_text ~= nil or not agent_text then
+      if user_text ~= nil or (not agent_text and not is_pr_review) then
         table.insert(
           lines,
           "     User: " .. util.truncate_display_width(user_text or "", math.max(8, width - 12))
