@@ -100,10 +100,14 @@ class MockPi:
         "claude-sonnet-4-5": ["off", "minimal", "low", "medium", "high"],
         "gpt-5.2": ["off", "low", "medium", "high", "xhigh"],
     }
+    DEFAULT_GATE_TIMEOUT_MS = 10000
 
     def __init__(self, opts):
         self.lock = threading.Lock()
         self.write_lock = threading.Lock()
+        self.gate_cond = threading.Condition()
+        self.gate_releases = {}
+        self.abort_gen = 0
         self.raw_argv = list(opts.get("raw_argv") or [])
         self.no_session = opts["no_session"]
         self.session_dir = None if self.no_session else (opts["session_dir"] or os.getcwd())
@@ -655,7 +659,67 @@ class MockPi:
             }
         return None
 
-    def _emit_scripted_step(self, step, emit_turn_start=False):
+    def _signal_abort(self):
+        with self.gate_cond:
+            self.abort_event.set()
+            self.abort_gen += 1
+            self.gate_cond.notify_all()
+
+    def _release_gate(self, token):
+        if not isinstance(token, str) or not token:
+            return
+        with self.gate_cond:
+            self.gate_releases[token] = self.gate_releases.get(token, 0) + 1
+            self.gate_cond.notify_all()
+
+    def _wait_gate(self, token, timeout_ms=None, start_abort_gen=None):
+        timeout_sec = (
+            float(timeout_ms) / 1000.0
+            if isinstance(timeout_ms, (int, float)) and not isinstance(timeout_ms, bool)
+            else self.DEFAULT_GATE_TIMEOUT_MS / 1000.0
+        )
+        if timeout_sec < 0:
+            timeout_sec = 0.0
+        deadline = time.monotonic() + timeout_sec
+        with self.gate_cond:
+            if start_abort_gen is None:
+                start_abort_gen = self.abort_gen
+            while (
+                not self.abort_event.is_set()
+                and self.abort_gen == start_abort_gen
+                and self.gate_releases.get(token, 0) <= 0
+            ):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self.gate_cond.wait(timeout=remaining)
+            if self.abort_event.is_set() or self.abort_gen != start_abort_gen:
+                return "aborted"
+            pending = self.gate_releases.get(token, 0)
+            if pending > 0:
+                if pending == 1:
+                    self.gate_releases.pop(token, None)
+                else:
+                    self.gate_releases[token] = pending - 1
+                return "released"
+            return "timeout"
+
+    def _wait_message_gate(self, item, start_abort_gen):
+        gate = item.get("gate")
+        if not isinstance(gate, str) or not gate:
+            return ("ok", None)
+        self.emit(
+            {
+                "type": "message_update",
+                "assistantMessageEvent": {"type": "text_delta", "delta": ""},
+            }
+        )
+        gate_status = self._wait_gate(gate, item.get("gate_timeout_ms"), start_abort_gen)
+        if gate_status != "released":
+            return (gate_status, gate)
+        return ("ok", None)
+
+    def _emit_scripted_step(self, step, emit_turn_start=False, start_abort_gen=None):
         if emit_turn_start:
             self.emit({"type": "turn_start"})
         self._emit_events(step.get("before_events"))
@@ -663,7 +727,7 @@ class MockPi:
         if delay_ms:
             self.abort_event.wait(delay_ms / 1000.0)
             if self.abort_event.is_set():
-                return False
+                return ("aborted", None)
         tc = step.get("tool_call")
         if isinstance(tc, dict):
             tool_name = tc.get("name", "read")
@@ -679,7 +743,15 @@ class MockPi:
             if tc_delay_ms:
                 self.abort_event.wait(tc_delay_ms / 1000.0)
                 if self.abort_event.is_set():
-                    return False
+                    return ("aborted", None)
+            tc_gate = tc.get("gate")
+            if isinstance(tc_gate, str) and tc_gate:
+                tc_timeout = tc.get("gate_timeout_ms")
+                if tc_timeout is None:
+                    tc_timeout = step.get("gate_timeout_ms")
+                gate_status = self._wait_gate(tc_gate, tc_timeout, start_abort_gen)
+                if gate_status != "released":
+                    return (gate_status, tc_gate)
             self.emit(
                 {
                     "type": "tool_execution_end",
@@ -691,6 +763,9 @@ class MockPi:
         reply_text = step.get("reply", "")
         step_usage = self._build_rule_usage(step)
         self.emit({"type": "message_start", "message": {"role": "assistant", "content": []}})
+        gate_status, gate_token = self._wait_message_gate(step, start_abort_gen)
+        if gate_status != "ok":
+            return (gate_status, gate_token)
         self.emit(
             {
                 "type": "message_update",
@@ -711,7 +786,7 @@ class MockPi:
         )
         self.emit({"type": "turn_end"})
         self._emit_events(step.get("after_events"))
-        return True
+        return ("ok", None)
 
     def _emit_agent_end(self, aborted=False, will_retry=None):
         payload = {"type": "agent_end"}
@@ -731,6 +806,20 @@ class MockPi:
         self.emit({"type": "aborted"})
         self._emit_agent_end()
         self._emit_agent_settled_if_enabled(True)
+
+    def _finish_gate_timeout(self, token):
+        with self.lock:
+            self.is_streaming = False
+        self.emit({"type": "error", "error": f"gate timeout: {token}"})
+        self.emit({"type": "turn_end"})
+        self._emit_agent_end()
+        self._emit_agent_settled_if_enabled(False)
+
+    def _finish_step_interrupted(self, status, token=None):
+        if status == "timeout":
+            self._finish_gate_timeout(token)
+        else:
+            self._finish_aborted()
 
     def _pop_queue_batch(self, lane):
         steering_mode, follow_up_mode = self._queue_modes()
@@ -918,6 +1007,8 @@ class MockPi:
         return f"{prefix}:unknown"
 
     def _run_turn(self, message, images=None):
+        with self.gate_cond:
+            start_abort_gen = self.abort_gen
         self._record_trace("turn", message=message)
         directive = self._directive_text(message)
         turn_usage = None
@@ -1508,6 +1599,12 @@ class MockPi:
                         self.emit(
                             {"type": "message_start", "message": {"role": "assistant", "content": []}}
                         )
+                        gate_status, gate_token = self._wait_message_gate(
+                            attempt, start_abort_gen
+                        )
+                        if gate_status != "ok":
+                            self._finish_step_interrupted(gate_status, gate_token)
+                            return
                         self.emit(
                             {
                                 "type": "message_end",
@@ -1523,8 +1620,11 @@ class MockPi:
                         self._emit_events(attempt.get("mid_events"))
                         self._emit_agent_end(will_retry=attempt.get("will_retry", False))
                     else:
-                        if not self._emit_scripted_step(attempt, emit_turn_start=False):
-                            self._finish_aborted()
+                        step_status, gate_token = self._emit_scripted_step(
+                            attempt, emit_turn_start=False, start_abort_gen=start_abort_gen
+                        )
+                        if step_status != "ok":
+                            self._finish_step_interrupted(step_status, gate_token)
                             return
                         self._emit_events(attempt.get("mid_events"))
                         self._emit_agent_end(will_retry=attempt.get("will_retry", False))
@@ -1554,10 +1654,14 @@ class MockPi:
                 steps = rule.get("turns")
                 if isinstance(steps, list) and len(steps) > 0:
                     for idx, step in enumerate(steps):
-                        if self.abort_event.is_set() or not self._emit_scripted_step(
-                            step, emit_turn_start=(idx > 0)
-                        ):
+                        if self.abort_event.is_set():
                             self._finish_aborted()
+                            return
+                        step_status, gate_token = self._emit_scripted_step(
+                            step, emit_turn_start=(idx > 0), start_abort_gen=start_abort_gen
+                        )
+                        if step_status != "ok":
+                            self._finish_step_interrupted(step_status, gate_token)
                             return
                         next_steers = []
                         with self.lock:
@@ -1570,8 +1674,11 @@ class MockPi:
                     self._finish_or_drain_queue()
                     return
 
-                if not self._emit_scripted_step(rule, emit_turn_start=False):
-                    self._finish_aborted()
+                step_status, gate_token = self._emit_scripted_step(
+                    rule, emit_turn_start=False, start_abort_gen=start_abort_gen
+                )
+                if step_status != "ok":
+                    self._finish_step_interrupted(step_status, gate_token)
                     return
                 self._finish_or_drain_queue()
                 self._emit_events(rule.get("after_settled_events"))
@@ -1597,6 +1704,9 @@ class MockPi:
     def handle(self, req):
         req_id = req.get("id")
         cmd = req.get("type")
+        if cmd == "notify" and req.get("event") == "mock_release_gate":
+            self._release_gate(req.get("gate"))
+            return
         fault = self._next_command_fault(cmd)
         fault_action = fault.get("action", "accept") if fault else "accept"
         self._record_trace(
@@ -1789,7 +1899,7 @@ class MockPi:
             self._emit_queue_update_if_enabled()
             self.respond(req_id, cmd, True)
         elif cmd == "abort":
-            self.abort_event.set()
+            self._signal_abort()
             with self.lock:
                 self.is_streaming = False
             self.respond(req_id, cmd, True)
@@ -1807,7 +1917,7 @@ class MockPi:
             self.respond(req_id, cmd, True, {"steering": st, "followUp": fu})
         elif cmd == "compact":
             # Matches real Pi: compact aborts active run and does NOT drain queues.
-            self.abort_event.set()
+            self._signal_abort()
             with self.lock:
                 self.is_streaming = False
                 self.is_compacting = True
@@ -1922,7 +2032,7 @@ class MockPi:
             except json.JSONDecodeError:
                 continue
             self.handle(req)
-        self.abort_event.set()
+        self._signal_abort()
 
 
 if __name__ == "__main__":

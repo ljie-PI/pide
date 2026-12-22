@@ -803,6 +803,46 @@ function M.wait_for(pred, timeout_ms, msg)
   assert(ok, msg or "timed out waiting for condition")
 end
 
+---@param target table|string
+---@return table|nil
+local function resolve_gate_client(target)
+  if type(target) == "table" then
+    if type(target.notify) == "function" then
+      return target
+    end
+    if type(target.client) == "table" and type(target.client.notify) == "function" then
+      return target.client
+    end
+    if type(target.id) == "string" then
+      local rt = require("pide.thread.runtime").get(target.id)
+      return rt and rt.client or nil
+    end
+  elseif type(target) == "string" then
+    local rt = require("pide.thread.runtime").get(target)
+    return rt and rt.client or nil
+  end
+  return nil
+end
+
+--- Send a one-way mock_pi control notification to release a paused gate token.
+---@param target table|string transport_pi client, runtime/thread table, or thread id
+---@param gate string
+---@return boolean, string|nil
+function M.release_gate(target, gate)
+  local client = resolve_gate_client(target)
+  if type(client) ~= "table" or type(client.notify) ~= "function" then
+    return false, "release_gate requires a live transport client"
+  end
+  if type(gate) ~= "string" or gate == "" then
+    return false, "release_gate requires a non-empty gate token"
+  end
+  return client:notify({
+    type = "notify",
+    event = "mock_release_gate",
+    gate = gate,
+  })
+end
+
 function M.reset_all_modules()
   pide.reset_all()
 end
