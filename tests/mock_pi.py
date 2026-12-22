@@ -719,7 +719,17 @@ class MockPi:
             return (gate_status, gate)
         return ("ok", None)
 
-    def _emit_scripted_step(self, step, emit_turn_start=False, start_abort_gen=None):
+    def _emit_batch(self, objs):
+        if not objs:
+            return
+        raw = "".join(json.dumps(obj) + "\n" for obj in objs)
+        with self.write_lock:
+            sys.stdout.write(raw)
+            sys.stdout.flush()
+
+    def _emit_scripted_step(
+        self, step, emit_turn_start=False, start_abort_gen=None, defer_turn_end=False
+    ):
         if emit_turn_start:
             self.emit({"type": "turn_start"})
         self._emit_events(step.get("before_events"))
@@ -784,11 +794,12 @@ class MockPi:
                 },
             }
         )
-        self.emit({"type": "turn_end"})
+        if not defer_turn_end:
+            self.emit({"type": "turn_end"})
         self._emit_events(step.get("after_events"))
         return ("ok", None)
 
-    def _emit_agent_end(self, aborted=False, will_retry=None):
+    def _build_agent_end_payload(self, aborted=False, will_retry=None):
         payload = {"type": "agent_end"}
         if aborted:
             payload["aborted"] = True
@@ -798,7 +809,10 @@ class MockPi:
             spec = self._load_reply_rules_spec()
             if isinstance(spec, dict) and spec.get("emit_agent_settled"):
                 payload["willRetry"] = False
-        self.emit(payload)
+        return payload
+
+    def _emit_agent_end(self, aborted=False, will_retry=None):
+        self.emit(self._build_agent_end_payload(aborted=aborted, will_retry=will_retry))
 
     def _finish_aborted(self):
         with self.lock:
@@ -873,10 +887,9 @@ class MockPi:
                 },
             }
         )
-        self.emit({"type": "turn_end"})
-        self._finish_or_drain_queue()
+        self._finish_or_drain_queue(prepend_events=[{"type": "turn_end"}])
 
-    def _finish_or_drain_queue(self):
+    def _finish_or_drain_queue(self, prepend_events=None):
         next_batch = []
         with self.lock:
             if self.queue_steering:
@@ -886,11 +899,19 @@ class MockPi:
             else:
                 self.is_streaming = False
         if next_batch and not self.abort_event.is_set():
+            if prepend_events:
+                self._emit_batch(prepend_events)
             self._emit_queue_update_if_enabled()
             self._run_batch_turn(next_batch)
         else:
-            self._emit_agent_end()
-            self._emit_agent_settled_if_enabled(self.abort_event.is_set())
+            events = list(prepend_events or [])
+            events.append(self._build_agent_end_payload())
+            spec = self._load_reply_rules_spec()
+            if isinstance(spec, dict) and spec.get("emit_agent_settled"):
+                events.append(
+                    {"type": "agent_settled", "aborted": bool(self.abort_event.is_set())}
+                )
+            self._emit_batch(events)
 
     @staticmethod
     def _strip_system_envelope(message):
@@ -1620,13 +1641,52 @@ class MockPi:
                         self._emit_events(attempt.get("mid_events"))
                         self._emit_agent_end(will_retry=attempt.get("will_retry", False))
                     else:
+                        mid_events = attempt.get("mid_events")
+                        is_last = idx == len(attempts) - 1
+                        has_delayed_mid = isinstance(mid_events, list) and any(
+                            isinstance(ev, dict) and ev.get("delay_ms") for ev in mid_events
+                        )
+                        defer_te = (
+                            is_last
+                            and not attempt.get("after_events")
+                            and not has_delayed_mid
+                        )
                         step_status, gate_token = self._emit_scripted_step(
-                            attempt, emit_turn_start=False, start_abort_gen=start_abort_gen
+                            attempt,
+                            emit_turn_start=False,
+                            start_abort_gen=start_abort_gen,
+                            defer_turn_end=defer_te,
                         )
                         if step_status != "ok":
                             self._finish_step_interrupted(step_status, gate_token)
                             return
-                        self._emit_events(attempt.get("mid_events"))
+                        if defer_te:
+                            with self.lock:
+                                self.is_streaming = False
+                            events = [{"type": "turn_end"}]
+                            if isinstance(mid_events, list):
+                                for item in mid_events:
+                                    if not isinstance(item, dict):
+                                        continue
+                                    payload = {k: v for k, v in item.items() if k != "delay_ms"}
+                                    if payload:
+                                        events.append(payload)
+                            events.append(
+                                self._build_agent_end_payload(
+                                    will_retry=attempt.get("will_retry", False)
+                                )
+                            )
+                            spec = self._load_reply_rules_spec()
+                            if isinstance(spec, dict) and spec.get("emit_agent_settled"):
+                                events.append(
+                                    {
+                                        "type": "agent_settled",
+                                        "aborted": bool(self.abort_event.is_set()),
+                                    }
+                                )
+                            self._emit_batch(events)
+                            return
+                        self._emit_events(mid_events)
                         self._emit_agent_end(will_retry=attempt.get("will_retry", False))
                     self._emit_events(attempt.get("after_events"))
                 with self.lock:
@@ -1657,11 +1717,19 @@ class MockPi:
                         if self.abort_event.is_set():
                             self._finish_aborted()
                             return
+                        is_last = idx == len(steps) - 1
+                        defer_te = is_last and not step.get("after_events")
                         step_status, gate_token = self._emit_scripted_step(
-                            step, emit_turn_start=(idx > 0), start_abort_gen=start_abort_gen
+                            step,
+                            emit_turn_start=(idx > 0),
+                            start_abort_gen=start_abort_gen,
+                            defer_turn_end=defer_te,
                         )
                         if step_status != "ok":
                             self._finish_step_interrupted(step_status, gate_token)
+                            return
+                        if defer_te:
+                            self._finish_or_drain_queue(prepend_events=[{"type": "turn_end"}])
                             return
                         next_steers = []
                         with self.lock:
@@ -1674,13 +1742,19 @@ class MockPi:
                     self._finish_or_drain_queue()
                     return
 
+                defer_te = not rule.get("after_events")
                 step_status, gate_token = self._emit_scripted_step(
-                    rule, emit_turn_start=False, start_abort_gen=start_abort_gen
+                    rule,
+                    emit_turn_start=False,
+                    start_abort_gen=start_abort_gen,
+                    defer_turn_end=defer_te,
                 )
                 if step_status != "ok":
                     self._finish_step_interrupted(step_status, gate_token)
                     return
-                self._finish_or_drain_queue()
+                self._finish_or_drain_queue(
+                    prepend_events=[{"type": "turn_end"}] if defer_te else None
+                )
                 self._emit_events(rule.get("after_settled_events"))
                 return
 
@@ -1697,9 +1771,7 @@ class MockPi:
                 },
             }
         )
-        self.emit({"type": "turn_end"})
-
-        self._finish_or_drain_queue()
+        self._finish_or_drain_queue(prepend_events=[{"type": "turn_end"}])
 
     def handle(self, req):
         req_id = req.get("id")
