@@ -31,11 +31,9 @@ Do not add comments casually; write all comments in **English**. Aside from publ
 
 ### Tests
 
-Prefer pure unit tests over integration tests: directly `require` the target submodule (or pure facade function) and test in-memory or scratch-buffer inputs without `with_workspace`, real `git`, or `mock_pi`. Reserve integration tests for real filesystem persistence, multi-process locks, real git worktree/commit operations, Pi RPC process lifecycles, and key cross-domain flows.
+Keep tests concise and focused; never add redundant cases to chase coverage, and assert key outcomes only. Update an existing test when modifying that same behavior, and add a separate test case for a new feature, distinct branch, or logically separate module—do not merge unrelated behaviors or distinct scenarios into a single test.
 
-Keep every `test()` case single-responsibility: cover one behavior or one branch per `test()`. Update an existing `test()` only when changing the contract of that same behavior; add a separate `test()` for every new feature, branch, fallback, or error/rollback path—never bundle multiple sub-scenarios of a feature into one `test()`. Assert key outcomes with separate `assert()` statements rather than chaining independent checks with `and`.
-
-Static test granularity rules (line limits, verification-assertion limits, and compound-`and` assertion checks) are enforced by `tests/suite_guard.lua` via `tests/smoke.lua`.
+Tests may `require` domain submodules directly: unit-test pure logic without unnecessary workspace, git, or subprocess fixtures, and use integration tests where real filesystem, git, Neovim UI, or Pi RPC interactions matter. Use separate `assert()` statements rather than chaining independent checks with `and`; granularity rules are checked by `tests/suite_guard.lua` via `tests/smoke.lua`.
 
 ### Documentation
 
