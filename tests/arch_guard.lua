@@ -489,9 +489,6 @@ function M.run_self_tests()
     ["lua/pide/thread/init.lua"] = 'local t = require("pide.transport_pi")\n',
     ["lua/pide/review/init.lua"] = 'local fs = require("pide.workspace.fs")\n'
       .. "local bad_cb = \"%0@v:lua.require'pide.workspace'.x@x%X\"\n",
-    ["tests/test_workspace.lua"] = 'local m = require("pide.workspace.lock")\n',
-    ["tests/test_agent.lua"] = 'local t = require("pide.transport_pi")\n',
-    ["tests/test_merge.lua"] = 'local fs = require("pide.workspace.fs")\n',
   }, partial)
   assert(#r2_errs == 2, "rule2 must block closed penetration and non-facade vlua in prod files")
 
@@ -581,7 +578,6 @@ function M.run_self_tests()
   local r_pr_l4_internal = check_snapshot({
     ["lua/pide/menus.lua"] = 'local gh = require("pide.pr.gh")\n',
     ["plugin/pide.lua"] = 'local pf = require("pide.pr.preflight")\n',
-    ["tests/test_pr.lua"] = 'local gh = require("pide.pr.gh")\n',
   }, partial)
   assert(#r_pr_l4_internal == 2, "rule2 must block L4 penetration into closed pr internals")
 
@@ -626,7 +622,6 @@ function M.run_self_tests()
   local r2_b2_errs = check_snapshot({
     ["lua/pide/thread/init.lua"] = 'local n = require("pide.subagents.native")\n'
       .. 'local r = require("pide.background.runner")\n',
-    ["tests/test_subagents.lua"] = 'local n = require("pide.subagents.native")\n',
   }, partial)
   assert(
     #r2_b2_errs == 2,

@@ -257,6 +257,10 @@ local function count_top_level_ands(tokens, open_paren_idx, limit_idx)
   return ands
 end
 
+local function add_err(errs, rule, fmt, ...)
+  table.insert(errs, string.format("[%s] " .. fmt, rule, ...))
+end
+
 ---@param rel string
 ---@param content string
 ---@return string[]
@@ -305,54 +309,50 @@ local function check_file_content(rel, content)
 
         local max_lines = is_integration and LIMITS.integration_max_lines or LIMITS.pure_max_lines
         if loc > max_lines then
-          table.insert(
+          add_err(
             errs,
-            string.format(
-              "[max-lines] %s:%d (%s) %q has %d lines (limit %d)",
-              rel,
-              start_line,
-              is_integration and "integration" or "pure",
-              name,
-              loc,
-              max_lines
-            )
+            "max-lines",
+            "%s:%d (%s) %q has %d lines (limit %d)",
+            rel,
+            start_line,
+            is_integration and "integration" or "pure",
+            name,
+            loc,
+            max_lines
           )
         end
         if verify_asserts > LIMITS.max_verify_asserts then
-          table.insert(
+          add_err(
             errs,
-            string.format(
-              "[max-asserts] %s:%d %q has %d verification asserts (limit %d)",
-              rel,
-              start_line,
-              name,
-              verify_asserts,
-              LIMITS.max_verify_asserts
-            )
+            "max-asserts",
+            "%s:%d %q has %d verification asserts (limit %d)",
+            rel,
+            start_line,
+            name,
+            verify_asserts,
+            LIMITS.max_verify_asserts
           )
         end
         if logical_checks > LIMITS.max_logical_checks then
-          table.insert(
+          add_err(
             errs,
-            string.format(
-              "[max-asserts] %s:%d %q has %d logical checks (limit %d)",
-              rel,
-              start_line,
-              name,
-              logical_checks,
-              LIMITS.max_logical_checks
-            )
+            "max-asserts",
+            "%s:%d %q has %d logical checks (limit %d)",
+            rel,
+            start_line,
+            name,
+            logical_checks,
+            LIMITS.max_logical_checks
           )
         end
         for _, cline in ipairs(compound_lines) do
-          table.insert(
+          add_err(
             errs,
-            string.format(
-              "[compound-assert] %s:%d %q chains assertions with `and`; use separate asserts",
-              rel,
-              cline,
-              name
-            )
+            "compound-assert",
+            "%s:%d %q chains assertions with `and`; use separate asserts",
+            rel,
+            cline,
+            name
           )
         end
 
@@ -379,12 +379,11 @@ local function check_snapshot(files, allowlist)
     local file_errs = check_file_content(rel, files[rel])
     if ratchet[rel] then
       if #file_errs == 0 then
-        table.insert(
+        add_err(
           errs,
-          string.format(
-            "[stale-allowlist] %s passes all suite_guard rules; remove it from RATCHET_ALLOWLIST",
-            rel
-          )
+          "stale-allowlist",
+          "%s passes all suite_guard rules; remove it from RATCHET_ALLOWLIST",
+          rel
         )
       end
     else
@@ -396,13 +395,7 @@ local function check_snapshot(files, allowlist)
 
   for _, rel in ipairs(sorted_keys(ratchet)) do
     if files[rel] == nil then
-      table.insert(
-        errs,
-        string.format(
-          "[stale-allowlist] %s no longer exists; remove it from RATCHET_ALLOWLIST",
-          rel
-        )
-      )
+      add_err(errs, "stale-allowlist", "%s no longer exists; remove it from RATCHET_ALLOWLIST", rel)
     end
   end
 
