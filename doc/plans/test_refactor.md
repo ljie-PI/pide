@@ -128,7 +128,7 @@
 
 | 工单 | 阶段 | 直接前置 | 主题 | Issue |
 |---|---|---|---|---|
-| **TR-01** | Expand | — | 解除测试层封闭域限制、重写 `AGENTS.md` 并上线 `test_guard` 棘轮门禁 | [#303](https://github.com/ljie-PI/pide/issues/303) |
+| **TR-01** | Expand | — | 解除测试层封闭域限制、重写 `AGENTS.md` 并上线 `suite_guard` 棘轮门禁 | [#303](https://github.com/ljie-PI/pide/issues/303) |
 | **TR-02** | Expand | — | 修复 Windows 假 UNC 路径触发 SMB 超时并拆分 `test_util_paths` | [#304](https://github.com/ljie-PI/pide/issues/304) |
 | **TR-03** | Expand | — | 升级测试基础设施（断言辅助、`new_suite`、只读 Git 种子仓库拷贝） | [#305](https://github.com/ljie-PI/pide/issues/305) |
 | **TR-04** | Expand | — | 为 `mock_pi` 增加确定性 Gate 放行机制以替代 `delay_ms` 死等 | [#306](https://github.com/ljie-PI/pide/issues/306) |
@@ -144,7 +144,7 @@
 | **TR-14** | Migrate | TR-01, TR-03, TR-04 | `merge` 域测试拆分与单元测试化重构 | [#316](https://github.com/ljie-PI/pide/issues/316) |
 | **TR-15** | Migrate | TR-01, TR-03, TR-05 | `workspace` 域测试拆分与单元测试化重构 | [#317](https://github.com/ljie-PI/pide/issues/317) |
 | **TR-16** | Migrate | TR-01, TR-03, TR-04 | `ui`、`keys/menus`、`extension_ui`、`agent` 与 `plugin` 命令层测试重构 | [#318](https://github.com/ljie-PI/pide/issues/318) |
-| **TR-17** | Contract | TR-02, TR-06–TR-16 | 清零 `test_guard` 棘轮白名单、覆盖率与三端 CI 性能验收并清理计划文档 | [#319](https://github.com/ljie-PI/pide/issues/319) |
+| **TR-17** | Contract | TR-02, TR-06–TR-16 | 清零 `suite_guard` 棘轮白名单、覆盖率与三端 CI 性能验收并清理计划文档 | [#319](https://github.com/ljie-PI/pide/issues/319) |
 
 ---
 
