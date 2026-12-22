@@ -129,5 +129,9 @@ local arch_guard = dofile(repo_root .. "/tests/arch_guard.lua")
 arch_guard.run_self_tests()
 arch_guard.run_guard(repo_root)
 
+local suite_guard = dofile(repo_root .. "/tests/suite_guard.lua")
+suite_guard.run_self_tests()
+suite_guard.run_guard(repo_root)
+
 print("pide.nvim smoke tests passed")
 vim.cmd("qall!")

@@ -1,4 +1,7 @@
---- Static architecture guard engine (Rules 1-3, 4a) and Lua tokenizer.
+--- Static architecture guard engine (Rules 1-3, 4a).
+local tests_dir = vim.fn.fnamemodify(debug.getinfo(1, "S").source:gsub("^@", ""), ":p:h")
+local guard_util = dofile(tests_dir .. "/guard_util.lua")
+
 local M = {}
 
 local DOMAINS = {
@@ -17,16 +20,6 @@ local ALLOWED_VLUA_FACADES = {
   ["pide.ui"] = true,
   ["pide.review"] = true,
   ["pide.comments"] = true,
-}
-
--- Bounded white-box allowlist for low-level storage tests.
-local WHITEBOX_TEST_ALLOWLIST = {
-  ["tests/test_workspace.lua"] = {
-    ["pide.workspace.storage"] = true,
-    ["pide.workspace.lock"] = true,
-    ["pide.workspace.fs"] = true,
-    ["pide.workspace.buffer_guard"] = true,
-  },
 }
 
 local DOMAIN_RANK = {
@@ -96,14 +89,8 @@ local function canonicalize_module(mod)
   return mod:match("^(pide%.[a-z_]+)%.init$") or mod
 end
 
-local function sorted_keys(tbl)
-  local keys = {}
-  for k in pairs(tbl) do
-    table.insert(keys, k)
-  end
-  table.sort(keys)
-  return keys
-end
+local sorted_keys = guard_util.sorted_keys
+local tokenize_lua = guard_util.tokenize_lua
 
 ---@param mod string|nil
 ---@return PideArchModule|nil
@@ -150,81 +137,6 @@ end
 
 local function is_pide_module(s)
   return type(s) == "string" and (s == "pide" or s:match("^pide%.[a-z0-9_.]+$") ~= nil)
-end
-
-local function unescape_lua_string(raw)
-  return (raw:gsub("\\([\\\"'])", "%1"))
-end
-
--- Tokenizes Lua while skipping comments so string interiors never false-positive as require().
----@param src string
----@return table[]
-local function tokenize_lua(src)
-  local tokens = {}
-  local len = #src
-  local i = 1
-  local line = 1
-
-  while i <= len do
-    local ch = src:sub(i, i)
-    if ch == "\n" then
-      line = line + 1
-      i = i + 1
-    elseif ch:match("%s") then
-      i = i + 1
-    elseif ch == "-" and src:sub(i, i + 1) == "--" then
-      local eqs = src:match("^%[(=*)%[", i + 2)
-      if eqs then
-        local _, e = src:find("]" .. eqs .. "]", i + 4 + #eqs, true)
-        local chunk = e and src:sub(i, e) or src:sub(i)
-        line = line + select(2, chunk:gsub("\n", ""))
-        i = e and (e + 1) or (len + 1)
-      else
-        i = src:find("\n", i + 2, true) or (len + 1)
-      end
-    elseif ch == '"' or ch == "'" then
-      local start_line = line
-      local j = i + 1
-      while j <= len do
-        local c = src:sub(j, j)
-        if c == "\\" then
-          j = j + 2
-        elseif c == ch then
-          break
-        else
-          if c == "\n" then
-            line = line + 1
-          end
-          j = j + 1
-        end
-      end
-      local inner = unescape_lua_string(src:sub(i + 1, math.min(j - 1, len)))
-      table.insert(tokens, { kind = "str", val = inner, line = start_line })
-      i = j + 1
-    elseif ch == "[" and src:match("^%[(=*)%[", i) then
-      local eqs = src:match("^%[(=*)%[", i)
-      local start_line = line
-      local content_start = i + 2 + #eqs
-      local s, e = src:find("]" .. eqs .. "]", content_start, true)
-      local inner = s and src:sub(content_start, s - 1) or src:sub(content_start)
-      line = line + select(2, inner:gsub("\n", ""))
-      table.insert(tokens, { kind = "str", val = inner, line = start_line })
-      i = e and (e + 1) or (len + 1)
-    elseif ch:match("[%a_]") then
-      local _, e, ident = src:find("^([%a_][%w_]*)", i)
-      table.insert(tokens, { kind = "ident", val = ident, line = line })
-      i = e + 1
-    elseif ch == "." and src:sub(i, i + 1) == ".." then
-      local op = src:sub(i, i + 2) == "..." and "..." or ".."
-      table.insert(tokens, { kind = "punct", val = op, line = line })
-      i = i + #op
-    else
-      table.insert(tokens, { kind = "punct", val = ch, line = line })
-      i = i + 1
-    end
-  end
-
-  return tokens
 end
 
 ---@param tokens table[]
@@ -313,23 +225,10 @@ end
 ---@param repo_root string
 ---@return table<string, string>
 local function list_repo_files(repo_root)
-  local root = repo_root:gsub("\\", "/"):gsub("/+$", "")
-  local files = {}
-  local function add_glob(pattern)
-    local found = vim.fn.glob(root .. "/" .. pattern, true, true)
-    table.sort(found)
-    for _, abs in ipairs(found) do
-      if vim.fn.filereadable(abs) == 1 then
-        -- glob returns backslash separators on Windows; keys must stay "/"-separated.
-        local rel = abs:gsub("\\", "/"):sub(#root + 2)
-        files[rel] = table.concat(vim.fn.readfile(abs), "\n")
-      end
-    end
-  end
-  add_glob("lua/pide/**/*.lua")
-  add_glob("plugin/**/*.lua")
-  add_glob("tests/**/*.lua")
-  return files
+  return guard_util.list_files_by_globs(repo_root, {
+    "lua/pide/**/*.lua",
+    "plugin/**/*.lua",
+  })
 end
 
 local function add_err(ctx, rule, fmt, ...)
@@ -492,27 +391,6 @@ local function check_prod_file(ctx, rel, content)
   end
 end
 
-local function check_test_file(ctx, rel, content)
-  local refs = extract_refs(content)
-  local wb = WHITEBOX_TEST_ALLOWLIST[rel] or {}
-  for _, kind in ipairs({ "lua_require", "vlua_callback" }) do
-    for _, ref in ipairs(refs[kind]) do
-      local dst = classify_module(ref.target)
-      if dst and dst.is_internal and not wb[dst.module] then
-        add_err(
-          ctx,
-          "rule2-test",
-          "%s:%d penetrates closed domain %s via %s",
-          rel,
-          ref.line,
-          dst.domain,
-          dst.module
-        )
-      end
-    end
-  end
-end
-
 ---@param files table<string, string>
 ---@param opts? PideArchCheckOpts
 ---@return string[] errors
@@ -535,8 +413,6 @@ local function check_snapshot(files, opts)
   for _, rel in ipairs(sorted_keys(files)) do
     if vim.startswith(rel, "lua/") or vim.startswith(rel, "plugin/") then
       check_prod_file(ctx, rel, files[rel])
-    elseif vim.startswith(rel, "tests/") and rel ~= "tests/arch_guard.lua" then
-      check_test_file(ctx, rel, files[rel])
     end
   end
 
@@ -613,21 +489,19 @@ function M.run_self_tests()
     ["lua/pide/thread/init.lua"] = 'local t = require("pide.transport_pi")\n',
     ["lua/pide/review/init.lua"] = 'local fs = require("pide.workspace.fs")\n'
       .. "local bad_cb = \"%0@v:lua.require'pide.workspace'.x@x%X\"\n",
-    ["tests/test_workspace.lua"] = 'local m = require("pide.workspace.lock")\n',
-    ["tests/test_agent.lua"] = 'local t = require("pide.transport_pi")\n',
-    ["tests/test_merge.lua"] = 'local fs = require("pide.workspace.fs")\n',
   }, partial)
-  assert(
-    #r2_errs == 3,
-    "rule2 must block closed penetration, non-facade vlua, and non-whitebox test"
-  )
+  assert(#r2_errs == 2, "rule2 must block closed penetration and non-facade vlua in prod files")
 
-  local r2_agent_internal = check_snapshot({
+  local r2_test_internal_ok = check_snapshot({
     ["tests/test_agent.lua"] = 'local r = require("pide.thread.runtime")\n',
+    ["tests/test_pr.lua"] = 'local gh = require("pide.pr.gh")\n'
+      .. 'local pf = require("pide.pr.preflight")\n',
+    ["tests/test_subagents.lua"] = 'local n = require("pide.subagents.native")\n',
+    ["tests/test_thread.lua"] = 'local q = require("pide.thread.queue_reconcile")\n',
   }, partial)
   assert(
-    #r2_agent_internal == 1 and vim.startswith(r2_agent_internal[1], "[rule2-test]"),
-    "test_agent.lua must no longer have white-box access to thread internals"
+    #r2_test_internal_ok == 0,
+    "tests must be allowed to require internal submodules directly for unit testing"
   )
 
   local r3_errs = check_snapshot({
@@ -704,12 +578,8 @@ function M.run_self_tests()
   local r_pr_l4_internal = check_snapshot({
     ["lua/pide/menus.lua"] = 'local gh = require("pide.pr.gh")\n',
     ["plugin/pide.lua"] = 'local pf = require("pide.pr.preflight")\n',
-    ["tests/test_pr.lua"] = 'local gh = require("pide.pr.gh")\n',
   }, partial)
-  assert(
-    #r_pr_l4_internal == 3,
-    "rule2 must block L4 and test penetration into closed pr internals"
-  )
+  assert(#r_pr_l4_internal == 2, "rule2 must block L4 penetration into closed pr internals")
 
   local r_pr_to_l4 = check_snapshot({
     ["lua/pide/pr/init.lua"] = 'local p = require("pide")\n'
@@ -752,11 +622,10 @@ function M.run_self_tests()
   local r2_b2_errs = check_snapshot({
     ["lua/pide/thread/init.lua"] = 'local n = require("pide.subagents.native")\n'
       .. 'local r = require("pide.background.runner")\n',
-    ["tests/test_subagents.lua"] = 'local n = require("pide.subagents.native")\n',
   }, partial)
   assert(
-    #r2_b2_errs == 3,
-    "rule2 must block external and test penetration into background and subagents internals"
+    #r2_b2_errs == 2,
+    "rule2 must block external prod penetration into background and subagents internals"
   )
 
   local closed_errs = check_snapshot({})

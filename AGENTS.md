@@ -31,7 +31,7 @@ Do not add comments casually; write all comments in **English**. Aside from publ
 
 ### Tests
 
-Keep tests concise and focused; never add redundant cases to chase coverage, and assert key outcomes only. Update existing test cases when modifying existing behavior, and add a separate test case for a new feature, distinct branch, or logically separate module—do not merge unrelated behaviors into a single test. Tests call `<domain>/init.lua` only, except the white-box allowlist (`tests/test_workspace.lua`) for low-level storage internals.
+Keep tests concise and focused; never add redundant cases to chase coverage, and assert key outcomes only. Update an existing test when modifying that same behavior, and add a separate test case for a new feature or logically separate module—do not merge unrelated behaviors or distinct scenarios into a single test. Use separate `assert()` statements rather than chaining independent checks with `and`; granularity rules are checked by `tests/suite_guard.lua` via `tests/smoke.lua`.
 
 ### Documentation
 
