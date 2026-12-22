@@ -4,7 +4,7 @@ local guard_util = dofile(tests_dir .. "/guard_util.lua")
 
 local M = {}
 
-M.LIMITS = {
+local LIMITS = {
   pure_max_lines = 50,
   integration_max_lines = 100,
   max_verify_asserts = 12,
@@ -80,6 +80,19 @@ local function is_ident(tok, val)
   return tok ~= nil and tok.kind == "ident" and (val == nil or tok.val == val)
 end
 
+local function block_delta(tok)
+  if tok.kind ~= "ident" then
+    return 0
+  end
+  if BLOCK_OPEN[tok.val] then
+    return 1
+  end
+  if BLOCK_CLOSE[tok.val] then
+    return -1
+  end
+  return 0
+end
+
 -- Returns true for function declaration names: `function f(`, `function a.b.f(`, `function a:f(`.
 local function is_func_def_name(tokens, idx)
   local cur = idx
@@ -122,14 +135,15 @@ local function collect_integration_calls(tokens)
       local j = i + 4
       while j <= n and fdepth > 0 do
         local t = tokens[j]
-        if t.kind == "ident" then
-          if BLOCK_OPEN[t.val] then
-            fdepth = fdepth + 1
-          elseif BLOCK_CLOSE[t.val] then
-            fdepth = fdepth - 1
-          elseif is_punct(tokens[j + 1], "(") and not is_func_def_name(tokens, j) then
-            callees[t.val] = true
-          end
+        local delta = block_delta(t)
+        if delta ~= 0 then
+          fdepth = fdepth + delta
+        elseif
+          t.kind == "ident"
+          and is_punct(tokens[j + 1], "(")
+          and not is_func_def_name(tokens, j)
+        then
+          callees[t.val] = true
         end
         j = j + 1
       end
@@ -138,13 +152,7 @@ local function collect_integration_calls(tokens)
       end
       i = j
     else
-      if tok.kind == "ident" then
-        if BLOCK_OPEN[tok.val] then
-          depth = depth + 1
-        elseif BLOCK_CLOSE[tok.val] and depth > 0 then
-          depth = depth - 1
-        end
-      end
+      depth = math.max(0, depth + block_delta(tok))
       i = i + 1
     end
   end
@@ -230,6 +238,7 @@ local function count_top_level_ands(tokens, open_paren_idx, limit_idx)
   local ands = 0
   for m = open_paren_idx, limit_idx do
     local tok = tokens[m]
+    local delta = block_delta(tok)
     if is_punct(tok, "(") or is_punct(tok, "{") or is_punct(tok, "[") then
       nest = nest + 1
     elseif is_punct(tok, ")") or is_punct(tok, "}") or is_punct(tok, "]") then
@@ -237,10 +246,8 @@ local function count_top_level_ands(tokens, open_paren_idx, limit_idx)
       if nest == 0 then
         break
       end
-    elseif tok.kind == "ident" and BLOCK_OPEN[tok.val] then
-      nest = nest + 1
-    elseif tok.kind == "ident" and BLOCK_CLOSE[tok.val] then
-      nest = nest - 1
+    elseif delta ~= 0 then
+      nest = nest + delta
     elseif nest == 1 and is_punct(tok, ",") then
       break
     elseif nest == 1 and is_ident(tok, "and") then
@@ -296,8 +303,7 @@ local function check_file_content(rel, content)
           end
         end
 
-        local max_lines = is_integration and M.LIMITS.integration_max_lines
-          or M.LIMITS.pure_max_lines
+        local max_lines = is_integration and LIMITS.integration_max_lines or LIMITS.pure_max_lines
         if loc > max_lines then
           table.insert(
             errs,
@@ -312,7 +318,7 @@ local function check_file_content(rel, content)
             )
           )
         end
-        if verify_asserts > M.LIMITS.max_verify_asserts then
+        if verify_asserts > LIMITS.max_verify_asserts then
           table.insert(
             errs,
             string.format(
@@ -321,11 +327,11 @@ local function check_file_content(rel, content)
               start_line,
               name,
               verify_asserts,
-              M.LIMITS.max_verify_asserts
+              LIMITS.max_verify_asserts
             )
           )
         end
-        if logical_checks > M.LIMITS.max_logical_checks then
+        if logical_checks > LIMITS.max_logical_checks then
           table.insert(
             errs,
             string.format(
@@ -334,7 +340,7 @@ local function check_file_content(rel, content)
               start_line,
               name,
               logical_checks,
-              M.LIMITS.max_logical_checks
+              LIMITS.max_logical_checks
             )
           )
         end
@@ -365,7 +371,7 @@ end
 ---@param files table<string, string>
 ---@param allowlist? table<string, boolean>
 ---@return string[]
-function M.check_snapshot(files, allowlist)
+local function check_snapshot(files, allowlist)
   local ratchet = allowlist or RATCHET_ALLOWLIST
   local errs = {}
 
@@ -411,7 +417,7 @@ end
 
 ---@param repo_root string
 function M.run_guard(repo_root)
-  local errs = M.check_snapshot(list_test_files(repo_root))
+  local errs = check_snapshot(list_test_files(repo_root))
   if #errs > 0 then
     error("Suite guard failed:\n  " .. table.concat(errs, "\n  "))
   end
@@ -419,6 +425,24 @@ end
 
 function M.run_self_tests()
   local empty = {}
+
+  local function append_pad_lines(lines, count, indent)
+    for n = 1, count do
+      table.insert(lines, string.format("%slocal v%d = %d", indent, n, n))
+    end
+  end
+
+  local function build_assert_case(name, unwraps, asserts)
+    local lines = { string.format("test(%q, function()", name) }
+    for n = 1, unwraps do
+      table.insert(lines, string.format("  local s%d = assert(setup(%d))", n, n))
+    end
+    for n = 1, asserts do
+      table.insert(lines, string.format("  assert(v == %d)", n))
+    end
+    table.insert(lines, "end)")
+    return table.concat(lines, "\n")
+  end
 
   local clean_pure = table.concat({
     "local ignored = matcher.test(assert(a and b))",
@@ -432,19 +456,16 @@ function M.run_self_tests()
     "end)",
   }, "\n")
   assert(
-    #M.check_snapshot({ ["tests/test_clean.lua"] = clean_pure }, empty) == 0,
+    #check_snapshot({ ["tests/test_clean.lua"] = clean_pure }, empty) == 0,
     "clean pure unit test with setup unwrap, ternary, callback, and dotted non-test must pass"
   )
 
-  local pad55 = {}
-  table.insert(pad55, 'test("oversized pure", function()')
-  for n = 1, 52 do
-    table.insert(pad55, string.format("  local v%d = %d", n, n))
-  end
+  local pad55 = { 'test("oversized pure", function()' }
+  append_pad_lines(pad55, 52, "  ")
   table.insert(pad55, "  assert(v1 == 1)")
   table.insert(pad55, "end)")
   local pure_line_errs =
-    M.check_snapshot({ ["tests/test_pure_long.lua"] = table.concat(pad55, "\n") }, empty)
+    check_snapshot({ ["tests/test_pure_long.lua"] = table.concat(pad55, "\n") }, empty)
   assert(#pure_line_errs == 1, "pure test over 50 lines must produce one error")
   assert(
     vim.startswith(pure_line_errs[1], "[max-lines]"),
@@ -460,16 +481,12 @@ function M.run_self_tests()
     "  local fake = make_fake_runner()",
     "  local function run_git() return 'ok' end",
   }
-  for n = 1, 48 do
-    table.insert(pure_stub_def, string.format("  local v%d = %d", n, n))
-  end
+  append_pad_lines(pure_stub_def, 48, "  ")
   table.insert(pure_stub_def, "  assert(fake ~= nil)")
   table.insert(pure_stub_def, "  assert(run_git ~= nil)")
   table.insert(pure_stub_def, "end)")
-  local stub_errs = M.check_snapshot(
-    { ["tests/test_pure_stub_long.lua"] = table.concat(pure_stub_def, "\n") },
-    empty
-  )
+  local stub_errs =
+    check_snapshot({ ["tests/test_pure_stub_long.lua"] = table.concat(pure_stub_def, "\n") }, empty)
   assert(#stub_errs == 1, "pure test defining stub functions must keep 50-line limit")
   assert(
     vim.startswith(stub_errs[1], "[max-lines]"),
@@ -484,60 +501,39 @@ function M.run_self_tests()
     'test("integration within 100 lines", function()',
     "  with_custom_env(function()",
   }
-  for n = 1, 60 do
-    table.insert(wrapped_integ, string.format("    local v%d = %d", n, n))
-  end
+  append_pad_lines(wrapped_integ, 60, "    ")
   table.insert(wrapped_integ, "    assert(v1 == 1)")
   table.insert(wrapped_integ, "  end)")
   table.insert(wrapped_integ, "end)")
-  assert(
-    #M.check_snapshot({ ["tests/test_integ_ok.lua"] = table.concat(wrapped_integ, "\n") }, empty)
-      == 0,
-    "integration test via transitive helper up to 100 lines must pass"
-  )
+  local integ_ok_errs =
+    check_snapshot({ ["tests/test_integ_ok.lua"] = table.concat(wrapped_integ, "\n") }, empty)
+  assert(#integ_ok_errs == 0, "integration test via transitive helper up to 100 lines must pass")
 
   local long_integ =
     { 'test("oversized integration", function()', '  with_workspace("p", function()' }
-  for n = 1, 100 do
-    table.insert(long_integ, string.format("    local v%d = %d", n, n))
-  end
+  append_pad_lines(long_integ, 100, "    ")
   table.insert(long_integ, "    assert(v1 == 1)")
   table.insert(long_integ, "  end)")
   table.insert(long_integ, "end)")
   local integ_line_errs =
-    M.check_snapshot({ ["tests/test_integ_long.lua"] = table.concat(long_integ, "\n") }, empty)
+    check_snapshot({ ["tests/test_integ_long.lua"] = table.concat(long_integ, "\n") }, empty)
   assert(#integ_line_errs == 1, "integration test over 100 lines must produce one error")
   assert(
     vim.startswith(integ_line_errs[1], "[max-lines]"),
     "integration test over 100 lines must fail [max-lines]"
   )
 
-  local exact_assert_limit = { 'test("exact 12 verify asserts plus 4 unwraps", function()' }
-  for n = 1, 4 do
-    table.insert(exact_assert_limit, string.format("  local s%d = assert(setup(%d))", n, n))
-  end
-  for n = 1, 12 do
-    table.insert(exact_assert_limit, string.format("  assert(v == %d)", n))
-  end
-  table.insert(exact_assert_limit, "end)")
-  assert(
-    #M.check_snapshot(
-        { ["tests/test_assert_limit.lua"] = table.concat(exact_assert_limit, "\n") },
-        empty
-      ) == 0,
-    "4 setup unwraps plus 12 verification asserts must pass"
-  )
+  assert(#check_snapshot({
+    ["tests/test_assert_limit.lua"] = build_assert_case(
+      "exact 12 verify asserts plus 4 unwraps",
+      4,
+      12
+    ),
+  }, empty) == 0, "4 setup unwraps plus 12 verification asserts must pass")
 
-  local many_asserts = { 'test("too many asserts", function()' }
-  for n = 1, 4 do
-    table.insert(many_asserts, string.format("  local s%d = assert(setup(%d))", n, n))
-  end
-  for n = 1, 13 do
-    table.insert(many_asserts, string.format("  assert(v == %d)", n))
-  end
-  table.insert(many_asserts, "end)")
-  local assert_errs =
-    M.check_snapshot({ ["tests/test_asserts.lua"] = table.concat(many_asserts, "\n") }, empty)
+  local assert_errs = check_snapshot({
+    ["tests/test_asserts.lua"] = build_assert_case("too many asserts", 4, 13),
+  }, empty)
   assert(#assert_errs == 1, "more than 12 verification asserts must produce one error")
   assert(
     vim.startswith(assert_errs[1], "[max-asserts]"),
@@ -556,7 +552,7 @@ function M.run_self_tests()
       .. " and m == 13 and n == 14 and o == 15 and p == 16 and q == 17)",
     "end)",
   }, "\n")
-  local comp_errs = M.check_snapshot({ ["tests/test_compound.lua"] = compound_src }, empty)
+  local comp_errs = check_snapshot({ ["tests/test_compound.lua"] = compound_src }, empty)
   assert(#comp_errs == 3, "must report 1 logical-check overflow and 2 compound-assert errors")
   assert(vim.startswith(comp_errs[1], "[max-asserts]"))
   assert(vim.startswith(comp_errs[2], "[compound-assert]"))
@@ -567,20 +563,20 @@ function M.run_self_tests()
     "  assert(x == assert(y and z))",
     "end)",
   }, "\n")
-  local eq_errs = M.check_snapshot({ ["tests/test_eq_assert.lua"] = eq_assert_src }, empty)
+  local eq_errs = check_snapshot({ ["tests/test_eq_assert.lua"] = eq_assert_src }, empty)
   assert(#eq_errs == 1, "`==` before nested assert must produce one error")
   assert(
     vim.startswith(eq_errs[1], "[compound-assert]"),
     "`==` before nested assert must not be confused with `=` setup unwrap"
   )
 
-  local ratchet_ok = M.check_snapshot(
+  local ratchet_ok = check_snapshot(
     { ["tests/test_legacy.lua"] = compound_src },
     { ["tests/test_legacy.lua"] = true }
   )
   assert(#ratchet_ok == 0, "allowlisted legacy file with violations must pass during migration")
 
-  local stale_clean = M.check_snapshot(
+  local stale_clean = check_snapshot(
     { ["tests/test_clean.lua"] = clean_pure },
     { ["tests/test_clean.lua"] = true }
   )
@@ -590,7 +586,7 @@ function M.run_self_tests()
     "clean file left in allowlist must fail [stale-allowlist]"
   )
 
-  local stale_missing = M.check_snapshot({}, { ["tests/test_deleted.lua"] = true })
+  local stale_missing = check_snapshot({}, { ["tests/test_deleted.lua"] = true })
   assert(#stale_missing == 1, "missing allowlisted file must produce one error")
   assert(
     vim.startswith(stale_missing[1], "[stale-allowlist]"),

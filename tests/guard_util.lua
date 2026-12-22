@@ -24,6 +24,15 @@ local function unescape_lua_string(raw)
   return (raw:gsub("\\([\\\"'])", "%1"))
 end
 
+local function scan_long_bracket(src, open_pos, eqs)
+  local content_start = open_pos + 2 + #eqs
+  local s, e = src:find("]" .. eqs .. "]", content_start, true)
+  local inner = s and src:sub(content_start, s - 1) or src:sub(content_start)
+  local newlines = select(2, inner:gsub("\n", ""))
+  local next_pos = e and (e + 1) or (#src + 1)
+  return inner, next_pos, newlines
+end
+
 -- Tokenizes Lua while skipping comments so string/comment interiors never false-positive.
 ---@param src string
 ---@return table[]
@@ -43,10 +52,9 @@ function M.tokenize_lua(src)
     elseif ch == "-" and src:sub(i, i + 1) == "--" then
       local eqs = src:match("^%[(=*)%[", i + 2)
       if eqs then
-        local _, e = src:find("]" .. eqs .. "]", i + 4 + #eqs, true)
-        local chunk = e and src:sub(i, e) or src:sub(i)
-        line = line + select(2, chunk:gsub("\n", ""))
-        i = e and (e + 1) or (len + 1)
+        local _, next_pos, newlines = scan_long_bracket(src, i + 2, eqs)
+        line = line + newlines
+        i = next_pos
       else
         i = src:find("\n", i + 2, true) or (len + 1)
       end
@@ -72,15 +80,18 @@ function M.tokenize_lua(src)
       local inner = unescape_lua_string(src:sub(i + 1, math.min(j - 1, len)))
       table.insert(tokens, { kind = "str", val = inner, line = start_line })
       i = j + 1
-    elseif ch == "[" and src:match("^%[(=*)%[", i) then
+    elseif ch == "[" then
       local eqs = src:match("^%[(=*)%[", i)
-      local start_line = line
-      local content_start = i + 2 + #eqs
-      local s, e = src:find("]" .. eqs .. "]", content_start, true)
-      local inner = s and src:sub(content_start, s - 1) or src:sub(content_start)
-      line = line + select(2, inner:gsub("\n", ""))
-      table.insert(tokens, { kind = "str", val = inner, line = start_line })
-      i = e and (e + 1) or (len + 1)
+      if eqs then
+        local start_line = line
+        local inner, next_pos, newlines = scan_long_bracket(src, i, eqs)
+        line = line + newlines
+        table.insert(tokens, { kind = "str", val = inner, line = start_line })
+        i = next_pos
+      else
+        table.insert(tokens, { kind = "punct", val = ch, line = line })
+        i = i + 1
+      end
     elseif ch:match("[%a_]") then
       local _, e, ident = src:find("^([%a_][%w_]*)", i)
       table.insert(tokens, { kind = "ident", val = ident, line = line })

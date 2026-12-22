@@ -1,4 +1,4 @@
---- Static architecture guard engine (Rules 1-3, 4a) and Lua tokenizer.
+--- Static architecture guard engine (Rules 1-3, 4a).
 local tests_dir = vim.fn.fnamemodify(debug.getinfo(1, "S").source:gsub("^@", ""), ":p:h")
 local guard_util = dofile(tests_dir .. "/guard_util.lua")
 

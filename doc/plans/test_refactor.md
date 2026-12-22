@@ -46,7 +46,7 @@
 4. **长上下文稀释与就近模仿（In-context Imitation）**：`AGENTS.md` 位于上下文开头，而写测试发生在编码会话末端；此时上下文中刚读过的大段现有测试代码（动辄 100–200 行、30+ 断言）对生成风格的牵引力远大于前文一条抽象散文规范。
 
 **防回退措施（全部纳入执行工单）**：
-- **TR-01（[#303](https://github.com/ljie-PI/pide/issues/303)）重写 `AGENTS.md` `### Tests` 消除语义张力**：明确区分“修改同一行为的既有契约时更新原用例”与“新增任何功能/分支/降级/错误路径必须独立新写 `test()`”；明确禁止把同一功能的多个子场景（如 6 种降级条件或 6 种回滚路径）合并进一个用例；明确“纯逻辑直测子模块，禁止为纯逻辑起 `with_workspace` / `git` / `mock_pi`”。
+- **TR-01（[#303](https://github.com/ljie-PI/pide/issues/303)）收紧 `AGENTS.md` `### Tests`**：移除测试仅调 `<domain>/init.lua` 的限制，保留原有简洁聚焦原则，明确仅改同一行为才更新原测试、不把无关行为或独立场景合并进同一用例，并使用独立 `assert()` 且由 `tests/suite_guard.lua`（经 `tests/smoke.lua`）检查粒度。
 - **TR-01（[#303](https://github.com/ljie-PI/pide/issues/303)）与 TR-17（[#319](https://github.com/ljie-PI/pide/issues/319)）落地机械门禁 `tests/suite_guard.lua`（接入 `tests/smoke.lua`）**：静态扫描全部 `tests/test_*.lua`，像 `arch_guard.lua` 一样硬拦截三类违规：
   1. 单 `test()` 行数超限（纯单测 ≤ 50 行，集成测试 ≤ 100 行）；
   2. 单 `test()` 验证断言/有效逻辑检查超限（验证断言 ≤ 12，展开 `and` 后逻辑检查 ≤ 18）；
@@ -115,10 +115,11 @@
 
 ### 3.1 去掉测试层的封闭域限制
 - **`tests/arch_guard.lua`**：移除 `[rule2-test]`（`check_test_file` 与 `WHITEBOX_TEST_ALLOWLIST`）及相关自测；保留生产代码（`lua/` 与 `plugin/`）全部 4 条架构护栏（层级 DAG、封闭域、子模块禁止自引 `init.lua`、域内无环、`v:lua` 门面限制）100% 不变。
-- **`AGENTS.md`**：删除 *"Tests call `<domain>/init.lua` only, except the white-box allowlist..."*，明确新的测试分层与粒度约定：
-  - **单元测试（首选）**：直接 `require` 目标子模块（或域门面的纯函数），纯内存/轻量 buffer 构造输入，无临时目录、无真实 `git`、无 `mock_pi` 子进程；**一个 `test()` 只验证一个行为/分支**，聚焦关键断言（避免用 `and` 串联无关断言）。
-  - **集成/端到端测试（少量聚焦）**：用于验证真实文件系统原子落盘、多进程锁竞争、真实 git worktree/step commit、Pi JSONL RPC 进程生命周期与跨模块关键主链路；同样按单一场景拆分，不把多个独立故障/回滚场景堆在同一个 `test()` 中。
-  - **文件组织**：按主题拆分过大的测试文件（`tests/test_<domain>_<topic>.lua` 或纯单测独立文件），由 `tests/run.lua` 自动发现。
+- **`AGENTS.md`**：删除 *"Tests call `<domain>/init.lua` only, except the white-box allowlist..."*，保留原简洁原则并明确不合并无关行为或独立场景、使用独立 `assert()`、以及由 `tests/suite_guard.lua` 通过 `tests/smoke.lua` 检查粒度。
+- **本轮重构实践目标**（由各迁移工单 `TR-06`–`TR-16` 落地）：
+  - 纯计算/校验/解析/格式化子模块直接编写 0-git / 0-`mock_pi` 单元测试；
+  - 真实持久化、多进程锁、真 git worktree/step commit 与 Pi RPC 生命周期按单一场景保留聚焦集成测试；
+  - 按主题拆分超大测试文件（`tests/test_<domain>_<topic>.lua`），由 `tests/run.lua` 自动发现。
 
 ---
 
