@@ -19,16 +19,6 @@ local ALLOWED_VLUA_FACADES = {
   ["pide.comments"] = true,
 }
 
--- Bounded white-box allowlist for low-level storage tests.
-local WHITEBOX_TEST_ALLOWLIST = {
-  ["tests/test_workspace.lua"] = {
-    ["pide.workspace.storage"] = true,
-    ["pide.workspace.lock"] = true,
-    ["pide.workspace.fs"] = true,
-    ["pide.workspace.buffer_guard"] = true,
-  },
-}
-
 local DOMAIN_RANK = {
   L0 = 0,
   workspace = 10,
@@ -328,7 +318,6 @@ local function list_repo_files(repo_root)
   end
   add_glob("lua/pide/**/*.lua")
   add_glob("plugin/**/*.lua")
-  add_glob("tests/**/*.lua")
   return files
 end
 
@@ -492,27 +481,6 @@ local function check_prod_file(ctx, rel, content)
   end
 end
 
-local function check_test_file(ctx, rel, content)
-  local refs = extract_refs(content)
-  local wb = WHITEBOX_TEST_ALLOWLIST[rel] or {}
-  for _, kind in ipairs({ "lua_require", "vlua_callback" }) do
-    for _, ref in ipairs(refs[kind]) do
-      local dst = classify_module(ref.target)
-      if dst and dst.is_internal and not wb[dst.module] then
-        add_err(
-          ctx,
-          "rule2-test",
-          "%s:%d penetrates closed domain %s via %s",
-          rel,
-          ref.line,
-          dst.domain,
-          dst.module
-        )
-      end
-    end
-  end
-end
-
 ---@param files table<string, string>
 ---@param opts? PideArchCheckOpts
 ---@return string[] errors
@@ -535,8 +503,6 @@ local function check_snapshot(files, opts)
   for _, rel in ipairs(sorted_keys(files)) do
     if vim.startswith(rel, "lua/") or vim.startswith(rel, "plugin/") then
       check_prod_file(ctx, rel, files[rel])
-    elseif vim.startswith(rel, "tests/") and rel ~= "tests/arch_guard.lua" then
-      check_test_file(ctx, rel, files[rel])
     end
   end
 
@@ -617,17 +583,18 @@ function M.run_self_tests()
     ["tests/test_agent.lua"] = 'local t = require("pide.transport_pi")\n',
     ["tests/test_merge.lua"] = 'local fs = require("pide.workspace.fs")\n',
   }, partial)
-  assert(
-    #r2_errs == 3,
-    "rule2 must block closed penetration, non-facade vlua, and non-whitebox test"
-  )
+  assert(#r2_errs == 2, "rule2 must block closed penetration and non-facade vlua in prod files")
 
-  local r2_agent_internal = check_snapshot({
+  local r2_test_internal_ok = check_snapshot({
     ["tests/test_agent.lua"] = 'local r = require("pide.thread.runtime")\n',
+    ["tests/test_pr.lua"] = 'local gh = require("pide.pr.gh")\n'
+      .. 'local pf = require("pide.pr.preflight")\n',
+    ["tests/test_subagents.lua"] = 'local n = require("pide.subagents.native")\n',
+    ["tests/test_thread.lua"] = 'local q = require("pide.thread.queue_reconcile")\n',
   }, partial)
   assert(
-    #r2_agent_internal == 1 and vim.startswith(r2_agent_internal[1], "[rule2-test]"),
-    "test_agent.lua must no longer have white-box access to thread internals"
+    #r2_test_internal_ok == 0,
+    "tests must be allowed to require internal submodules directly for unit testing"
   )
 
   local r3_errs = check_snapshot({
@@ -706,10 +673,7 @@ function M.run_self_tests()
     ["plugin/pide.lua"] = 'local pf = require("pide.pr.preflight")\n',
     ["tests/test_pr.lua"] = 'local gh = require("pide.pr.gh")\n',
   }, partial)
-  assert(
-    #r_pr_l4_internal == 3,
-    "rule2 must block L4 and test penetration into closed pr internals"
-  )
+  assert(#r_pr_l4_internal == 2, "rule2 must block L4 penetration into closed pr internals")
 
   local r_pr_to_l4 = check_snapshot({
     ["lua/pide/pr/init.lua"] = 'local p = require("pide")\n'
@@ -755,8 +719,8 @@ function M.run_self_tests()
     ["tests/test_subagents.lua"] = 'local n = require("pide.subagents.native")\n',
   }, partial)
   assert(
-    #r2_b2_errs == 3,
-    "rule2 must block external and test penetration into background and subagents internals"
+    #r2_b2_errs == 2,
+    "rule2 must block external prod penetration into background and subagents internals"
   )
 
   local closed_errs = check_snapshot({})
