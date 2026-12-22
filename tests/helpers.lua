@@ -14,6 +14,185 @@ M.MOCK_PI = M.REPO_ROOT .. "/tests/mock_pi.py"
 M.PYTHON = vim.fn.executable("python3") == 1 and "python3" or "python"
 
 local tmp_seq = 0
+local DIR_MODE = tonumber("755", 8)
+local DEFAULT_REPO_FILES = {
+  ["app.lua"] = { "local a = 1", "local b = 2", "local c = 3", "return a + b + c" },
+  ["helper.lua"] = {
+    "local M = {}",
+    "function M.double(x)",
+    "  return x * 2",
+    "end",
+    "return M",
+  },
+}
+local seed_repo_dir = nil
+local seed_cleanup_registered = false
+
+---@param value any
+---@return string
+local function format_value(value)
+  return vim.inspect(value, { newline = " ", indent = "" })
+end
+
+---@param msg? string
+---@return string
+local function format_prefix(msg)
+  return msg ~= nil and (tostring(msg) .. ": ") or ""
+end
+
+--- Assert that `actual` deeply equals `expected`.
+---@param actual any
+---@param expected any
+---@param msg? string
+---@return any
+function M.assert_eq(actual, expected, msg)
+  if not vim.deep_equal(actual, expected) then
+    error(
+      string.format(
+        "%sexpected %s, got %s",
+        format_prefix(msg),
+        format_value(expected),
+        format_value(actual)
+      ),
+      2
+    )
+  end
+  return actual
+end
+
+--- Assert that string `haystack` contains literal substring `needle`, or table `haystack` contains
+--- an element deeply equal to `needle`.
+---@param haystack string|table
+---@param needle any
+---@param msg? string
+---@return string|table
+function M.assert_contains(haystack, needle, msg)
+  local prefix = format_prefix(msg)
+  if type(haystack) ~= "string" and type(haystack) ~= "table" then
+    error(
+      string.format(
+        "%sexpected string or table containing %s, got %s",
+        prefix,
+        format_value(needle),
+        format_value(haystack)
+      ),
+      2
+    )
+  end
+  if type(haystack) == "string" then
+    if type(needle) ~= "string" then
+      error(
+        string.format(
+          "%sexpected string needle, got %s (haystack: %s)",
+          prefix,
+          format_value(needle),
+          format_value(haystack)
+        ),
+        2
+      )
+    end
+    if haystack:find(needle, 1, true) ~= nil then
+      return haystack
+    end
+  else
+    for _, v in pairs(haystack) do
+      if vim.deep_equal(v, needle) then
+        return haystack
+      end
+    end
+  end
+  error(
+    string.format(
+      "%sexpected %s to contain %s",
+      prefix,
+      format_value(haystack),
+      format_value(needle)
+    ),
+    2
+  )
+end
+
+--- Assert that string `text` matches Lua `pattern`.
+---@param text string
+---@param pattern string
+---@param msg? string
+---@return string
+function M.assert_match(text, pattern, msg)
+  local prefix = format_prefix(msg)
+  if type(text) ~= "string" then
+    error(
+      string.format(
+        "%sexpected string matching %s, got %s",
+        prefix,
+        format_value(pattern),
+        format_value(text)
+      ),
+      2
+    )
+  end
+  if type(pattern) ~= "string" then
+    error(
+      string.format(
+        "%sexpected string pattern, got %s (text: %s)",
+        prefix,
+        format_value(pattern),
+        format_value(text)
+      ),
+      2
+    )
+  end
+  if text:find(pattern) == nil then
+    error(
+      string.format(
+        "%sexpected %s to match pattern %s",
+        prefix,
+        format_value(text),
+        format_value(pattern)
+      ),
+      2
+    )
+  end
+  return text
+end
+
+---@class PideTestSuite
+---@field test fun(name: string, fn: fun())
+---@field run fun()
+
+--- Create a test suite runner with unified PASS/FAIL output and exit handling.
+---@param label string
+---@return PideTestSuite
+function M.new_suite(label)
+  assert(type(label) == "string" and label ~= "", "new_suite requires a non-empty label")
+  local tests = {}
+
+  ---@param name string
+  ---@param fn fun()
+  local function test(name, fn)
+    assert(type(name) == "string" and name ~= "", "test requires a non-empty name")
+    assert(type(fn) == "function", "test requires a callback function")
+    table.insert(tests, { name = name, fn = fn })
+  end
+
+  local function run()
+    for _, t in ipairs(tests) do
+      local ok, err = pcall(t.fn)
+      if not ok then
+        io.stderr:write(string.format("FAIL: %s\n%s\n", t.name, tostring(err)))
+        vim.cmd("cquit 1")
+        return
+      end
+      print("PASS: " .. t.name)
+    end
+    print(string.format("%s tests passed (%d/%d)", label, #tests, #tests))
+    vim.cmd("qall!")
+  end
+
+  return {
+    test = test,
+    run = run,
+  }
+end
 
 ---@param path string
 ---@return boolean
@@ -108,6 +287,100 @@ function M.make_external_temp_dir(prefix)
   return real
 end
 
+---@param dir string
+---@param files table<string, string[]>
+local function init_git_repo(dir, files)
+  M.git(dir, "init", "-b", "main", "--template=" .. tests_dir .. "/git_template")
+  local rel_paths = {}
+  for rel, lines in pairs(files) do
+    local full = dir .. "/" .. rel
+    vim.fn.mkdir(vim.fn.fnamemodify(full, ":h"), "p")
+    vim.fn.writefile(lines, full)
+    table.insert(rel_paths, rel)
+  end
+  table.sort(rel_paths)
+  M.git(dir, "add", unpack(rel_paths))
+  M.git(dir, "-c", "gc.auto=0", "-c", "maintenance.auto=false", "commit", "-m", "init")
+end
+
+---@param src string
+---@param dst string
+local function copy_dir_recursive(src, dst)
+  local req, scan_err = uv.fs_scandir(src)
+  assert(req ~= nil, string.format("fs_scandir failed for %s: %s", src, tostring(scan_err)))
+  while true do
+    local name, typ = uv.fs_scandir_next(req)
+    if not name then
+      break
+    end
+    local src_path = src .. "/" .. name
+    local dst_path = dst .. "/" .. name
+    if not typ then
+      local st, st_err = uv.fs_lstat(src_path)
+      assert(st ~= nil, string.format("fs_lstat failed for %s: %s", src_path, tostring(st_err)))
+      typ = st.type
+    end
+    if typ == "directory" then
+      local ok_mk, mk_err = uv.fs_mkdir(dst_path, DIR_MODE)
+      if not ok_mk then
+        local dst_st = uv.fs_stat(dst_path)
+        assert(
+          dst_st and dst_st.type == "directory",
+          string.format("fs_mkdir failed for %s: %s", dst_path, tostring(mk_err))
+        )
+      end
+      copy_dir_recursive(src_path, dst_path)
+    elseif typ == "file" then
+      local ok_cp, cp_err = uv.fs_copyfile(src_path, dst_path)
+      assert(
+        ok_cp,
+        string.format("fs_copyfile failed %s -> %s: %s", src_path, dst_path, tostring(cp_err))
+      )
+    else
+      error(string.format("unsupported entry type %s at %s", tostring(typ), src_path), 0)
+    end
+  end
+end
+
+local function cleanup_seed_repo()
+  local dir = seed_repo_dir
+  seed_repo_dir = nil
+  if dir then
+    pcall(M.rm_rf, dir)
+  end
+end
+
+---@return string
+local function ensure_default_seed_repo()
+  if seed_repo_dir then
+    local st = uv.fs_stat(seed_repo_dir .. "/.git")
+    if st and st.type == "directory" then
+      return seed_repo_dir
+    end
+    cleanup_seed_repo()
+  end
+  local dir = M.make_external_temp_dir("git-seed")
+  local ok, err = pcall(init_git_repo, dir, DEFAULT_REPO_FILES)
+  if not ok then
+    pcall(M.rm_rf, dir)
+    error(err, 0)
+  end
+  seed_repo_dir = dir
+  if not seed_cleanup_registered then
+    seed_cleanup_registered = true
+    vim.api.nvim_create_autocmd("VimLeavePre", {
+      callback = cleanup_seed_repo,
+    })
+  end
+  return seed_repo_dir
+end
+
+--- Return the per-process read-only default git seed repository path, if initialized.
+---@return string|nil
+function M.default_git_seed_dir()
+  return seed_repo_dir
+end
+
 ---@class PideTestGitRepoOpts
 ---@field files? table<string, string[]>
 
@@ -125,29 +398,11 @@ function M.make_git_repo(parent_or_dir, name_or_opts, maybe_opts)
     opts = name_or_opts
   end
   assert(vim.fn.mkdir(dir, "p") == 1, "failed to create repo dir: " .. dir)
-  M.git(dir, "init", "-b", "main", "--template=" .. tests_dir .. "/git_template")
-
-  local files = opts.files
-    or {
-      ["app.lua"] = { "local a = 1", "local b = 2", "local c = 3", "return a + b + c" },
-      ["helper.lua"] = {
-        "local M = {}",
-        "function M.double(x)",
-        "  return x * 2",
-        "end",
-        "return M",
-      },
-    }
-  local rel_paths = {}
-  for rel, lines in pairs(files) do
-    local full = dir .. "/" .. rel
-    vim.fn.mkdir(vim.fn.fnamemodify(full, ":h"), "p")
-    vim.fn.writefile(lines, full)
-    table.insert(rel_paths, rel)
+  if opts.files ~= nil then
+    init_git_repo(dir, opts.files)
+  else
+    copy_dir_recursive(ensure_default_seed_repo(), dir)
   end
-  table.sort(rel_paths)
-  M.git(dir, "add", unpack(rel_paths))
-  M.git(dir, "commit", "-m", "init")
   return uv.fs_realpath(dir) or dir
 end
 

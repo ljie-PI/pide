@@ -6,3 +6,7 @@
 	# Host images may enable fsmonitor globally; its daemon races temp-dir cleanup.
 	fsmonitor = false
 	untrackedCache = false
+[gc]
+	auto = 0
+[maintenance]
+	auto = false
