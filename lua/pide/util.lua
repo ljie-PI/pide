@@ -74,13 +74,20 @@ end
 
 ---@param path string
 ---@param is_win boolean
+---@param realpath_fn? fun(path: string): string|nil
 ---@return string # realpath when it exists, otherwise the expanded form; Windows input is
 --- canonicalized (separators, duplicate-slash collapse, trailing slash, drive letter case)
-function M.normalize_path_for(path, is_win)
-  local expanded = expand_for(path, is_win)
-  local real = uv.fs_realpath(expanded)
+function M.normalize_path_for(path, is_win, realpath_fn)
+  local win = is_win == true
+  local expanded = expand_for(path, win)
+  local resolve_real = realpath_fn
+  -- Skip host fs_realpath when simulating the opposite platform without an injected resolver.
+  if resolve_real == nil and win == M.is_windows() then
+    resolve_real = uv.fs_realpath
+  end
+  local real = resolve_real and resolve_real(expanded) or nil
   if real then
-    return is_win and normalize_win_form(real) or real
+    return win and normalize_win_form(real) or real
   end
   return expanded
 end
@@ -118,15 +125,16 @@ end
 ---@param base string
 ---@param raw_path string|nil
 ---@param is_win boolean
+---@param realpath_fn? fun(path: string): string|nil
 ---@return string|nil # nil for empty raw_path; absolute paths are normalized as-is,
 --- otherwise base .. "/" .. raw_path is normalized
-function M.resolve_path_for(base, raw_path, is_win)
+function M.resolve_path_for(base, raw_path, is_win, realpath_fn)
   local trimmed = vim.trim(raw_path or "")
   if trimmed == "" then
     return nil
   end
   local joined = M.is_abs_path_for(trimmed, is_win) and trimmed or (base .. "/" .. trimmed)
-  return M.normalize_path_for(joined, is_win)
+  return M.normalize_path_for(joined, is_win, realpath_fn)
 end
 
 ---@param base string

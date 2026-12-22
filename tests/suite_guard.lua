@@ -11,7 +11,7 @@ local LIMITS = {
   max_logical_checks = 18,
 }
 
--- Temporary ratchet baseline for legacy suites pending migration (TR-02, TR-06..TR-16).
+-- Temporary ratchet baseline for legacy suites pending migration.
 -- Keep entries alphabetically sorted; any file not listed here is enforced with zero exemptions.
 local RATCHET_ALLOWLIST = {
   ["tests/test_agent.lua"] = true,
@@ -35,7 +35,6 @@ local RATCHET_ALLOWLIST = {
   ["tests/test_thread_tree.lua"] = true,
   ["tests/test_thread_view.lua"] = true,
   ["tests/test_ui_list.lua"] = true,
-  ["tests/test_util_paths.lua"] = true,
   ["tests/test_util_primitives.lua"] = true,
   ["tests/test_workspace.lua"] = true,
 }
