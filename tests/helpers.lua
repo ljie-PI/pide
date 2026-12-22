@@ -209,6 +209,60 @@ function M.git(cwd, ...)
   return vim.trim(out)
 end
 
+---@param cmd any
+---@return boolean
+function M.is_git_cmd(cmd)
+  local exe = type(cmd) == "table" and type(cmd[1]) == "string" and cmd[1]:lower() or ""
+  return exe == "git"
+    or exe == "git.exe"
+    or exe:match("[/\\]git$") ~= nil
+    or exe:match("[/\\]git%.exe$") ~= nil
+end
+
+---@class PideTestGitSpawnTracker
+---@field cmds string[][]
+---@field lines string[]
+---@field count fun(): integer
+---@field stop fun()
+
+--- Intercept `vim.system` to record spawned git commands until `stop()` or `ctx` cleanup.
+---@param ctx? { on_cleanup?: fun(label: string, fn: fun()) }
+---@return PideTestGitSpawnTracker
+function M.track_git_spawns(ctx)
+  local orig_system = vim.system
+  local active = true
+  local cmds = {}
+  local lines = {}
+
+  local function stop()
+    if active then
+      active = false
+      vim.system = orig_system
+    end
+  end
+
+  if type(ctx) == "table" and type(ctx.on_cleanup) == "function" then
+    ctx.on_cleanup("restore vim.system", stop)
+  end
+
+  vim.system = function(cmd, opts, on_exit)
+    if M.is_git_cmd(cmd) then
+      table.insert(cmds, cmd)
+      table.insert(lines, table.concat(cmd, " "))
+    end
+    return orig_system(cmd, opts, on_exit)
+  end
+
+  return {
+    cmds = cmds,
+    lines = lines,
+    count = function()
+      return #cmds
+    end,
+    stop = stop,
+  }
+end
+
 ---@param path? string
 function M.rm_rf(path)
   if not path or path == "" or not path_exists(path) then
@@ -892,6 +946,7 @@ end
 ---@field reply_rules? table
 ---@field trace_log? boolean|string
 ---@field open_default? boolean
+---@field skip_git_cache_refresh? boolean
 ---@field external_temp? boolean
 ---@field create_repo? boolean
 ---@field files? table<string, string[]>
@@ -984,7 +1039,10 @@ function M.with_workspace(opts, fn)
       local repo_opts = opts.files and { files = opts.files } or nil
       repo = M.make_git_repo(run_dir, opts.repo_name or "repo", repo_opts)
       if opts.open_default ~= false then
-        ws = assert(require("pide.workspace").open_default(repo, { silent = true }))
+        ws = assert(require("pide.workspace").open_default(repo, {
+          silent = true,
+          skip_git_cache_refresh = opts.skip_git_cache_refresh == true,
+        }))
       end
     end
 

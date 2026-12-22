@@ -51,21 +51,17 @@ end
 local function resolve_local_update_target(ws, opts)
   opts = type(opts) == "table" and opts or {}
   local cwd = util.normalize_path(ws.root)
-  local inside = pr_preflight.run_git_raw(cwd, { "rev-parse", "--is-inside-work-tree" })
-  if not inside.ok or vim.trim(inside.stdout) ~= "true" then
+  local state = pr_preflight.read_worktree_state(cwd)
+  if state.not_git then
     return nil, "not_git_repo"
   end
 
-  local branch_res = pr_preflight.run_git_raw(cwd, { "symbolic-ref", "--quiet", "--short", "HEAD" })
-  local branch = branch_res.ok and util.non_empty(vim.trim(branch_res.stdout)) or nil
-  local head_sha = pr_preflight.resolve_commit_sha(cwd, "HEAD")
-  local upstream_res =
-    pr_preflight.run_git_raw(cwd, { "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}" })
-  local upstream = upstream_res.ok and util.non_empty(vim.trim(upstream_res.stdout)) or nil
-  local remote = pr_gh.resolve_remote(cwd, branch, upstream, opts.remote)
-  local push_url = pr_gh.resolve_push_url(cwd, remote)
-  local remote_url = util.run_git(cwd, { "remote", "get-url", remote })
-  local target_repo = util.non_empty(opts.repo) or pr_gh.parse_repo_slug(remote_url)
+  local branch = state.branch
+  local head_sha = state.head_sha
+  local remote_info = pr_gh.resolve_remote_info(cwd, branch, state.upstream, opts.remote)
+  local remote = remote_info.remote
+  local push_url = remote_info.push_url
+  local target_repo = util.non_empty(opts.repo) or pr_gh.parse_repo_slug(remote_info.remote_url)
 
   return {
     project_id = util.non_empty(ws.project_id) and util.normalize_path(ws.project_id) or nil,

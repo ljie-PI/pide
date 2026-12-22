@@ -111,17 +111,7 @@ local function mark_active(active_id)
   end
 end
 
-local function read_git_repo_info(path)
-  local base_dir = util.normalize_path(path)
-  local out, err =
-    util.run_git(base_dir, { "rev-parse", "--show-toplevel", "--git-common-dir", "--git-dir" })
-  if not out then
-    return nil, err
-  end
-  local lines = vim.split(vim.trim(out), "\n", { plain = true })
-  if #lines < 3 then
-    return nil, "unexpected git rev-parse output"
-  end
+local function parse_git_repo_dirs(base_dir, lines)
   local root = util.normalize_path(lines[1])
   -- Git reports relative --git-common-dir and --git-dir paths relative to the invoked cwd.
   local project_id = util.resolve_path(base_dir, lines[2])
@@ -131,8 +121,21 @@ local function read_git_repo_info(path)
     common_dir = project_id,
     project_id = project_id,
     is_linked_worktree = git_dir ~= project_id,
-  },
-    nil
+  }
+end
+
+local function read_git_repo_info(path)
+  local base_dir = util.normalize_path(path)
+  local out, err =
+    util.run_git(base_dir, { "rev-parse", "--show-toplevel", "--git-common-dir", "--git-dir" })
+  if not out then
+    return nil, err
+  end
+  local lines = util.split_lines(vim.trim(out))
+  if #lines < 3 then
+    return nil, "unexpected git rev-parse output"
+  end
+  return parse_git_repo_dirs(base_dir, lines), nil
 end
 
 ---@param root string
@@ -147,17 +150,36 @@ function M.resolve_commit_sha(root, ref)
 end
 
 local function read_git_identity(path)
-  local dirs, err = read_git_repo_info(path)
-  if not dirs then
-    return nil, err
+  local base_dir = util.normalize_path(path)
+  local out = util.run_git(base_dir, {
+    "rev-parse",
+    "--show-toplevel",
+    "--git-common-dir",
+    "--git-dir",
+    "HEAD",
+    "--abbrev-ref",
+    "HEAD",
+  })
+  if out then
+    local lines = util.split_lines(vim.trim(out))
+    if #lines >= 5 then
+      local dirs = parse_git_repo_dirs(base_dir, lines)
+      return {
+        root = dirs.root,
+        common_dir = dirs.common_dir,
+        project_id = dirs.project_id,
+        is_linked_worktree = dirs.is_linked_worktree,
+        head_sha = util.non_empty(vim.trim(lines[4])),
+        branch = util.non_empty(vim.trim(lines[5])) or "HEAD",
+      },
+        nil
+    end
   end
 
-  local head_out = util.run_git(dirs.root, { "rev-parse", "HEAD", "--abbrev-ref", "HEAD" })
-  local head_sha, branch = nil, "HEAD"
-  if head_out then
-    local head_lines = vim.split(vim.trim(head_out), "\n", { plain = true })
-    head_sha = head_lines[1]
-    branch = head_lines[2] or "HEAD"
+  -- Fall back for unborn-HEAD empty repositories where `HEAD` cannot be resolved yet.
+  local dirs, err = read_git_repo_info(base_dir)
+  if not dirs then
+    return nil, err
   end
 
   return {
@@ -165,8 +187,8 @@ local function read_git_identity(path)
     common_dir = dirs.common_dir,
     project_id = dirs.project_id,
     is_linked_worktree = dirs.is_linked_worktree,
-    branch = branch,
-    head_sha = head_sha,
+    branch = "HEAD",
+    head_sha = nil,
   },
     nil
 end
@@ -603,6 +625,35 @@ function M.inspect_path(path)
   }
 end
 
+local function reopen_existing_workspace(existing, opts)
+  if existing.archived then
+    return M.restore_archived(existing.id, {
+      switch = opts.switch,
+      skip_git_cache_refresh = opts.skip_git_cache_refresh,
+    })
+  end
+  if opts.switch ~= false then
+    return switch_workspace(existing.id, {
+      touch = true,
+      skip_git_cache_refresh = opts.skip_git_cache_refresh,
+    })
+  end
+  return existing, nil
+end
+
+local function finalize_workspace_open(ws, opts, touch)
+  if opts.switch ~= false then
+    return switch_workspace(ws.id, {
+      touch = touch,
+      skip_git_cache_refresh = opts.skip_git_cache_refresh,
+    })
+  end
+  if opts.skip_git_cache_refresh ~= true then
+    M.refresh_status_async(ws.id)
+  end
+  return ws, nil
+end
+
 local function open_existing_workspace(root, expected_kind, opts)
   opts = opts or {}
   local id_info, err = read_git_identity(root)
@@ -656,16 +707,13 @@ local function open_existing_workspace(root, expected_kind, opts)
 
   local existing = find_by_root(id_info.root)
   if existing then
-    if existing.archived then
-      return M.restore_archived(existing.id, { switch = opts.switch })
-    end
-    if opts.switch ~= false then
-      return M.switch(existing.id)
-    end
-    return existing, nil
+    return reopen_existing_workspace(existing, opts)
   end
 
-  local store = storage.open(id_info.root, { silent = opts.silent })
+  local store = storage.open(id_info.root, {
+    silent = opts.silent,
+    common_dir = id_info.common_dir,
+  })
   local ws = register_workspace({
     kind = expected_kind,
     project_id = id_info.project_id,
@@ -691,29 +739,32 @@ local function open_existing_workspace(root, expected_kind, opts)
       )
     end
   end
-  if opts.switch ~= false then
-    return switch_workspace(ws.id, { touch = false })
-  end
-  M.refresh_status_async(ws.id)
-  return ws, nil
+  return finalize_workspace_open(ws, opts, false)
 end
 
+---@class PideWorkspaceOpenOpts
+---@field name? string
+---@field base_ref? string
+---@field silent? boolean
+---@field switch? boolean
+---@field skip_git_cache_refresh? boolean
+
 ---@param root string
----@param opts? { name?: string, silent?: boolean, switch?: boolean }
+---@param opts? PideWorkspaceOpenOpts
 ---@return table|nil, string|nil
 function M.open_default(root, opts)
   return open_existing_workspace(root, "default", opts)
 end
 
 ---@param root string
----@param opts? { name?: string, base_ref?: string, silent?: boolean, switch?: boolean }
+---@param opts? PideWorkspaceOpenOpts
 ---@return table|nil, string|nil
 function M.open_managed(root, opts)
   return open_existing_workspace(root, "managed", opts)
 end
 
 ---@param path string
----@param opts? { name?: string, base_ref?: string, silent?: boolean, switch?: boolean }
+---@param opts? PideWorkspaceOpenOpts
 ---@return table|nil, string|nil
 function M.attach_external(path, opts)
   opts = opts or {}
@@ -754,16 +805,13 @@ function M.attach_external(path, opts)
 
   local existing = find_by_root(id_info.root)
   if existing then
-    if existing.archived then
-      return M.restore_archived(existing.id, { switch = opts.switch })
-    end
-    if opts.switch ~= false then
-      return M.switch(existing.id)
-    end
-    return existing, nil
+    return reopen_existing_workspace(existing, opts)
   end
 
-  local store = storage.open(id_info.root, { silent = opts.silent })
+  local store = storage.open(id_info.root, {
+    silent = opts.silent,
+    common_dir = id_info.common_dir,
+  })
   local custom_name = type(opts.name) == "string" and vim.trim(opts.name) or nil
   if custom_name == "" then
     custom_name = nil
@@ -790,11 +838,7 @@ function M.attach_external(path, opts)
   local ws = commit_workspace_record(record, opts)
   event_emitter.emit({ type = "workspace_attached", ws_id = ws.id, kind = "external" })
 
-  if opts.switch ~= false then
-    return M.switch(ws.id)
-  end
-  M.refresh_status_async(ws.id)
-  return ws, nil
+  return finalize_workspace_open(ws, opts, true)
 end
 
 ---@param opts table
@@ -846,7 +890,10 @@ function M.create_managed(opts)
 
   local real_root = util.normalize_path(target_path)
   local base_name = lifecycle.symbolic_base_name(opts.base_ref)
-  local store = storage.open(real_root, { silent = opts.silent })
+  local store = storage.open(real_root, {
+    silent = opts.silent,
+    common_dir = source_info.common_dir,
+  })
   local wrote_meta, meta_err = store:write_json(WORKSPACE_META_PATH, {
     kind = "managed",
     name = display_name,
@@ -876,7 +923,9 @@ function M.create_managed(opts)
     archived = false,
     store = store,
   }, opts)
-  M.refresh_status_async(ws.id)
+  if opts.skip_git_cache_refresh ~= true then
+    M.refresh_status_async(ws.id)
+  end
   return ws, nil
 end
 
@@ -1020,7 +1069,7 @@ function M.archive(ws_id, opts)
 end
 
 ---@param ws_id string
----@param opts? { switch?: boolean }
+---@param opts? { switch?: boolean, skip_git_cache_refresh?: boolean }
 ---@return table|nil, string|nil
 function M.restore_archived(ws_id, opts)
   opts = opts or {}
@@ -1032,15 +1081,11 @@ function M.restore_archived(ws_id, opts)
   if not restored then
     return nil, restore_err
   end
-  if opts.switch ~= false then
-    return M.switch(restored.id)
-  end
-  M.refresh_status_async(restored.id)
-  return restored, nil
+  return finalize_workspace_open(restored, opts, true)
 end
 
 ---@param ws_id string
----@param opts? { touch?: boolean }
+---@param opts? { touch?: boolean, skip_git_cache_refresh?: boolean }
 ---@return table|nil, string|nil
 switch_workspace = function(ws_id, opts)
   opts = type(opts) == "table" and opts or {}
@@ -1076,7 +1121,9 @@ switch_workspace = function(ws_id, opts)
   if opts.touch ~= false then
     M.touch_activity(ws.id, "switch")
   end
-  M.refresh_status_async(ws.id)
+  if opts.skip_git_cache_refresh ~= true then
+    M.refresh_status_async(ws.id)
+  end
   return ws, nil
 end
 

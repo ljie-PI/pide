@@ -3987,6 +3987,109 @@ test(
   end
 )
 
+test(
+  "storage.ensure_git_exclude writes info/exclude via common_dir for main repo and linked worktree",
+  function()
+    with_repo("storage-common-dir", function(repo, track, ctx)
+      local storage = require("pide.workspace.storage")
+
+      local wt_dir = helpers.make_linked_worktree(
+        repo,
+        track(helpers.make_external_temp_dir("storage-wt-exclude")) .. "/wt",
+        "feat/wt-exclude"
+      )
+      local common_dir =
+        assert(util.resolve_path(repo, helpers.git(repo, "rev-parse", "--git-common-dir")))
+      local exclude_path = common_dir .. "/info/exclude"
+      helpers.rm_rf(exclude_path)
+
+      local tracker = helpers.track_git_spawns(ctx)
+      local ok_wt, err_wt = storage.ensure_git_exclude(wt_dir, common_dir)
+      local ok_main, err_main = storage.ensure_git_exclude(repo, common_dir)
+      tracker.stop()
+
+      assert(ok_wt == true, tostring(err_wt))
+      assert(ok_main == true, tostring(err_main))
+      assert(tracker.count() == 0)
+
+      local count = 0
+      for _, line in ipairs(vim.fn.readfile(exclude_path)) do
+        if vim.trim(line) == ".pide/" then
+          count = count + 1
+        end
+      end
+      assert(count == 1)
+
+      -- Standalone fallback without common_dir continues to work.
+      helpers.rm_rf(exclude_path)
+      local ok_fallback, err_fallback = storage.ensure_git_exclude(wt_dir)
+      assert(ok_fallback == true, tostring(err_fallback))
+      assert(helpers.read_file(exclude_path):find(".pide/", 1, true) ~= nil)
+    end)
+  end
+)
+
+test("workspace.open_default handles unborn-HEAD empty repo without error", function()
+  helpers.with_workspace({
+    prefix = "ws-unborn-head",
+    external_temp = true,
+    setup = false,
+    create_repo = false,
+  }, function(ctx)
+    local workspace = require("pide.workspace")
+    local empty_repo = ctx.run_dir .. "/empty"
+    mkdir_p(empty_repo)
+    helpers.git(empty_repo, "init", "-b", "main", "--template=" .. tests_dir .. "/git_template")
+
+    local ws, open_err =
+      workspace.open_default(empty_repo, { silent = true, skip_git_cache_refresh = true })
+    assert(ws ~= nil, tostring(open_err))
+    assert(ws.kind == "default")
+    assert(ws.branch == "HEAD")
+    assert(ws.base_ref == nil)
+    assert(ws.project_id ~= nil)
+
+    local exclude_path = ws.project_id .. "/info/exclude"
+    assert(helpers.read_file(exclude_path):find(".pide/", 1, true) ~= nil)
+  end)
+end)
+
+test("workspace.open_default minimizes git spawns and refreshes git status cache", function()
+  with_repo("ws-open-spawns", function(repo, _, ctx)
+    local workspace = require("pide.workspace")
+    local tracker = helpers.track_git_spawns(ctx)
+
+    local ws = assert(workspace.open_default(repo, { silent = true }))
+    tracker.stop()
+
+    local had_status = false
+    for _, line in ipairs(tracker.lines) do
+      if line:find("status --porcelain=v2", 1, true) then
+        had_status = true
+      end
+    end
+
+    assert(ws.branch == "main")
+    assert(tracker.count() == 2)
+    assert(had_status == true)
+  end)
+end)
+
+test("workspace.open_default with skip_git_cache_refresh avoids status spawn", function()
+  with_repo("ws-open-spawns-quiet", function(repo, _, ctx)
+    local workspace = require("pide.workspace")
+    local tracker = helpers.track_git_spawns(ctx)
+
+    local ws =
+      assert(workspace.open_default(repo, { silent = true, skip_git_cache_refresh = true }))
+    tracker.stop()
+
+    assert(ws.branch == "main")
+    assert(tracker.count() == 1)
+    assert(assert(workspace.get_cached_status(ws.id)).status == "unknown")
+  end)
+end)
+
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)
   if not ok then

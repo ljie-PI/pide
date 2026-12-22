@@ -73,6 +73,137 @@ function M.resolve_commit_sha(cwd, ref)
   return sha ~= "" and sha or nil
 end
 
+---@class PidePrWorktreeState
+---@field ok boolean
+---@field not_git boolean
+---@field head_sha string|nil
+---@field branch string|nil
+---@field dirty boolean
+---@field upstream string|nil
+---@field unpushed_count integer|nil
+
+---@class PidePrPorcelainHeader
+---@field head_sha string|nil
+---@field unborn boolean
+---@field branch string|nil
+---@field upstream string|nil
+---@field unpushed_count integer|nil
+
+---@param line string
+---@param parsed PidePrPorcelainHeader
+local function parse_porcelain_header(line, parsed)
+  local oid = line:match("^# branch%.oid%s+(.+)$")
+  if oid then
+    local trimmed = vim.trim(oid)
+    if trimmed == "(initial)" then
+      parsed.unborn = true
+      parsed.head_sha = nil
+    else
+      parsed.head_sha = util.non_empty(trimmed)
+    end
+    return
+  end
+
+  local head = line:match("^# branch%.head%s+(.+)$")
+  if head then
+    local trimmed = vim.trim(head)
+    parsed.branch = trimmed ~= "(detached)" and util.non_empty(trimmed) or nil
+    return
+  end
+
+  local up = line:match("^# branch%.upstream%s+(.+)$")
+  if up then
+    parsed.upstream = util.non_empty(vim.trim(up))
+    return
+  end
+
+  local ahead_s = line:match("^# branch%.ab%s+%+(%d+)%s+%-%d+$")
+  if ahead_s then
+    parsed.unpushed_count = tonumber(ahead_s)
+  end
+end
+
+---@param cwd string
+---@return PidePrWorktreeState
+function M.read_worktree_state(cwd)
+  local st_res =
+    M.run_git_raw(cwd, { "-c", "status.aheadBehind=true", "status", "--porcelain=v2", "--branch" })
+  if not st_res.ok then
+    local inside = M.run_git_raw(cwd, { "rev-parse", "--is-inside-work-tree" })
+    local not_git = not inside.ok or vim.trim(inside.stdout) ~= "true"
+    return {
+      ok = false,
+      not_git = not_git,
+      head_sha = nil,
+      branch = nil,
+      dirty = false,
+      upstream = nil,
+      unpushed_count = nil,
+    }
+  end
+
+  local parsed = {
+    head_sha = nil,
+    unborn = false,
+    branch = nil,
+    upstream = nil,
+    unpushed_count = nil,
+  }
+  local dirty = false
+
+  for line in st_res.stdout:gmatch("[^\r\n]+") do
+    if vim.startswith(line, "# ") then
+      parse_porcelain_header(line, parsed)
+    elseif
+      vim.startswith(line, "1 ")
+      or vim.startswith(line, "2 ")
+      or vim.startswith(line, "u ")
+      or vim.startswith(line, "? ")
+    then
+      dirty = true
+    end
+  end
+
+  local upstream = parsed.upstream
+  -- When HEAD exists but git omits `# branch.ab`, the configured upstream tracking ref is gone.
+  if upstream and not parsed.unborn and parsed.unpushed_count == nil then
+    upstream = nil
+  elseif upstream and parsed.unborn then
+    local up_res =
+      M.run_git_raw(cwd, { "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}" })
+    upstream = up_res.ok and util.non_empty(vim.trim(up_res.stdout)) or nil
+  end
+
+  return {
+    ok = true,
+    not_git = false,
+    head_sha = parsed.head_sha,
+    branch = parsed.branch,
+    dirty = dirty,
+    upstream = upstream,
+    unpushed_count = parsed.unpushed_count,
+  }
+end
+
+local BASE_REF_FALLBACKS = {
+  { name = "origin/main", full = "refs/remotes/origin/main" },
+  { name = "origin/master", full = "refs/remotes/origin/master" },
+  { name = "main", full = "refs/heads/main" },
+  { name = "master", full = "refs/heads/master" },
+}
+
+---@param refname string
+---@return string
+local function short_ref_name(refname)
+  if vim.startswith(refname, "refs/remotes/") then
+    return refname:sub(#"refs/remotes/" + 1)
+  end
+  if vim.startswith(refname, "refs/heads/") then
+    return refname:sub(#"refs/heads/" + 1)
+  end
+  return refname
+end
+
 ---@param cwd string
 ---@param ws table
 ---@param opts PidePrPreflightOpts
@@ -89,36 +220,70 @@ function M.resolve_base_ref(cwd, ws, opts, repo)
     return nil, nil
   end
 
-  local candidates = {}
-  if repo and util.non_empty(repo.default_branch) then
-    table.insert(candidates, "origin/" .. repo.default_branch)
-    table.insert(candidates, repo.default_branch)
+  local default_branch = repo and util.non_empty(repo.default_branch) or nil
+  local default_refs = {}
+  if default_branch then
+    default_refs = {
+      { name = "origin/" .. default_branch, full = "refs/remotes/origin/" .. default_branch },
+      { name = default_branch, full = "refs/heads/" .. default_branch },
+    }
   end
 
-  local origin_head =
-    M.run_git_raw(cwd, { "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD" })
-  if origin_head.ok then
-    local ref = util.non_empty(vim.trim(origin_head.stdout))
-    if ref then
-      table.insert(candidates, ref)
+  local args = {
+    "for-each-ref",
+    "--format=%(refname)\t%(symref)\t%(objecttype)\t%(objectname)",
+    "refs/remotes/origin/HEAD",
+  }
+  local seen_pat = { ["refs/remotes/origin/HEAD"] = true }
+  for _, list in ipairs({ default_refs, BASE_REF_FALLBACKS }) do
+    for _, item in ipairs(list) do
+      if not seen_pat[item.full] then
+        seen_pat[item.full] = true
+        table.insert(args, item.full)
+      end
+    end
+  end
+  local ref_res = M.run_git_raw(cwd, args)
+
+  local commit_by_ref = {}
+  local origin_head_ref = nil
+  local origin_head_sha = nil
+  if ref_res.ok and ref_res.stdout ~= "" then
+    for line in ref_res.stdout:gmatch("[^\r\n]+") do
+      local refname, symref, objtype, oid = line:match("^([^\t]+)\t([^\t]*)\t([^\t]*)\t([^\t]+)$")
+      if refname and oid and objtype == "commit" then
+        commit_by_ref[refname] = oid
+        if refname == "refs/remotes/origin/HEAD" and symref ~= "" then
+          origin_head_ref = short_ref_name(symref)
+          origin_head_sha = oid
+        end
+      end
     end
   end
 
-  for _, name in ipairs({ "origin/main", "origin/master", "main", "master" }) do
-    table.insert(candidates, name)
+  local candidate_lists = { default_refs }
+  if origin_head_ref and origin_head_sha then
+    table.insert(candidate_lists, { { name = origin_head_ref, sha = origin_head_sha } })
   end
-  if ws and util.non_empty(ws.base_ref) then
-    table.insert(candidates, ws.base_ref)
-  end
+  table.insert(candidate_lists, BASE_REF_FALLBACKS)
 
   local seen = {}
-  for _, candidate in ipairs(candidates) do
-    if not seen[candidate] then
-      seen[candidate] = true
-      local sha = M.resolve_commit_sha(cwd, candidate)
-      if sha then
-        return candidate, sha
+  for _, list in ipairs(candidate_lists) do
+    for _, item in ipairs(list) do
+      if not seen[item.name] then
+        seen[item.name] = true
+        local sha = item.sha or commit_by_ref[item.full]
+        if sha then
+          return item.name, sha
+        end
       end
+    end
+  end
+
+  if ws and util.non_empty(ws.base_ref) and not seen[ws.base_ref] then
+    local sha = M.resolve_commit_sha(cwd, ws.base_ref)
+    if sha then
+      return ws.base_ref, sha
     end
   end
 
@@ -255,41 +420,35 @@ function M.run(ws_id, opts)
   result.ws_id = ws.id
   result.root = cwd
 
-  local inside = M.run_git_raw(cwd, { "rev-parse", "--is-inside-work-tree" })
-  if not inside.ok or vim.trim(inside.stdout) ~= "true" then
+  local state = M.read_worktree_state(cwd)
+  if state.not_git then
     table.insert(result.blockers, "not_git_repo")
     result.target = M.extract_target_snapshot(result)
     return result
   end
 
-  local head_sha = M.resolve_commit_sha(cwd, "HEAD")
-  if head_sha then
-    result.head_ref = head_sha
-    result.head_sha = head_sha
+  if state.head_sha then
+    result.head_ref = state.head_sha
+    result.head_sha = state.head_sha
   else
     table.insert(result.blockers, "no_head_commit")
   end
 
-  local branch_res = M.run_git_raw(cwd, { "symbolic-ref", "--quiet", "--short", "HEAD" })
-  if branch_res.ok and util.non_empty(vim.trim(branch_res.stdout)) then
-    result.branch = vim.trim(branch_res.stdout)
+  if state.branch then
+    result.branch = state.branch
     result.target_ref = pr_target.full_branch_ref(result.branch)
   else
     table.insert(result.blockers, "detached_head")
   end
 
-  local status_res = M.run_git_raw(cwd, { "status", "--porcelain" })
-  if status_res.ok and vim.trim(status_res.stdout) ~= "" then
+  if state.dirty then
     result.dirty = true
     table.insert(result.blockers, "dirty_tree")
   end
 
-  local upstream_res =
-    M.run_git_raw(cwd, { "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}" })
-  if upstream_res.ok and util.non_empty(vim.trim(upstream_res.stdout)) then
-    result.upstream = vim.trim(upstream_res.stdout)
-    local ahead_up = M.run_git_raw(cwd, { "rev-list", "--count", result.upstream .. "..HEAD" })
-    local unpushed_count = ahead_up.ok and tonumber(vim.trim(ahead_up.stdout)) or 0
+  if state.upstream then
+    result.upstream = state.upstream
+    local unpushed_count = state.unpushed_count or 0
     if unpushed_count > 0 then
       result.unpushed = true
       table.insert(result.warnings, "unpushed_commits")
@@ -302,8 +461,9 @@ function M.run(ws_id, opts)
     end
   end
 
-  result.remote = pr_gh.resolve_remote(cwd, result.branch, result.upstream, opts.remote)
-  result.push_url = pr_gh.resolve_push_url(cwd, result.remote)
+  local remote_info = pr_gh.resolve_remote_info(cwd, result.branch, result.upstream, opts.remote)
+  result.remote = remote_info.remote
+  result.push_url = remote_info.push_url
 
   local auth = pr_gh.check_auth(cwd)
   if not auth.ok then
@@ -415,35 +575,24 @@ end
 local function resolve_delivery_local_target(ws, opts)
   opts = type(opts) == "table" and opts or {}
   local cwd = util.normalize_path(ws.root)
-  local inside = M.run_git_raw(cwd, { "rev-parse", "--is-inside-work-tree" })
-  if not inside.ok or vim.trim(inside.stdout) ~= "true" then
+  local state = M.read_worktree_state(cwd)
+  if state.not_git then
     return nil, "not_git_repo"
   end
 
-  local head_sha = M.resolve_commit_sha(cwd, "HEAD")
-  local branch_res = M.run_git_raw(cwd, { "symbolic-ref", "--quiet", "--short", "HEAD" })
-  local branch = branch_res.ok and util.non_empty(vim.trim(branch_res.stdout)) or nil
-
-  local status_res = M.run_git_raw(cwd, { "status", "--porcelain" })
+  local head_sha = state.head_sha
+  local branch = state.branch
   local dirty = nil
-  if status_res.ok then
-    dirty = vim.trim(status_res.stdout) ~= ""
+  if state.ok then
+    dirty = state.dirty == true
   end
+  local upstream = state.upstream
+  local unpushed_count = head_sha and state.unpushed_count or nil
 
-  local upstream_res =
-    M.run_git_raw(cwd, { "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}" })
-  local upstream = upstream_res.ok and util.non_empty(vim.trim(upstream_res.stdout)) or nil
-  local unpushed_count = nil
-  if upstream and head_sha then
-    local ahead_up = M.run_git_raw(cwd, { "rev-list", "--count", upstream .. "..HEAD" })
-    if ahead_up.ok then
-      unpushed_count = tonumber(vim.trim(ahead_up.stdout))
-    end
-  end
-
-  local remote = pr_gh.resolve_remote(cwd, branch, upstream, opts.remote)
-  local push_url = pr_gh.resolve_push_url(cwd, remote)
-  local remote_url = util.run_git(cwd, { "remote", "get-url", remote })
+  local remote_info = pr_gh.resolve_remote_info(cwd, branch, upstream, opts.remote)
+  local remote = remote_info.remote
+  local push_url = remote_info.push_url
+  local remote_url = remote_info.remote_url
 
   local cached = pr_status.get_cached_status(ws.id)
   local cached_pr = (
