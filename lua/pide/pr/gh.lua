@@ -2068,6 +2068,109 @@ function M.query_remote_head(cwd, opts)
   }
 end
 
+---@param url string|nil
+---@param prefixes string[]
+---@return boolean
+local function matches_any_prefix(url, prefixes)
+  if type(url) ~= "string" then
+    return false
+  end
+  for _, prefix in ipairs(prefixes) do
+    if vim.startswith(url, prefix) then
+      return true
+    end
+  end
+  return false
+end
+
+---@class PideGitRemoteInfo
+---@field remote string
+---@field push_url string|nil
+---@field remote_url string|nil
+
+---@param cwd string
+---@param branch string|nil
+---@param upstream string|nil
+---@param explicit_remote? string
+---@return PideGitRemoteInfo
+function M.resolve_remote_info(cwd, branch, upstream, explicit_remote)
+  local cfg_out = util.run_git(cwd, {
+    "config",
+    "--get-regexp",
+    "^(branch\\..*\\.remote|remote\\..*\\.(url|pushurl)|url\\..*\\.(insteadof|pushinsteadof))$",
+  })
+  local branch_key = util.non_empty(branch) and ("branch." .. branch .. ".remote") or nil
+  local branch_remote = nil
+  local remote_urls = {}
+  local remote_push_urls = {}
+  local remote_seen = {}
+  local first_remote = nil
+  local instead_of_prefixes = {}
+  local push_instead_of_prefixes = {}
+
+  local function record_remote(name, map, val)
+    if not remote_seen[name] then
+      remote_seen[name] = true
+      if not first_remote then
+        first_remote = name
+      end
+    end
+    if not map[name] then
+      map[name] = val
+    end
+  end
+
+  if type(cfg_out) == "string" and cfg_out ~= "" then
+    for line in cfg_out:gmatch("[^\r\n]+") do
+      local key, raw_val = line:match("^(%S+)%s+(.*)$")
+      local val = raw_val and util.non_empty(vim.trim(raw_val)) or nil
+      if key and val then
+        if branch_key and key == branch_key then
+          branch_remote = val
+        elseif key:match("^url%..+%.pushinsteadof$") then
+          table.insert(push_instead_of_prefixes, val)
+        elseif key:match("^url%..+%.insteadof$") then
+          table.insert(instead_of_prefixes, val)
+        else
+          local url_remote = key:match("^remote%.(.+)%.url$")
+          local push_remote = not url_remote and key:match("^remote%.(.+)%.pushurl$") or nil
+          if url_remote then
+            record_remote(url_remote, remote_urls, val)
+          elseif push_remote then
+            record_remote(push_remote, remote_push_urls, val)
+          end
+        end
+      end
+    end
+  end
+
+  local remote = util.non_empty(explicit_remote and vim.trim(explicit_remote) or nil)
+    or branch_remote
+    or (util.non_empty(upstream) and upstream:match("^([^/]+)/") or nil)
+    or (remote_seen["origin"] and "origin" or nil)
+    or first_remote
+    or "origin"
+
+  local remote_url = remote_urls[remote]
+  local push_url = remote_push_urls[remote] or remote_url
+  if
+    matches_any_prefix(push_url, instead_of_prefixes)
+    or matches_any_prefix(push_url, push_instead_of_prefixes)
+  then
+    push_url = M.resolve_push_url(cwd, remote)
+  end
+  if matches_any_prefix(remote_url, instead_of_prefixes) then
+    local raw_url = util.run_git(cwd, { "remote", "get-url", remote })
+    remote_url = type(raw_url) == "string" and util.non_empty(vim.trim(raw_url)) or nil
+  end
+
+  return {
+    remote = remote,
+    push_url = push_url,
+    remote_url = remote_url,
+  }
+end
+
 ---@param cwd string
 ---@param branch string|nil
 ---@param upstream string|nil

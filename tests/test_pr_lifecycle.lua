@@ -1131,6 +1131,130 @@ test("manual UI Media deletion is not resurrected by media picker or toggle_medi
   end)
 end)
 
+local function verify_operation_markers(pr, ws_id, git_dir)
+  local cases = {
+    { name = "MERGE_HEAD", kind = "file", op = "merge" },
+    { name = "CHERRY_PICK_HEAD", kind = "file", op = "cherry-pick" },
+    { name = "REVERT_HEAD", kind = "file", op = "revert" },
+    { name = "BISECT_LOG", kind = "file", op = "bisect" },
+    { name = "rebase-merge", kind = "dir", op = "rebase" },
+    { name = "rebase-apply", kind = "dir", op = "rebase" },
+  }
+  for _, item in ipairs(cases) do
+    local marker_path = git_dir .. "/" .. item.name
+    if item.kind == "dir" then
+      assert(vim.fn.mkdir(marker_path, "p") == 1, "mkdir failed: " .. marker_path)
+    else
+      assert(vim.fn.writefile({ "deadbeef" }, marker_path) == 0, "write failed: " .. marker_path)
+    end
+    local info = pr.inspect_sync_base(ws_id, { base_ref = "main" })
+    helpers.rm_rf(marker_path)
+    assert(info.ok == false, item.name .. " must block sync_base")
+    assert(
+      info.active_operation == item.op,
+      string.format("%s expected %s, got %s", item.name, item.op, tostring(info.active_operation))
+    )
+    assert(
+      vim.tbl_contains(info.blockers, "active_git_operation:" .. item.op),
+      "missing blocker for " .. item.name
+    )
+  end
+end
+
+test("sync_base detects all active git operation markers in main repo", function()
+  helpers.with_workspace(
+    { prefix = "pr-lc-main-markers", skip_git_cache_refresh = true },
+    function(ctx)
+      local pr = require("pide.pr")
+      local util = require("pide.util")
+
+      helpers.git(ctx.repo, "checkout", "-b", "feat/main-markers")
+      commit_file(ctx.repo, "m.lua", { "return 1" }, "feat: marker")
+
+      local git_dir =
+        assert(util.resolve_path(ctx.repo, helpers.git(ctx.repo, "rev-parse", "--git-dir")))
+      verify_operation_markers(pr, ctx.ws.id, git_dir)
+
+      local clean = pr.inspect_sync_base(ctx.ws.id, { base_ref = "main" })
+      assert(clean.ok == true)
+      assert(clean.active_operation == nil)
+    end
+  )
+end)
+
+test("sync_base detects all active git operation markers in linked worktree", function()
+  helpers.with_workspace({
+    prefix = "pr-lc-wt-markers",
+    external_temp = true,
+    skip_git_cache_refresh = true,
+  }, function(ctx)
+    local pr = require("pide.pr")
+    local util = require("pide.util")
+    local workspace = require("pide.workspace")
+
+    local wt_base = ctx.track_path(helpers.make_external_temp_dir("pr-lc-wt-dir"))
+    local wt_ws = assert(workspace.create_managed({
+      source_root = ctx.repo,
+      name = "wt-markers",
+      branch = "feat/wt-markers",
+      base_ref = "main",
+      worktree_base = wt_base,
+      silent = true,
+      skip_git_cache_refresh = true,
+    }))
+    commit_file(wt_ws.root, "wt.lua", { "return 1" }, "feat: wt marker")
+
+    local main_git_dir =
+      assert(util.resolve_path(ctx.repo, helpers.git(ctx.repo, "rev-parse", "--git-dir")))
+    local wt_git_dir =
+      assert(util.resolve_path(wt_ws.root, helpers.git(wt_ws.root, "rev-parse", "--git-dir")))
+    assert(vim.fn.filereadable(wt_ws.root .. "/.git") == 1)
+    assert(not util.path_eq(main_git_dir, wt_git_dir))
+
+    verify_operation_markers(pr, wt_ws.id, wt_git_dir)
+
+    -- Main repo marker must not leak into linked worktree inspection.
+    local main_marker = main_git_dir .. "/MERGE_HEAD"
+    assert(vim.fn.writefile({ "deadbeef" }, main_marker) == 0)
+    local isolated = pr.inspect_sync_base(wt_ws.id, { base_ref = "main" })
+    helpers.rm_rf(main_marker)
+    assert(isolated.ok == true)
+    assert(isolated.active_operation == nil)
+  end)
+end)
+
+test("inspect_sync_base avoids per-marker git-path spawns", function()
+  helpers.with_workspace(
+    { prefix = "pr-lc-sync-spawns", skip_git_cache_refresh = true },
+    function(ctx)
+      local pr = require("pide.pr")
+      attach_bare_origin(ctx.repo, ctx.run_dir)
+      helpers.git(ctx.repo, "checkout", "-b", "feat/sync-spawns")
+      commit_file(ctx.repo, "s.lua", { "return 1" }, "feat: spawns")
+      helpers.git(ctx.repo, "push", "-u", "origin", "feat/sync-spawns")
+
+      local tracker = helpers.track_git_spawns(ctx)
+      local info = pr.inspect_sync_base(ctx.ws.id)
+      tracker.stop()
+
+      local git_path_spawns = 0
+      for _, cmd in ipairs(tracker.cmds) do
+        if vim.tbl_contains(cmd, "--git-path") then
+          git_path_spawns = git_path_spawns + 1
+        end
+      end
+
+      assert(info.ok == true)
+      assert(info.active_operation == nil)
+      assert(git_path_spawns == 0)
+      assert(
+        tracker.count() <= 7,
+        "expected <= 7 git spawns in inspect_sync_base, got " .. tostring(tracker.count())
+      )
+    end
+  )
+end)
+
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)
   if not ok then

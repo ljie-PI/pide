@@ -2233,6 +2233,205 @@ test("submit post-create gh pr view omits unsupported baseRepository field", fun
   end)
 end)
 
+test("preflight stays within bounded git spawn count on clean pushed branch", function()
+  helpers.with_workspace({ prefix = "pr-spawn-count", skip_git_cache_refresh = true }, function(ctx)
+    local pr = require("pide.pr")
+    pr.set_gh_runner(ok_gh_runner())
+
+    attach_bare_origin(ctx.repo, ctx.run_dir)
+    commit_feature_file(ctx.repo, "feat/spawn-count", "count.lua", { "return 1" }, "feat: count")
+    helpers.git(ctx.repo, "push", "-u", "origin", "feat/spawn-count")
+
+    local tracker = helpers.track_git_spawns(ctx)
+    local pf = pr.preflight(ctx.ws.id)
+    tracker.stop()
+
+    assert(pf.ok == true)
+    assert(pf.branch == "feat/spawn-count")
+    assert(pf.upstream == "origin/feat/spawn-count")
+    assert(pf.ahead == 1)
+    assert(
+      tracker.count() <= 6,
+      "expected <= 6 git spawns in preflight, got " .. tostring(tracker.count())
+    )
+  end)
+end)
+
+test("preflight preserves valid upstream when status.aheadBehind is false", function()
+  helpers.with_workspace(
+    { prefix = "pr-ahead-behind-false", skip_git_cache_refresh = true },
+    function(ctx)
+      local pr = require("pide.pr")
+      local preflight = require("pide.pr.preflight")
+      pr.set_gh_runner(ok_gh_runner())
+
+      attach_bare_origin(ctx.repo, ctx.run_dir)
+      commit_feature_file(ctx.repo, "feat/ab-false", "ab.lua", { "return 1" }, "feat: ab")
+      helpers.git(ctx.repo, "push", "-u", "origin", "feat/ab-false")
+      helpers.git(ctx.repo, "config", "status.aheadBehind", "false")
+
+      local pf = pr.preflight(ctx.ws.id)
+      assert(pf.ok == true)
+      assert(pf.upstream == "origin/feat/ab-false")
+      assert(pf.unpushed == false)
+      assert(not list_contains(pf.warnings, "no_upstream"))
+
+      vim.fn.writefile({ "return 2" }, ctx.repo .. "/ab.lua")
+      helpers.git(ctx.repo, "add", "ab.lua")
+      helpers.git(ctx.repo, "commit", "-m", "feat: unpushed")
+      local st = preflight.read_worktree_state(ctx.repo)
+      assert(st.upstream == "origin/feat/ab-false")
+      assert(st.unpushed_count == 1)
+    end
+  )
+end)
+
+test("read_worktree_state reports unborn HEAD with nil head_sha and branch name", function()
+  helpers.with_workspace({
+    prefix = "pr-unborn-head",
+    external_temp = true,
+    setup = false,
+    create_repo = false,
+  }, function(ctx)
+    local preflight = require("pide.pr.preflight")
+    local empty_repo = ctx.run_dir .. "/empty"
+    assert(vim.fn.mkdir(empty_repo, "p") == 1)
+    helpers.git(empty_repo, "init", "-b", "main", "--template=" .. tests_dir .. "/git_template")
+
+    local st = preflight.read_worktree_state(empty_repo)
+    assert(st.ok == true)
+    assert(st.not_git == false)
+    assert(st.head_sha == nil)
+    assert(st.branch == "main")
+    assert(st.upstream == nil)
+    assert(st.unpushed_count == nil)
+    assert(st.dirty == false)
+  end)
+end)
+
+test("read_worktree_state reports detached HEAD with nil branch and commit sha", function()
+  helpers.with_workspace({ prefix = "pr-detached", skip_git_cache_refresh = true }, function(ctx)
+    local preflight = require("pide.pr.preflight")
+    local expected_sha = helpers.git(ctx.repo, "rev-parse", "HEAD")
+    helpers.git(ctx.repo, "checkout", "--detach", "HEAD")
+
+    local st = preflight.read_worktree_state(ctx.repo)
+    assert(st.ok == true)
+    assert(st.not_git == false)
+    assert(st.branch == nil)
+    assert(st.head_sha == expected_sha)
+    assert(st.upstream == nil)
+    assert(st.unpushed_count == nil)
+  end)
+end)
+
+test("read_worktree_state clears gone upstream when tracking ref is deleted", function()
+  helpers.with_workspace(
+    { prefix = "pr-gone-upstream", skip_git_cache_refresh = true },
+    function(ctx)
+      local preflight = require("pide.pr.preflight")
+      attach_bare_origin(ctx.repo, ctx.run_dir)
+      commit_feature_file(ctx.repo, "feat/gone", "gone.lua", { "return 1" }, "feat: gone")
+      helpers.git(ctx.repo, "push", "-u", "origin", "feat/gone")
+      helpers.git(ctx.repo, "push", "origin", "--delete", "feat/gone")
+
+      local st = preflight.read_worktree_state(ctx.repo)
+      assert(st.ok == true)
+      assert(st.branch == "feat/gone")
+      assert(st.upstream == nil)
+      assert(st.unpushed_count == nil)
+    end
+  )
+end)
+
+test("read_worktree_state reports not_git for non-git directory", function()
+  helpers.with_workspace({
+    prefix = "pr-non-git",
+    external_temp = true,
+    setup = false,
+    create_repo = false,
+  }, function(ctx)
+    local preflight = require("pide.pr.preflight")
+    local st = preflight.read_worktree_state(ctx.run_dir)
+    assert(st.ok == false)
+    assert(st.not_git == true)
+    assert(st.head_sha == nil)
+    assert(st.branch == nil)
+    assert(st.upstream == nil)
+    assert(st.dirty == false)
+  end)
+end)
+
+test("resolve_remote_info skips get-url fallback for unrelated insteadOf rules", function()
+  helpers.with_workspace(
+    { prefix = "pr-insteadof-unrelated", skip_git_cache_refresh = true },
+    function(ctx)
+      local pr_gh = require("pide.pr.gh")
+      helpers.git(ctx.repo, "remote", "add", "origin", "https://git-rewrite.test/org/repo.git")
+      helpers.git(
+        ctx.repo,
+        "config",
+        "url.ssh://git@other-host.test/.insteadOf",
+        "https://other-host.test/"
+      )
+
+      local tracker = helpers.track_git_spawns(ctx)
+      local info = pr_gh.resolve_remote_info(ctx.repo, "main", nil, nil)
+      tracker.stop()
+
+      assert(info.remote == "origin")
+      assert(info.remote_url == "https://git-rewrite.test/org/repo.git")
+      assert(info.push_url == "https://git-rewrite.test/org/repo.git")
+      assert(tracker.count() == 1)
+    end
+  )
+end)
+
+test("resolve_remote_info applies matching pushInsteadOf and insteadOf rewrites", function()
+  helpers.with_workspace(
+    { prefix = "pr-insteadof-match", skip_git_cache_refresh = true },
+    function(ctx)
+      local pr_gh = require("pide.pr.gh")
+      helpers.git(ctx.repo, "remote", "add", "origin", "https://git-rewrite.test/org/repo.git")
+      helpers.git(
+        ctx.repo,
+        "config",
+        "url.ssh://git@push.git-rewrite.test/.pushInsteadOf",
+        "https://git-rewrite.test/"
+      )
+
+      local tracker_push = helpers.track_git_spawns(ctx)
+      local info_push = pr_gh.resolve_remote_info(ctx.repo, "main", nil, nil)
+      tracker_push.stop()
+
+      assert(info_push.remote_url == "https://git-rewrite.test/org/repo.git")
+      assert(info_push.push_url == "ssh://git@push.git-rewrite.test/org/repo.git")
+      assert(tracker_push.count() == 2)
+
+      helpers.git(
+        ctx.repo,
+        "config",
+        "--unset",
+        "url.ssh://git@push.git-rewrite.test/.pushInsteadOf"
+      )
+      helpers.git(
+        ctx.repo,
+        "config",
+        "url.ssh://git@git-rewrite.test/.insteadOf",
+        "https://git-rewrite.test/"
+      )
+
+      local tracker_both = helpers.track_git_spawns(ctx)
+      local info_both = pr_gh.resolve_remote_info(ctx.repo, "main", nil, nil)
+      tracker_both.stop()
+
+      assert(info_both.remote_url == "ssh://git@git-rewrite.test/org/repo.git")
+      assert(info_both.push_url == "ssh://git@git-rewrite.test/org/repo.git")
+      assert(tracker_both.count() == 3)
+    end
+  )
+end)
+
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)
   if not ok then

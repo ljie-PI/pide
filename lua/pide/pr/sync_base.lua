@@ -9,8 +9,17 @@ local workspace = require("pide.workspace")
 
 local M = {}
 
+local uv = vim.uv
 local UNAUTHORIZED = pr_target.UNAUTHORIZED
 local DEFAULT_SYNC_TIMEOUT_MS = 30000
+
+local ACTIVE_OP_FILE_MARKERS = {
+  { path = "MERGE_HEAD", op = "merge" },
+  { path = "CHERRY_PICK_HEAD", op = "cherry-pick" },
+  { path = "REVERT_HEAD", op = "revert" },
+  { path = "BISECT_LOG", op = "bisect" },
+}
+local ACTIVE_OP_DIR_MARKERS = { "rebase-merge", "rebase-apply" }
 
 ---@type (fun(args: string[], opts: table): table)|nil
 local custom_sync_runner = nil
@@ -26,34 +35,43 @@ function M.reset()
 end
 
 ---@param cwd string
----@param git_rel string
----@return string|nil
-local function resolve_git_path(cwd, git_rel)
-  local res = pr_preflight.run_git_raw(cwd, { "rev-parse", "--git-path", git_rel })
+---@return boolean inside_work_tree, string|nil git_dir
+local function read_worktree_git_dir(cwd)
+  local res = pr_preflight.run_git_raw(cwd, { "rev-parse", "--is-inside-work-tree", "--git-dir" })
   if not res.ok then
-    return nil
+    return false, nil
   end
-  return util.resolve_path(cwd, res.stdout)
+  local lines = util.split_lines(vim.trim(res.stdout))
+  if #lines < 2 or vim.trim(lines[1]) ~= "true" then
+    return false, nil
+  end
+  return true, util.resolve_path(cwd, lines[2])
 end
 
 ---@param cwd string
+---@param git_dir? string
 ---@return { active: boolean, operation: string|nil }
-local function detect_active_git_operation(cwd)
-  local file_checks = {
-    { path = "MERGE_HEAD", op = "merge" },
-    { path = "CHERRY_PICK_HEAD", op = "cherry-pick" },
-    { path = "REVERT_HEAD", op = "revert" },
-    { path = "BISECT_LOG", op = "bisect" },
-  }
-  for _, item in ipairs(file_checks) do
-    local p = resolve_git_path(cwd, item.path)
-    if p and vim.fn.filereadable(p) == 1 then
+local function detect_active_git_operation(cwd, git_dir)
+  local resolved_dir = util.non_empty(git_dir)
+  if not resolved_dir then
+    local res = pr_preflight.run_git_raw(cwd, { "rev-parse", "--git-dir" })
+    if not res.ok then
+      return { active = false, operation = nil }
+    end
+    resolved_dir = util.resolve_path(cwd, res.stdout)
+  end
+  if not resolved_dir then
+    return { active = false, operation = nil }
+  end
+  for _, item in ipairs(ACTIVE_OP_FILE_MARKERS) do
+    local st = uv.fs_stat(resolved_dir .. "/" .. item.path)
+    if st and st.type == "file" then
       return { active = true, operation = item.op }
     end
   end
-  for _, dir_name in ipairs({ "rebase-merge", "rebase-apply" }) do
-    local p = resolve_git_path(cwd, dir_name)
-    if p and vim.fn.isdirectory(p) == 1 then
+  for _, dir_name in ipairs(ACTIVE_OP_DIR_MARKERS) do
+    local st = uv.fs_stat(resolved_dir .. "/" .. dir_name)
+    if st and st.type == "directory" then
       return { active = true, operation = "rebase" }
     end
   end
@@ -147,45 +165,41 @@ function M.inspect_sync_base(ws_id, opts)
   result.worktree_name = ws.name
   result.root = cwd
 
-  local inside = pr_preflight.run_git_raw(cwd, { "rev-parse", "--is-inside-work-tree" })
-  if not inside.ok or vim.trim(inside.stdout) ~= "true" then
+  local inside, git_dir = read_worktree_git_dir(cwd)
+  if not inside then
     table.insert(result.blockers, "not_git_repo")
     return result
   end
 
-  local head_sha = pr_preflight.resolve_commit_sha(cwd, "HEAD")
-  if head_sha then
-    result.head_sha = head_sha
+  local state = pr_preflight.read_worktree_state(cwd)
+  if state.head_sha then
+    result.head_sha = state.head_sha
   else
     table.insert(result.blockers, "no_head_commit")
   end
 
-  local branch_res = pr_preflight.run_git_raw(cwd, { "symbolic-ref", "--quiet", "--short", "HEAD" })
-  if branch_res.ok and util.non_empty(vim.trim(branch_res.stdout)) then
-    result.branch = vim.trim(branch_res.stdout)
+  if state.branch then
+    result.branch = state.branch
     result.target_ref = pr_target.full_branch_ref(result.branch)
   else
     table.insert(result.blockers, "detached_head")
   end
 
-  local active_op = detect_active_git_operation(cwd)
+  local active_op = detect_active_git_operation(cwd, git_dir)
   if active_op.active then
     result.active_operation = active_op.operation
     result.conflicted_files = list_conflicted_files(cwd)
     table.insert(result.blockers, "active_git_operation:" .. tostring(active_op.operation))
   end
 
-  local status_res = pr_preflight.run_git_raw(cwd, { "status", "--porcelain" })
-  if status_res.ok and vim.trim(status_res.stdout) ~= "" then
+  if state.dirty then
     result.dirty = true
     table.insert(result.blockers, "dirty_tree")
   end
 
-  local upstream_res =
-    pr_preflight.run_git_raw(cwd, { "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}" })
-  local upstream = upstream_res.ok and util.non_empty(vim.trim(upstream_res.stdout)) or nil
-  result.remote = pr_gh.resolve_remote(cwd, result.branch, upstream, opts.remote)
-  result.push_url = pr_gh.resolve_push_url(cwd, result.remote)
+  local remote_info = pr_gh.resolve_remote_info(cwd, result.branch, state.upstream, opts.remote)
+  result.remote = remote_info.remote
+  result.push_url = remote_info.push_url
 
   local cached = pr_status.get_cached_status(ws.id)
   local cached_base = (

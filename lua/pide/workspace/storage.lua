@@ -73,14 +73,22 @@ local function ensure_leave_autocmd()
 end
 
 ---@param root string
+---@param common_dir? string
 ---@return boolean, string|nil, string|nil
-function M.ensure_git_exclude(root)
-  local stdout, err = util.run_git(root, { "rev-parse", "--git-path", "info/exclude" })
-  if not stdout then
-    return false, err, "not_git"
+function M.ensure_git_exclude(root, common_dir)
+  local exclude_path
+  if util.non_empty(common_dir) then
+    local resolved_common = util.resolve_path(root, common_dir)
+    if resolved_common then
+      exclude_path = resolved_common .. "/info/exclude"
+    end
+  else
+    local stdout, err = util.run_git(root, { "rev-parse", "--git-path", "info/exclude" })
+    if not stdout then
+      return false, err, "not_git"
+    end
+    exclude_path = util.resolve_path(root, stdout)
   end
-
-  local exclude_path = util.resolve_path(root, stdout)
   if not exclude_path then
     return false, "empty info/exclude path", "write_failed"
   end
@@ -406,6 +414,7 @@ end
 
 ---@class PideStorageOpenOpts
 ---@field silent? boolean
+---@field common_dir? string
 ---@field on_before_reclaim? fun(info: table)
 ---@field on_reclaim_acquired? fun(info: table)
 
@@ -432,7 +441,7 @@ function M.open(root, opts)
   for _, sub in ipairs(SUBDIRS) do
     vim.fn.mkdir(pide_dir .. "/" .. sub, "p")
   end
-  local exclude_ok, exclude_err, exclude_code = M.ensure_git_exclude(real_root)
+  local exclude_ok, exclude_err, exclude_code = M.ensure_git_exclude(real_root, opts.common_dir)
   if not exclude_ok and exclude_code ~= "not_git" and not opts.silent then
     util.notify(
       string.format("failed to add .pide/ to git info/exclude: %s", tostring(exclude_err)),
