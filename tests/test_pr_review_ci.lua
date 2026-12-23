@@ -713,6 +713,7 @@ suite.test(
     with_pr_workspace("pr-comments-cache", function(ctx)
       local pr = require("pide.pr")
       local workspace = require("pide.workspace")
+      workspace.set_git_status_runner(nil)
 
       local status_mode = "ready"
       pr.set_async_gh_runner(function(args, _, cb)

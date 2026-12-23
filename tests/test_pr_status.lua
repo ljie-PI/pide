@@ -472,6 +472,7 @@ suite.test(
       local background = require("pide.background")
       local pr = require("pide.pr")
       local workspace = require("pide.workspace")
+      workspace.set_git_status_runner(nil)
       local managed = ctx.managed
 
       local dirty_file = managed.root .. "/scratch.tmp"

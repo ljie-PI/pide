@@ -946,7 +946,7 @@ end
 ---@field reply_rules? table
 ---@field trace_log? boolean|string
 ---@field open_default? boolean
----@field skip_git_cache_refresh? boolean
+---@field skip_git_cache_refresh? boolean Skip async git_cache refresh (default true)
 ---@field external_temp? boolean
 ---@field create_repo? boolean
 ---@field files? table<string, string[]>
@@ -1039,9 +1039,17 @@ function M.with_workspace(opts, fn)
       local repo_opts = opts.files and { files = opts.files } or nil
       repo = M.make_git_repo(run_dir, opts.repo_name or "repo", repo_opts)
       if opts.open_default ~= false then
-        ws = assert(require("pide.workspace").open_default(repo, {
+        local workspace = require("pide.workspace")
+        local skip_cache = opts.skip_git_cache_refresh ~= false
+        if skip_cache then
+          workspace.set_git_status_runner(function(_, _, cb)
+            cb({ ok = false, code = 1, stdout = "", stderr = "skipped in test" })
+            return nil
+          end)
+        end
+        ws = assert(workspace.open_default(repo, {
           silent = true,
-          skip_git_cache_refresh = opts.skip_git_cache_refresh == true,
+          skip_git_cache_refresh = skip_cache,
         }))
       end
     end
