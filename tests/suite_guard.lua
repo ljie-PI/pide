@@ -11,10 +11,6 @@ local LIMITS = {
   max_logical_checks = 18,
 }
 
--- Temporary ratchet baseline for legacy suites pending migration.
--- Keep entries alphabetically sorted; any file not listed here is enforced with zero exemptions.
-local RATCHET_ALLOWLIST = {}
-
 local BASE_INTEGRATION_CALLS = {
   git = true,
   make_external_temp_dir = true,
@@ -344,33 +340,13 @@ local function check_file_content(rel, content)
 end
 
 ---@param files table<string, string>
----@param allowlist? table<string, boolean>
 ---@return string[]
-local function check_snapshot(files, allowlist)
-  local ratchet = allowlist or RATCHET_ALLOWLIST
+local function check_snapshot(files)
   local errs = {}
 
   for _, rel in ipairs(sorted_keys(files)) do
-    local file_errs = check_file_content(rel, files[rel])
-    if ratchet[rel] then
-      if #file_errs == 0 then
-        add_err(
-          errs,
-          "stale-allowlist",
-          "%s passes all suite_guard rules; remove it from RATCHET_ALLOWLIST",
-          rel
-        )
-      end
-    else
-      for _, msg in ipairs(file_errs) do
-        table.insert(errs, msg)
-      end
-    end
-  end
-
-  for _, rel in ipairs(sorted_keys(ratchet)) do
-    if files[rel] == nil then
-      add_err(errs, "stale-allowlist", "%s no longer exists; remove it from RATCHET_ALLOWLIST", rel)
+    for _, msg in ipairs(check_file_content(rel, files[rel])) do
+      table.insert(errs, msg)
     end
   end
 
@@ -392,8 +368,6 @@ function M.run_guard(repo_root)
 end
 
 function M.run_self_tests()
-  local empty = {}
-
   local function append_pad_lines(lines, count, indent)
     for n = 1, count do
       table.insert(lines, string.format("%slocal v%d = %d", indent, n, n))
@@ -424,7 +398,7 @@ function M.run_self_tests()
     "end)",
   }, "\n")
   assert(
-    #check_snapshot({ ["tests/test_clean.lua"] = clean_pure }, empty) == 0,
+    #check_snapshot({ ["tests/test_clean.lua"] = clean_pure }) == 0,
     "clean pure unit test with setup unwrap, ternary, callback, and dotted non-test must pass"
   )
 
@@ -433,7 +407,7 @@ function M.run_self_tests()
   table.insert(pad55, "  assert(v1 == 1)")
   table.insert(pad55, "end)")
   local pure_line_errs =
-    check_snapshot({ ["tests/test_pure_long.lua"] = table.concat(pad55, "\n") }, empty)
+    check_snapshot({ ["tests/test_pure_long.lua"] = table.concat(pad55, "\n") })
   assert(#pure_line_errs == 1, "pure test over 50 lines must produce one error")
   assert(
     vim.startswith(pure_line_errs[1], "[max-lines]"),
@@ -454,7 +428,7 @@ function M.run_self_tests()
   table.insert(pure_stub_def, "  assert(run_git ~= nil)")
   table.insert(pure_stub_def, "end)")
   local stub_errs =
-    check_snapshot({ ["tests/test_pure_stub_long.lua"] = table.concat(pure_stub_def, "\n") }, empty)
+    check_snapshot({ ["tests/test_pure_stub_long.lua"] = table.concat(pure_stub_def, "\n") })
   assert(#stub_errs == 1, "pure test defining stub functions must keep 50-line limit")
   assert(
     vim.startswith(stub_errs[1], "[max-lines]"),
@@ -474,7 +448,7 @@ function M.run_self_tests()
   table.insert(wrapped_integ, "  end)")
   table.insert(wrapped_integ, "end)")
   local integ_ok_errs =
-    check_snapshot({ ["tests/test_integ_ok.lua"] = table.concat(wrapped_integ, "\n") }, empty)
+    check_snapshot({ ["tests/test_integ_ok.lua"] = table.concat(wrapped_integ, "\n") })
   assert(#integ_ok_errs == 0, "integration test via transitive helper up to 100 lines must pass")
 
   local long_integ =
@@ -484,7 +458,7 @@ function M.run_self_tests()
   table.insert(long_integ, "  end)")
   table.insert(long_integ, "end)")
   local integ_line_errs =
-    check_snapshot({ ["tests/test_integ_long.lua"] = table.concat(long_integ, "\n") }, empty)
+    check_snapshot({ ["tests/test_integ_long.lua"] = table.concat(long_integ, "\n") })
   assert(#integ_line_errs == 1, "integration test over 100 lines must produce one error")
   assert(
     vim.startswith(integ_line_errs[1], "[max-lines]"),
@@ -497,11 +471,11 @@ function M.run_self_tests()
       4,
       12
     ),
-  }, empty) == 0, "4 setup unwraps plus 12 verification asserts must pass")
+  }) == 0, "4 setup unwraps plus 12 verification asserts must pass")
 
   local assert_errs = check_snapshot({
     ["tests/test_asserts.lua"] = build_assert_case("too many asserts", 4, 13),
-  }, empty)
+  })
   assert(#assert_errs == 1, "more than 12 verification asserts must produce one error")
   assert(
     vim.startswith(assert_errs[1], "[max-asserts]"),
@@ -520,7 +494,7 @@ function M.run_self_tests()
       .. " and m == 13 and n == 14 and o == 15 and p == 16 and q == 17)",
     "end)",
   }, "\n")
-  local comp_errs = check_snapshot({ ["tests/test_compound.lua"] = compound_src }, empty)
+  local comp_errs = check_snapshot({ ["tests/test_compound.lua"] = compound_src })
   assert(#comp_errs == 3, "must report 1 logical-check overflow and 2 compound-assert errors")
   assert(vim.startswith(comp_errs[1], "[max-asserts]"))
   assert(vim.startswith(comp_errs[2], "[compound-assert]"))
@@ -531,34 +505,11 @@ function M.run_self_tests()
     "  assert(x == assert(y and z))",
     "end)",
   }, "\n")
-  local eq_errs = check_snapshot({ ["tests/test_eq_assert.lua"] = eq_assert_src }, empty)
+  local eq_errs = check_snapshot({ ["tests/test_eq_assert.lua"] = eq_assert_src })
   assert(#eq_errs == 1, "`==` before nested assert must produce one error")
   assert(
     vim.startswith(eq_errs[1], "[compound-assert]"),
     "`==` before nested assert must not be confused with `=` setup unwrap"
-  )
-
-  local ratchet_ok = check_snapshot(
-    { ["tests/test_legacy.lua"] = compound_src },
-    { ["tests/test_legacy.lua"] = true }
-  )
-  assert(#ratchet_ok == 0, "allowlisted legacy file with violations must pass during migration")
-
-  local stale_clean = check_snapshot(
-    { ["tests/test_clean.lua"] = clean_pure },
-    { ["tests/test_clean.lua"] = true }
-  )
-  assert(#stale_clean == 1, "clean allowlisted file must produce one error")
-  assert(
-    vim.startswith(stale_clean[1], "[stale-allowlist]"),
-    "clean file left in allowlist must fail [stale-allowlist]"
-  )
-
-  local stale_missing = check_snapshot({}, { ["tests/test_deleted.lua"] = true })
-  assert(#stale_missing == 1, "missing allowlisted file must produce one error")
-  assert(
-    vim.startswith(stale_missing[1], "[stale-allowlist]"),
-    "deleted file left in allowlist must fail [stale-allowlist]"
   )
 end
 
