@@ -30,7 +30,6 @@ local RATCHET_ALLOWLIST = {
   ["tests/test_pr_status.lua"] = true,
   ["tests/test_review.lua"] = true,
   ["tests/test_review_relocate.lua"] = true,
-  ["tests/test_subagents.lua"] = true,
   ["tests/test_thread.lua"] = true,
   ["tests/test_thread_tree.lua"] = true,
   ["tests/test_thread_view.lua"] = true,
