@@ -18,8 +18,6 @@ local RATCHET_ALLOWLIST = {
   ["tests/test_background.lua"] = true,
   ["tests/test_extension_ui.lua"] = true,
   ["tests/test_keys_nav_floats.lua"] = true,
-  ["tests/test_thread_tree.lua"] = true,
-  ["tests/test_thread_view.lua"] = true,
   ["tests/test_ui_list.lua"] = true,
   ["tests/test_util_primitives.lua"] = true,
 }
