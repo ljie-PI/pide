@@ -21,7 +21,6 @@ local RATCHET_ALLOWLIST = {
   ["tests/test_merge.lua"] = true,
   ["tests/test_review.lua"] = true,
   ["tests/test_review_relocate.lua"] = true,
-  ["tests/test_thread.lua"] = true,
   ["tests/test_thread_tree.lua"] = true,
   ["tests/test_thread_view.lua"] = true,
   ["tests/test_ui_list.lua"] = true,
