@@ -57,29 +57,14 @@ Run `:checkhealth pide` to verify your setup.
 
 ### Quick Start
 
-After calling `require("pide").setup()`, press `<leader>aa` or run `:PideThread` to open the active Thread. If no Workspace is active yet, an interactive picker lets you choose a Workspace mode (`Default` in place, `Managed` in a new isolated Git worktree, `External` for an existing Git worktree) or `Cancel`.
-
-You can also open or switch Workspaces programmatically:
-
-```lua
-require("pide").setup()
-
-local workspace = require("pide.workspace")
-
--- Open the current Git repository as the active Workspace
-local ws = workspace.open_default(vim.fn.getcwd())
-
--- Or create an isolated git worktree Workspace and switch to it
-local managed = workspace.create_managed({
-  source_root = vim.fn.getcwd(),
-  name = "feature-spike",
-  branch = "feat/feature-spike",
-})
-workspace.switch(managed.id)
-
--- Switch back anytime (each Workspace owns a Tabpage)
-workspace.switch(ws.id)
-```
+1. Open Neovim inside a Git repository.
+2. Press `<leader>aa` (or run `:PideThread`). If no Workspace is active yet, choose a Workspace mode in the picker:
+   - **Default**: work in the current repository directory
+   - **Managed**: create a new isolated Git worktree
+   - **External**: attach an existing Git worktree
+3. Type your prompt in the bottom composer and press `<C-CR>` (or `<C-x><CR>` / `:PideSend`) to send.
+4. Switch between code, Diff, and Thread tabs with `:PideTab 1`, `:PideTabPrev`, `:PideTabNext`, or `.` inside the Thread transcript; switch across Workspaces with `gt` / `gT`.
+5. Press `<leader>a` in Normal or Visual mode anytime to open the action guide (e.g. `<leader>ac` comment on code, `<leader>ad` Diff review, `<leader>ar` AI Reviewer, `<leader>aR` Comment Dock, `<leader>aq` Queue/Background shelf).
 
 ### Configuration
 
