@@ -19,7 +19,6 @@ local RATCHET_ALLOWLIST = {
   ["tests/test_extension_ui.lua"] = true,
   ["tests/test_keys_nav_floats.lua"] = true,
   ["tests/test_merge.lua"] = true,
-  ["tests/test_plans.lua"] = true,
   ["tests/test_review.lua"] = true,
   ["tests/test_review_relocate.lua"] = true,
   ["tests/test_thread.lua"] = true,
