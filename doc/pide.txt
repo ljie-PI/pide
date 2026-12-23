@@ -11,23 +11,24 @@ CONTENTS                                                       *pide-contents*
 3. Commands .................................................. |pide-commands|
 4. Keymaps .................................................... |pide-keymaps|
 5. Configuration ............................................... |pide-config|
-6. Storage & Workspaces ....................................... |pide-storage|
+6. Workspaces & History ....................................... |pide-storage|
 7. Health Check ................................................ |pide-health|
 
 ==============================================================================
 INTRODUCTION                                                     *pide-intro*
 
 Pide (`pide.nvim`) is a native agentic IDE plugin for Neovim 0.12+ powered by
-`pi --mode rpc`. It provides per-Workspace peer tabs, Dual-Buffer Threads
-(`pide://thread/<id>` + `pide://composer/<id>`), multi-turn `[C-<id>]` code
-and diff comments with automatic relocation, `:PideReview` wide/narrow diff
-review, current- and historical-node Fork (`pide://tree/<id>`), and same-Project
-Merge (`pide://merge`).
+Pi. It provides isolated Git Workspaces, multi-thread Markdown chat with a
+bottom composer and prompt queue, multi-turn `[C-<id>]` code/diff/plan
+comments, wide/narrow diff review with AI Reviewer runs, editable Shared
+Plans, parallel subagents and background commands, Thread Fork/Merge/Handoff,
+and GitHub PR & CI management.
 
 Requirements & platform support:
-- Neovim >= 0.12, plus `git` and `pi` (`pi --mode rpc`) in PATH.
+- Neovim >= 0.12, plus `git` and `pi` in PATH.
 - Optional: GitHub CLI (`gh`) in PATH for `:PidePr*` commands.
-- OS: macOS, Linux, or Windows (native Windows supported; WSL counts as Linux).
+- OS: macOS, Linux, or Windows (native Windows supported; WSL counts as
+  Linux).
 - Terminals: works in any terminal, with or without `tmux`. `<C-CR>` works
   when the terminal forwards enhanced key sequences; `<C-x><CR>` and
   `:PideSend` work in every terminal.
@@ -35,7 +36,7 @@ Requirements & platform support:
 ==============================================================================
 QUICK START                                                 *pide-quickstart*
 
-1. Open Neovim inside a Git repository after calling `require("pide").setup()`.
+1. Open Neovim inside a Git repository after `require("pide").setup()`.
 2. Press `<leader>aa` or run `:PideThread`. If no Workspace is active yet,
    choose a Workspace mode in the picker (`Default` in place, `Managed` in a
    new isolated Git worktree, `External` for an existing Git worktree, or
@@ -61,11 +62,10 @@ COMMANDS                                                      *pide-commands*
     float, `:PideSend` submits or saves that editor instead.
 
 :PideRespondUi [target]                                     *:PideRespondUi*
-    Open the earliest pending Extension UI dialog (`confirm`, `select`,
-    `input`, or `editor`) for the active Thread, an explicit `[target]`
-    Thread/subagent run id, or any waiting Thread/subagent. When no blocking
-    dialog is waiting and a conflicting draft suggestion is queued, opens the
-    compare/adopt prompt.
+    Open the next pending Extension UI dialog (`confirm`, `select`, `input`,
+    or `editor`) for the active Thread, a specific `[target]` Thread/subagent,
+    or any waiting Thread/subagent. When no dialog is waiting and a draft
+    conflict prompt is queued, opens the compare/adopt prompt.
 
 :PideAttachImage [path]                                   *:PideAttachImage*
     Attach an image file (`png`, `jpg`/`jpeg`, `gif`, `webp`) to the active
@@ -76,150 +76,128 @@ COMMANDS                                                      *pide-commands*
     changes; accepts optional scope syntax (`uncommitted[=<base>]`,
     `branch[=<ref>[..<head>]]`, `commit[=<ref>]`,
     `merge_base=<base>[..<head>]`, `refs=<base>..<head>`) or a file path.
-    Uses a wide side-by-side `Base | Modified` layout (`indent-heuristic`,
-    `inline:char`) when effective code width is >= 78 columns, and a narrow
-    single-column `Base ⇄ Modified` layout below 78 columns. Reviewer runs
-    (`:PideReviewRun`) review a fixed diff across Standards and Spec axes,
-    reporting partial coverage when files are omitted and landing verified
-    findings as pending `[C-<id>]` comments. On restart, running Reviewer runs
-    reconcile against their executor without auto-rerunning: live executors
-    re-bind, completed runs finalize idempotently, lost runs become `failed`
-    with an interrupted reason (preserving partial results for manual restart),
-    and read-only Workspaces adjust display state without writing disk. Open
-    findings can be routed back as Follow-up messages or a new subagent Thread
-    (`:PideReviewRework`), re-verifying open status, revision, and evidence
-    before dispatch and rolling back active rework state only on confirmed
-    withdrawal or send failure. Fixes can then be verified via incremental
-    re-review (`:PideReviewRereview`) over committed or uncommitted fixes.
+    Automatically switches between side-by-side `Base | Modified` and
+    single-column `Base ⇄ Modified` layouts based on window width. Run
+    `:PideReviewRun` for Standards + Spec AI reviews that land findings as
+    pending `[C-<id>]` comments, `:PideReviewRework` to route open findings
+    for Follow-up or subagent rework, and `:PideReviewRereview` to verify
+    committed or uncommitted fixes.
 
 :PideReviewScope                                           *:PideReviewScope*
     Open the floating review scope picker for the active Workspace (also
     accessible via the Thread Actions `⋯` menu).
 
 :PideReviewRun [scope]                                       *:PideReviewRun*
-    Open the Reviewer confirmation launcher for the active Workspace. Uses an
-    explicit `[scope]` when given, otherwise the active same-workspace Diff
-    scope or `uncommitted`. Displays diff endpoints, execution worktree, host
-    Thread, rework target, axes, requirement source and text (degrading to
-    Standards-only when no requirement exists and Standards is enabled), model,
+    Open the Reviewer launcher for the active Workspace. Uses `[scope]` when
+    given, otherwise the active Diff scope or uncommitted changes. Shows diff
+    endpoints, worktree, Thread, review axes, requirement source and text
+    (falling back to Standards-only when no requirement is present), model,
     and thinking level before launch.
 
 :PideReviewRework [review_run_id]                         *:PideReviewRework*
-    Pick a historical ReviewRun (or use `[review_run_id]`), list
-    still-dispatchable open findings and revisions, and route them via
-    Follow-up or a new subagent Thread.
+    Pick a past review run (or pass `[review_run_id]`), inspect remaining open
+    findings, and route them via Follow-up or a new subagent Thread.
 
 :PideReviewRereview [review_run_id]                     *:PideReviewRereview*
-    Pick a historical ReviewRun (or use `[review_run_id]`) and launch an
+    Pick a past review run (or pass `[review_run_id]`) and launch an
     incremental re-review over new committed or uncommitted fixes. Reuses the
-    verified requirement version by default and displays requirement changes
-    when switched.
+    previous requirement version by default and shows requirement changes when
+    switched.
 
 :PideReviewToggleSide                                 *:PideReviewToggleSide*
     Toggle between `Base` and `Modified` sides in the active `:PideReview`.
 
 :PideReviewClose                                           *:PideReviewClose*
-    Close the active `:PideReview` and restore the pre-entry view and
-    `diffopt`.
+    Close the active `:PideReview` and restore the previous view.
 
 :PidePlan                                                         *:PidePlan*
-    Open the editable Plan view (`pide://plan/<id>`) for the active Thread.
+    Open the editable Plan view for the active Thread.
 
 :PidePlanReview [thread_id]                                 *:PidePlanReview*
-    Load a generated Plan doc (`.pide/plans/<thread_id>.md`) into the main
-    workspace for Plan comments (`<leader>ac`). When `[thread_id]` is omitted
-    and multiple plan docs exist, opens a picker.
+    Open a generated Plan doc in the main workspace for reading and Plan
+    comments (`<leader>ac`). When `[thread_id]` is omitted and multiple plan
+    docs exist, opens a picker.
 
 :PidePrCreate [base_ref]                                      *:PidePrCreate*
-    Run PR preflight checks, compose a PR title and body draft, and open the
-    PR preview editor float for the active Workspace (also available via the
-    Thread Actions `⋯` menu). Select repo-relative workspace image media
-    without uploading (hand-pasted Markdown image URLs and edited Media
-    sections are preserved), toggle `--draft` or `--ready`, and confirm push
-    and PR creation in the authorization prompt (defaults to Cancel). Keeps
-    your edited draft open and falls back to a GitHub compare URL if
-    submission fails or requires a fresh preview.
+    Compose a PR title and body draft and open the PR preview editor for the
+    active Workspace (also available via the Thread Actions `⋯` menu). Select
+    repo-relative image files without external upload (hand-pasted Markdown
+    image URLs are preserved), toggle draft or ready mode, and confirm push
+    and PR creation (defaults to Cancel). Keeps your edited draft open and
+    falls back to a GitHub compare URL if submission fails.
 
 :PidePrStatus                                                 *:PidePrStatus*
-    Open the PR Status panel (`pide://pr/<tab>`) for the active Workspace
-    (also accessible by clicking the Tabline PR badge or via the Thread
-    Actions `⋯` menu). Displays repository, PR title and URL, state, review
-    decision, mergeability conditions, check breakdown, review thread summary,
-    and per-action availability.
+    Open the PR Status panel for the active Workspace (also accessible by
+    clicking the Tabline PR badge or via the Thread Actions `⋯` menu). Shows
+    repository, PR title and URL, state, review decision, mergeability, CI
+    checks, review thread summary, and available actions.
 
 :PidePrSyncBase [merge|rebase] [base_ref]                   *:PidePrSyncBase*
     Display the active worktree, branch, base ref, and sync mode (`merge` or
-    `rebase`) in a confirmation prompt (defaults to Cancel; also available via
-    `s` in the PR Status panel or the Thread Actions `⋯` menu). After explicit
-    confirmation, fetches the latest base, checks ahead/behind, dirty tree,
-    and active Git operations, requires re-confirmation if the base changed,
-    and executes the authorized merge or rebase without pushing. Stops cleanly
-    on conflict and lists conflicted files without aborting or overwriting.
+    `rebase`) for confirmation (defaults to Cancel; also available via `s` in
+    the PR Status panel or the Thread Actions `⋯` menu). Fetches the latest
+    base, prompts again if the base moved, and runs the confirmed merge or
+    rebase without pushing. Stops cleanly on conflicts and lists conflicted
+    files without aborting or overwriting.
 
 :PidePrUpdate [pr_number|ref]                                 *:PidePrUpdate*
-    Load the current remote PR title and body into a dedicated PR edit float
-    (separate from `:PidePrCreate`; also available via `e` in the PR Status
-    panel or the Thread Actions `⋯` menu). Preserves repo-relative images and
-    hand-pasted Markdown image URLs, requires explicit confirmation (defaults
-    to Cancel) before running `gh pr edit`, preserves your draft with a
-    compare/re-confirm prompt if the remote PR changed while editing, and
-    re-verifies the updated PR title and body afterwards.
+    Load the current remote PR title and body into a dedicated edit float
+    (also available via `e` in the PR Status panel or the Thread Actions `⋯`
+    menu). Preserves repo-relative images and hand-pasted Markdown image URLs,
+    prompts for confirmation before updating (defaults to Cancel), and offers
+    a compare/re-confirm prompt if the remote PR changed while editing.
 
 :PidePrMerge [squash|merge|rebase] [pr_number|ref]             *:PidePrMerge*
-    Run a fresh PR merge preflight checklist verifying repository, PR number,
-    base/head refs, clean working tree, local/remote HEAD commit match,
-    non-draft state, mergeability, review decision, checks, diff stats,
-    unresolved local comments, and unresolved remote review threads (also
-    available via `M` in the PR Status panel or the Thread Actions `⋯` menu).
-    Displays all blockers and unknown states explicitly, lets you pick
-    `squash`, `merge`, or `rebase` after confirmation (defaults to Cancel),
-    pins `--match-head-commit`, distinguishes accepted, queued, merged, and
-    unknown outcomes, and refreshes PR status once without starting Watch or
+    Display a fresh merge checklist covering repository, PR, branches, clean
+    working tree, local/remote HEAD match, draft state, mergeability, review
+    decision, CI checks, diff stats, and unresolved local/remote comments
+    (also available via `M` in the PR Status panel or the Thread Actions `⋯`
+    menu). Shows blockers and unknown conditions, lets you choose `squash`,
+    `merge`, or `rebase` after confirmation (defaults to Cancel), reports the
+    merge outcome, and refreshes PR status once without starting Watch or
     deleting the remote branch.
 
 :PidePrComments                                             *:PidePrComments*
     Fetch and preview GitHub PR review threads for the active Workspace and
     import a single comment or all comments locally into the Comment Dock.
-    Imported comments are local-only (no GitHub replies or resolution changes
-    are posted), retain a link to the PR URL, and require a local follow-up
-    draft before sending to a Thread or subagent.
+    Imported comments are local-only (nothing is posted to GitHub), keep a
+    link to the PR URL, and require adding a local follow-up before sending to
+    a Thread or subagent.
 
 :PidePrWatch                                                   *:PidePrWatch*
-    Start explicit asynchronous PR and CI status polling for the active
-    Workspace, updating the Tabline PR badge without blocking editing. Stops
-    automatically when checks reach a terminal state, the PR is closed or
-    merged, consecutive failures hit the limit, the target changes, or Neovim
-    exits. Does not auto-resume across restarts.
+    Start background PR and CI status polling for the active Workspace,
+    updating the Tabline PR badge without blocking editing. Stops
+    automatically when checks finish, the PR closes or merges, repeated errors
+    occur, the target changes, or Neovim exits. Does not auto-resume across
+    restarts.
 
 :PidePrWatchStop                                           *:PidePrWatchStop*
-    Stop the active PR and CI status Watch for the current Workspace and
-    cancel any in-flight status query.
+    Stop active PR and CI status polling for the current Workspace.
 
 :PideSubagent                                                 *:PideSubagent*
-    Open the subagent task creation float to configure and spawn a subagent.
+    Open the subagent task creation float to configure and launch a subagent.
 
 :PideBackground                                             *:PideBackground*
-    Open the bottom Shelf on the Background tasks page
-    (`pide://background/<tab>`).
+    Open the bottom Shelf on the Background tasks page.
 
 :PideThread                                                     *:PideThread*
     Open or switch to the active Thread. When no Workspace is active, opens
-    the interactive Workspace binding picker (`Default`, `Managed`,
-    `External`, or `Cancel`).
+    the interactive Workspace picker (`Default`, `Managed`, `External`, or
+    `Cancel`).
 
 :PideThreadSearch [query]                                *:PideThreadSearch*
-    Open left Thread Nav and filter listed Threads by title, Workspace name,
-    or status. Opens the live filter prompt when `[query]` is omitted.
+    Open left Thread Nav and filter Threads by title, Workspace name, or
+    status. Opens the live filter prompt when `[query]` is omitted.
 
 :PideThreadRename [title]                                *:PideThreadRename*
-    Rename the active or Nav-selected Thread display title without changing
-    its ID or session file. Prompts for `[title]` when omitted.
+    Rename the active or Nav-selected Thread title (prompts when `[title]` is
+    omitted).
 
 :PideThreadDelete                                        *:PideThreadDelete*
-    Remove the active or Nav-selected idle Thread from the Workspace list
-    after confirmation (defaults to Cancel). Active runs or pending queued
-    deliveries must be stopped first. Preserves JSONL session files, other
-    Threads, code files, and worktrees.
+    Remove an idle active or Nav-selected Thread from the Workspace list after
+    confirmation (defaults to Cancel). Active runs or queued prompts must be
+    stopped first. Preserves saved session history, other Threads, code files,
+    and worktrees.
 
 :PideTabNext                                                   *:PideTabNext*
     Switch to the next peer tab (code, Diff, or Thread) in the current
@@ -242,33 +220,32 @@ COMMANDS                                                      *pide-commands*
     disk. Prompts for [name] when omitted.
 
 :PideWorkspacePark [id|name]                             *:PideWorkspacePark*
-    Park (settle) the active or named Managed Workspace without archiving,
-    deleting its worktree, or removing sessions and comments. Managed
-    Workspaces also settle automatically when their verified PR is merged or
-    closed with matching local HEAD and no active tasks or unsaved edits.
-    Default and External Workspaces cannot be parked.
+    Park a Managed Workspace without archiving, deleting its worktree, or
+    removing history and comments. Managed Workspaces also park automatically
+    when their PR is merged or closed with matching local HEAD and no active
+    tasks or unsaved edits. Default and External Workspaces cannot be parked.
 
 :PideWorkspaceReactivate [id|name]                 *:PideWorkspaceReactivate*
-    Reactivate a settled Workspace by id, display name, or interactive picker
-    without changing focus. Settled Workspaces also reactivate automatically
-    on explicit switch, file save, new Thread message, subagent start, or
-    background task start.
+    Reactivate a parked Workspace by id, display name, or picker without
+    changing focus. Parked Workspaces also reactivate automatically on switch,
+    file save, new Thread message, subagent start, or background task start.
 
 :PideWorkspaceArchive[!]                              *:PideWorkspaceArchive*
-    Archive the active Workspace and hide it from active tabs without
-    deleting External worktrees on disk. Displays running Threads, subagents,
-    and background commands before confirming unless `!` is given.
+    Archive the active Workspace and hide it from active tabs without deleting
+    External worktrees on disk. Prompts to confirm when tasks are active
+    unless `!` is given.
 
 :PideWorkspaceRestore [id|name]                       *:PideWorkspaceRestore*
     Restore an archived Workspace by id, display name, or interactive picker.
 
 :PideWorktreeHandoff [branch]                         *:PideWorktreeHandoff*
-    Create a Managed worktree from the active (or merged) Thread, carrying
-    structured handoff context (summary & source links, current plan,
-    related comments, unresolved conflicts, assumptions, and completion
-    criteria) into a dedicated execution Thread while keeping the source
-    Thread unchanged. Prompts for `[branch]` when omitted. Also available
-    in the Thread Actions `⋯` menu.
+    Create a Managed worktree from the active Thread carrying structured
+    handoff context (summary, source links, plan, comments, conflicts,
+    assumptions, and completion criteria) into a dedicated execution Thread
+    while keeping the source Thread unchanged. Prompts for `[branch]` when
+    omitted. Also available in the Thread Actions `⋯` menu. When an assistant
+    proposes working in an isolated worktree, Pide opens a confirmation prompt
+    (defaulting to Cancel) before creating it.
 
 ==============================================================================
 KEYMAPS                                                        *pide-keymaps*
@@ -279,21 +256,20 @@ Pressing `<leader>a` (Normal or Visual mode) opens a no-timeout floating
 guide. Native Vim keys (`c`, `C`, `r`, `gd`, `gt`, `gT`, `gq`, `gw`,
 `<C-w>h/j/k/l`) are never overridden in code buffers.
 
-    <leader>aa      Open or switch to active Thread (guides Workspace
-                    binding if unbound)
+    <leader>aa      Open or switch to active Thread (opens Workspace picker if
+                    unbound)
     <leader>ac      Add or inspect `[C-<id>]` Comment at cursor/selection
     <leader>as      Selection quick-ask (Follow-up, keeps editor focus)
     <leader>aS      Selection quick-ask (Steer, keeps editor focus)
     <leader>ad      Open Diff review (`:PideReview`)
-    <leader>ar      Open Reviewer launcher confirmation UI (`:PideReviewRun`)
-    <leader>aR      Toggle right Comment Dock (`pide://comments`)
-    <leader>aL      Toggle left Thread Nav (`pide://nav/<tab>`)
-    <leader>aq      Toggle bottom Shelf (`pide://queue/<tab>` ⇄
-                    `pide://background/<tab>`)
-    <leader>at      Toggle Thread Tree (`pide://tree/<id>`)
-    <leader>am      Open 3-step Merge wizard (`pide://merge`)
+    <leader>ar      Open Reviewer launcher (`:PideReviewRun`)
+    <leader>aR      Toggle right Comment Dock
+    <leader>aL      Toggle left Thread Nav
+    <leader>aq      Toggle bottom Shelf (Queue ⇄ Background)
+    <leader>at      Toggle Thread Tree
+    <leader>am      Open 3-step Merge wizard
     <leader>aM      Open Thread-scoped Model & Thinking picker
-    <leader>ap      Open Plan doc (`.pide/plans/<thread_id>.md`) for review
+    <leader>ap      Open Plan doc for review
 
 COMPOSER & EDITOR SEND KEYS ~
                                                              *pide-send-keys*
@@ -306,38 +282,37 @@ work out of the box:
 
 LOCAL BUFFER KEYMAPS ~
 
-Thread transcript (`pide://thread/<id>`, does not bind `q`; `n`/`N` remain
-native Vim search; use `:PideTabPrev`, `:PideTabNext`, `:PideTab 1`, or the
-`.` menu to return to code/Diff tabs):
+Thread transcript (does not bind `q`; `n`/`N` remain native Vim search; use
+`:PideTabPrev`, `:PideTabNext`, `:PideTab 1`, or the `.` menu to return to
+code/Diff tabs):
     i               Focus Composer and enter Insert mode
-    <Tab>/<S-Tab>   Cycle next / previous Thread within the Workspace only
+    <Tab>/<S-Tab>   Cycle next / previous Thread within the Workspace
     a               Attach or manage prompt image attachments
     r               Withdraw head queued user prompt into Composer
     f               Fork from current node
     s               Split skill into a subagent Thread
-    P               Open editable Plan view (`pide://plan/<id>`)
+    P               Open editable Plan view
     X               Stop bound subagent run
-    .               Open Thread Actions (`⋯`) menu (`n` new Thread, `s` splits
-                    skill, Composer context refs, plus
-                    `:PideTabPrev`/`:PideTabNext`/`:PideTab 1`)
+    .               Open Thread Actions (`⋯`) menu (`n` new Thread, `s` split
+                    skill, Composer context refs, and tab switching)
     <CR>            Expand a compact `[context: ...]` summary line or jump to
                     a `file:line` citation under cursor
     gf              Jump to a `file:line` citation under cursor
 
-Thread composer (`pide://composer/<id>`, Normal mode context shortcuts keep
-Insert-mode `<C-x>` completion and `<C-x><CR>` submit untouched; also
-available via the `⋯` menu or clicking `refs(N)` in the Composer winbar):
+Thread composer (Normal mode context shortcuts keep Insert-mode `<C-x>`
+completion and `<C-x><CR>` submit untouched; also available via the `⋯` menu
+or clicking `refs(N)` in the Composer winbar):
     <C-CR>          Send prompt (Normal & Insert)
     <C-x><CR>       Fallback send prompt (Normal & Insert)
-    <C-x>f          Add Workspace File context ref (excludes `.git` and `.pide`)
+    <C-x>f          Add Workspace File context ref
     <C-x>b          Add Normal Buffer context ref (includes unsaved `[+]`)
     <C-x>d          Add Diagnostics context ref
     <C-x>g          Add Git Diff context ref
     <C-x>r          Manage, inspect, or remove selected context refs (`d`
-                    removes, `<CR>` previews; budgeted up to 4 KiB per ref and
-                    12 KiB total, frozen once at send time)
+                    removes, `<CR>` previews; up to 4 KiB per ref, 12 KiB
+                    total)
 
-Left Thread Nav (`pide://nav/<tab>`):
+Left Thread Nav:
     j / k           Move across listed Threads
     /               Live-filter Threads by title, Workspace name, or status
     <CR>            Open selected Thread
@@ -347,68 +322,69 @@ Left Thread Nav (`pide://nav/<tab>`):
     <Esc>           Clear active filter, or close panel when unfiltered
     q               Close panel and restore focus
 
-Bottom Shelf (`pide://queue/<tab>` ⇄ `pide://background/<tab>`):
+Bottom Shelf (Queue ⇄ Background):
     j / k           Move across queued prompts (Queue) or background tasks
                     (Background)
     <Tab>           Switch between Queue and Background pages
     1 / 2           Jump directly to Queue (`1`) or Background (`2`) page
     r               Withdraw selected active item back to Composer / comment
                     draft (Queue page)
-    d               Remove selected active item and roll back its comment,
-                    rework, or plan nudge without refilling Composer (Queue
-                    page)
+    d               Remove selected active item and roll back its linked
+                    comment, rework, or plan update without refilling Composer
+                    (Queue page)
     D               Clear active queued prompts after confirmation (defaults
-                    to cancel; does not refill Composer or remove historical
-                    items) (Queue page)
+                    to Cancel; keeps historical items) (Queue page)
     m               Move selected active item to the end of the other lane
                     (Steer <-> Follow-up) (Queue page)
     y               Copy selected queued or historical prompt text to register
                     (Queue page)
-    <CR>            Inspect bounded log output for selected task (Background
-                    page)
-    X               Stop selected running/detached task (Background page)
+    <CR>            Inspect log output for selected task (Background page)
+    X               Stop selected running task (Background page)
     q / <Esc>       Close shelf and restore focus
 
-Comment Dock (`pide://comments`):
-    j / k           Move multi-line selection (never jumps code windows)
+Comment Dock:
+    j / k           Move selection (never jumps code windows)
     <Space>         Toggle selection for batch send
     e               Edit draft or write multi-line follow-up
     T               Switch target Thread
     s / S           Batch-send selected comments (Follow-up / Steer)
     a               Dispatch subagent for selected comments (combined /
                     fan-out) or focused review finding comment
-    <CR>            Locate anchor (execution worktree for cross-workspace
-                    subagent replies, `:PideReview` for Base) & view
+    <CR>            Jump to anchored line and view conversation
     t               Open target Thread (or linked subagent child Thread)
-    r / R           Mark Resolved (keeps saved follow-up unselected and
-                    unsendable) / Reopen back to Pending
-    d               Dismiss comment (clears extmark & Dock; keeps Thread)
+    r / R           Mark Resolved (keeps saved follow-up unselected) / Reopen
+                    back to Pending
+    d               Dismiss comment (removes inline marker and Dock entry;
+                    keeps Thread history)
     q / <Esc>       Close Dock and restore focus
 
 Anchored Comment conversation float:
     e               Edit draft or write multi-line follow-up
     r               Mark Resolved (keeps saved follow-up; excluded from sends)
-    R               Reopen Resolved comment back to Pending (restores follow-up)
+    R               Reopen Resolved comment back to Pending (restores
+                    follow-up)
     t               Open target Thread (or linked subagent child Thread)
     q / <Esc>       Close conversation float and restore focus
 
-`:PideReview` read-only Base / ref-to-ref pane (editable Modified buffer stays clean):
+`:PideReview` read-only Base / ref-to-ref pane (editable Modified buffer stays
+clean):
     <Tab>           Toggle Base / Modified side
     ]f / [f         Next / previous changed file
-    a               Dispatch fix subagent for review finding at cursor / picker
+    a               Dispatch fix subagent for review finding at cursor or
+                    picker
     R               Open Reviewer launcher for the current review scope
     q               Close `:PideReview`
 
 Reviewer launcher (`:PideReviewRun`, `<leader>ar`):
     j / k           Move across configuration fields
-    <CR> / e        Edit scope, worktree, Thread, requirement, model, thinking,
-                    or confirm launch
+    <CR> / e        Edit scope, worktree, Thread, requirement, model,
+                    thinking, or confirm launch
     <Space>         Toggle execution worktree or cycle review axes
-    <C-CR>/<C-x><CR> Launch Reviewer after re-verifying snapshot & target
-    :PideSend       Launch Reviewer after re-verifying snapshot & target
+    <C-CR>/<C-x><CR> Launch Reviewer
+    :PideSend       Launch Reviewer
     q / <Esc>       Cancel without launching Reviewer
 
-Plan view (`pide://plan/<id>`):
+Plan view (`:PidePlan`):
     j / k           Move across plan items
     g               Edit plan goal
     a / A           Add structured / loose plan item
@@ -419,10 +395,11 @@ Plan view (`pide://plan/<id>`):
     m               Move selected item between items and loose
     d               Remove selected plan item
     s               Dispatch selected plan item via subagent creation float
-    S               Dispatch all unblocked plan items in parallel via subagent creation float
-    q / <Esc>       Pop view stack back to previous view
+    S               Dispatch all unblocked plan items in parallel via subagent
+                    creation float
+    q / <Esc>       Return to previous view
 
-Thread Tree (`pide://tree/<id>`):
+Thread Tree (`<leader>at`):
     j / k           Move across Thread and history nodes
     <CR> / <Space>  Expand or collapse Thread history nodes
     p               Toggle node summary preview
@@ -430,24 +407,29 @@ Thread Tree (`pide://tree/<id>`):
     s               Spawn subagent from selected Thread or history node
     m               Open Merge wizard
     X               Stop bound subagent run for selected Thread
-    q / <Esc>       Pop view stack back to previous view
+    q / <Esc>       Return to previous view
 
-Merge wizard (`pide://merge`):
+Merge wizard (`<leader>am`):
     j / k           Move cursor / source row
-    <Space>         Toggle source Thread, branch, cutoff, or attachment (Step 1)
+    <Space>         Toggle source Thread, branch, cutoff, or attachment
+                    (Step 1)
     o / <Tab>       Expand or collapse Thread branches & attachments (Step 1)
-    l / h           Expand (`l`/`<Right>`) or collapse (`h`/`<Left>`) branches (Step 1)
-    c / C           Set/clear cutoff node (`c`) or add cutoff source (`C`) (Step 1)
-    a               Manage source attachments: comment/plan/artifact/decision (Step 1)
+    l / h           Expand (`l`/`<Right>`) or collapse (`h`/`<Left>`) branches
+                    (Step 1)
+    c / C           Set/clear cutoff node (`c`) or add cutoff source (`C`)
+                    (Step 1)
+    a               Manage source attachments: comment/plan/artifact/decision
+                    (Step 1)
     v               Toggle Comparison First view (Step 2)
-    w               Select target Workspace or create Managed Workspace (Step 2)
+    w               Select target Workspace or create Managed Workspace
+                    (Step 2)
     M / T           Select Model / Thinking level (Steps 2 & 3)
     e               Edit Merge summary in float (Step 3)
     b / <BS>        Previous wizard step
     <CR>            Advance step / confirm Merge
-    q / <Esc>       Cancel and pop view stack
+    q / <Esc>       Cancel and return to previous view
 
-PR Status panel (`:PidePrStatus`, `pide://pr/<tab>`):
+PR Status panel (`:PidePrStatus`):
     j / k           Move across checks and actions
     r               Refresh PR status and checks
     w               Start or stop PR Watch
@@ -457,19 +439,19 @@ PR Status panel (`:PidePrStatus`, `pide://pr/<tab>`):
     s               Confirm and sync branch with base (`merge` or `rebase`)
     e               Load and edit existing PR title and body
     R               Confirm and mark an open draft PR ready for review
-    M               Run merge preflight checklist and merge PR
-    o               Confirm and reopen a closed PR (rejects merged PRs)
-    B               Inspect and confirm deletion of a verified remote branch
+    M               Run merge checklist and merge PR
+    o               Confirm and reopen a closed PR
+    B               Inspect and confirm deletion of a remote branch
     <CR>            Run focused action or inspect focused failed check
     q / <Esc>       Close panel and restore focus
 
 PR preview / edit float (`:PidePrCreate`, `:PidePrUpdate`):
-    <C-x>d          Toggle `--draft` / `--ready` mode (`:PidePrCreate` only)
-    <C-x>m          Toggle local repo-relative workspace image files for
-                    `## UI Media` (no external upload; preserves hand-pasted
-                    Markdown image URLs)
-    <C-CR>/<C-x><CR> Open explicit authorization prompt for the active float
-    :PideSend       Open explicit authorization prompt for the active float
+    <C-x>d          Toggle draft / ready mode (`:PidePrCreate` only)
+    <C-x>m          Toggle local repo-relative image files for `## UI Media`
+                    (no external upload; preserves hand-pasted Markdown image
+                    URLs)
+    <C-CR>/<C-x><CR> Open confirmation prompt for the active float
+    :PideSend       Open confirmation prompt for the active float
     <Esc>           Cancel and close float
 
 Subagent creation float (`:PideSubagent`):
@@ -479,16 +461,14 @@ Subagent creation float (`:PideSubagent`):
     <C-CR>          Spawn subagent (`<C-x><CR>` and `<C-s>` also submit)
     q / <Esc>       Cancel and restore focus
 
-Context modes offered in `:PideSubagent` follow the active provider's
-capabilities (native `"pide"` supports `"fresh"`). When an explicit execution
-workspace is missing required task inputs or has unsaved target buffers, the
-form prompts to continue in that execution workspace, explicitly share the
+When an execution workspace is missing required files or has unsaved target
+buffers, `:PideSubagent` prompts to continue in that workspace, share the
 source workspace, or cancel.
 
 ==============================================================================
 CONFIGURATION                                                    *pide-config*
 
-Call `setup()` to initialize keymaps, hooks, and optional overrides: >lua
+Call `setup()` to initialize keymaps and optional overrides: >lua
 
     require("pide").setup({
       agent = {
@@ -528,86 +508,44 @@ Call `setup()` to initialize keymaps, hooks, and optional overrides: >lua
       },
     })
 <
-`agent.command` accepts a string or string list (`--mode rpc` is added
-automatically). `agent.thinking` accepts `"off"`, `"minimal"`, `"low"`,
-`"medium"`, `"high"`, `"xhigh"`, or `"max"`. `agent.models` provides optional
-offline `{ provider = "...", id = "..." }` choices for the model picker.
+`agent.command` accepts a string or string list invoking the `pi` CLI.
+`agent.thinking` accepts `"off"`, `"minimal"`, `"low"`, `"medium"`, `"high"`,
+`"xhigh"`, or `"max"`. `agent.models` provides optional offline
+`{ provider = "...", id = "..." }` choices for the model picker.
 
 `subagents.provider` selects `"pide"` or `"pi-subagents"`. Optional
-`subagents.extensions`, `tools`, and `exclude_tools` accept string lists for
-explicit Pi extensions, tool allowlists, and excluded tools on native
-subagents. `subagents.max_depth`, `max_concurrency`, and `max_spawns_per_thread` set
-positive integer run limits; runs beyond `max_concurrency` wait in a FIFO
-queue and start as active runs finish. On exit, Neovim flushes workspace state
-and reports any still-active runs. On restart, restored subagent runs and
-child Threads load offline as read-only history without auto-restarting;
-incomplete runs are marked failed, and any surviving detached process can be
-inspected or stopped with `X`. Optional `max_turns`,
-`max_wall_ms`, `max_tokens` (positive integers) and `max_cost_usd` (positive
-number) cap per-run budgets (`nil` disables a cap), and
+`subagents.extensions`, `tools`, and `exclude_tools` accept string lists to
+pass Pi extensions, tool allowlists, or excluded tools to subagents.
+`subagents.max_depth`, `max_concurrency`, and `max_spawns_per_thread` set
+positive integer limits; runs beyond `max_concurrency` wait in order and start
+as active runs finish. Optional `max_turns`, `max_wall_ms`, `max_tokens`, and
+`max_cost_usd` cap per-run budgets (`nil` disables a cap), and
 `budget_summary_timeout_ms` sets the summary timeout in milliseconds after a
-budget cap is reached. `background.log_cap_bytes` sets the per-task retained
-log cap in bytes under `.pide/background/`. `plans.auto_commit` enables or
-disables automatic per-step Git commits for Shared Plans (default `true`; set
-`false` to disable auto-commit globally). After a restart, any `in_progress`
-step is marked for manual verification and will not auto-commit; reopen the
-step or start a new revision from a clean working tree to resume auto-commit.
-`pr.watch_interval_ms` sets the polling interval in milliseconds for explicit
-`:PidePrWatch` checks (integer `>= 5000`, default `30000`); PR status is
-fetched on demand and never polls automatically.
+budget cap is reached.
+
+`background.log_cap_bytes` sets the maximum retained log size in bytes per
+background command. `plans.auto_commit` enables or disables automatic per-step
+Git commits for Shared Plans (default `true`; after a restart, any in-progress
+step requires manual review before auto-commit resumes).
+`pr.watch_interval_ms` sets the polling interval in milliseconds for
+`:PidePrWatch` (integer `>= 5000`, default `30000`; PR status never polls
+unless Watch is started).
 
 ==============================================================================
-STORAGE & WORKSPACES                                            *pide-storage*
+WORKSPACES & HISTORY                                            *pide-storage*
 
-Each Workspace stores state atomically under `<workspace>/.pide/`:
+Each Workspace saves its Threads, Comments, Plans, Background tasks, Subagent
+runs, and Reviews under `<workspace>/.pide/`. Pide automatically adds `.pide/`
+to Git's local `info/exclude` so it does not appear in `git status`.
 
-    .pide/threads.json      Persisted Thread metadata, queues, and lineage
-    .pide/runs.json         Persisted subagent run records for this Workspace
-    .pide/runs-index.json   Source Workspace index of spawned subagent runs
-    .pide/comments.json     Persisted `[C-<id>]` comments and relocation basis
-    .pide/reviews.json      Persisted ReviewRun records, baselines, and Findings
-    .pide/handoff.json      Persisted worktree context handoff package
-    .pide/background.json   Persisted background command records and process IDs
-    .pide/lock              Single-writer PID lockfile
-    .pide/lock.reclaim      Temporary lockfile used during stale-lock recovery
-    .pide/sessions/         Pi JSONL session files
-    .pide/artifacts/        Workspace metadata (e.g. Managed worktree info)
-    .pide/plans/            Generated Markdown plan docs (`<thread_id>.md`)
-    .pide/background/       Bounded per-task background command logs (`<id>.log`)
-
-Opening a Workspace after `pide.setup()` automatically restores Threads,
-Comments, Background tasks, Subagent runs, and Reviews offline without
-starting Pi. Incomplete queued prompts from prior sessions appear as read-only
-historical records and can be copied with `y` and edited into a new prompt;
-Pi connects only when you start a new interaction.
-
-`.pide/` is automatically added to Git's local `info/exclude` so it never
-pollutes `git status`. Opening a Workspace already locked by another live
-Neovim process (or while stale-lock recovery is in progress) degrades cleanly
-to read-only mode with a warning; if a crashed process leaves
-`.pide/lock.reclaim` behind, inspect and remove it once no live Neovim owns
-the Workspace.
-
-SIDE WORKSPACE REQUESTS ~
-                                                    *pide-side-workspace*
-An assistant turn can request execution in an isolated Managed worktree by
-emitting a fenced `pide-side-workspace-request` block in JSON or `key: value`
-format: >markdown
-
-    ```pide-side-workspace-request
-    branch: feat/my-task
-    reason: Isolate implementation work
-    initial_prompt: Implement the planned changes
-    assumptions:
-      - Keep main branch untouched
-    ```
-<
-Supported fields: `name`, `branch`, `path`, `base_ref`, `reason`, `goal`,
-`summary`, `task`, `initial_prompt`, `title`, `start`, `open`, `assumptions`,
-`acceptance_criteria`, `done_criteria`, `unresolved_conflicts`, and
-`conflicts`. Requests open a confirmation prompt defaulting to Cancel; the
-worktree and execution Thread are created and started only after explicit
-approval.
+Reopening a Workspace restores previous history offline without starting Pi
+until you send a new message:
+- Queued prompts left unfinished from a prior session appear as read-only
+  history in the Queue shelf (press `y` to copy and resend).
+- Restored subagent runs and child Threads load as read-only history without
+  auto-restarting; surviving detached runs can be stopped with `X`.
+- Opening a Workspace already open in another Neovim session opens it in
+  read-only mode with a warning so concurrent sessions do not conflict.
 
 ==============================================================================
 HEALTH CHECK                                                     *pide-health*
@@ -616,9 +554,9 @@ Run `:checkhealth pide` to verify:
 - Neovim 0.12 or newer
 - `git` executable availability
 - Configured `agent.command` (`pi`) executable availability
-- GitHub CLI (`gh`) availability for PR status and Watch (missing `gh` warns
+- GitHub CLI (`gh`) availability for `:PidePr*` commands (missing `gh` warns
   without blocking local Threads)
 - Configured `subagents.provider` availability (warns on fallback)
-- `pi-subagents` extension detection and provider coexistence status
+- Whether the `pi-subagents` extension is installed alongside Pide
 
 vim:tw=78:ts=8:noet:ft=help:norl:
