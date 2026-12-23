@@ -65,7 +65,9 @@ function M.for_thread(th, hooks)
       ignoring_expects_settled = false,
       abort_settled = true,
       reconciling = false,
+      reconcile_pending = false,
       reconcile_waiters = {},
+      next_reconcile_waiters = {},
       progress_id = nil,
       viewed = true,
     }, Runtime)
@@ -181,19 +183,22 @@ function Runtime:refresh_workspace_files(rel_path)
   end
 end
 
-function Runtime:reconcile_async(on_done)
-  local client = self.client
-  if not client or not client:is_alive() then
-    if on_done then
-      on_done()
-    end
-    return
+local function flush_waiters(waiters)
+  for _, cb in ipairs(waiters) do
+    pcall(cb)
   end
-  if on_done then
-    table.insert(self.reconcile_waiters, on_done)
-  end
-  -- Serialize overlapping turn_end/settlement reconciliations into one in-flight get_entries RPC.
-  if self.reconciling then
+end
+
+function Runtime:start_reconcile(client)
+  if self.client ~= client or not client or not client:is_alive() then
+    self.reconciling = false
+    self.reconcile_pending = false
+    local waiters = self.reconcile_waiters
+    local next_waiters = self.next_reconcile_waiters
+    self.reconcile_waiters = {}
+    self.next_reconcile_waiters = {}
+    flush_waiters(waiters)
+    flush_waiters(next_waiters)
     return
   end
   self.reconciling = true
@@ -202,7 +207,6 @@ function Runtime:reconcile_async(on_done)
     if self.client ~= client then
       return
     end
-    self.reconciling = false
     if ok and type(data) == "table" then
       transcript.apply_entries(th, self.seen_entries, data.entries, data.leafId)
       thread_restore.clear_history_unverified(th)
@@ -211,10 +215,42 @@ function Runtime:reconcile_async(on_done)
     end
     local waiters = self.reconcile_waiters
     self.reconcile_waiters = {}
-    for _, cb in ipairs(waiters) do
-      pcall(cb)
+    if self.reconcile_pending then
+      self.reconcile_pending = false
+      self.reconcile_waiters = self.next_reconcile_waiters
+      self.next_reconcile_waiters = {}
+      flush_waiters(waiters)
+      if self.client == client then
+        self:start_reconcile(client)
+      end
+      return
     end
+    self.reconciling = false
+    flush_waiters(waiters)
   end)
+end
+
+function Runtime:reconcile_async(on_done)
+  local client = self.client
+  if not client or not client:is_alive() then
+    if on_done then
+      on_done()
+    end
+    return
+  end
+  -- Queue a trailing get_entries when another turn or settlement arrives mid-reconcile
+  -- so callbacks never settle against a stale earlier snapshot.
+  if self.reconciling then
+    self.reconcile_pending = true
+    if on_done then
+      table.insert(self.next_reconcile_waiters, on_done)
+    end
+    return
+  end
+  if on_done then
+    table.insert(self.reconcile_waiters, on_done)
+  end
+  self:start_reconcile(client)
 end
 
 local TOOL_STOP_REASONS = {
@@ -623,7 +659,9 @@ function Runtime:detach_client()
   self.in_flight_prompt = nil
   self.in_flight_prompt_meta = nil
   self.reconciling = false
+  self.reconcile_pending = false
   self.reconcile_waiters = {}
+  self.next_reconcile_waiters = {}
 end
 
 ---@param client table

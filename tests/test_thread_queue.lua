@@ -387,7 +387,7 @@ test("needs_input override delivers queued system item once without duplication"
     reply_rules = {
       rules = {
         { contains = "prep-turn", gate = "prep-ovr", reply = "prep-done" },
-        { contains = "override-now", reply = "override-done" },
+        { contains = "override-now", gate = "ovr-turn", reply = "override-done" },
         { contains = "queued-after", reply = "queued-after-done" },
       },
     },
@@ -410,6 +410,7 @@ test("needs_input override delivers queued system item once without duplication"
     end, 3000, "thread should pause at needs_input")
 
     send_ok(thread, th.id, "override-now")
+    release_ok(th, "ovr-turn")
     helpers.wait_for(function()
       return th.status == "idle" and #th.queue.follow_up == 0 and sys_ovr.delivered == true
     end, 4000, "override turn should settle and deliver system item")

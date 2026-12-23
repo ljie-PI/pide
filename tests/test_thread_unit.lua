@@ -674,4 +674,55 @@ test(
   end
 )
 
+test(
+  "runtime reconcile_async runs a trailing get_entries for overlapping settlement callbacks",
+  function()
+    local runtime = require("pide.thread.runtime")
+    local ok, err = pcall(function()
+      runtime.reset()
+      local pending, since_calls, first_done, settle_done = {}, {}, false, false
+      local th = { id = "th-rec", ws_id = "ws-1", messages = {}, leaf_entry_id = nil }
+      local rt = runtime.for_thread(th, { on_event = function() end, on_persist = function() end })
+      rt.client = {
+        is_alive = function()
+          return true
+        end,
+        get_entries = function(_, since, cb)
+          table.insert(since_calls, since or "ALL")
+          table.insert(pending, cb)
+        end,
+      }
+
+      rt:reconcile_async(function()
+        first_done = true
+      end)
+      rt:reconcile_async(function()
+        settle_done = true
+      end)
+      helpers.assert_eq(#pending, 1)
+
+      pending[1](true, {
+        entries = { { type = "message", id = "e1", message = { role = "user", content = "one" } } },
+        leafId = "e1",
+      })
+      helpers.assert_eq(first_done, true)
+      helpers.assert_eq(settle_done, false)
+      helpers.assert_eq(#pending, 2)
+      helpers.assert_eq(since_calls, { "ALL", "e1" })
+
+      pending[2](true, {
+        entries = {
+          { type = "message", id = "e2", message = { role = "assistant", content = "two" } },
+        },
+        leafId = "e2",
+      })
+      helpers.assert_eq(settle_done, true)
+      helpers.assert_eq(#th.messages, 2)
+      helpers.assert_eq(th.leaf_entry_id, "e2")
+      helpers.assert_eq(rt.reconciling, false)
+    end)
+    helpers.finalize(ok, err, { runtime.reset })
+  end
+)
+
 suite.run()
