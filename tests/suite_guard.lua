@@ -14,12 +14,7 @@ local LIMITS = {
 -- Temporary ratchet baseline for legacy suites pending migration.
 -- Keep entries alphabetically sorted; any file not listed here is enforced with zero exemptions.
 local RATCHET_ALLOWLIST = {
-  ["tests/test_agent.lua"] = true,
   ["tests/test_background.lua"] = true,
-  ["tests/test_extension_ui.lua"] = true,
-  ["tests/test_keys_nav_floats.lua"] = true,
-  ["tests/test_ui_list.lua"] = true,
-  ["tests/test_util_primitives.lua"] = true,
 }
 
 local BASE_INTEGRATION_CALLS = {
