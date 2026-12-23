@@ -13,20 +13,25 @@ A native agentic IDE inside Neovim 0.12+, powered by `pi --mode rpc`.
 
 ## Features
 
-- **Workspaces**: Open a Git repository as a Workspace or spin up isolated Managed Workspaces (`git worktree`), each in its own `:tcd`-isolated Tabpage (`gt` / `gT`).
-- **Dual-Buffer Threads**: Read-only Markdown transcript stacked above an editable composer, sharing a flat per-workspace tabline with your code buffers.
-- **Anchored Code, Diff & Plan Comments**: Attach multi-turn `[C-<id>]` comments to files, diff hunks, or generated `.pide/plans/` Markdown docs, batch-send them to a Thread, and track replies, resolution, and shifted lines as content changes.
-- **Diff Review (`:PideReview`, `:PideReviewScope`)**: Side-by-side or single-column diff review (adapts automatically to window width) for uncommitted changes, branches, commits, merge-bases, or explicit ref ranges, with integrated comment anchoring, single-run Standards + Spec reviewer findings landed directly as `[C-<id>]` comments, Follow-up/subagent rework routing, and incremental re-review across committed or uncommitted fixes.
-- **Fork & Merge**: Fork a Thread from its current or any historical node into an independent session, inspect lineage in the Thread Tree (`<leader>at`), or merge multiple Threads, branches, or cutoff points into a new Thread (`<leader>am`).
+- **Workspaces**: Open a Git repository in place, attach an existing worktree, or create isolated worktree Workspaces—each in its own Tabpage (`gt` / `gT`) with Park/Reactivate and Archive/Restore.
+- **Multi-Thread Chat & Queue**: Read-only Markdown transcript stacked above an editable composer alongside your code buffers, with image attachments, context references (files, buffers, diagnostics, Git diff), model/thinking switching, inline Extension UI prompts, and a bottom Queue/Background shelf.
+- **Anchored Comments**: Attach multi-turn `[C-<id>]` comments to files, diff hunks, or plan docs, review and batch-send Follow-up/Steer or dispatch to subagents from the Comment Dock, and track replies, resolution, and shifted lines as code changes.
+- **Diff Review & AI Reviewer**: Side-by-side or single-column diff review (`:PideReview`, `:PideReviewScope`) across uncommitted changes, branches, commits, merge-bases, or ref ranges, plus Standards + Spec AI Reviewer runs (`:PideReviewRun`) that land findings as comments with rework and incremental re-review.
+- **Plans, Subagents & Background Tasks**: Edit and dispatch step-by-step plans (`:PidePlan`, `:PidePlanReview`) with optional per-step auto-commit, run parallel subagents (`:PideSubagent`), and inspect or stop background commands (`:PideBackground`).
+- **Fork, Merge & Worktree Handoff**: Fork a Thread from its current or any historical node in the Thread Tree (`<leader>at`), merge multiple Threads or branches into a new Thread (`<leader>am`), or hand off context into a new worktree (`:PideWorktreeHandoff`).
+- **PR & CI Lifecycle**: Preview, create, and update PRs with local image references, inspect PR status, checks, and review comments (`:PidePrStatus`, `:PidePrComments`), investigate failed CI logs, sync base (`merge`/`rebase`), and confirm ready, merge, reopen, or branch deletion via `gh`.
 
 ## Requirements
 
 - **Neovim** `>= 0.12`
 - **`git`** in `PATH`
 - **`pi`** CLI in `PATH` (`pi --mode rpc`)
+- **`gh`** (GitHub CLI, optional — required for `:PidePr*` commands)
 - **macOS, Linux, or Windows** (native Windows supported; WSL counts as Linux)
 
-## Installation
+## Getting Started
+
+### Installation
 
 With [lazy.nvim](https://github.com/folke/lazy.nvim):
 
@@ -50,7 +55,7 @@ use({
 
 Run `:checkhealth pide` to verify your setup.
 
-## Quick Start
+### Quick Start
 
 After calling `require("pide").setup()`, press `<leader>aa` or run `:PideThread` to open the active Thread. If no Workspace is active yet, an interactive picker lets you choose a Workspace mode (`Default` in place, `Managed` in a new isolated Git worktree, `External` for an existing Git worktree) or `Cancel`.
 
@@ -75,6 +80,62 @@ workspace.switch(managed.id)
 -- Switch back anytime (each Workspace owns a Tabpage)
 workspace.switch(ws.id)
 ```
+
+### Configuration
+
+```lua
+require("pide").setup({
+  agent = {
+    command = { "pi" },
+    provider = nil,
+    model = nil,
+    thinking = nil,
+    models = nil,
+  },
+  keys = {
+    prefix = "<leader>a",
+    send_key = "<C-CR>",
+    composer_send_fallback = "<C-x><CR>",
+  },
+  subagents = {
+    provider = "pide",
+    extensions = nil,
+    tools = nil,
+    exclude_tools = nil,
+    max_depth = 2,
+    max_concurrency = 4,
+    max_spawns_per_thread = 16,
+    max_turns = nil,
+    max_wall_ms = nil,
+    max_tokens = nil,
+    max_cost_usd = nil,
+    budget_summary_timeout_ms = 30000,
+  },
+  background = {
+    log_cap_bytes = 1048576,
+  },
+  plans = {
+    auto_commit = true,
+  },
+  pr = {
+    watch_interval_ms = 30000,
+  },
+})
+```
+
+- `agent.command`: String or list of strings invoking `pi` (`--mode rpc` is appended automatically).
+- `agent.provider` / `agent.model` / `agent.thinking`: Optional defaults for new Threads (`thinking`: `"off"`, `"minimal"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"`).
+- `agent.models`: Optional static list of `{ provider = "...", id = "..." }` entries for the model picker when offline.
+- `keys.prefix`: Global action prefix (default `"<leader>a"`).
+- `keys.send_key` / `keys.composer_send_fallback`: Primary and fallback send/save keys (set `composer_send_fallback = false` to disable the fallback).
+- `subagents.provider`: Subagent execution backend (`"pide"` or `"pi-subagents"`).
+- `subagents.extensions` / `tools` / `exclude_tools`: Optional string lists for explicit Pi extensions, tool allowlist, and excluded tools on native subagents.
+- `subagents.max_depth` / `max_concurrency` / `max_spawns_per_thread`: Positive integer limits for subagent nesting depth, concurrent runs (excess spawns queue in FIFO order), and total spawns per Thread. On exit, Neovim flushes state and reports any still-active runs; on restart, restored subagent runs and child Threads load offline as read-only history without auto-restarting (incomplete runs are marked failed, and surviving detached processes can be stopped with `X`).
+- `subagents.max_turns` / `max_wall_ms` / `max_tokens` / `max_cost_usd`: Optional per-run budget caps (positive integers, or positive number for `max_cost_usd`; `nil` disables a cap).
+- `subagents.budget_summary_timeout_ms`: Timeout in milliseconds for summarizing a run after it reaches a budget cap.
+- `background.log_cap_bytes`: Maximum on-disk log size in bytes retained per background command under `.pide/background/` (default `1048576`).
+- `plans.auto_commit`: Enable or disable automatic per-step commits for Shared Plans (default `true`; set `false` to disable auto-commit globally).
+- `pr.watch_interval_ms`: Polling interval in milliseconds for explicit `:PidePrWatch` status checks (integer `>= 5000`, default `30000`; PR status is fetched on demand unless Watch is started).
 
 ## Commands
 
@@ -166,62 +227,6 @@ Insert-mode `<CR>` stays a normal newline by default.
 | **PR Status panel (`pide://pr/<tab>`)** | `j`/`k` move · `r` refresh · `w` toggle Watch · `c` preview/import review comments · `i` inspect failed CI check & choose Follow-up/Subagent/Cancel · `s` confirm & sync base (`merge`/`rebase`) · `e` edit existing PR title & body · `R` mark ready · `M` merge · `o` reopen · `B` delete remote branch · `<CR>` run focused item · `q`/`<Esc>` close |
 | **PR Preview / Edit float** | `<C-x>d` toggle draft/ready (Create only) · `<C-x>m` pick local repo-relative image media (no external upload; preserves hand-pasted Markdown image URLs) · `<C-CR>`/`<C-x><CR>`/`:PideSend` authorize & submit/update · `<Esc>` cancel |
 | **Subagent creation float** | `j`/`k` move · `<CR>`/`e` edit or pick (including source Thread, branch/cutoff, workspace) · `<Space>` toggle/cycle · `<C-CR>`/`<C-x><CR>`/`<C-s>` spawn · `q`/`<Esc>` cancel |
-
-## Configuration
-
-```lua
-require("pide").setup({
-  agent = {
-    command = { "pi" },
-    provider = nil,
-    model = nil,
-    thinking = nil,
-    models = nil,
-  },
-  keys = {
-    prefix = "<leader>a",
-    send_key = "<C-CR>",
-    composer_send_fallback = "<C-x><CR>",
-  },
-  subagents = {
-    provider = "pide",
-    extensions = nil,
-    tools = nil,
-    exclude_tools = nil,
-    max_depth = 2,
-    max_concurrency = 4,
-    max_spawns_per_thread = 16,
-    max_turns = nil,
-    max_wall_ms = nil,
-    max_tokens = nil,
-    max_cost_usd = nil,
-    budget_summary_timeout_ms = 30000,
-  },
-  background = {
-    log_cap_bytes = 1048576,
-  },
-  plans = {
-    auto_commit = true,
-  },
-  pr = {
-    watch_interval_ms = 30000,
-  },
-})
-```
-
-- `agent.command`: String or list of strings invoking `pi` (`--mode rpc` is appended automatically).
-- `agent.provider` / `agent.model` / `agent.thinking`: Optional defaults for new Threads (`thinking`: `"off"`, `"minimal"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"`).
-- `agent.models`: Optional static list of `{ provider = "...", id = "..." }` entries for the model picker when offline.
-- `keys.prefix`: Global action prefix (default `"<leader>a"`).
-- `keys.send_key` / `keys.composer_send_fallback`: Primary and fallback send/save keys (set `composer_send_fallback = false` to disable the fallback).
-- `subagents.provider`: Subagent execution backend (`"pide"` or `"pi-subagents"`).
-- `subagents.extensions` / `tools` / `exclude_tools`: Optional string lists for explicit Pi extensions, tool allowlist, and excluded tools on native subagents.
-- `subagents.max_depth` / `max_concurrency` / `max_spawns_per_thread`: Positive integer limits for subagent nesting depth, concurrent runs (excess spawns queue in FIFO order), and total spawns per Thread. On exit, Neovim flushes state and reports any still-active runs; on restart, restored subagent runs and child Threads load offline as read-only history without auto-restarting (incomplete runs are marked failed, and surviving detached processes can be stopped with `X`).
-- `subagents.max_turns` / `max_wall_ms` / `max_tokens` / `max_cost_usd`: Optional per-run budget caps (positive integers, or positive number for `max_cost_usd`; `nil` disables a cap).
-- `subagents.budget_summary_timeout_ms`: Timeout in milliseconds for summarizing a run after it reaches a budget cap.
-- `background.log_cap_bytes`: Maximum on-disk log size in bytes retained per background command under `.pide/background/` (default `1048576`).
-- `plans.auto_commit`: Enable or disable automatic per-step commits for Shared Plans (default `true`; set `false` to disable auto-commit globally).
-- `pr.watch_interval_ms`: Polling interval in milliseconds for explicit `:PidePrWatch` status checks (integer `>= 5000`, default `30000`; PR status is fetched on demand unless Watch is started).
 
 For full help inside Neovim, run `:help pide`.
 

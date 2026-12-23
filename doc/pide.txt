@@ -26,6 +26,7 @@ Merge (`pide://merge`).
 
 Requirements & platform support:
 - Neovim >= 0.12, plus `git` and `pi` (`pi --mode rpc`) in PATH.
+- Optional: GitHub CLI (`gh`) in PATH for `:PidePr*` commands.
 - OS: macOS, Linux, or Windows (native Windows supported; WSL counts as Linux).
 - Terminals: works in any terminal, with or without `tmux`. `<C-CR>` works
   when the terminal forwards enhanced key sequences; `<C-x><CR>` and
