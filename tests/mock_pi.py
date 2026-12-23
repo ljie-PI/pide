@@ -945,8 +945,8 @@ class MockPi:
                     return line[len("Goal: ") :]
         return stripped
 
-    def _await_ui_request(self, req):
-        results = self._await_ui_requests([req])
+    def _await_ui_request(self, req, start_abort_gen=None):
+        results = self._await_ui_requests([req], start_abort_gen=start_abort_gen)
         if not results:
             return None
         _, resp, expired = results[0]
@@ -954,9 +954,19 @@ class MockPi:
             return None
         return resp
 
-    def _await_ui_requests(self, reqs):
+    def _is_aborted(self, start_abort_gen):
+        if self.abort_event.is_set():
+            return True
+        if start_abort_gen is not None and self.abort_gen != start_abort_gen:
+            return True
+        return False
+
+    def _await_ui_requests(self, reqs, start_abort_gen=None):
         entries = []
         now = time.monotonic()
+        with self.gate_cond:
+            if start_abort_gen is None:
+                start_abort_gen = self.abort_gen
         with self.lock:
             for raw in reqs:
                 req = dict(raw)
@@ -985,7 +995,12 @@ class MockPi:
         for item in entries:
             self.emit(item["req"])
 
-        while not self.abort_event.is_set():
+        aborted = False
+        while True:
+            with self.gate_cond:
+                if self._is_aborted(start_abort_gen):
+                    aborted = True
+                    break
             now = time.monotonic()
             all_done = True
             for item in entries:
@@ -1004,13 +1019,17 @@ class MockPi:
                     all_done = False
             if all_done:
                 break
-            time.sleep(0.01)
+            with self.gate_cond:
+                if self._is_aborted(start_abort_gen):
+                    aborted = True
+                    break
+                self.gate_cond.wait(timeout=0.01)
 
         with self.lock:
             for item in entries:
                 self.ui_waiters.pop(item["id"], None)
 
-        if self.abort_event.is_set():
+        if aborted:
             return []
         return [(item["req"], item["slot"]["response"], item["expired"]) for item in entries]
 
@@ -1161,7 +1180,8 @@ class MockPi:
                     "id": "ui-1",
                     "method": method,
                     "title": "Confirm action?",
-                }
+                },
+                start_abort_gen=start_abort_gen,
             )
             if resp is None:
                 with self.lock:
