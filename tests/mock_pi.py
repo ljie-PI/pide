@@ -515,10 +515,16 @@ class MockPi:
         for item in events:
             if not isinstance(item, dict):
                 continue
+            gate = item.get("gate")
+            if isinstance(gate, str) and gate:
+                if self._wait_gate(gate, item.get("gate_timeout_ms")) != "released":
+                    continue
             delay_ms = item.get("delay_ms")
             if delay_ms:
                 time.sleep(delay_ms / 1000.0)
-            payload = {k: v for k, v in item.items() if k != "delay_ms"}
+            payload = {
+                k: v for k, v in item.items() if k not in ("delay_ms", "gate", "gate_timeout_ms")
+            }
             if payload:
                 self.emit(payload)
 
