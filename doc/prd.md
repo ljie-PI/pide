@@ -1,6 +1,5 @@
 # pide 产品需求文档
 
-- **文档状态**：Draft
 - **产品名称**：pide.nvim
 - **产品形态**：Neovim 0.12+ 原生 Agentic IDE（交互规格原型见 [`doc/ui.html`](./ui.html)）
 - **主要 Agent**：Pi coding agent
