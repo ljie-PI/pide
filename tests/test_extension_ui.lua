@@ -1,22 +1,17 @@
+local tests_dir = vim.fn.fnamemodify(debug.getinfo(1, "S").source:gsub("^@", ""), ":p:h")
+local helpers = dofile(tests_dir .. "/helpers.lua")
+
 local comments = require("pide.comments")
-local helpers = require("tests.helpers")
 local pide = require("pide")
 local subagents = require("pide.subagents")
 local thread = require("pide.thread")
 local ui = require("pide.ui")
 
-local passed = 0
-local failed = 0
+local suite = helpers.new_suite("extension_ui")
 
-local function test(name, fn)
-  local ok, err = pcall(fn)
-  if ok then
-    passed = passed + 1
-    print("PASS: " .. name)
-  else
-    failed = failed + 1
-    print("FAIL: " .. name .. "\n  " .. tostring(err))
-  end
+local function with_ext_ws(opts, fn)
+  local merged = vim.tbl_extend("force", { skip_git_cache_refresh = true }, opts or {})
+  return helpers.with_workspace(merged, fn)
 end
 
 local function ui_response_frames(trace_log)
@@ -68,10 +63,23 @@ local function capture_notifications()
   return records
 end
 
-test(
+local function wait_float(msg)
+  helpers.wait_for(function()
+    return #ui.floats.active_floats() == 1
+  end, 3000, msg or "dialog should auto-open")
+  return ui.floats.active_floats()[1]
+end
+
+local function wait_idle(th, msg)
+  helpers.wait_for(function()
+    return th.status == "idle"
+  end, 3000, msg or "turn should settle")
+end
+
+suite.test(
   "confirm dialog shows title, message, risk note and defaults high-risk actions to No",
   function()
-    helpers.with_workspace({
+    with_ext_ws({
       prefix = "ext-ui-confirm-risk",
       trace_log = true,
       reply_rules = {
@@ -95,34 +103,28 @@ test(
       local origin_win = vim.api.nvim_get_current_win()
 
       assert(thread.send(th.id, "ASK_RISK"))
-      helpers.wait_for(function()
-        return #ui.floats.active_floats() == 1
-      end, 3000, "high-risk confirm dialog should auto-open")
-
-      local dlg = ui.floats.active_floats()[1]
+      local dlg = wait_float("high-risk confirm dialog should auto-open")
       local body = helpers.buf_text(dlg.buf)
-      assert(body:find("Remote history will be overwritten.", 1, true), "must show message")
-      assert(body:find("Risk:", 1, true), "must show risk note")
-      assert(body:find("No (default)", 1, true), "high-risk confirm must default to No")
+      helpers.assert_contains(body, "Remote history will be overwritten.")
+      helpers.assert_contains(body, "Risk:")
+      helpers.assert_contains(body, "No (default)")
 
       feed_keys("<CR>")
-
-      helpers.wait_for(function()
-        return th.status == "idle"
-      end, 3000, "turn should settle after confirm")
-      assert(vim.api.nvim_get_current_win() == origin_win, "focus must restore to origin window")
+      wait_idle(th, "turn should settle after confirm")
+      helpers.assert_eq(vim.api.nvim_get_current_win(), origin_win)
 
       local frames = ui_response_frames(ctx.trace_log)
-      assert(#frames == 1, "expected 1 response frame, got " .. #frames)
-      assert(frames[1].id == "c-risk-1" and frames[1].confirmed == false)
-      assert(th.messages[#th.messages].text:find("confirmed:false", 1, true))
+      helpers.assert_eq(#frames, 1)
+      helpers.assert_eq(frames[1].id, "c-risk-1")
+      helpers.assert_eq(frames[1].confirmed, false)
+      helpers.assert_contains(th.messages[#th.messages].text, "confirmed:false")
     end)
   end
 )
 
-test("confirm dialog accepts explicit Yes and Esc cancellation", function()
-  helpers.with_workspace({
-    prefix = "ext-ui-confirm-yes-cancel",
+suite.test("confirm dialog accepts explicit Yes via y shortcut", function()
+  with_ext_ws({
+    prefix = "ext-ui-confirm-yes",
     trace_log = true,
     reply_rules = {
       rules = {
@@ -137,48 +139,52 @@ test("confirm dialog accepts explicit Yes and Esc cancellation", function()
             },
           },
         },
+      },
+    },
+  }, function(ctx)
+    local th = assert(ui.open_thread(nil, { create_new = true }))
+    assert(thread.send(th.id, "ASK_YES"))
+    wait_float("confirm dialog should auto-open")
+    feed_keys("y")
+    wait_idle(th, "turn should settle after Yes")
+
+    local frames = ui_response_frames(ctx.trace_log)
+    helpers.assert_eq(#frames, 1)
+    helpers.assert_eq(frames[1].id, "c-yes-1")
+    helpers.assert_eq(frames[1].confirmed, true)
+  end)
+end)
+
+suite.test("confirm dialog cancels with cancelled=true on Esc", function()
+  with_ext_ws({
+    prefix = "ext-ui-confirm-esc",
+    trace_log = true,
+    reply_rules = {
+      rules = {
         {
           contains = "ASK_ESC",
           concurrent_ui_requests = {
-            {
-              id = "c-esc-1",
-              method = "confirm",
-              title = "Proceed?",
-            },
+            { id = "c-esc-1", method = "confirm", title = "Proceed?" },
           },
         },
       },
     },
   }, function(ctx)
     local th = assert(ui.open_thread(nil, { create_new = true }))
-
-    assert(thread.send(th.id, "ASK_YES"))
-    helpers.wait_for(function()
-      return #ui.floats.active_floats() == 1
-    end, 3000, "confirm dialog should auto-open")
-    feed_keys("y")
-    helpers.wait_for(function()
-      return th.status == "idle"
-    end, 3000, "turn should settle after Yes")
-
     assert(thread.send(th.id, "ASK_ESC"))
-    helpers.wait_for(function()
-      return #ui.floats.active_floats() == 1
-    end, 3000, "second confirm dialog should auto-open")
+    wait_float("confirm dialog should auto-open")
     feed_keys("<Esc>")
-    helpers.wait_for(function()
-      return th.status == "idle"
-    end, 3000, "turn should settle after Esc")
+    wait_idle(th, "turn should settle after Esc")
 
     local frames = ui_response_frames(ctx.trace_log)
-    assert(#frames == 2, "expected 2 response frames, got " .. #frames)
-    assert(frames[1].id == "c-yes-1" and frames[1].confirmed == true)
-    assert(frames[2].id == "c-esc-1" and frames[2].cancelled == true)
+    helpers.assert_eq(#frames, 1)
+    helpers.assert_eq(frames[1].id, "c-esc-1")
+    helpers.assert_eq(frames[1].cancelled, true)
   end)
 end)
 
-test("select dialog maps structured option labels to string return values", function()
-  helpers.with_workspace({
+suite.test("select dialog maps structured option labels to string return values", function()
+  with_ext_ws({
     prefix = "ext-ui-select",
     trace_log = true,
     reply_rules = {
@@ -203,28 +209,24 @@ test("select dialog maps structured option labels to string return values", func
     local th = assert(ui.open_thread(nil, { create_new = true }))
 
     assert(thread.send(th.id, "ASK_SELECT"))
-    helpers.wait_for(function()
-      return #ui.floats.active_floats() == 1
-    end, 3000, "select dialog should auto-open")
-
-    local dlg = ui.floats.active_floats()[1]
+    local dlg = wait_float("select dialog should auto-open")
     local body = helpers.buf_text(dlg.buf)
-    assert(body:find("Allow once — Single command", 1, true), "must show label and description")
-    assert(body:find("Always block", 1, true), "must show second option label")
+    helpers.assert_contains(body, "Allow once — Single command")
+    helpers.assert_contains(body, "Always block")
 
     feed_keys("j<CR>")
-    helpers.wait_for(function()
-      return th.status == "idle"
-    end, 3000, "turn should settle after select")
+    wait_idle(th, "turn should settle after select")
 
     local frames = ui_response_frames(ctx.trace_log)
-    assert(#frames == 1 and frames[1].id == "sel-1" and frames[1].value == "always_block")
-    assert(th.messages[#th.messages].text:find("value:always_block", 1, true))
+    helpers.assert_eq(#frames, 1)
+    helpers.assert_eq(frames[1].id, "sel-1")
+    helpers.assert_eq(frames[1].value, "always_block")
+    helpers.assert_contains(th.messages[#th.messages].text, "value:always_block")
   end)
 end)
 
-test("input dialog honors placeholder overlay and submits single-line value", function()
-  helpers.with_workspace({
+suite.test("input dialog honors placeholder overlay and submits single-line value", function()
+  with_ext_ws({
     prefix = "ext-ui-input",
     trace_log = true,
     reply_rules = {
@@ -246,96 +248,82 @@ test("input dialog honors placeholder overlay and submits single-line value", fu
     local th = assert(ui.open_thread(nil, { create_new = true }))
 
     assert(thread.send(th.id, "ASK_INPUT"))
-    helpers.wait_for(function()
-      return #ui.floats.active_floats() == 1
-    end, 3000, "input dialog should auto-open")
-
-    local dlg = ui.floats.active_floats()[1]
-    assert(helpers.buf_text(dlg.buf) == "", "placeholder must not pollute buffer text")
+    local dlg = wait_float("input dialog should auto-open")
+    helpers.assert_eq(helpers.buf_text(dlg.buf), "", "placeholder must not pollute buffer text")
     local ns = assert(vim.api.nvim_get_namespaces().pide_extension_input_placeholder)
     local marks = vim.api.nvim_buf_get_extmarks(dlg.buf, ns, 0, -1, { details = true })
-    assert(
-      #marks == 1 and marks[1][4].virt_text[1][1] == "feat/my-branch",
-      "placeholder overlay must render while empty"
-    )
+    helpers.assert_eq(#marks, 1)
+    helpers.assert_eq(marks[1][4].virt_text[1][1], "feat/my-branch")
 
     vim.api.nvim_buf_set_lines(dlg.buf, 0, -1, false, { "feat/ext-ui" })
     vim.cmd("stopinsert")
     feed_keys("<CR>")
-
-    helpers.wait_for(function()
-      return th.status == "idle"
-    end, 3000, "turn should settle after input submit")
+    wait_idle(th, "turn should settle after input submit")
 
     local frames = ui_response_frames(ctx.trace_log)
-    assert(#frames == 1 and frames[1].id == "in-1" and frames[1].value == "feat/ext-ui")
+    helpers.assert_eq(#frames, 1)
+    helpers.assert_eq(frames[1].id, "in-1")
+    helpers.assert_eq(frames[1].value, "feat/ext-ui")
   end)
 end)
 
-test("editor dialog honors prefill, skips invented timeout, and submits via :PideSend", function()
-  helpers.with_workspace({
-    prefix = "ext-ui-editor",
-    trace_log = true,
-    reply_rules = {
-      rules = {
-        {
-          contains = "ASK_EDITOR",
-          concurrent_ui_requests = {
-            {
-              id = "ed-1",
-              method = "editor",
-              title = "Edit release notes",
-              prefill = "Line 1\nLine 2",
+suite.test(
+  "editor dialog honors prefill, skips invented timeout, and submits via :PideSend",
+  function()
+    with_ext_ws({
+      prefix = "ext-ui-editor",
+      trace_log = true,
+      reply_rules = {
+        rules = {
+          {
+            contains = "ASK_EDITOR",
+            concurrent_ui_requests = {
+              {
+                id = "ed-1",
+                method = "editor",
+                title = "Edit release notes",
+                prefill = "Line 1\nLine 2",
+              },
             },
           },
         },
       },
-    },
-  }, function(ctx)
-    local th = assert(ui.open_thread(nil, { create_new = true }))
+    }, function(ctx)
+      local th = assert(ui.open_thread(nil, { create_new = true }))
 
-    assert(thread.send(th.id, "ASK_EDITOR"))
-    helpers.wait_for(function()
-      return #ui.floats.active_floats() == 1
-    end, 3000, "editor dialog should auto-open")
+      assert(thread.send(th.id, "ASK_EDITOR"))
+      local dlg = wait_float("editor dialog should auto-open")
+      helpers.assert_eq(helpers.buf_text(dlg.buf), "Line 1\nLine 2")
 
-    local dlg = ui.floats.active_floats()[1]
-    assert(helpers.buf_text(dlg.buf) == "Line 1\nLine 2", "editor must load prefill lines")
-
-    local maps = vim.api.nvim_buf_get_keymap(dlg.buf, "n")
-    local has_ctrl_cr = false
-    local has_fallback = false
-    for _, m in ipairs(maps) do
-      if m.lhs == "<C-CR>" then
-        has_ctrl_cr = true
-      elseif m.lhs == "<C-X><CR>" then
-        has_fallback = true
+      local lhs_list = {}
+      for _, m in ipairs(vim.api.nvim_buf_get_keymap(dlg.buf, "n")) do
+        table.insert(lhs_list, m.lhs)
       end
-    end
-    assert(has_ctrl_cr and has_fallback, "editor must bind <C-CR> and <C-x><CR>")
+      helpers.assert_contains(lhs_list, "<C-CR>")
+      helpers.assert_contains(lhs_list, "<C-X><CR>")
 
-    vim.wait(150, function()
-      return false
-    end, 25)
-    assert(dlg.is_open(), "editor must remain open without an invented timeout")
+      vim.wait(150, function()
+        return false
+      end, 25)
+      helpers.assert_eq(dlg.is_open(), true, "editor must remain open without invented timeout")
 
-    vim.api.nvim_buf_set_lines(dlg.buf, 0, -1, false, { "Line 1", "Line 2", "Line 3" })
-    vim.cmd("PideSend")
+      vim.api.nvim_buf_set_lines(dlg.buf, 0, -1, false, { "Line 1", "Line 2", "Line 3" })
+      vim.cmd("PideSend")
+      wait_idle(th, "turn should settle after editor :PideSend")
 
-    helpers.wait_for(function()
-      return th.status == "idle"
-    end, 3000, "turn should settle after editor :PideSend")
+      local frames = ui_response_frames(ctx.trace_log)
+      helpers.assert_eq(#frames, 1)
+      helpers.assert_eq(frames[1].id, "ed-1")
+      helpers.assert_eq(frames[1].value, "Line 1\nLine 2\nLine 3")
+    end)
+  end
+)
 
-    local frames = ui_response_frames(ctx.trace_log)
-    assert(#frames == 1 and frames[1].id == "ed-1" and frames[1].value == "Line 1\nLine 2\nLine 3")
-  end)
-end)
-
-test(
-  "send dispatch enforces editor priority and stops on validation error without Composer fallback",
+suite.test(
+  "send dispatch stops on extension editor validation error without Composer fallback",
   function()
-    helpers.with_workspace({
-      prefix = "ext-ui-send-priority",
+    with_ext_ws({
+      prefix = "ext-ui-send-validate",
       trace_log = true,
       reply_rules = {
         rules = {
@@ -359,61 +347,72 @@ test(
       ui.buffers.set_composer_text(th.id, "must not be sent to composer")
 
       assert(thread.send(th.id, "ASK_REQ_EDITOR"))
-      helpers.wait_for(function()
-        return #ui.floats.active_floats() == 1
-      end, 3000, "editor dialog should auto-open")
-
-      local ed_dlg = ui.floats.active_floats()[1]
+      local ed_dlg = wait_float("editor dialog should auto-open")
       vim.api.nvim_buf_set_lines(ed_dlg.buf, 0, -1, false, { "   " })
       vim.cmd("PideSend")
 
-      assert(ed_dlg.is_open(), "failed validation must keep extension editor open")
-      assert(
-        helpers.buf_text(ed_dlg.buf) == "   ",
-        "failed validation must preserve editor content"
-      )
-      assert(
-        ui.buffers.composer_text(th.id) == "must not be sent to composer",
-        "must not fall through to Composer"
-      )
-      assert(#ui_response_frames(ctx.trace_log) == 0, "invalid submit must not send RPC response")
+      helpers.assert_eq(ed_dlg.is_open(), true)
+      helpers.assert_eq(helpers.buf_text(ed_dlg.buf), "   ")
+      helpers.assert_eq(ui.buffers.composer_text(th.id), "must not be sent to composer")
+      helpers.assert_eq(#ui_response_frames(ctx.trace_log), 0)
       assert(#notes > 0, "validation failure should notify user")
 
-      -- Comment editor takes priority over Extension editor when focused.
-      local file_path = ctx.repo .. "/app.lua"
-      vim.cmd("vsplit " .. vim.fn.fnameescape(file_path))
-      local code_win = vim.api.nvim_get_current_win()
-      local comment_session = assert(comments.open_at_cursor({
-        origin_win = code_win,
-        buf = vim.api.nvim_get_current_buf(),
-        start_line = 1,
-        end_line = 1,
-      }))
-      vim.cmd("stopinsert")
-      vim.api.nvim_buf_set_lines(comment_session.buf, 0, -1, false, { "   " })
-      vim.cmd("PideSend")
-      assert(
-        comment_session.is_open(),
-        "empty Comment editor must fail validation and stop dispatch"
-      )
-      assert(ed_dlg.is_open(), "Comment editor dispatch must not touch Extension editor")
-      assert(#ui_response_frames(ctx.trace_log) == 0)
-
-      comment_session.close({ restore_focus = false })
-      vim.api.nvim_set_current_win(ed_dlg.win)
       vim.api.nvim_buf_set_lines(ed_dlg.buf, 0, -1, false, { "valid content" })
       vim.cmd("PideSend")
-      helpers.wait_for(function()
-        return th.status == "idle"
-      end, 3000, "valid editor submit should resolve request")
+      wait_idle(th, "valid editor submit should resolve request")
       local frames = ui_response_frames(ctx.trace_log)
-      assert(#frames == 1 and frames[1].value == "valid content")
+      helpers.assert_eq(#frames, 1)
+      helpers.assert_eq(frames[1].value, "valid content")
     end)
   end
 )
 
-test("two sequential requests on same thread open one at a time in order", function()
-  helpers.with_workspace({
+suite.test("focused Comment editor takes send priority over open Extension editor", function()
+  with_ext_ws({
+    prefix = "ext-ui-comment-priority",
+    trace_log = true,
+    reply_rules = {
+      rules = {
+        {
+          contains = "ASK_ED_PRIO",
+          concurrent_ui_requests = {
+            {
+              id = "ed-prio-1",
+              method = "editor",
+              title = "Note",
+              prefill = "ready",
+            },
+          },
+        },
+      },
+    },
+  }, function(ctx)
+    local th = assert(ui.open_thread(nil, { create_new = true }))
+    assert(thread.send(th.id, "ASK_ED_PRIO"))
+    local ed_dlg = wait_float("editor dialog should auto-open")
+
+    vim.cmd("vsplit " .. vim.fn.fnameescape(ctx.repo .. "/app.lua"))
+    local code_win = vim.api.nvim_get_current_win()
+    local comment_session = assert(comments.open_at_cursor({
+      origin_win = code_win,
+      buf = vim.api.nvim_get_current_buf(),
+      start_line = 1,
+      end_line = 1,
+    }))
+    vim.cmd("stopinsert")
+    vim.api.nvim_buf_set_lines(comment_session.buf, 0, -1, false, { "   " })
+    vim.cmd("PideSend")
+
+    helpers.assert_eq(comment_session.is_open(), true)
+    helpers.assert_eq(ed_dlg.is_open(), true)
+    helpers.assert_eq(#ui_response_frames(ctx.trace_log), 0)
+    comment_session.close({ restore_focus = false })
+    assert(thread.stop(th.id))
+  end)
+end)
+
+suite.test("two sequential requests on same thread open one at a time in order", function()
+  with_ext_ws({
     prefix = "ext-ui-sequential",
     trace_log = true,
     reply_rules = {
@@ -436,12 +435,9 @@ test("two sequential requests on same thread open one at a time in order", funct
     local th = assert(ui.open_thread(nil, { create_new = true }))
 
     assert(thread.send(th.id, "ASK_TWO"))
-    helpers.wait_for(function()
-      return #ui.floats.active_floats() == 1
-    end, 3000, "first dialog should open")
-
-    assert(#ui.floats.active_floats() == 1, "must open only one dialog at a time")
-    assert(assert(thread.pending_ui_request(th.id)).id == "seq-1")
+    wait_float("first dialog should open")
+    helpers.assert_eq(#ui.floats.active_floats(), 1)
+    helpers.assert_eq(assert(thread.pending_ui_request(th.id)).id, "seq-1")
 
     feed_keys("y")
     helpers.wait_for(function()
@@ -450,24 +446,23 @@ test("two sequential requests on same thread open one at a time in order", funct
     end, 3000, "second dialog should open after first resolves")
 
     local second_dlg = ui.floats.active_floats()[1]
-    assert(helpers.buf_text(second_dlg.buf):find("fast", 1, true))
+    helpers.assert_contains(helpers.buf_text(second_dlg.buf), "fast")
     feed_keys("j<CR>")
-
-    helpers.wait_for(function()
-      return th.status == "idle"
-    end, 3000, "turn should finish after second dialog")
+    wait_idle(th, "turn should finish after second dialog")
 
     local frames = ui_response_frames(ctx.trace_log)
-    assert(#frames == 2, "expected 2 response frames, got " .. #frames)
-    assert(frames[1].id == "seq-1" and frames[1].confirmed == true)
-    assert(frames[2].id == "seq-2" and frames[2].value == "safe")
+    helpers.assert_eq(#frames, 2)
+    helpers.assert_eq(frames[1].id, "seq-1")
+    helpers.assert_eq(frames[1].confirmed, true)
+    helpers.assert_eq(frames[2].id, "seq-2")
+    helpers.assert_eq(frames[2].value, "safe")
   end)
 end)
 
-test(
+suite.test(
   "first expiring request closes cleanly without response and second remains answerable",
   function()
-    helpers.with_workspace({
+    with_ext_ws({
       prefix = "ext-ui-expire-first",
       trace_log = true,
       reply_rules = {
@@ -485,32 +480,29 @@ test(
       local th = assert(ui.open_thread(nil, { create_new = true }))
 
       assert(thread.send(th.id, "ASK_EXPIRE"))
-      helpers.wait_for(function()
-        return #ui.floats.active_floats() == 1
-      end, 3000, "first dialog should open")
+      wait_float("first dialog should open")
 
       helpers.wait_for(function()
         local pending = thread.pending_ui_request(th.id)
         return pending ~= nil and pending.id == "keep-2" and #ui.floats.active_floats() == 1
       end, 3000, "second dialog should open after first expires")
 
-      assert(#ui_response_frames(ctx.trace_log) == 0, "expired request must emit zero responses")
+      helpers.assert_eq(#ui_response_frames(ctx.trace_log), 0)
       feed_keys("y")
-
-      helpers.wait_for(function()
-        return th.status == "idle"
-      end, 3000, "turn should finish after answering second dialog")
+      wait_idle(th, "turn should finish after answering second dialog")
 
       local frames = ui_response_frames(ctx.trace_log)
-      assert(#frames == 1 and frames[1].id == "keep-2" and frames[1].confirmed == true)
-      assert(th.messages[#th.messages].text:find("exp-1=expired", 1, true))
-      assert(th.messages[#th.messages].text:find("keep-2=ui:confirmed:true", 1, true))
+      helpers.assert_eq(#frames, 1)
+      helpers.assert_eq(frames[1].id, "keep-2")
+      helpers.assert_eq(frames[1].confirmed, true)
+      helpers.assert_contains(th.messages[#th.messages].text, "exp-1=expired")
+      helpers.assert_contains(th.messages[#th.messages].text, "keep-2=ui:confirmed:true")
     end)
   end
 )
 
-test("stale dialog handle cannot answer a subsequent request", function()
-  helpers.with_workspace({
+suite.test("stale dialog handle cannot answer a subsequent request", function()
+  with_ext_ws({
     prefix = "ext-ui-stale-handle",
     trace_log = true,
     reply_rules = {
@@ -528,37 +520,31 @@ test("stale dialog handle cannot answer a subsequent request", function()
     local th = assert(ui.open_thread(nil, { create_new = true }))
 
     assert(thread.send(th.id, "ASK_STALE"))
-    helpers.wait_for(function()
-      return #ui.floats.active_floats() == 1
-    end, 3000, "first dialog should open")
+    wait_float("first dialog should open")
     local first_session = assert(ui.open_pending_ui_request({ thread_id = th.id }))
-    assert(first_session.request_id == "stale-1")
+    helpers.assert_eq(first_session.request_id, "stale-1")
 
     helpers.wait_for(function()
       local pending = thread.pending_ui_request(th.id)
       return pending ~= nil and pending.id == "fresh-2" and #ui.floats.active_floats() == 1
     end, 3000, "second dialog should replace expired first")
 
-    local late_ok = first_session.choose(true)
-    assert(late_ok == false, "stale dialog handle must refuse late reply")
-    assert(
-      assert(thread.pending_ui_request(th.id)).id == "fresh-2",
-      "stale handle must not consume subsequent request"
-    )
-    assert(#ui_response_frames(ctx.trace_log) == 0)
+    helpers.assert_eq(first_session.choose(true), false)
+    helpers.assert_eq(assert(thread.pending_ui_request(th.id)).id, "fresh-2")
+    helpers.assert_eq(#ui_response_frames(ctx.trace_log), 0)
 
     feed_keys("n")
-    helpers.wait_for(function()
-      return th.status == "idle"
-    end, 3000, "fresh second dialog must still be answerable")
+    wait_idle(th, "fresh second dialog must still be answerable")
 
     local frames = ui_response_frames(ctx.trace_log)
-    assert(#frames == 1 and frames[1].id == "fresh-2" and frames[1].confirmed == false)
+    helpers.assert_eq(#frames, 1)
+    helpers.assert_eq(frames[1].id, "fresh-2")
+    helpers.assert_eq(frames[1].confirmed, false)
   end)
 end)
 
-test("background thread does not steal focus and opens pending request on switch", function()
-  helpers.with_workspace({
+suite.test("background thread does not steal focus and opens pending request on switch", function()
+  with_ext_ws({
     prefix = "ext-ui-bg-switch",
     trace_log = true,
     reply_rules = {
@@ -582,55 +568,76 @@ test("background thread does not steal focus and opens pending request on switch
       return th_b.status == "needs_input"
     end, 3000, "background thread should enter needs_input")
 
-    assert(#ui.floats.active_floats() == 0, "background request must not steal focus")
-    assert(vim.api.nvim_get_current_win() == win_a, "focus must remain on active thread A")
-    assert(
-      ui.extension_status_segment(th_b):find("Needs input", 1, true),
-      "status segment must expose Needs input indicator"
-    )
+    helpers.assert_eq(#ui.floats.active_floats(), 0)
+    helpers.assert_eq(vim.api.nvim_get_current_win(), win_a)
+    helpers.assert_contains(ui.extension_status_segment(th_b), "Needs input")
     local needs_notes = 0
     for _, n in ipairs(notes) do
       if n.msg:find("Needs input", 1, true) then
         needs_notes = needs_notes + 1
       end
     end
-    assert(needs_notes == 1, "expected single non-intrusive notification, got " .. needs_notes)
+    helpers.assert_eq(needs_notes, 1)
 
     assert(ui.open_thread(th_b.id))
-    helpers.wait_for(function()
-      return #ui.floats.active_floats() == 1
-    end, 3000, "switching into background thread should open pending dialog")
+    wait_float("switching into background thread should open pending dialog")
 
-    -- Switching away before answering dismisses local popup without cancelling remote request.
     assert(ui.open_thread(th_a.id))
-    assert(#ui.floats.active_floats() == 0, "switching tabs must dismiss local popup")
-    assert(th_b.status == "needs_input", "tab switch must not cancel remote request")
-    assert(#ui_response_frames(ctx.trace_log) == 0)
+    helpers.assert_eq(#ui.floats.active_floats(), 0)
+    helpers.assert_eq(th_b.status, "needs_input")
+    helpers.assert_eq(#ui_response_frames(ctx.trace_log), 0)
 
     assert(ui.open_thread(th_b.id))
-    helpers.wait_for(function()
-      return #ui.floats.active_floats() == 1
-    end, 3000, "switching back should re-open pending dialog")
-
+    wait_float("switching back should re-open pending dialog")
     feed_keys("y")
-    helpers.wait_for(function()
-      return th_b.status == "idle"
-    end, 3000, "background thread should finish after answering")
+    wait_idle(th_b, "background thread should finish after answering")
   end)
 end)
 
-test("insert mode and non-thread splits block auto-open and preserve focus", function()
-  helpers.with_workspace({
-    prefix = "ext-ui-insert-split",
-    trace_log = true,
-    reply_rules = {
-      rules = {
-        {
-          contains = "INSERT_ASK",
-          concurrent_ui_requests = {
-            { id = "ins-1", method = "confirm", title = "Confirm during insert?" },
+suite.test(
+  "insert mode blocks auto-open and :PideRespondUi opens pending dialog on demand",
+  function()
+    with_ext_ws({
+      prefix = "ext-ui-insert-guard",
+      trace_log = true,
+      reply_rules = {
+        rules = {
+          {
+            contains = "INSERT_ASK",
+            concurrent_ui_requests = {
+              { id = "ins-1", method = "confirm", title = "Confirm during insert?" },
+            },
           },
         },
+      },
+    }, function()
+      local th = assert(ui.open_thread(nil, { create_new = true }))
+      local layout = assert(ui.current_thread_windows())
+      vim.api.nvim_set_current_win(layout.cwin)
+
+      run_in_insert_mode(function()
+        assert(vim.startswith(vim.api.nvim_get_mode().mode, "i"), "must be in Insert mode")
+        assert(thread.send(th.id, "INSERT_ASK"))
+        helpers.wait_for(function()
+          return th.status == "needs_input"
+        end, 3000, "thread should enter needs_input during insert mode")
+        helpers.assert_eq(#ui.floats.active_floats(), 0)
+        assert(vim.startswith(vim.api.nvim_get_mode().mode, "i"), "must preserve Insert mode")
+      end)
+
+      vim.cmd("PideRespondUi")
+      helpers.assert_eq(#ui.floats.active_floats(), 1)
+      feed_keys("y")
+      wait_idle(th, "turn should finish after :PideRespondUi response")
+    end)
+  end
+)
+
+suite.test("expired dialog does not steal focus after user switches to another split", function()
+  with_ext_ws({
+    prefix = "ext-ui-split-expire",
+    reply_rules = {
+      rules = {
         {
           contains = "SPLIT_EXPIRE",
           concurrent_ui_requests = {
@@ -642,51 +649,25 @@ test("insert mode and non-thread splits block auto-open and preserve focus", fun
   }, function(ctx)
     local th = assert(ui.open_thread(nil, { create_new = true }))
     local layout = assert(ui.current_thread_windows())
-    vim.api.nvim_set_current_win(layout.cwin)
 
-    run_in_insert_mode(function()
-      assert(vim.startswith(vim.api.nvim_get_mode().mode, "i"), "must be in Insert mode")
-      assert(thread.send(th.id, "INSERT_ASK"))
-      helpers.wait_for(function()
-        return th.status == "needs_input"
-      end, 3000, "thread should enter needs_input during insert mode")
-
-      assert(#ui.floats.active_floats() == 0, "must not auto-open popup during Insert mode")
-      assert(vim.startswith(vim.api.nvim_get_mode().mode, "i"), "must preserve Insert mode")
-    end)
-
-    vim.cmd("PideRespondUi")
-    assert(#ui.floats.active_floats() == 1, ":PideRespondUi must open pending dialog on demand")
-    feed_keys("y")
-    helpers.wait_for(function()
-      return th.status == "idle"
-    end, 3000, "turn should finish after :PideRespondUi response")
-
-    -- Verify focus is not stolen if user switches to another split before popup expires.
-    local file_path = ctx.repo .. "/app.lua"
-    vim.cmd("topleft vsplit " .. vim.fn.fnameescape(file_path))
+    vim.cmd("topleft vsplit " .. vim.fn.fnameescape(ctx.repo .. "/app.lua"))
     local code_win = vim.api.nvim_get_current_win()
     vim.api.nvim_set_current_win(layout.twin)
 
     assert(thread.send(th.id, "SPLIT_EXPIRE"))
-    helpers.wait_for(function()
-      return #ui.floats.active_floats() == 1
-    end, 3000, "dialog should open while focused on thread")
+    wait_float("dialog should open while focused on thread")
 
     vim.api.nvim_set_current_win(code_win)
     helpers.wait_for(function()
       return #ui.floats.active_floats() == 0 and th.status == "idle"
     end, 3000, "dialog should expire and close")
-    assert(
-      vim.api.nvim_get_current_win() == code_win,
-      "expired dialog must not steal focus after user switched away"
-    )
+    helpers.assert_eq(vim.api.nvim_get_current_win(), code_win)
   end)
 end)
 
-test("thread stop and override send close active popup without duplicate responses", function()
-  helpers.with_workspace({
-    prefix = "ext-ui-stop-override",
+suite.test("thread stop closes active popup without sending duplicate responses", function()
+  with_ext_ws({
+    prefix = "ext-ui-stop",
     trace_log = true,
     reply_rules = {
       rules = {
@@ -696,6 +677,26 @@ test("thread stop and override send close active popup without duplicate respons
             { id = "stp-1", method = "confirm", title = "Will stop" },
           },
         },
+      },
+    },
+  }, function(ctx)
+    local th = assert(ui.open_thread(nil, { create_new = true }))
+    assert(thread.send(th.id, "STOP_ASK"))
+    wait_float("confirm dialog should open")
+
+    assert(thread.stop(th.id))
+    helpers.assert_eq(#ui.floats.active_floats(), 0)
+    helpers.assert_eq(th.status, "idle")
+    assert(#ui_response_frames(ctx.trace_log) <= 1, "stop must not send duplicate responses")
+  end)
+end)
+
+suite.test("override send closes active popup and completes new turn without duplicates", function()
+  with_ext_ws({
+    prefix = "ext-ui-override",
+    trace_log = true,
+    reply_rules = {
+      rules = {
         {
           contains = "OVR_ASK",
           concurrent_ui_requests = {
@@ -706,19 +707,8 @@ test("thread stop and override send close active popup without duplicate respons
     },
   }, function(ctx)
     local th = assert(ui.open_thread(nil, { create_new = true }))
-
-    assert(thread.send(th.id, "STOP_ASK"))
-    helpers.wait_for(function()
-      return #ui.floats.active_floats() == 1
-    end, 3000, "confirm dialog should open")
-    assert(thread.stop(th.id))
-    assert(#ui.floats.active_floats() == 0, "stop must close active popup")
-    assert(th.status == "idle")
-
     assert(thread.send(th.id, "OVR_ASK"))
-    helpers.wait_for(function()
-      return #ui.floats.active_floats() == 1
-    end, 3000, "second confirm dialog should open")
+    wait_float("confirm dialog should open")
 
     local layout = assert(ui.current_thread_windows())
     vim.api.nvim_set_current_win(layout.cwin)
@@ -728,117 +718,191 @@ test("thread stop and override send close active popup without duplicate respons
     helpers.wait_for(function()
       return #ui.floats.active_floats() == 0 and th.status == "idle"
     end, 3000, "override send must close popup and complete new turn")
-
-    local frames = ui_response_frames(ctx.trace_log)
-    local counts = {}
-    for _, f in ipairs(frames) do
-      counts[f.id] = (counts[f.id] or 0) + 1
-    end
-    assert((counts["stp-1"] or 0) <= 1, "stop must not send duplicate responses")
-    assert((counts["ovr-1"] or 0) <= 1, "override must not send duplicate responses")
+    assert(#ui_response_frames(ctx.trace_log) <= 1, "override must not send duplicate responses")
   end)
 end)
 
-test("controlled subagents support adopted child thread dialogs and unbound run entry", function()
-  helpers.with_workspace({
-    prefix = "ext-ui-subagents",
-    trace_log = true,
-  }, function(ctx)
-    local parent = assert(ui.open_thread(nil, { create_new = true }))
-
-    local adopted = assert(thread.spawn_subagent({
-      goal = "UI_HIGH_RISK:git_push",
-      workspace = { mode = "current" },
-    }, {
-      parent_thread_id = parent.id,
-      source_workspace_id = ctx.ws.id,
-      execution_workspace_id = ctx.ws.id,
-    }))
-    local child = adopted.thread
-
-    helpers.wait_for(function()
-      return child.status == "needs_input"
-    end, 3000, "adopted subagent should pause for high-risk confirmation")
-    assert(#ui.floats.active_floats() == 0, "background child thread must not steal focus")
-
-    assert(ui.open_thread(child.id))
-    helpers.wait_for(function()
-      return #ui.floats.active_floats() == 1
-    end, 3000, "opening child thread should show high-risk confirm dialog")
-    local dlg = ui.floats.active_floats()[1]
-    assert(helpers.buf_text(dlg.buf):find("No (default)", 1, true), "must default high-risk to No")
-    feed_keys("<CR>")
-
-    helpers.wait_for(function()
-      return subagents.status(adopted.run.run_id) == "completed"
-    end, 3000, "adopted subagent should complete after dialog response")
-
-    -- Unbound run (not adopted into any Thread) is still answerable via :PideRespondUi.
-    assert(ui.open_thread(parent.id))
-    local unbound = assert(subagents.spawn({
-      goal = "UI_HIGH_RISK:flag",
-      workspace = { mode = "current" },
-    }, {
-      source_workspace_id = ctx.ws.id,
-      execution_workspace_id = ctx.ws.id,
-    }))
-    helpers.wait_for(function()
-      return subagents.pending_ui_request(unbound.run_id) ~= nil
-    end, 3000, "unbound run should pause on high-risk confirmation")
-    assert(#ui.floats.active_floats() == 0, "unbound run must never auto-steal focus")
-
-    vim.cmd("PideRespondUi " .. unbound.run_id)
-    assert(#ui.floats.active_floats() == 1, ":PideRespondUi <run_id> must open unbound run dialog")
-    feed_keys("y")
-
-    helpers.wait_for(function()
-      return subagents.status(unbound.run_id) == "completed"
-    end, 3000, "unbound run should complete after response")
-  end)
-end)
-
-test(
-  "non-blocking notify, setStatus, setWidget, and setTitle update UI with zero responses",
+suite.test(
+  "adopted subagent child thread opens high-risk confirm on focus without stealing",
   function()
-    helpers.with_workspace({
-      prefix = "ext-ui-nonblocking",
+    with_ext_ws({ prefix = "ext-ui-subagent-adopted" }, function(ctx)
+      local parent = assert(ui.open_thread(nil, { create_new = true }))
+      local adopted = assert(thread.spawn_subagent({
+        goal = "UI_HIGH_RISK:git_push",
+        workspace = { mode = "current" },
+      }, {
+        parent_thread_id = parent.id,
+        source_workspace_id = ctx.ws.id,
+        execution_workspace_id = ctx.ws.id,
+      }))
+      local child = adopted.thread
+
+      helpers.wait_for(function()
+        return child.status == "needs_input"
+      end, 3000, "adopted subagent should pause for high-risk confirmation")
+      helpers.assert_eq(#ui.floats.active_floats(), 0)
+
+      assert(ui.open_thread(child.id))
+      local dlg = wait_float("opening child thread should show high-risk confirm dialog")
+      helpers.assert_contains(helpers.buf_text(dlg.buf), "No (default)")
+      feed_keys("<CR>")
+
+      helpers.wait_for(function()
+        return subagents.status(adopted.run.run_id) == "completed"
+      end, 3000, "adopted subagent should complete after dialog response")
+    end)
+  end
+)
+
+suite.test(
+  "unbound subagent run never steals focus and responds via :PideRespondUi <run_id>",
+  function()
+    with_ext_ws({ prefix = "ext-ui-subagent-unbound" }, function(ctx)
+      assert(ui.open_thread(nil, { create_new = true }))
+      local unbound = assert(subagents.spawn({
+        goal = "UI_HIGH_RISK:flag",
+        workspace = { mode = "current" },
+      }, {
+        source_workspace_id = ctx.ws.id,
+        execution_workspace_id = ctx.ws.id,
+      }))
+      helpers.wait_for(function()
+        return subagents.pending_ui_request(unbound.run_id) ~= nil
+      end, 3000, "unbound run should pause on high-risk confirmation")
+      helpers.assert_eq(#ui.floats.active_floats(), 0)
+
+      vim.cmd("PideRespondUi " .. unbound.run_id)
+      helpers.assert_eq(#ui.floats.active_floats(), 1)
+      feed_keys("y")
+
+      helpers.wait_for(function()
+        return subagents.status(unbound.run_id) == "completed"
+      end, 3000, "unbound run should complete after response")
+    end)
+  end
+)
+
+suite.test(
+  "non-blocking notify routes info, warning, and error levels with zero responses",
+  function()
+    with_ext_ws({
+      prefix = "ext-ui-nb-notify",
       trace_log = true,
       reply_rules = {
         rules = {
           {
-            contains = "RUN_NONBLOCK",
+            contains = "RUN_NOTIFY",
             before_events = {
               {
                 type = "extension_ui_request",
-                id = "nb-1",
+                id = "n1",
                 method = "notify",
                 message = "ext info msg",
                 notifyType = "info",
               },
               {
                 type = "extension_ui_request",
-                id = "nb-2",
+                id = "n2",
                 method = "notify",
                 message = "ext warn msg",
                 notifyType = "warning",
               },
               {
                 type = "extension_ui_request",
-                id = "nb-3",
+                id = "n3",
                 method = "notify",
                 message = "ext err msg",
                 notifyType = "error",
               },
+            },
+            reply = "notify done",
+          },
+        },
+      },
+    }, function(ctx)
+      local notes = capture_notifications()
+      local th = assert(ui.open_thread(nil, { create_new = true }))
+      assert(thread.send(th.id, "RUN_NOTIFY"))
+      wait_idle(th)
+
+      local levels = {}
+      for _, n in ipairs(notes) do
+        levels[n.msg] = n.level
+      end
+      helpers.assert_eq(levels["ext info msg"], vim.log.levels.INFO)
+      helpers.assert_eq(levels["ext warn msg"], vim.log.levels.WARN)
+      helpers.assert_eq(levels["ext err msg"], vim.log.levels.ERROR)
+      helpers.assert_eq(#ui_response_frames(ctx.trace_log), 0)
+    end)
+  end
+)
+
+suite.test(
+  "non-blocking setStatus updates winbar status segment and clears on empty update",
+  function()
+    with_ext_ws({
+      prefix = "ext-ui-nb-status",
+      trace_log = true,
+      reply_rules = {
+        rules = {
+          {
+            contains = "SET_STATUS",
+            before_events = {
               {
                 type = "extension_ui_request",
-                id = "nb-4",
+                id = "s1",
                 method = "setStatus",
                 statusKey = "lint",
                 statusText = "lint: ok",
               },
+            },
+            reply = "status set",
+          },
+          {
+            contains = "CLR_STATUS",
+            before_events = {
               {
                 type = "extension_ui_request",
-                id = "nb-5",
+                id = "s2",
+                method = "setStatus",
+                statusKey = "lint",
+              },
+            },
+            reply = "status cleared",
+          },
+        },
+      },
+    }, function(ctx)
+      local th = assert(ui.open_thread(nil, { create_new = true }))
+      local layout = assert(ui.current_thread_windows())
+
+      assert(thread.send(th.id, "SET_STATUS"))
+      wait_idle(th)
+      helpers.assert_contains(ui.extension_status_segment(th), "lint: ok")
+      helpers.assert_contains(vim.wo[layout.twin].winbar, "lint: ok")
+
+      assert(thread.send(th.id, "CLR_STATUS"))
+      wait_idle(th)
+      helpers.assert_eq(ui.extension_status_segment(th), "")
+      helpers.assert_eq(#ui_response_frames(ctx.trace_log), 0)
+    end)
+  end
+)
+
+suite.test(
+  "non-blocking setWidget renders above/below composer marks isolated from transcript and clears",
+  function()
+    with_ext_ws({
+      prefix = "ext-ui-nb-widget",
+      trace_log = true,
+      reply_rules = {
+        rules = {
+          {
+            contains = "SET_WIDGET",
+            before_events = {
+              {
+                type = "extension_ui_request",
+                id = "w1",
                 method = "setWidget",
                 widgetKey = "top-w",
                 widgetLines = { "Above line app.lua:1" },
@@ -846,82 +910,44 @@ test(
               },
               {
                 type = "extension_ui_request",
-                id = "nb-6",
+                id = "w2",
                 method = "setWidget",
                 widgetKey = "bot-w",
                 widgetLines = { "Below line helper.lua:2" },
                 widgetPlacement = "belowEditor",
               },
-              {
-                type = "extension_ui_request",
-                id = "nb-7",
-                method = "setTitle",
-                title = "reviewing",
-              },
             },
-            reply = "nonblocking done",
+            reply = "widget set",
           },
           {
-            contains = "CLEAR_NONBLOCK",
+            contains = "CLR_WIDGET",
             before_events = {
               {
                 type = "extension_ui_request",
-                id = "nb-8",
-                method = "setStatus",
-                statusKey = "lint",
-              },
-              {
-                type = "extension_ui_request",
-                id = "nb-9",
+                id = "w3",
                 method = "setWidget",
                 widgetKey = "top-w",
               },
               {
                 type = "extension_ui_request",
-                id = "nb-10",
+                id = "w4",
                 method = "setWidget",
                 widgetKey = "bot-w",
               },
-              {
-                type = "extension_ui_request",
-                id = "nb-11",
-                method = "setTitle",
-                title = "",
-              },
             },
-            reply = "cleared done",
+            reply = "widget cleared",
           },
         },
       },
     }, function(ctx)
-      local notes = capture_notifications()
       local th = assert(ui.open_thread(nil, { create_new = true }))
-      local original_title = th.title
-
-      assert(thread.send(th.id, "RUN_NONBLOCK"))
-      helpers.wait_for(function()
-        return th.status == "idle"
-      end, 3000, "non-blocking turn should complete")
-
-      local levels = {}
-      for _, n in ipairs(notes) do
-        levels[n.msg] = n.level
-      end
-      assert(levels["ext info msg"] == vim.log.levels.INFO)
-      assert(levels["ext warn msg"] == vim.log.levels.WARN)
-      assert(levels["ext err msg"] == vim.log.levels.ERROR)
-
-      assert(ui.extension_status_segment(th):find("lint: ok", 1, true), "setStatus must appear")
-      local layout = assert(ui.current_thread_windows())
-      assert(vim.wo[layout.twin].winbar:find("lint: ok", 1, true), "winbar must show status")
-      assert(vim.wo[layout.twin].winbar:find("reviewing", 1, true), "winbar must show title suffix")
-      assert(th.title == original_title, "setTitle must never overwrite persisted th.title")
-      assert(ui._render_tabline():find("reviewing", 1, true), "tabline must show title suffix")
-
       local bufs = assert(ui.buffers.get_buffers(th.id))
-      local marks = get_widget_marks(bufs.cbuf)
+
+      assert(thread.send(th.id, "SET_WIDGET"))
+      wait_idle(th)
+
       local saw_above, saw_below = false, false
-      for _, mark in ipairs(marks) do
+      for _, mark in ipairs(get_widget_marks(bufs.cbuf)) do
         local det = mark[4]
         if det.virt_lines_above == true and det.virt_lines[1][1][1] == "Above line app.lua:1" then
           saw_above = true
@@ -931,37 +957,73 @@ test(
           saw_below = true
         end
       end
-      assert(saw_above and saw_below, "setWidget must distinguish aboveEditor vs belowEditor")
-
+      helpers.assert_eq(saw_above, true)
+      helpers.assert_eq(saw_below, true)
       local transcript_text = helpers.buf_text(bufs.tbuf)
-      assert(not transcript_text:find("Above line", 1, true), "widget must never enter transcript")
-      assert(not transcript_text:find("Below line", 1, true), "widget must never enter transcript")
-      assert(
-        ui.buffers.composer_text(th.id) == "",
-        "widget virt_lines must never pollute composer text"
-      )
-      local jsonl = helpers.read_file(th.session_file)
-      assert(not jsonl:find("Above line", 1, true), "widget must never enter JSONL")
-      assert(
-        ui.extract_citations(transcript_text, ctx.repo) == nil,
-        "widget text must never enter transcript citation maps"
-      )
+      assert(not transcript_text:find("Above line", 1, true))
+      assert(not transcript_text:find("Below line", 1, true))
+      helpers.assert_eq(ui.buffers.composer_text(th.id), "")
+      assert(not helpers.read_file(th.session_file):find("Above line", 1, true))
+      helpers.assert_eq(ui.extract_citations(transcript_text, ctx.repo), nil)
 
-      assert(thread.send(th.id, "CLEAR_NONBLOCK"))
-      helpers.wait_for(function()
-        return th.status == "idle"
-      end, 3000, "clear turn should complete")
-
-      assert(ui.extension_status_segment(th) == "", "empty setStatus must clear status key")
-      assert(#get_widget_marks(bufs.cbuf) == 0, "empty setWidget must clear widget marks")
-      assert(not vim.wo[layout.twin].winbar:find("reviewing", 1, true), "empty setTitle must clear")
-      assert(#ui_response_frames(ctx.trace_log) == 0, "non-blocking methods must emit 0 responses")
+      assert(thread.send(th.id, "CLR_WIDGET"))
+      wait_idle(th)
+      helpers.assert_eq(#get_widget_marks(bufs.cbuf), 0)
+      helpers.assert_eq(#ui_response_frames(ctx.trace_log), 0)
     end)
   end
 )
 
-test("set_editor_text syncs empty draft and protects conflicting edits and insert mode", function()
-  helpers.with_workspace({
+suite.test(
+  "non-blocking setTitle updates winbar and tabline suffix without mutating th.title and clears",
+  function()
+    with_ext_ws({
+      prefix = "ext-ui-nb-title",
+      trace_log = true,
+      reply_rules = {
+        rules = {
+          {
+            contains = "SET_TITLE",
+            before_events = {
+              {
+                type = "extension_ui_request",
+                id = "t1",
+                method = "setTitle",
+                title = "reviewing",
+              },
+            },
+            reply = "title set",
+          },
+          {
+            contains = "CLR_TITLE",
+            before_events = {
+              { type = "extension_ui_request", id = "t2", method = "setTitle", title = "" },
+            },
+            reply = "title cleared",
+          },
+        },
+      },
+    }, function(ctx)
+      local th = assert(ui.open_thread(nil, { create_new = true }))
+      local layout = assert(ui.current_thread_windows())
+      local original_title = th.title
+
+      assert(thread.send(th.id, "SET_TITLE"))
+      wait_idle(th)
+      helpers.assert_contains(vim.wo[layout.twin].winbar, "reviewing")
+      helpers.assert_contains(ui._render_tabline(), "reviewing")
+      helpers.assert_eq(th.title, original_title)
+
+      assert(thread.send(th.id, "CLR_TITLE"))
+      wait_idle(th)
+      assert(not vim.wo[layout.twin].winbar:find("reviewing", 1, true))
+      helpers.assert_eq(#ui_response_frames(ctx.trace_log), 0)
+    end)
+  end
+)
+
+suite.test("set_editor_text syncs empty draft and opens conflict prompt on user draft", function()
+  with_ext_ws({
     prefix = "ext-ui-editor-text",
     trace_log = true,
     reply_rules = {
@@ -990,6 +1052,34 @@ test("set_editor_text syncs empty draft and protects conflicting edits and inser
           },
           reply = "conflict ok",
         },
+      },
+    },
+  }, function(ctx)
+    local th = assert(ui.open_thread(nil, { create_new = true }))
+
+    assert(thread.send(th.id, "SET_CLEAN"))
+    wait_idle(th)
+    helpers.assert_eq(ui.buffers.composer_text(th.id), "suggested clean draft")
+
+    ui.buffers.set_composer_text(th.id, "user custom draft")
+    assert(thread.send(th.id, "SET_CONFLICT"))
+    helpers.wait_for(function()
+      return th.status == "idle" and #ui.floats.active_floats() == 1
+    end, 3000, "conflicting set_editor_text should open compare/adopt prompt")
+    helpers.assert_eq(ui.buffers.composer_text(th.id), "user custom draft")
+
+    feed_keys("j<CR>")
+    helpers.assert_eq(ui.buffers.composer_text(th.id), "extension replacement")
+    helpers.assert_eq(#ui_response_frames(ctx.trace_log), 0)
+  end)
+end)
+
+suite.test("set_editor_text preserves draft without stealing focus during Insert mode", function()
+  with_ext_ws({
+    prefix = "ext-ui-editor-insert",
+    trace_log = true,
+    reply_rules = {
+      rules = {
         {
           contains = "SET_INSERT",
           before_events = {
@@ -1006,47 +1096,23 @@ test("set_editor_text syncs empty draft and protects conflicting edits and inser
     },
   }, function(ctx)
     local th = assert(ui.open_thread(nil, { create_new = true }))
-
-    assert(thread.send(th.id, "SET_CLEAN"))
-    helpers.wait_for(function()
-      return th.status == "idle"
-    end, 3000, "clean turn should complete")
-    assert(ui.buffers.composer_text(th.id) == "suggested clean draft")
-
-    ui.buffers.set_composer_text(th.id, "user custom draft")
-    assert(thread.send(th.id, "SET_CONFLICT"))
-    helpers.wait_for(function()
-      return th.status == "idle" and #ui.floats.active_floats() == 1
-    end, 3000, "conflicting set_editor_text should open compare/adopt prompt")
-    assert(
-      ui.buffers.composer_text(th.id) == "user custom draft",
-      "must not clobber existing user draft"
-    )
-    -- Select second option (Adopt suggested text).
-    feed_keys("j<CR>")
-    assert(ui.buffers.composer_text(th.id) == "extension replacement")
-
-    -- In Insert mode, must not clobber draft or open popup.
+    ui.buffers.set_composer_text(th.id, "keep typing")
     local layout = assert(ui.current_thread_windows())
     vim.api.nvim_set_current_win(layout.cwin)
+
     run_in_insert_mode(function()
       assert(vim.startswith(vim.api.nvim_get_mode().mode, "i"))
       assert(thread.send(th.id, "SET_INSERT"))
-      helpers.wait_for(function()
-        return th.status == "idle"
-      end, 3000, "insert turn should complete")
-      assert(#ui.floats.active_floats() == 0, "must not steal focus during Insert mode")
-      assert(
-        ui.buffers.composer_text(th.id) == "extension replacement",
-        "must not clobber draft during Insert mode"
-      )
+      wait_idle(th)
+      helpers.assert_eq(#ui.floats.active_floats(), 0)
+      helpers.assert_eq(ui.buffers.composer_text(th.id), "keep typing")
     end)
-    assert(#ui_response_frames(ctx.trace_log) == 0, "set_editor_text must emit 0 responses")
+    helpers.assert_eq(#ui_response_frames(ctx.trace_log), 0)
   end)
 end)
 
-test("reset cleans up active dialogs, timers, listeners, extmarks, and caches", function()
-  helpers.with_workspace({
+suite.test("reset cleans up active dialogs, timers, listeners, extmarks, and caches", function()
+  with_ext_ws({
     prefix = "ext-ui-reset",
     reply_rules = {
       rules = {
@@ -1089,34 +1155,27 @@ test("reset cleans up active dialogs, timers, listeners, extmarks, and caches", 
     local bufs = assert(ui.buffers.get_buffers(th.id))
 
     assert(thread.send(th.id, "SEED_STATE"))
-    helpers.wait_for(function()
-      return th.status == "idle"
-    end, 3000, "seed turn should complete")
-
+    wait_idle(th)
     assert(thread.send(th.id, "ASK_RESET"))
-    helpers.wait_for(function()
-      return #ui.floats.active_floats() == 1
-    end, 3000, "timed confirm dialog should open")
-    assert(ui.extension_status_segment(th):find("busy", 1, true))
-    assert(#get_widget_marks(bufs.cbuf) == 1)
+    wait_float("timed confirm dialog should open")
+    helpers.assert_contains(ui.extension_status_segment(th), "busy")
+    helpers.assert_eq(#get_widget_marks(bufs.cbuf), 1)
 
     pide.reset_all()
 
-    assert(#ui.floats.active_floats() == 0, "reset must close all active dialogs")
-    assert(ui.extension_status_segment(th.id) == "", "reset must clear cached status")
-    assert(
-      not vim.api.nvim_buf_is_valid(bufs.cbuf) or #get_widget_marks(bufs.cbuf) == 0,
-      "reset must clear widget extmarks"
-    )
+    helpers.assert_eq(#ui.floats.active_floats(), 0)
+    helpers.assert_eq(ui.extension_status_segment(th.id), "")
+    assert(not vim.api.nvim_buf_is_valid(bufs.cbuf) or #get_widget_marks(bufs.cbuf) == 0)
     local res, err = ui.open_pending_ui_request()
-    assert(res == nil and err == "no pending ui request")
+    helpers.assert_eq(res, nil)
+    helpers.assert_eq(err, "no pending ui request")
   end)
 end)
 
-test(
+suite.test(
   "WinEnter from code split opens waiting dialog and view_stack push dismisses without cancel",
   function()
-    helpers.with_workspace({
+    with_ext_ws({
       prefix = "ext-ui-winenter-viewstack",
       trace_log = true,
       reply_rules = {
@@ -1133,138 +1192,121 @@ test(
       local th = assert(ui.open_thread(nil, { create_new = true }))
       local layout = assert(ui.current_thread_windows())
 
-      local file_path = ctx.repo .. "/app.lua"
-      vim.cmd("topleft vsplit " .. vim.fn.fnameescape(file_path))
+      vim.cmd("topleft vsplit " .. vim.fn.fnameescape(ctx.repo .. "/app.lua"))
       local code_win = vim.api.nvim_get_current_win()
-      assert(code_win ~= layout.twin and code_win ~= layout.cwin)
+      assert(code_win ~= layout.twin)
+      assert(code_win ~= layout.cwin)
 
       assert(thread.send(th.id, "SPLIT_WAIT"))
       helpers.wait_for(function()
         return th.status == "needs_input"
       end, 3000, "thread should enter needs_input while focused on code split")
-      assert(#ui.floats.active_floats() == 0, "must not auto-open while in code split")
+      helpers.assert_eq(#ui.floats.active_floats(), 0)
 
-      -- Moving from the code split into the Thread within the same tab opens the waiting dialog.
       vim.api.nvim_set_current_win(layout.twin)
-      helpers.wait_for(function()
-        return #ui.floats.active_floats() == 1
-      end, 3000, "WinEnter into Thread should auto-open waiting dialog")
+      wait_float("WinEnter into Thread should auto-open waiting dialog")
 
-      -- Pushing a view_stack view must dismiss the dialog locally without cancelling remotely.
       ui.push_view({ kind = "test_overlay", name = "TestView", lines = { "stacked" } })
-      assert(#ui.floats.active_floats() == 0, "push_view must close Extension UI float")
-      assert(th.status == "needs_input", "push_view must not cancel remote UI request")
-      assert(#ui_response_frames(ctx.trace_log) == 0, "push_view must emit 0 RPC responses")
+      helpers.assert_eq(#ui.floats.active_floats(), 0)
+      helpers.assert_eq(th.status, "needs_input")
+      helpers.assert_eq(#ui_response_frames(ctx.trace_log), 0)
 
-      -- Popping the view back to the Thread restores the waiting dialog and lets the user answer.
       ui.pop_view()
-      helpers.wait_for(function()
-        return #ui.floats.active_floats() == 1
-      end, 3000, "popping view back to Thread should re-open pending dialog")
-
+      wait_float("popping view back to Thread should re-open pending dialog")
       feed_keys("y")
-      helpers.wait_for(function()
-        return th.status == "idle"
-      end, 3000, "turn should settle after answering re-opened dialog")
+      wait_idle(th)
 
       local frames = ui_response_frames(ctx.trace_log)
-      assert(#frames == 1 and frames[1].id == "we-1" and frames[1].confirmed == true)
+      helpers.assert_eq(#frames, 1)
+      helpers.assert_eq(frames[1].id, "we-1")
+      helpers.assert_eq(frames[1].confirmed, true)
     end)
   end
 )
 
-test(
-  "thread_deleted cleans up extension_ui dialogs, timers, statuses, widgets, and titles",
-  function()
-    helpers.with_workspace({
-      prefix = "ext-ui-delete-cleanup",
-      reply_rules = {
-        rules = {
-          {
-            contains = "POPULATE_UI",
-            before_events = {
-              {
-                type = "extension_ui_request",
-                id = "st-1",
-                method = "setStatus",
-                statusKey = "lint",
-                statusText = "Linting",
-              },
-              {
-                type = "extension_ui_request",
-                id = "wg-1",
-                method = "setWidget",
-                widgetKey = "hint",
-                widgetLines = { "Widget Line" },
-                widgetPlacement = "aboveEditor",
-              },
-              {
-                type = "extension_ui_request",
-                id = "ti-1",
-                method = "setTitle",
-                title = "CustomExtTitle",
-              },
-              {
-                type = "extension_ui_request",
-                id = "ed-1",
-                method = "set_editor_text",
-                text = "suggested draft",
-              },
+suite.test("thread_deleted cleans up conflict dialogs, statuses, widgets, and titles", function()
+  with_ext_ws({
+    prefix = "ext-ui-delete-cleanup",
+    reply_rules = {
+      rules = {
+        {
+          contains = "POPULATE_UI",
+          before_events = {
+            {
+              type = "extension_ui_request",
+              id = "st-1",
+              method = "setStatus",
+              statusKey = "lint",
+              statusText = "Linting",
             },
-          },
-          {
-            contains = "TIMED_DIALOG",
-            concurrent_ui_requests = {
-              {
-                id = "tm-1",
-                method = "confirm",
-                title = "Timed Confirm",
-                message = "Waiting with timer",
-                timeout = 5000,
-              },
+            {
+              type = "extension_ui_request",
+              id = "wg-1",
+              method = "setWidget",
+              widgetKey = "hint",
+              widgetLines = { "Widget Line" },
+              widgetPlacement = "aboveEditor",
+            },
+            {
+              type = "extension_ui_request",
+              id = "ti-1",
+              method = "setTitle",
+              title = "CustomExtTitle",
+            },
+            {
+              type = "extension_ui_request",
+              id = "ed-1",
+              method = "set_editor_text",
+              text = "suggested draft",
             },
           },
         },
       },
-    }, function(ctx)
-      local th1 = assert(ui.open_thread(nil, { create_new = true }))
-      local th2 = assert(thread.create({ ws_id = ctx.ws.id, title = "Sibling" }))
+    },
+  }, function()
+    local th1 = assert(ui.open_thread(nil, { create_new = true }))
+    ui.buffers.set_composer_text(th1.id, "user draft")
+    assert(thread.send(th1.id, "POPULATE_UI"))
+    wait_idle(th1)
 
-      -- Non-empty user draft makes set_editor_text open a conflict dialog and store pending text.
-      ui.buffers.set_composer_text(th1.id, "user draft")
-      assert(thread.send(th1.id, "POPULATE_UI"))
-      helpers.wait_for(function()
-        return th1.status == "idle"
-      end, 3000, "non-blocking UI updates turn should settle")
+    helpers.assert_contains(ui.extension_status_segment(th1), "Linting")
+    helpers.assert_contains(ui._render_tabline(), "CustomExtTitle")
+    assert(#get_widget_marks(assert(ui.buffers.get_buffers(th1.id)).cbuf) > 0)
+    helpers.assert_eq(#ui.floats.active_floats(), 1)
 
-      assert(ui.extension_status_segment(th1):find("Linting", 1, true))
-      assert(ui._render_tabline():find("CustomExtTitle", 1, true))
-      assert(#get_widget_marks(assert(ui.buffers.get_buffers(th1.id)).cbuf) > 0)
-      assert(#ui.floats.active_floats() == 1, "draft conflict dialog should be open")
+    assert(thread.delete(th1.id))
+    helpers.assert_eq(#ui.floats.active_floats(), 0)
+    helpers.assert_eq(ui.extension_status_segment(th1.id), "")
+    assert(not ui._render_tabline():find("CustomExtTitle", 1, true))
+    local pend_res, pend_err = ui.open_pending_ui_request({ thread_id = th1.id })
+    helpers.assert_eq(pend_res, nil)
+    helpers.assert_eq(pend_err, "no pending ui request")
+  end)
+end)
 
-      assert(thread.delete(th1.id))
-      assert(#ui.floats.active_floats() == 0, "conflict dialog for deleted thread must close")
-      assert(ui.extension_status_segment(th1.id) == "", "statuses for deleted thread must clear")
-      assert(not ui._render_tabline():find("CustomExtTitle", 1, true), "title suffix must clear")
-      local pend_res, pend_err = ui.open_pending_ui_request({ thread_id = th1.id })
-      assert(pend_res == nil and pend_err == "no pending ui request")
+suite.test("thread_deleted cleans up timed confirm dialog after stop", function()
+  with_ext_ws({
+    prefix = "ext-ui-delete-timed",
+    reply_rules = {
+      rules = {
+        {
+          contains = "TIMED_DIALOG",
+          concurrent_ui_requests = {
+            { id = "tm-1", method = "confirm", title = "Timed Confirm", timeout = 5000 },
+          },
+        },
+      },
+    },
+  }, function()
+    local th = assert(ui.open_thread(nil, { create_new = true }))
+    assert(thread.send(th.id, "TIMED_DIALOG"))
+    wait_float("timed confirm dialog should open")
 
-      -- Open a timed dialog on th2, stop it cleanly, then delete th2.
-      assert(ui.open_thread(th2.id))
-      assert(thread.send(th2.id, "TIMED_DIALOG"))
-      helpers.wait_for(function()
-        return #ui.floats.active_floats() == 1
-      end, 3000, "timed confirm dialog should open")
-      assert(thread.stop(th2.id))
-      assert(thread.delete(th2.id))
-      assert(#ui.floats.active_floats() == 0, "timed dialog must be closed after delete")
-      assert(ui.extension_status_segment(th2.id) == "")
-    end)
-  end
-)
+    assert(thread.stop(th.id))
+    assert(thread.delete(th.id))
+    helpers.assert_eq(#ui.floats.active_floats(), 0)
+    helpers.assert_eq(ui.extension_status_segment(th.id), "")
+  end)
+end)
 
-print(string.format("extension_ui tests passed (%d/%d)", passed, passed + failed))
-if failed > 0 then
-  vim.cmd("cquit 1")
-end
-vim.cmd("qall!")
+suite.run()
