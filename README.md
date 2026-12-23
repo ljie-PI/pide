@@ -71,56 +71,42 @@ Run `:checkhealth pide` to verify your setup.
 ```lua
 require("pide").setup({
   agent = {
-    command = { "pi" },
-    provider = nil,
-    model = nil,
-    thinking = nil,
-    models = nil,
+    command = { "pi" }, -- string or string list invoking `pi`
+    provider = nil, -- default provider for new Threads
+    model = nil, -- default model id for new Threads
+    thinking = nil, -- "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+    models = nil, -- offline picker list: { { provider = "...", id = "..." }, ... }
   },
   keys = {
-    prefix = "<leader>a",
-    send_key = "<C-CR>",
-    composer_send_fallback = "<C-x><CR>",
+    prefix = "<leader>a", -- global action prefix
+    send_key = "<C-CR>", -- primary send / save key
+    composer_send_fallback = "<C-x><CR>", -- fallback send key (false to disable)
   },
   subagents = {
-    provider = "pide",
-    extensions = nil,
-    tools = nil,
-    exclude_tools = nil,
-    max_depth = 2,
-    max_concurrency = 4,
-    max_spawns_per_thread = 16,
-    max_turns = nil,
-    max_wall_ms = nil,
-    max_tokens = nil,
-    max_cost_usd = nil,
-    budget_summary_timeout_ms = 30000,
+    provider = "pide", -- "pide" | "pi-subagents"
+    extensions = nil, -- optional Pi extensions list
+    tools = nil, -- optional tool allowlist
+    exclude_tools = nil, -- optional excluded tools list
+    max_depth = 2, -- max nesting depth
+    max_concurrency = 4, -- max concurrent runs (excess spawns queue)
+    max_spawns_per_thread = 16, -- max total spawns per Thread
+    max_turns = nil, -- optional turn budget cap
+    max_wall_ms = nil, -- optional wall-time budget cap (ms)
+    max_tokens = nil, -- optional token budget cap
+    max_cost_usd = nil, -- optional cost budget cap (USD)
+    budget_summary_timeout_ms = 30000, -- summary timeout after hitting a budget cap (ms)
   },
   background = {
-    log_cap_bytes = 1048576,
+    log_cap_bytes = 1048576, -- max retained log size per background task (bytes)
   },
   plans = {
-    auto_commit = true,
+    auto_commit = true, -- auto-commit after each completed plan step
   },
   pr = {
-    watch_interval_ms = 30000,
+    watch_interval_ms = 30000, -- `:PidePrWatch` polling interval (ms, >= 5000)
   },
 })
 ```
-
-- `agent.command`: Command invoking the `pi` CLI (string or list of strings).
-- `agent.provider` / `agent.model` / `agent.thinking`: Optional defaults for new Threads (`thinking`: `"off"`, `"minimal"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"`).
-- `agent.models`: Optional static list of `{ provider = "...", id = "..." }` entries for the model picker when offline.
-- `keys.prefix`: Global action prefix (default `"<leader>a"`).
-- `keys.send_key` / `keys.composer_send_fallback`: Primary and fallback send/save keys (set `composer_send_fallback = false` to disable the fallback).
-- `subagents.provider`: Subagent execution backend (`"pide"` or `"pi-subagents"`).
-- `subagents.extensions` / `tools` / `exclude_tools`: Optional string lists to pass Pi extensions, allowlisted tools, or excluded tools to subagents.
-- `subagents.max_depth` / `max_concurrency` / `max_spawns_per_thread`: Limits for subagent nesting depth, concurrent runs (excess spawns queue in order), and total spawns per Thread.
-- `subagents.max_turns` / `max_wall_ms` / `max_tokens` / `max_cost_usd`: Optional per-run budget caps (`nil` disables a cap).
-- `subagents.budget_summary_timeout_ms`: Timeout in milliseconds for summarizing a run after it reaches a budget cap.
-- `background.log_cap_bytes`: Maximum retained log size in bytes per background command (default `1048576`).
-- `plans.auto_commit`: Automatically create a commit after each completed plan step (default `true`; set `false` to disable).
-- `pr.watch_interval_ms`: Polling interval in milliseconds for `:PidePrWatch` (integer `>= 5000`, default `30000`).
 
 ## Commands
 
