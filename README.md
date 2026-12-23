@@ -108,79 +108,58 @@ require("pide").setup({
 })
 ```
 
-## Commands
+## Commands & Keymaps
 
-| Command | Description |
-| --- | --- |
-| `:PideSend[!] [--steer\|--interrupt] [text]` | Send the composer draft (or inline `[text]`) to the active Thread; `!` or `--interrupt` aborts and sends immediately; `--steer` steers a running turn. Also submits or saves an active Comment, Merge summary, PR preview/edit, Reviewer launcher, or Extension editor. |
-| `:PideRespondUi [target]` | Open the next pending Extension UI dialog (`confirm`, `select`, `input`, or `editor`) for the active Thread, a specific `[target]` Thread/subagent, or any waiting Thread/subagent (or open a draft conflict prompt). |
-| `:PideAttachImage [path]` | Attach an image (`png`, `jpg`/`jpeg`, `gif`, `webp`) to the active Thread draft, or open the image picker when `[path]` is omitted. |
-| `:PideReview [scope\|file]` | Open Git diff review for the active Workspace (defaults to uncommitted; accepts `branch=<ref>`, `commit=<ref>`, `merge_base=<base>..<head>`, `refs=<base>..<head>`, or `[file]`). |
-| `:PideReviewScope` | Open the review scope picker for the active Workspace (also available in the `⋯` actions menu). |
-| `:PideReviewRun [scope]` | Open the Reviewer launcher (defaults to `[scope]`, the active Diff scope, or uncommitted changes) to confirm diff range, worktree, Thread, review axes, requirement, and model before running. |
-| `:PideReviewRework [review_run_id]` | Pick a past review run and send remaining open findings for Follow-up or subagent rework. |
-| `:PideReviewRereview [review_run_id]` | Pick a past review run to verify committed or uncommitted fixes via incremental re-review. |
-| `:PideReviewToggleSide` | Toggle between `Base` and `Modified` sides in `:PideReview`. |
-| `:PideReviewClose` | Close `:PideReview` and restore the previous view. |
-| `:PidePlan` | Open the editable Plan view for the active Thread. |
-| `:PidePlanReview [thread_id]` | Open a generated Plan doc for reading and line-level Plan comments. |
-| `:PidePrCreate [base_ref]` | Compose a PR draft and open the PR preview editor (with local image selection and draft/ready toggle); pushes and creates the PR only after confirmation, keeping your draft and providing a compare URL fallback on failure. |
-| `:PidePrStatus` | Open the PR Status panel showing repository, PR URL, state, review decision, mergeability, CI checks, review comments summary, and PR actions (`R` mark ready, `M` merge, `o` reopen, `B` delete remote branch). |
-| `:PidePrSyncBase [merge\|rebase] [base_ref]` | Preview branch, base ref, and sync mode (`merge` or `rebase`), fetch and sync after confirmation without pushing, and stop cleanly with a conflict list if conflicts occur. |
-| `:PidePrUpdate [pr_number\|ref]` | Open the current PR title and body in an edit float (preserving local images and Markdown image URLs) and update the PR after confirmation. |
-| `:PidePrMerge [squash\|merge\|rebase] [pr_number\|ref]` | Display a fresh merge checklist (checks, review status, mergeability, clean tree, unresolved comments), then choose `squash`, `merge`, or `rebase` after confirmation without auto-deleting the remote branch. |
-| `:PidePrComments` | Preview GitHub PR review threads and import one or all comments locally into the Comment Dock (local-only; does not post to GitHub). |
-| `:PidePrWatch` | Start background PR and CI status polling for the active Workspace (stops automatically once checks finish, the PR closes/merges, or Neovim exits). |
-| `:PidePrWatchStop` | Stop active PR and CI status polling for the current Workspace. |
-| `:PideSubagent` | Open the subagent task creation float. |
-| `:PideBackground` | Open the bottom Shelf directly on the Background tasks page. |
-| `:PideThread` | Open or switch to the active Thread (opens the Workspace picker if none is active). |
-| `:PideThreadSearch [query]` | Open Thread Nav and live-filter Threads by title, Workspace name, or status. |
-| `:PideThreadRename [title]` | Rename the active or Nav-selected Thread title (prompts when `[title]` is omitted). |
-| `:PideThreadDelete` | Remove an idle active or Nav-selected Thread from the list after confirmation, keeping saved session history and worktrees intact. |
-| `:PideTabNext` | Switch to the next peer tab (code, Diff, Thread) in the active Workspace. |
-| `:PideTabPrev` | Switch to the previous peer tab (code, Diff, Thread) in the active Workspace. |
-| `:PideTab <n>` | Switch to peer tab `<n>` in the active Workspace (e.g., `:PideTab 1` to return to code). |
-| `:PideWorkspaceAttach [path]` | Attach an existing Git worktree or repository as an External Workspace (prompts when `[path]` is omitted). |
-| `:PideWorkspaceRename [name]` | Rename the active Workspace display name without moving its directory (prompts when `[name]` is omitted). |
-| `:PideWorkspacePark [id\|name]` | Park a Managed Workspace without archiving or deleting its worktree or history (Managed Workspaces also auto-park when their PR is merged or closed and clean; Default and External cannot be parked). |
-| `:PideWorkspaceReactivate [id\|name]` | Reactivate a parked Workspace by id, name, or picker (also reactivates automatically when you switch to it, save a file, or send a message). |
-| `:PideWorkspaceArchive[!]` | Archive the active Workspace and hide its tab; prompts to confirm if tasks are running unless `!` is passed. |
-| `:PideWorkspaceRestore [id\|name]` | Restore an archived Workspace by id, display name, or picker. |
-| `:PideWorktreeHandoff [branch]` | Create a new Managed worktree from the active Thread with a structured handoff summary (plan, comments, assumptions, completion criteria) and open a dedicated execution Thread. |
+Press `<leader>a` in Normal or Visual mode to open a floating action guide. In editors and the composer, Insert-mode `<CR>` stays a normal newline; send or save with `<C-CR>` (terminals supporting enhanced keys), `<C-x><CR>` (any terminal), or `:PideSend`.
 
-## Keymaps
+| Command | Keymap | Description |
+| --- | --- | --- |
+| `:PideThread` | `<leader>aa` | Open or switch to the active Thread (opens the Workspace picker if unbound). |
+| `:PideSend[!] [--steer\|--interrupt] [text]` | `<C-CR>` / `<C-x><CR>` | Send the composer draft (or inline `[text]`) to the active Thread (`!`/`--interrupt` aborts and sends immediately; `--steer` steers a running turn). Also submits or saves an active Comment, Merge summary, PR preview/edit, Reviewer launcher, or Extension editor. |
+| `:PideRespondUi [target]` | — | Open the next pending Extension UI dialog (`confirm`, `select`, `input`, or `editor`) for the active Thread, a specific `[target]` Thread/subagent, or any waiting Thread/subagent (or open a draft conflict prompt). |
+| `:PideAttachImage [path]` | — | Attach an image (`png`, `jpg`/`jpeg`, `gif`, `webp`) to the active Thread draft, or open the image picker when `[path]` is omitted. |
+| — | `<leader>aM` | Open Thread Model & Thinking picker. |
+| — | `<leader>aL` | Toggle Thread Nav panel. |
+| `:PideThreadSearch [query]` | — | Open Thread Nav and live-filter Threads by title, Workspace name, or status. |
+| `:PideThreadRename [title]` | — | Rename the active or Nav-selected Thread title (prompts when `[title]` is omitted). |
+| `:PideThreadDelete` | — | Remove an idle active or Nav-selected Thread from the list after confirmation, keeping saved session history and worktrees intact. |
+| — | `<leader>at` | Toggle Thread Tree. |
+| — | `<leader>am` | Open Merge wizard. |
+| — | `<leader>ac` | Add or inspect a comment at cursor / Visual selection. |
+| — | `<leader>as` / `<leader>aS` | Selection quick-ask (Follow-up / Steer) without leaving the editor. |
+| — | `<leader>aR` | Toggle Comment Dock. |
+| `:PideReview [scope\|file]` | `<leader>ad` | Open Git diff review for the active Workspace (defaults to uncommitted; accepts `branch=<ref>`, `commit=<ref>`, `merge_base=<base>..<head>`, `refs=<base>..<head>`, or `[file]`). |
+| `:PideReviewScope` | — | Open the review scope picker for the active Workspace (also available in the `⋯` actions menu). |
+| `:PideReviewRun [scope]` | `<leader>ar` | Open the Reviewer launcher (defaults to `[scope]`, the active Diff scope, or uncommitted changes) to confirm diff range, worktree, Thread, review axes, requirement, and model before running. |
+| `:PideReviewRework [review_run_id]` | — | Pick a past review run and send remaining open findings for Follow-up or subagent rework. |
+| `:PideReviewRereview [review_run_id]` | — | Pick a past review run to verify committed or uncommitted fixes via incremental re-review. |
+| `:PideReviewToggleSide` | — | Toggle between `Base` and `Modified` sides in `:PideReview`. |
+| `:PideReviewClose` | — | Close `:PideReview` and restore the previous view. |
+| `:PidePlan` | — | Open the editable Plan view for the active Thread. |
+| `:PidePlanReview [thread_id]` | `<leader>ap` | Open a generated Plan doc for reading and line-level Plan comments. |
+| `:PideSubagent` | — | Open the subagent task creation float. |
+| — | `<leader>aq` | Toggle bottom Shelf (Queue / Background). |
+| `:PideBackground` | — | Open the bottom Shelf directly on the Background tasks page. |
+| `:PidePrCreate [base_ref]` | — | Compose a PR draft and open the PR preview editor (with local image selection and draft/ready toggle); pushes and creates the PR only after confirmation, keeping your draft and providing a compare URL fallback on failure. |
+| `:PidePrStatus` | — | Open the PR Status panel showing repository, PR URL, state, review decision, mergeability, CI checks, review comments summary, and PR actions (`R` mark ready, `M` merge, `o` reopen, `B` delete remote branch). |
+| `:PidePrSyncBase [merge\|rebase] [base_ref]` | — | Preview branch, base ref, and sync mode (`merge` or `rebase`), fetch and sync after confirmation without pushing, and stop cleanly with a conflict list if conflicts occur. |
+| `:PidePrUpdate [pr_number\|ref]` | — | Open the current PR title and body in an edit float (preserving local images and Markdown image URLs) and update the PR after confirmation. |
+| `:PidePrMerge [squash\|merge\|rebase] [pr_number\|ref]` | — | Display a fresh merge checklist (checks, review status, mergeability, clean tree, unresolved comments), then choose `squash`, `merge`, or `rebase` after confirmation without auto-deleting the remote branch. |
+| `:PidePrComments` | — | Preview GitHub PR review threads and import one or all comments locally into the Comment Dock (local-only; does not post to GitHub). |
+| `:PidePrWatch` | — | Start background PR and CI status polling for the active Workspace (stops automatically once checks finish, the PR closes/merges, or Neovim exits). |
+| `:PidePrWatchStop` | — | Stop active PR and CI status polling for the current Workspace. |
+| `:PideTabNext` | — | Switch to the next peer tab (code, Diff, Thread) in the active Workspace. |
+| `:PideTabPrev` | — | Switch to the previous peer tab (code, Diff, Thread) in the active Workspace. |
+| `:PideTab <n>` | — | Switch to peer tab `<n>` in the active Workspace (e.g., `:PideTab 1` to return to code). |
+| `:PideWorkspaceAttach [path]` | — | Attach an existing Git worktree or repository as an External Workspace (prompts when `[path]` is omitted). |
+| `:PideWorkspaceRename [name]` | — | Rename the active Workspace display name without moving its directory (prompts when `[name]` is omitted). |
+| `:PideWorkspacePark [id\|name]` | — | Park a Managed Workspace without archiving or deleting its worktree or history (Managed Workspaces also auto-park when their PR is merged or closed and clean; Default and External cannot be parked). |
+| `:PideWorkspaceReactivate [id\|name]` | — | Reactivate a parked Workspace by id, name, or picker (also reactivates automatically when you switch to it, save a file, or send a message). |
+| `:PideWorkspaceArchive[!]` | — | Archive the active Workspace and hide its tab; prompts to confirm if tasks are running unless `!` is passed. |
+| `:PideWorkspaceRestore [id\|name]` | — | Restore an archived Workspace by id, display name, or picker. |
+| `:PideWorktreeHandoff [branch]` | — | Create a new Managed worktree from the active Thread with a structured handoff summary (plan, comments, assumptions, completion criteria) and open a dedicated execution Thread. |
 
-### Global Prefix (`<leader>a`)
-
-Pressing `<leader>a` in Normal or Visual mode opens a floating action guide.
-
-| Key | Action |
-| --- | --- |
-| `<leader>aa` | Open or switch to the active Thread (opens Workspace picker if unbound) |
-| `<leader>ac` | Add or inspect a comment at cursor / Visual selection |
-| `<leader>as` / `<leader>aS` | Selection quick-ask (Follow-up / Steer) without leaving the editor |
-| `<leader>ad` | Open Diff review (`:PideReview`) |
-| `<leader>ar` | Open Reviewer launcher (`:PideReviewRun`) |
-| `<leader>aR` | Toggle Comment Dock |
-| `<leader>aL` | Toggle Thread Nav panel |
-| `<leader>aq` | Toggle bottom Shelf (Queue / Background) |
-| `<leader>at` | Toggle Thread Tree |
-| `<leader>am` | Open Merge wizard |
-| `<leader>aM` | Open Thread Model & Thinking picker |
-| `<leader>ap` | Open Plan doc for review |
-
-### Composer & Editor Send Keys
-
-Insert-mode `<CR>` stays a normal newline by default.
-
-| Key / Command | Action |
-| --- | --- |
-| `<C-CR>` | Send / save (Normal & Insert; works in terminals supporting enhanced keys) |
-| `<C-x><CR>` | Fallback send / save (Normal & Insert; works in any terminal) |
-| `:PideSend` | Command fallback |
-
-### Buffer-Local Keys
+### View-Local Keymaps
 
 | View | Keys |
 | --- | --- |
