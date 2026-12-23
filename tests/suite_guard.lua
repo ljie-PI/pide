@@ -13,9 +13,7 @@ local LIMITS = {
 
 -- Temporary ratchet baseline for legacy suites pending migration.
 -- Keep entries alphabetically sorted; any file not listed here is enforced with zero exemptions.
-local RATCHET_ALLOWLIST = {
-  ["tests/test_background.lua"] = true,
-}
+local RATCHET_ALLOWLIST = {}
 
 local BASE_INTEGRATION_CALLS = {
   git = true,
