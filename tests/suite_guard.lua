@@ -23,7 +23,6 @@ local RATCHET_ALLOWLIST = {
   ["tests/test_thread_view.lua"] = true,
   ["tests/test_ui_list.lua"] = true,
   ["tests/test_util_primitives.lua"] = true,
-  ["tests/test_workspace.lua"] = true,
 }
 
 local BASE_INTEGRATION_CALLS = {
